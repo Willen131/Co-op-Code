@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: var(--coop-font-sans);
+  --font-mono: var(--coop-font-mono);
+  --color-background: var(--coop-background);
+  --color-foreground: var(--coop-foreground);
+  --color-popover: var(--coop-popover);
+  --color-popover-foreground: var(--coop-popover-foreground);
+  --color-primary: var(--coop-primary);
+  --color-primary-foreground: var(--coop-primary-foreground);
+  --color-muted: var(--coop-muted);
+  --color-muted-foreground: var(--coop-muted-foreground);
+  --color-accent: var(--coop-accent);
+  --color-accent-foreground: var(--coop-accent-foreground);
+  --color-border: var(--coop-border);
+  --color-input: var(--coop-input);
+  --color-ring: var(--coop-ring);
+  --radius-sm: calc(var(--coop-radius) - 4px);
+  --radius-md: calc(var(--coop-radius) - 2px);
+  --radius-lg: var(--coop-radius);
+  --radius-xl: calc(var(--coop-radius) + 4px);
+  --radius-2xl: calc(var(--coop-radius) + 8px);
+}
+
+:host {
+  --coop-font-sans:
+    "DM Sans Variable", "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui,
+    sans-serif;
+  --coop-font-mono:
+    "SF Mono", "SFMono-Regular", "JetBrains Mono", Consolas, "Liberation Mono", Menlo, monospace;
+  --coop-radius: 0.625rem;
+  --coop-background: white;
+  --coop-foreground: oklch(0.269 0 0);
+  --coop-popover: white;
+  --coop-popover-foreground: oklch(0.269 0 0);
+  --coop-primary: oklch(0.488 0.217 264);
+  --coop-primary-foreground: white;
+  --coop-destructive: oklch(0.577 0.245 27.325);
+  --coop-muted: rgb(0 0 0 / 4%);
+  --coop-muted-foreground: oklch(0.556 0 0);
+  --coop-accent: rgb(0 0 0 / 4%);
+  --coop-accent-foreground: oklch(0.269 0 0);
+  --coop-border: rgb(0 0 0 / 8%);
+  --coop-input: rgb(0 0 0 / 10%);
+  --coop-ring: oklch(0.488 0.217 264);
+  color: var(--coop-foreground);
+  font-family: var(--coop-font-sans);
+}
+
+* {
+  box-sizing: border-box;
+  border-color: var(--coop-border);
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--coop-ring) 72%, transparent);
+  outline-offset: -2px;
+}
+
+/* Utility display classes must not override the native hidden state. */
+[hidden] {
+  display: none !important;
+}

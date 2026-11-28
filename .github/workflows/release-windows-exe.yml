@@ -1,0 +1,118 @@
+name: Release Windows x64
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version (for example, 0.1.11-co-op.1). Defaults to the desktop package version.
+        type: string
+        required: false
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-windows-x64
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      COOP_CODE_DESKTOP_SIGNED: 'false'
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve release version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = $env:INPUT_VERSION
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tagVersion = $env:GITHUB_REF_NAME -creplace '^v', ''
+            if ($version -and ($version -creplace '^v', '') -cne $tagVersion) {
+              throw 'The requested version does not match the selected tag.'
+            }
+            $version = $tagVersion
+          }
+          if (-not $version) {
+            $version = (Get-Content apps/desktop/package.json -Raw | ConvertFrom-Json).version
+          }
+          $version = $version.Trim() -creplace '^v', ''
+          if ($version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?\z') {
+            throw 'Enter a version such as 0.1.11 or 0.1.11-co-op.1.'
+          }
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          "RELEASE_TAG=v$version" >> $env:GITHUB_ENV
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Add the Rust target for the resource monitor
+        run: rustup target add x86_64-pc-windows-msvc
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build desktop
+        run: pnpm run build:desktop
+
+      - name: Package the unsigned x64 installer
+        run: pnpm run dist:desktop:win:x64 --build-version "$env:RELEASE_VERSION" --output-dir release --verbose
+
+      - name: Generate SHA-256 checksums
+        run: |
+          $installers = @(Get-ChildItem -LiteralPath release -File -Filter '*.exe' | Sort-Object Name)
+          if ($installers.Count -eq 0) {
+            throw 'The build did not produce any Windows executables.'
+          }
+          $checksums = foreach ($installer in $installers) {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer.FullName).Hash.ToLowerInvariant()
+            "$hash  $($installer.Name)"
+          }
+          $checksums | Set-Content -LiteralPath release/SHA256SUMS.txt -Encoding ascii
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to resolve the built commit.' }
+
+          $refs = @(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to verify the release tag.' }
+
+          $releaseArgs = @('--target', $commit, '--title', "Co-op Code $tag")
+          if ($refs.Count -gt 0) {
+            $tagCommit = ($refs[-1] -split '\s+')[0]
+            if ($tagCommit -ne $commit) { throw 'The release tag points to a different commit.' }
+            $releaseArgs += '--verify-tag'
+          }
+
+          $notes = @'
+          下载 Assets 中的 Windows x64 .exe，双击安装。可用 SHA256SUMS.txt 核对文件。Code 模式所用的智能体需在本机安装和配置。
+
+          个人自编译安装包无商业签名。首次打开若弹出 Windows SmartScreen 提示，请核对下载来源和校验值，然后点击「更多信息 → 仍要运行」。
+          '@
+          $assets = @(Get-ChildItem -LiteralPath release -File -Filter '*.exe' | ForEach-Object FullName)
+          $assets += (Resolve-Path -LiteralPath release/SHA256SUMS.txt).Path
+          gh release create $tag @assets @releaseArgs --notes $notes
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the GitHub Release.' }
