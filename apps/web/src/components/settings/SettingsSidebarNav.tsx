@@ -1,0 +1,366 @@
+import { isChatWorkspaceActive } from "../../browser/workspaceModeStore";
+import { useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
+import {
+  BotIcon,
+  GitBranchIcon,
+  GlobeIcon,
+  InfoIcon,
+  SearchIcon,
+  Settings2Icon,
+  WrenchIcon,
+  XIcon,
+} from "lucide-react";
+import { resolveEventKeys } from "@coop-code/shared/keybindings";
+import { Link, useLocation, useNavigate } from "@tanstack/react-router";
+import { T, useGT, useMessages } from "gt-react";
+
+import { cn } from "../../lib/utils";
+import { Button } from "../ui/button";
+import { Kbd } from "../ui/kbd";
+import {
+  SidebarContent,
+  SidebarGroup,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarInput,
+} from "../ui/sidebar";
+import { scrollToSettingsTarget } from "./settingsLayout";
+import {
+  searchSettings,
+  revealSettingsSearchTarget,
+  SETTINGS_CATEGORIES,
+  settingsCategoryForPath,
+  SETTINGS_SECTION_LABELS,
+  type SettingsPath,
+  type SettingsSearchItem,
+} from "./settingsSearch";
+import { useAvailableSettingsSearchItems } from "./useAvailableSettingsSearchItems";
+import { handleSettingsSectionKeyDown } from "./settingsSectionNavigation";
+import { workspaceAreaProps } from "../../lib/workspaceFocus";
+
+const CATEGORY_ICONS: Partial<Record<SettingsPath, ComponentType<{ className?: string }>>> = {
+  "/settings/general": Settings2Icon,
+  "/settings/providers": BotIcon,
+  "/settings/chat-browser": GlobeIcon,
+  "/settings/projects": GitBranchIcon,
+  "/settings/keybindings": WrenchIcon,
+  "/settings/about": InfoIcon,
+};
+
+// Attached only to the highlighted result, so it runs whenever the highlight lands on a row.
+function scrollResultIntoView(row: HTMLElement | null) {
+  row?.scrollIntoView({ block: "nearest" });
+}
+
+export function SettingsSidebarNav({ pathname }: { pathname: string }) {
+  const gt = useGT();
+  const m = useMessages();
+  const navArea = workspaceAreaProps("settings-nav", 0, gt("Settings sections"));
+  const navigate = useNavigate();
+  const currentHash = useLocation({ select: (location) => location.hash });
+  const activeCategory = settingsCategoryForPath(pathname);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const [query, setQuery] = useState("");
+  // Below md the nav is an icon rail; searching expands it over the page.
+  const [compactSearchOpen, setCompactSearchOpen] = useState(false);
+  const [activeResultIndex, setActiveResultIndex] = useState(0);
+  const searchableItems = useAvailableSettingsSearchItems();
+  const results = searchSettings(query, searchableItems, m);
+  const isSearching = query.trim().length > 0;
+  const hasResults = results.length > 0;
+  const maxResultIndex = Math.max(results.length - 1, 0);
+  // Persist the clamp so a shrink-then-recover of results keeps the clamped highlight.
+  if (activeResultIndex > maxResultIndex) {
+    setActiveResultIndex(maxResultIndex);
+  }
+
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- window keydown listener for the find and slash search shortcuts
+  useEffect(() => {
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (isChatWorkspaceActive() || event.defaultPrevented || event.isComposing) return;
+      const eventKeys = resolveEventKeys(event);
+      const isFindShortcut =
+        eventKeys.has("f") && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey;
+      // Shift is allowed only when the layout types "/" with it (German Shift+7); Shift on
+      // the physical Slash key types "?" or "," instead.
+      const isSlashShortcut =
+        eventKeys.has("/") &&
+        (event.key === "/" || !event.shiftKey) &&
+        !event.metaKey &&
+        !event.ctrlKey &&
+        !event.altKey;
+      if (!isFindShortcut && !isSlashShortcut) return;
+
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        ((isSlashShortcut &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.isContentEditable)) ||
+          target.closest(
+            '[role="dialog"]:not([data-app-modal]), [aria-modal="true"]:not([data-app-modal]), [data-slot$="popup"]:not([data-app-modal]), [data-keybinding-capture]',
+          ) !== null)
+      ) {
+        return;
+      }
+
+      event.preventDefault();
+      setCompactSearchOpen(true);
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, []);
+
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- focuses the search input DOM node after the compact search opens
+  useEffect(() => {
+    if (compactSearchOpen) searchInputRef.current?.focus();
+  }, [compactSearchOpen]);
+
+  const handleSectionClick = (to: SettingsPath) => {
+    void navigate({
+      to,
+      hash: "",
+      replace: true,
+      hashScrollIntoView: false,
+    });
+  };
+
+  const clearSearch = () => {
+    setQuery("");
+    setActiveResultIndex(0);
+  };
+  const handleSearchResultClick = (item: SettingsSearchItem) => {
+    clearSearch();
+    setCompactSearchOpen(false);
+    const targetId = item.targetId ?? item.id;
+    revealSettingsSearchTarget(targetId);
+    if (pathname === item.to && currentHash.replace(/^#/, "") === targetId) {
+      scrollToSettingsTarget(targetId);
+      return;
+    }
+    void navigate({
+      to: item.to,
+      hash: targetId,
+      replace: true,
+      hashScrollIntoView: false,
+      state: { settingsTargetHighlight: true },
+    });
+  };
+
+  const handleSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape" && isSearching) {
+      event.preventDefault();
+      event.stopPropagation();
+      clearSearch();
+      return;
+    }
+    if (results.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActiveResultIndex((activeResultIndex + 1) % results.length);
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveResultIndex((activeResultIndex - 1 + results.length) % results.length);
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const result = results[activeResultIndex];
+      if (result) handleSearchResultClick(result);
+    }
+  };
+
+  return (
+    <nav
+      {...navArea}
+      role="navigation"
+      className={cn(
+        "flex w-60 shrink-0 flex-col border-e bg-sidebar text-sidebar-foreground max-md:w-14",
+        compactSearchOpen &&
+          "max-md:absolute max-md:inset-y-0 max-md:start-0 max-md:z-10 max-md:w-full",
+      )}
+    >
+      <SidebarContent className="overflow-x-hidden">
+        <SidebarGroup>
+          <div className="flex flex-col gap-2">
+            <div
+              className={cn(
+                "flex h-8 items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+                !compactSearchOpen && "max-md:hidden",
+              )}
+            >
+              <SearchIcon className="size-4 shrink-0 text-sidebar-muted-foreground/80" />
+              {/* Native search inputs clear on Escape even during IME composition. */}
+              <SidebarInput
+                ref={searchInputRef}
+                nativeInput
+                type="text"
+                value={query}
+                onChange={(event) => {
+                  setQuery(event.currentTarget.value);
+                  setActiveResultIndex(0);
+                }}
+                onKeyDown={handleSearchKeyDown}
+                onFocus={() => setCompactSearchOpen(true)}
+                onBlur={() => {
+                  if (!isSearching) setCompactSearchOpen(false);
+                }}
+                placeholder={gt("Search")}
+                aria-label={gt("Search settings")}
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={isSearching && hasResults}
+                aria-controls={isSearching && hasResults ? "settings-search-results" : undefined}
+                aria-activedescendant={
+                  isSearching && results[activeResultIndex]
+                    ? `settings-search-result-${results[activeResultIndex].id}`
+                    : undefined
+                }
+                className="min-w-0 flex-1"
+              />
+              {isSearching ? (
+                <Button
+                  type="button"
+                  size="icon-micro"
+                  variant="ghost-muted"
+                  className="shrink-0"
+                  aria-label={gt("Clear settings search")}
+                  onClick={() => {
+                    clearSearch();
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  <XIcon className="size-3" />
+                </Button>
+              ) : (
+                <Kbd>/</Kbd>
+              )}
+            </div>
+            {isSearching && results.length === 0 ? (
+              <p
+                role="status"
+                className="px-2 py-6 text-center text-xs text-sidebar-muted-foreground"
+              >
+                <T>No settings found</T>
+              </p>
+            ) : null}
+            {isSearching ? (
+              <SidebarMenu
+                id={hasResults ? "settings-search-results" : undefined}
+                role={hasResults ? "listbox" : undefined}
+                aria-label={hasResults ? gt("Settings search results") : undefined}
+              >
+                {results.map((item, index) => (
+                  <SidebarMenuItem
+                    key={item.id}
+                    role="presentation"
+                    ref={index === activeResultIndex ? scrollResultIntoView : undefined}
+                  >
+                    <SidebarMenuButton
+                      id={`settings-search-result-${item.id}`}
+                      role="option"
+                      aria-selected={index === activeResultIndex}
+                      tabIndex={-1}
+                      size="sm"
+                      isActive={index === activeResultIndex}
+                      className="h-auto min-h-10 items-start"
+                      onMouseMove={() => setActiveResultIndex(index)}
+                      onClick={() => handleSearchResultClick(item)}
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block break-words whitespace-normal text-sm font-medium text-sidebar-foreground">
+                          {m(item.title)}
+                        </span>
+                        <span className="block whitespace-normal text-2xs text-sidebar-muted-foreground/75">
+                          {m(
+                            settingsCategoryForPath(item.to)?.label ??
+                              SETTINGS_SECTION_LABELS[item.to],
+                          )}
+                        </span>
+                      </span>
+                    </SidebarMenuButton>
+                  </SidebarMenuItem>
+                ))}
+              </SidebarMenu>
+            ) : (
+              <div className="flex flex-col gap-4">
+                {compactSearchOpen ? null : (
+                  <SidebarMenu className="md:hidden">
+                    <SidebarMenuItem>
+                      <SidebarMenuButton
+                        aria-label={gt("Search settings")}
+                        onClick={() => setCompactSearchOpen(true)}
+                      >
+                        <SearchIcon />
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  </SidebarMenu>
+                )}
+                <SidebarMenu onKeyDown={handleSettingsSectionKeyDown}>
+                  {SETTINGS_CATEGORIES.map((category) => {
+                    const to = category.paths[0];
+                    const Icon = CATEGORY_ICONS[to] ?? Settings2Icon;
+                    const isActive = activeCategory === category;
+                    return (
+                      <SidebarMenuItem key={to}>
+                        <SidebarMenuButton
+                          data-settings-section={to}
+                          aria-current={isActive ? "page" : undefined}
+                          aria-label={m(category.label)}
+                          isActive={isActive}
+                          onClick={() => handleSectionClick(to)}
+                        >
+                          <Icon aria-hidden />
+                          <span className={cn(!compactSearchOpen && "max-md:sr-only")}>
+                            {m(category.label)}
+                          </span>
+                        </SidebarMenuButton>
+                      </SidebarMenuItem>
+                    );
+                  })}
+                </SidebarMenu>
+              </div>
+            )}
+          </div>
+        </SidebarGroup>
+      </SidebarContent>
+    </nav>
+  );
+}
+
+export function SettingsSubpageNav({ pathname }: { pathname: string }) {
+  const category = settingsCategoryForPath(pathname);
+  const gt = useGT();
+  const m = useMessages();
+  if (!category || category.paths.length < 2) return null;
+
+  return (
+    <nav
+      aria-label={gt("Settings pages")}
+      className="flex shrink-0 flex-wrap gap-1 border-b px-3 py-2 sm:px-5"
+    >
+      {category.paths.map((to) => (
+        <Link
+          key={to}
+          to={to}
+          hash=""
+          replace
+          aria-current={to === pathname ? "page" : undefined}
+          className={cn(
+            "rounded-md px-2 py-1.5 text-sm text-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+            to === pathname && "bg-sidebar-row-hover font-medium text-foreground",
+          )}
+        >
+          {m(SETTINGS_SECTION_LABELS[to])}
+        </Link>
+      ))}
+    </nav>
+  );
+}

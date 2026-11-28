@@ -1,0 +1,77 @@
+/* Sidebar header actions (new thread, search, customize) */
+.coop-sidebar-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  margin-bottom: 8px;
+}
+.coop-sidebar-actions > [data-sidebar-new-thread],
+.coop-sidebar-actions [data-sidebar-search-row],
+.coop-customize {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: var(--text-sm--line-height);
+}
+.coop-sidebar-actions [data-sidebar-search-row] input {
+  font: inherit;
+}
+.coop-sidebar-actions > [data-sidebar-new-thread],
+.coop-customize {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 9px;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border-radius: var(--control-radius);
+  color: var(--contrast-sidebar-foreground);
+  transition: background-color 120ms var(--coop-ease);
+}
+.coop-customize:hover,
+.coop-customize:focus-visible {
+  background: var(--sidebar-row-hover);
+}
+.coop-customize:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.coop-sidebar-actions svg,
+.coop-customize svg {
+  width: 16px;
+  height: 16px;
+  color: var(--sidebar-icon-color);
+}
+
+/* Composer: controls sit on the left of the footer and the send button keeps the right edge.
+   Focus lifts the card with a soft accent edge instead of a hard ring. */
+.coop-code-layer [data-chat-composer-controls="footer"] {
+  margin-inline-end: auto;
+  justify-content: flex-start;
+}
+.coop-code-layer [data-slot="composer-host"]::after,
+.coop-code-layer [data-chat-composer-main-surface]::after {
+  transition:
+    border-color 160ms var(--coop-ease),
+    box-shadow 160ms var(--coop-ease);
+}
+.coop-code-layer [data-slot="composer-host"]:focus-within::after {
+  border-color: color-mix(in srgb, var(--primary) 32%, var(--contrast-input));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary) 9%, transparent);
+}
+:where(html:not([data-theme-id])) .coop-code-layer [data-slot="composer-host"] {
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 4%),
+    0 6px 20px -8px rgb(0 0 0 / 10%);
+}
+:where(html:not([data-theme-id])).dark .coop-code-layer [data-slot="composer-host"] {
+  box-shadow: 0 10px 28px -16px rgb(0 0 0 / 70%);
+}
+
+:where(html:lang(zh-CN), html:lang(zh)) .coop-code-layer [data-user-message-body],
+:where(html:lang(zh-CN), html:lang(zh)) .coop-code-layer .chat-markdown {
+  line-height: 1.75;
+}
+.coop-code-layer [data-user-message-body] {
+  line-height: 1.6;
+}
