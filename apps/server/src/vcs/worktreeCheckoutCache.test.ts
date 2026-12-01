@@ -23,9 +23,12 @@ const layerTest = ServerConfig.layerTest(process.cwd(), {
   prefix: "coop-worktree-checkout-cache-test-",
 }).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
-// macOS clones for real; elsewhere `cp -a` stands in, keeping mtimes like a clone does.
+const isWindows = HostProcess.Platform.defaultValue() === "win32";
+
+// macOS uses clonefile; the POSIX stand-in needs cp -a to preserve even symlink mtimes.
 const testCloner = Effect.gen(function* () {
   const native = yield* CheckoutCloner.CheckoutCloner.pipe(Effect.provide(CheckoutCloner.layer));
+  if (isWindows) return () => Effect.die("This checkout should fall back to Git before cloning");
   return (
     native ??
     ((source: string, destination: string) =>
@@ -51,6 +54,7 @@ const setup = Effect.gen(function* () {
   sh(repo, ["init", "-q", "-b", "main"]);
   sh(repo, ["config", "user.name", "Test"]);
   sh(repo, ["config", "user.email", "test@test.com"]);
+  sh(repo, ["config", "core.symlinks", "true"]);
   sh(repo, ["config", "filter.probe.smudge", "cat"]);
   sh(repo, ["config", "filter.probe.clean", "cat"]);
   NodeFS.writeFileSync(
@@ -140,9 +144,10 @@ const indexMatchesFiles = (worktreePath: string) => {
   return true;
 };
 
-// The feature is macOS-only; the fixtures need symlinks.
 describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
-  it.effect("clones a cached checkout that matches what git worktree add writes", () =>
+  const itWithClone = it.effect.skipIf(isWindows);
+
+  itWithClone("clones a cached checkout that matches what git worktree add writes", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;
       const stock = yield* fixture.create("stock", "main", false);
@@ -160,7 +165,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("moves an older cached checkout to the requested commit", () =>
+  itWithClone("moves an older cached checkout to the requested commit", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;
       yield* fixture.build(yield* fixture.create("base", "main", false));
@@ -178,7 +183,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("caches a far newer commit by moving the older cached checkout", () =>
+  itWithClone("caches a far newer commit by moving the older cached checkout", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;
       yield* fixture.build(yield* fixture.create("base", "main", false));
@@ -200,7 +205,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("runs the post-checkout hook as git worktree add would", () =>
+  itWithClone("runs the post-checkout hook as git worktree add would", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;
       yield* fixture.build(yield* fixture.create("base", "main", false));
@@ -215,7 +220,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("checks out with Git when the checkout adds a post-index-change hook", () =>
+  itWithClone("checks out with Git when the checkout adds a post-index-change hook", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;
       const marker = NodePath.join(fixture.root, "index-hook-runs");
@@ -234,7 +239,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
-  it.effect("clones the branch Git checks out when a tag has the same name", () =>
+  itWithClone("clones the branch Git checks out when a tag has the same name", () =>
     Effect.gen(function* () {
       const fixture = yield* setup;
       sh(fixture.repo, ["tag", "fast"]);
@@ -258,8 +263,9 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
       sh(fixture.repo, ["add", "-A"]);
       sh(fixture.repo, ["commit", "-qm", "lfs"]);
       yield* fixture.build(yield* fixture.create("stock", "main", false));
-      yield* fixture.create("next");
+      const next = yield* fixture.create("next");
       assert.isTrue(fixture.checkedOutWithGit("next"));
+      assert.equal(NodeFS.readlinkSync(NodePath.join(next, "readme-link")), "README.md");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
@@ -269,26 +275,37 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     return NodePath.join(fixture.cacheDir, bucket!, entry!, "files");
   };
 
-  it.effect.each([
-    {
-      name: "a cached file changed",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) =>
-        NodeFS.writeFileSync(NodePath.join(cacheEntry(fixture), "README.md"), "tampered with\n"),
-    },
+  type FallbackCase = {
+    name: string;
+    change: (fixture: Effect.Success<typeof setup>) => void;
+  };
+  const checkFallback = ({ change }: FallbackCase) =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      yield* fixture.build(yield* fixture.create("base", "main", false));
+      change(fixture);
+
+      const created = yield* fixture.create("fallback");
+      assert.isTrue(fixture.checkedOutWithGit("fallback"));
+      const stock = yield* fixture.create("stock", "main", false);
+      assert.deepStrictEqual(snapshot(created), snapshot(stock));
+      assert.equal(sh(created, ["status", "--porcelain"]), "");
+    }).pipe(Effect.scoped, Effect.provide(layerTest));
+
+  it.effect.each<FallbackCase>([
     {
       name: "a file was added to the cache",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) =>
+      change: (fixture) =>
         NodeFS.writeFileSync(NodePath.join(cacheEntry(fixture), "src", "extra.txt"), "extra\n"),
     },
     {
       name: "the repository's checkout settings changed",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) =>
-        sh(fixture.repo, ["config", "core.autocrlf", "true"]),
+      change: (fixture) => sh(fixture.repo, ["config", "core.autocrlf", "true"]),
     },
     {
       // Moving the cached checkout forward would keep README.md's old line endings.
       name: "attributes changed since the cached commit",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) => {
+      change: (fixture) => {
         NodeFS.appendFileSync(
           NodePath.join(fixture.repo, ".gitattributes"),
           "*.md text eol=crlf\n",
@@ -296,10 +313,19 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
         sh(fixture.repo, ["commit", "-qam", "crlf markdown"]);
       },
     },
+  ])("checks out with Git when $name", checkFallback);
+
+  // These checks inspect the cloned checkout before deciding whether to roll it back.
+  it.effect.each<FallbackCase>([
+    {
+      name: "a cached file changed",
+      change: (fixture) =>
+        NodeFS.writeFileSync(NodePath.join(cacheEntry(fixture), "README.md"), "tampered with\n"),
+    },
     {
       // On a case-insensitive volume the new file would land in the cached `src` folder.
       name: "a new folder's name differs only in case",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) => {
+      change: (fixture) => {
         // Plumbing, because a case-insensitive volume cannot hold both folders.
         NodeFS.writeFileSync(NodePath.join(fixture.root, "b.txt"), "b\n");
         const blob = sh(fixture.repo, ["hash-object", "-w", NodePath.join(fixture.root, "b.txt")]);
@@ -310,7 +336,7 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     {
       // Git would run this hook during its own checkout, with its own environment.
       name: "the move adds a post-index-change hook",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) => {
+      change: (fixture) => {
         const hook = NodePath.join(fixture.repo, ".hooks", "post-index-change");
         NodeFS.mkdirSync(NodePath.dirname(hook));
         NodeFS.writeFileSync(hook, "#!/bin/sh\n");
@@ -322,23 +348,11 @@ describe.skipIf(!symlinksSupported)("worktree checkout cache", () => {
     {
       // The cached tree has the rule but no matching file; the move would run the filter itself.
       name: "the move adds a file that uses a filter",
-      change: (fixture: { cacheDir: string; repo: string; root: string }) => {
+      change: (fixture) => {
         NodeFS.writeFileSync(NodePath.join(fixture.repo, "asset.gen"), "generated\n");
         sh(fixture.repo, ["add", "-A"]);
         sh(fixture.repo, ["commit", "-qm", "generated asset"]);
       },
     },
-  ])("checks out with Git when $name", ({ change }) =>
-    Effect.gen(function* () {
-      const fixture = yield* setup;
-      yield* fixture.build(yield* fixture.create("base", "main", false));
-      change(fixture);
-
-      const created = yield* fixture.create("fallback");
-      assert.isTrue(fixture.checkedOutWithGit("fallback"));
-      const stock = yield* fixture.create("stock", "main", false);
-      assert.deepStrictEqual(snapshot(created), snapshot(stock));
-      assert.equal(sh(created, ["status", "--porcelain"]), "");
-    }).pipe(Effect.scoped, Effect.provide(layerTest)),
-  );
+  ])("checks out with Git when $name", checkFallback, { skip: isWindows });
 });

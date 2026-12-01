@@ -269,6 +269,19 @@ describe("composerSubmissionIntentForKey", () => {
 });
 
 describe("detectComposerTrigger", () => {
+  it.each(["&", "Use &claude", "First task\n&gpt"])(
+    "detects a delegation model query at the token boundary in %j",
+    (text) => {
+      const rangeStart = text.indexOf("&");
+      expect(detectComposerTrigger(text, text.length)).toEqual({
+        kind: "delegate-model",
+        query: text.slice(rangeStart + 1),
+        rangeStart,
+        rangeEnd: text.length,
+      });
+    },
+  );
+
   it.each([
     ["Run /tmp/build.sh", "Run /tmp/build.sh".length],
     ["/etc/hosts", "/etc/hosts".length],
@@ -288,7 +301,7 @@ describe("detectComposerTrigger", () => {
     });
   });
 
-  it.each(["Use/review", "https://example.com/review", "Use /review "])(
+  it.each(["Use/review", "https://example.com/review", "Use /review ", "make &&", "a&b"])(
     "does not trigger for %j",
     (text) => expect(detectComposerTrigger(text, text.length)).toBeNull(),
   );
@@ -356,7 +369,7 @@ describe("filterComposerPullRequestMatches", () => {
       host: "github.com",
       number: 8987,
       projectId: "project-1",
-      repository: "CoopCode/CoopCode",
+      repository: "CoopCode/Coop",
       updatedAt: "2026-09-03T12:00:00.000Z",
     },
     {

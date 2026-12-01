@@ -144,10 +144,15 @@
           "coop-ember",
           "coop-iris",
         ];
-        const setThemeColor = (color) => {
+        const setThemeColor = (color, isDark) => {
           for (const meta of document.querySelectorAll('meta[name="theme-color"]')) {
             meta.setAttribute("content", color);
           }
+          void window.desktopBridge
+            ?.setWindowControlsAppearance?.(isDark ? "dark" : "light", color)
+            .catch(() => {
+              // The runtime retries if the desktop bridge is unavailable during boot.
+            });
         };
 
         // The runtime decodes the same literal CSS formats into OKLCH. Keep
@@ -377,7 +382,7 @@
               document.documentElement.style.setProperty(`--boot-${name}`, value);
             }
           }
-          setThemeColor(chromeColor);
+          setThemeColor(chromeColor, isDark);
         } catch {
           let prefersDark = true;
           try {
@@ -388,7 +393,7 @@
           document.documentElement.classList.toggle("dark", prefersDark);
           const fallbackColor = prefersDark ? DARK_BACKGROUND : LIGHT_BACKGROUND;
           document.documentElement.style.backgroundColor = fallbackColor;
-          setThemeColor(fallbackColor);
+          setThemeColor(fallbackColor, prefersDark);
         }
       })();
     </script>

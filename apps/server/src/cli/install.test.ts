@@ -64,37 +64,54 @@ it.layer(NodeServices.layer)("coop-code install", (it) => {
       const older = path.join(runtimeDir, "versions/0.0.1/coop-code");
       yield* fs.makeDirectory(path.dirname(link), { recursive: true });
       yield* fs.symlink(older, link);
-      const installed = yield* provide(installCli());
+      yield* provide(installCli());
       assert.equal(yield* fs.readFileString(link), posixLauncherScript(executable));
-      assert.isFalse(installed.onPath);
-      assert.include(installed.pathCommand, "$HOME/bin");
 
       // A link written through a symlinked Co-op Code home is still ours.
       const alias = path.join(root, "alias");
       yield* fs.symlink(path.join(root, ".coop-code"), alias);
       yield* fs.remove(link);
       yield* fs.symlink(path.join(alias, "runtime/versions", VERSION, "coop-code"), link);
-      const onPath = yield* provide(installCli(), { PATH: `/usr/bin:${path.join(root, "bin")}/` });
+      yield* provide(installCli());
+      assert.equal(yield* fs.readFileString(link), posixLauncherScript(executable));
+
+      const nativeWindows = (yield* HostProcess.Platform) === "win32";
+      const platform = nativeWindows ? "win32" : "linux";
+      const bin = path.dirname(link);
+      const nativeExe = nativeWindows ? `${executable}.exe` : executable;
+      if (nativeWindows) yield* fs.writeFileString(nativeExe, "");
+      const installOnPath = (PATH: string) =>
+        provide(
+          installCli().pipe(
+            Effect.provideService(HostProcess.Platform, platform),
+            Effect.provideService(HostProcess.ExecutablePath, nativeExe),
+          ),
+          { PATH },
+        );
+      const installed = yield* installOnPath("");
+      assert.isFalse(installed.onPath);
+      assert.include(installed.pathCommand, nativeWindows ? `$env:Path += ';${bin}'` : "$HOME/bin");
+      const onPath = yield* installOnPath(`${bin}/`);
       assert.isTrue(onPath.onPath);
-      // Another coop-code earlier on PATH still runs first, so `coop-code` would not run this one.
       const otherBin = path.join(root, "other-bin");
+      const other = path.join(otherBin, nativeWindows ? "coop-code.cmd" : "coop-code");
+      const searchPath = [otherBin, bin].join(nativeWindows ? ";" : ":");
       yield* fs.makeDirectory(otherBin);
-      yield* fs.writeFileString(path.join(otherBin, "coop-code"), "", { mode: 0o755 });
-      const shadowed = yield* provide(installCli(), {
-        PATH: `${otherBin}:${path.join(root, "bin")}`,
-      });
+      yield* fs.writeFileString(other, "", { mode: 0o755 });
+      const shadowed = yield* installOnPath(searchPath);
       assert.isFalse(shadowed.onPath);
-      assert.equal(shadowed.shadowedBy, path.join(otherBin, "coop-code"));
+      assert.equal(shadowed.shadowedBy, other);
       assert.isUndefined(shadowed.pathCommand);
-      yield* fs.remove(path.join(otherBin, "coop-code"));
-      yield* fs.makeDirectory(path.join(otherBin, "coop-code"));
-      const directory = yield* provide(installCli(), {
-        PATH: `${otherBin}:${path.join(root, "bin")}`,
-      });
+      yield* fs.remove(other);
+      yield* fs.makeDirectory(other);
+      const directory = yield* installOnPath(searchPath);
       assert.isTrue(directory.onPath);
       assert.isUndefined(directory.shadowedBy);
       const recorded = yield* fs.readFileString(path.join(runtimeDir, "launchers"));
-      assert.equal(recorded, `\n${yield* fs.realPath(path.join(root, "bin"))}/coop-code\n`);
+      const realBin = yield* fs.realPath(bin);
+      const expected = [path.join(realBin, "coop-code")];
+      if (nativeWindows) expected.push(path.join(realBin, "coop-code.cmd"));
+      assert.deepEqual(recorded.split(/\r?\n/).filter(Boolean), expected);
 
       yield* fs.remove(link);
       yield* fs.writeFileString(link, "#!/bin/sh\n");

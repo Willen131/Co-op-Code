@@ -301,7 +301,7 @@ it.layer(NodeServices.layer)("coop-code update launcher", (it) => {
       }).pipe(Effect.scoped, Effect.provideService(HostProcess.Platform, "linux")),
   );
 
-  it.effect.each([
+  const launcherRecords = [
     { name: "no launcher records", recorded: undefined },
     { name: "an empty launcher record", recorded: "" },
     { name: "whole launcher records", recorded: "/opt/coop-code\n" },
@@ -310,60 +310,95 @@ it.layer(NodeServices.layer)("coop-code update launcher", (it) => {
     { name: "an unterminated launcher record", recorded: "/opt/t" },
     // Another process's append is cut short after coop-code update reads the records.
     { name: "a record cut short after the read", recorded: "/opt/coop-code\n", cut: "/opt/t" },
-  ])("keeps the runtime a repointed launcher off PATH points at with $name", ({ recorded, cut }) =>
+  ];
+  const repointOffPath = Effect.fn("UpdateTest.repointOffPath")(function* ({
+    recorded,
+    cut,
+  }: {
+    recorded?: string | undefined;
+    cut?: string | undefined;
+  }) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-update-" });
+    yield* TestClock.setTime(Duration.toMillis(Duration.days(1)));
+    const windows = (yield* HostProcess.Platform) === "win32";
+    const name = windows ? "coop-code.exe" : "coop-code";
+    for (const version of ["1.0.0", "2.0.0"]) {
+      const directory = path.join(root, "runtime/versions", version);
+      yield* fs.makeDirectory(directory, { recursive: true });
+      yield* fs.writeFileString(path.join(directory, name), "");
+      yield* fs.writeFileString(path.join(directory, ".install-complete"), `${version}\n`);
+      yield* fs.utimes(path.join(directory, ".install-complete"), 0, 0);
+    }
+    if (recorded !== undefined) {
+      yield* fs.writeFileString(path.join(root, "runtime/launchers"), recorded);
+    }
+    // A launcher in the Co-op Code home itself, which neither PATH nor the default bin dir reaches.
+    const oldExe = path.join(root, "runtime/versions/1.0.0", name);
+    const newExe = path.join(root, "runtime/versions/2.0.0", name);
+    const launcher = path.join(root, windows ? "coop-code.cmd" : "coop-code");
+    if (windows) yield* fs.writeFileString(launcher, `@echo off\r\n"${oldExe}" %*`);
+    else yield* fs.symlink(oldExe, launcher);
+
+    const launchersFile = path.join(root, "runtime/launchers");
+    const repointed = yield* repointLauncher({
+      launchedAs: windows ? oldExe : launcher,
+      baseDir: root,
+      targetEntryPath: newExe,
+    }).pipe(
+      Effect.provideService(HostProcess.Environment, { PATH: "", COOP_CODE_INSTALL_BIN_DIR: root }),
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        readFileString: (file, encoding) =>
+          fs
+            .readFileString(file, encoding)
+            .pipe(
+              Effect.tap(() =>
+                cut === undefined || file !== launchersFile
+                  ? Effect.void
+                  : fs.writeFileString(file, cut, { flag: "a" }),
+              ),
+            ),
+      }),
+    );
+    assert.deepEqual(repointed, Option.some(launcher));
+    assert.equal(
+      yield* fs.readFileString(launchersFile),
+      `${recorded ?? ""}${cut ?? ""}\n${launcher}\n`,
+    );
+    if (windows) assert.equal(yield* fs.readFileString(launcher), `@echo off\r\n"${newExe}" %*`);
+    else assert.equal(yield* readPosixLauncherTarget(launcher), newExe);
+    return { root, newExe };
+  });
+
+  it.effect.each(launcherRecords)("records the repointed off-PATH launcher with $name", (records) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-update-" });
-      yield* TestClock.setTime(Duration.toMillis(Duration.days(1)));
-      for (const version of ["1.0.0", "2.0.0"]) {
-        const directory = path.join(root, "runtime/versions", version);
-        yield* fs.makeDirectory(directory, { recursive: true });
-        yield* fs.writeFileString(path.join(directory, "coop-code"), "");
-        yield* fs.writeFileString(path.join(directory, ".install-complete"), `${version}\n`);
-        yield* fs.utimes(path.join(directory, ".install-complete"), 0, 0);
-      }
-      if (recorded !== undefined) {
-        yield* fs.writeFileString(path.join(root, "runtime/launchers"), recorded);
-      }
-      // A launcher in the Co-op Code home itself, which neither PATH nor the default bin dir reaches.
-      const launcher = path.join(root, "coop-code");
-      yield* fs.symlink(path.join(root, "runtime/versions/1.0.0/coop-code"), launcher);
+      const { newExe } = yield* repointOffPath(records);
+      assert.isTrue(yield* fs.exists(newExe));
+    }),
+  );
 
-      const launchersFile = path.join(root, "runtime/launchers");
-      yield* repointLauncher({
-        launchedAs: launcher,
-        baseDir: root,
-        targetEntryPath: path.join(root, "runtime/versions/2.0.0/coop-code"),
-      }).pipe(
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          readFileString: (file, encoding) =>
-            fs
-              .readFileString(file, encoding)
-              .pipe(
-                Effect.tap(() =>
-                  cut === undefined || file !== launchersFile
-                    ? Effect.void
-                    : fs.writeFileString(file, cut, { flag: "a" }),
-                ),
-              ),
-        }),
-      );
-      // A later server start prunes with no idea how this machine launches coop-code.
-      const removed = yield* prunePinnedRuntimes({ baseDir: root, keep: [] }).pipe(
-        Effect.provideService(ProcessRunner.ProcessRunner, unrelatedLsof),
-        Effect.provideService(HostProcess.Platform, "darwin"),
-        Effect.provideService(HostProcess.Environment, { PATH: "" }),
-        Effect.provideService(HostProcess.HomeDirectory, root),
-      );
+  it.effect.each(launcherRecords)(
+    "keeps the runtime a repointed launcher off PATH points at with $name",
+    (records) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { root, newExe } = yield* repointOffPath(records).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+        );
+        // A later server start prunes with no idea how this machine launches coop-code.
+        const removed = yield* prunePinnedRuntimes({ baseDir: root, keep: [] }).pipe(
+          Effect.provideService(ProcessRunner.ProcessRunner, unrelatedLsof),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.Environment, { PATH: "" }),
+          Effect.provideService(HostProcess.HomeDirectory, root),
+        );
 
-      assert.deepStrictEqual(removed, ["1.0.0"]);
-      assert.equal(
-        yield* readPosixLauncherTarget(launcher),
-        path.join(root, "runtime/versions/2.0.0/coop-code"),
-      );
-    }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
+        assert.isTrue(yield* fs.exists(newExe));
+        assert.deepStrictEqual(removed, ["1.0.0"]);
+      }),
   );
 
   const launcherFixture = Effect.fnUntraced(function* () {

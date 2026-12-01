@@ -16,7 +16,7 @@ describe("sourceControlClients.parseChangeRequestUrl", () => {
   it("reads a GitHub pull request, lower-casing the repository", () => {
     expect(parse("https://github.com/CoopCode/CoopCode/pull/123")).toEqual({
       host: "github.com",
-      repository: "coopcode/coop",
+      repository: "coopcode/coopcode",
       number: 123,
     });
   });
@@ -300,19 +300,19 @@ describe("sourceControlClients.recognizeRemote", () => {
 describe("sourceControlClients repository keys", () => {
   // Persisted as `repositoryIdentity.canonicalKey` and in thread pull request keys.
   it.each([
-    ["git@github.com:CoopCode/CoopCode.git", "github.com/coopcode/coop"],
+    ["git@github.com:CoopCode/CoopCode.git", "github.com/coopcode/coopcode"],
     ["ssh://git@gitlab.company.com:2222/team/project.git", "gitlab.company.com/team/project"],
     [
       "git@ssh.dev.azure.com:v3/CoopCode/Platform/CoopCode",
-      "dev.azure.com/coopcode/platform/_git/coop",
+      "dev.azure.com/coopcode/platform/_git/coopcode",
     ],
     [
       "CoopCode@vs-ssh.visualstudio.com:v3/CoopCode/Platform/CoopCode",
-      "coopcode.visualstudio.com/platform/_git/coop",
+      "coopcode.visualstudio.com/platform/_git/coopcode",
     ],
     [
       "https://CoopCode.visualstudio.com/DefaultCollection/Platform/_git/CoopCode",
-      "coopcode.visualstudio.com/defaultcollection/platform/_git/coop",
+      "coopcode.visualstudio.com/defaultcollection/platform/_git/coopcode",
     ],
     ["git@ssh.dev.azure.com:v3/o/p", "ssh.dev.azure.com/v3/o/p"],
     ["ssh.dev.azure.com/v3/o/p/r", "ssh.dev.azure.com/v3/o/p/r"],

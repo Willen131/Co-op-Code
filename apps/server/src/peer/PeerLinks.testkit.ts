@@ -172,7 +172,11 @@ export type ServedPeer = Effect.Success<ReturnType<typeof servePeer>>;
  */
 export const layerLinkingEnvironment = <E = never>(
   descriptor: ExecutionEnvironmentDescriptor,
-  secrets: typeof ServerSecretStore.layer = ServerSecretStore.layer,
+  secrets: Layer.Layer<
+    ServerSecretStore.ServerSecretStore,
+    Layer.Error<typeof ServerSecretStore.layer> | ServerSecretStore.SecretStoreError,
+    Layer.Services<typeof ServerSecretStore.layer>
+  > = ServerSecretStore.layer,
   database: Layer.Layer<
     SqlClient.SqlClient,
     E | Layer.Error<typeof Sqlite.layerMemory>

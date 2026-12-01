@@ -31,7 +31,7 @@ const SCOPE_STRIPES = 64;
 // Entry filenames are the URI-encoded `<storeId>:<key>`; the scope revisions file has
 // no store id. Effect before 4.1 wrote `<storeId><key>`, still pruned here.
 const STORE_ID = "pr-v2";
-const ENTRY_FILE_NAME = new RegExp(`^${STORE_ID}(?:%3A)?[0-9a-f]{64}$`);
+export const PULL_REQUEST_CACHE_ENTRY_FILE = new RegExp(`^${STORE_ID}(?:%3A)?[0-9a-f]{64}$`);
 /**
  * A file untouched for a day is long expired; the day only leaves slack for
  * clock changes.
@@ -212,7 +212,7 @@ export const pruneExpiredEntryFiles = Effect.fn("PullRequestReadCache.pruneExpir
     const path = yield* Path.Path;
     const cutoff = (yield* Clock.currentTimeMillis) - Duration.toMillis(ENTRY_FILE_MAX_AGE);
     const entries = (yield* fileSystem.readDirectory(directory)).filter((name) =>
-      ENTRY_FILE_NAME.test(name),
+      PULL_REQUEST_CACHE_ENTRY_FILE.test(name),
     );
     const [, failures] = yield* Effect.partition(entries, (name) => {
       const entryPath = path.join(directory, name);

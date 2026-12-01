@@ -6,6 +6,7 @@ import {
   DesktopEnvironmentBootstrapSchema,
   DesktopMediaReadSchema,
   DesktopThemeSchema,
+  DesktopWindowControlsAppearanceSchema,
   EDITORS,
   EditorId,
   PickedThemeFileSchema,
@@ -43,6 +44,7 @@ import * as ElectronMenu from "../../electron/ElectronMenu.ts";
 import * as ElectronShell from "../../electron/ElectronShell.ts";
 import * as ElectronTheme from "../../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
+import * as DesktopWindow from "../../window/DesktopWindow.ts";
 import * as Electron from "electron";
 import { msg } from "gt-i18n";
 import * as MacPermissions from "../../permissions/MacPermissions.ts";
@@ -74,10 +76,15 @@ export const clearChatSiteData = DesktopIpc.makeIpcMethod({
     Effect.tryPromise({
       try: async () => {
         const chatSession = Electron.session.fromPartition(CHAT_BROWSER_PARTITION);
-        for (const contents of Electron.webContents.getAllWebContents()) {
-          if (contents.isDestroyed() || contents.session !== chatSession) continue;
-          contents.close({ waitForBeforeUnload: false });
-        }
+        await Promise.all(
+          Electron.webContents.getAllWebContents().map((contents) => {
+            if (contents.isDestroyed() || contents.session !== chatSession) return;
+            return new Promise<void>((resolve) => {
+              contents.once("destroyed", resolve);
+              contents.close({ waitForBeforeUnload: false });
+            });
+          }),
+        );
         await chatSession.clearStorageData();
         await chatSession.cookies.flushStore();
       },
@@ -362,6 +369,16 @@ export const setTheme = DesktopIpc.makeIpcMethod({
   handler: Effect.fn("desktop.ipc.window.setTheme")(function* (theme) {
     const electronTheme = yield* ElectronTheme.ElectronTheme;
     yield* electronTheme.setSource(theme);
+  }),
+});
+
+export const setWindowControlsAppearance = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.SET_WINDOW_CONTROLS_APPEARANCE_CHANNEL,
+  payload: DesktopWindowControlsAppearanceSchema,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.setWindowControlsAppearance")(function* (appearance) {
+    const window = yield* DesktopWindow.DesktopWindow;
+    yield* window.setWindowControlsAppearance(appearance);
   }),
 });
 

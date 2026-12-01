@@ -45,6 +45,7 @@ import {
   subscribeClientSettings,
 } from "./hooks/useSettings";
 import { syncBrowserChromeTheme } from "./hooks/useTheme";
+import { subscribeToThemePreview } from "./themePalette";
 import { startThreadVisitedMigration } from "./hooks/useThreadVisitedMigration";
 import { installDesktopPasteAsText } from "./lib/desktopPasteAsText";
 import {
@@ -226,9 +227,18 @@ function startDocumentTitle(router: AppRouter): void {
  * can swap the root between the bare outlet and the shell at the same address.
  */
 function startBrowserChromeThemeSync(router: AppRouter): void {
-  const resync = () => window.requestAnimationFrame(syncBrowserChromeTheme);
+  let pending = false;
+  const resync = () => {
+    if (pending) return;
+    pending = true;
+    window.requestAnimationFrame(() => {
+      pending = false;
+      syncBrowserChromeTheme();
+    });
+  };
   router.subscribe("onRendered", resync);
   router.subscribe("onResolved", resync);
+  subscribeToThemePreview(resync);
 }
 
 /** Chat overlays belong to the thread they were opened in, so leaving its route drops them. */

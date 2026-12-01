@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
@@ -23,7 +24,20 @@ it.layer(NodeServices.layer)("service selection lock", (it) => {
       assert.equal(owners.length, 1);
       assert.notEqual(owners[0], stale);
       assert.isTrue(owners[0]!.startsWith(`${process.pid}.`));
-      release();
+      const waiting = yield* Effect.promise(() => acquireServiceSelectionLock(selectionPath)).pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      try {
+        assert.deepEqual(yield* fs.readDirectory(lock), owners);
+      } finally {
+        release();
+      }
+      const releaseNext = yield* Fiber.join(waiting);
+      try {
+        assert.notDeepEqual(yield* fs.readDirectory(lock), owners);
+      } finally {
+        releaseNext();
+      }
       assert.isFalse(yield* fs.exists(lock));
     }),
   );

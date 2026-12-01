@@ -1,4 +1,5 @@
 import { expect } from "e2e";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -8,8 +9,7 @@ import { COOP_CODE_HOME } from "../e2e.config.ts";
 import { runPromise, test, WEB } from "./coop.ts";
 
 // Windows Volta 2 writes `bin/<tool>` scripts that run `volta run`, not links to `volta-shim`.
-// The fake `volta` only reports a version, so nothing installs or reaches a model. The latest
-// version comes from npm's registry through the host's npm, which the server finds first on PATH.
+// Only this provider sees the fixture installers; their version replies require no registry.
 const VOLTA_SCRIPT_SHIM = '#!/bin/bash\nvolta run "$(basename $0)" "$@"\n';
 const FAKE_VOLTA = '#!/bin/sh\n[ "$1 $3" = "run --version" ] && echo 2.1.2 && exit 0\nexit 1\n';
 
@@ -27,25 +27,49 @@ const installVoltaOpenCode = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const voltaHome = path.join(COOP_CODE_HOME, "Volta");
-  const shim = path.join(voltaHome, "bin", "opencode");
+  const windows = yield* HostProcess.isWindows;
+  const bin = path.join(voltaHome, "bin");
+  const shim = path.join(bin, windows ? "opencode.cmd" : "opencode");
   const executable = (file: string, text: string) =>
     fs
       .makeDirectory(path.dirname(file), { recursive: true })
       .pipe(Effect.andThen(fs.writeFileString(file, text)), Effect.andThen(fs.chmod(file, 0o755)));
-  yield* executable(shim, VOLTA_SCRIPT_SHIM);
+  yield* executable(shim, windows ? "@echo off\r\nvolta run %~n0 %*\r\n" : VOLTA_SCRIPT_SHIM);
   yield* fs.makeDirectory(path.join(voltaHome, "tools", "image", "packages", "@opencode", "cli"), {
     recursive: true,
   });
-  // The scenario home's `bin` is on the server's PATH.
-  yield* executable(path.join(COOP_CODE_HOME, "bin", "volta"), FAKE_VOLTA);
+  yield* executable(
+    path.join(bin, windows ? "volta.cmd" : "volta"),
+    windows
+      ? '@echo off\r\nif "%~1 %~3"=="run --version" (echo 2.1.2 & exit /b 0)\r\nexit /b 1\r\n'
+      : FAKE_VOLTA,
+  );
+  yield* executable(
+    path.join(bin, windows ? "npm.cmd" : "npm"),
+    windows
+      ? '@echo off\r\nif "%~1"=="view" (echo "2.2.0" & exit /b 0)\r\nexit /b 1\r\n'
+      : '#!/bin/sh\n[ "$1" = view ] || exit 1\nprintf \'"2.2.0"\\n\'\n',
+  );
 
   const settingsPath = path.join(COOP_CODE_HOME, "userdata", "settings.json");
   const settings = yield* decodeSettings(yield* fs.readFileString(settingsPath));
-  const opencode = { driver: "opencode", enabled: true, config: { binaryPath: shim } };
+  const env = yield* HostProcess.Environment;
+  const opencode = {
+    driver: "opencode",
+    enabled: true,
+    config: { binaryPath: shim },
+    environment: [
+      {
+        name: "PATH",
+        value: [bin, env.PATH ?? env.Path].filter(Boolean).join(windows ? ";" : ":"),
+      },
+    ],
+  };
   yield* fs.writeFileString(
     settingsPath,
     yield* encodeSettings({
       ...settings,
+      enableProviderUpdateChecks: false,
       providerInstances: { ...settings.providerInstances, opencode },
     }),
   );
@@ -58,6 +82,9 @@ test(
     await browser.emulateMedia({ colorScheme: "dark" });
     await coop.project("demo");
     await runPromise(installVoltaOpenCode);
+    await coop.open("/settings/providers");
+    const checks = screen.getByRole("switch", "Check for provider updates");
+    await checks.check();
     await coop.open("/settings/providers?instanceId=opencode");
 
     // The list row and the detail header both carry the button; take the header's.

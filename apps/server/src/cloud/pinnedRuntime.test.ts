@@ -144,6 +144,7 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
         path,
         platform: "linux",
         arch: "x64",
+        releaseBaseUrl: "http://localhost/releases",
         httpClient: client,
         runner: extractingRunner(fs, path),
         validate: () => Effect.die("must not validate an interrupted archive"),
@@ -211,6 +212,7 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
         path,
         platform: "linux",
         arch: "x64",
+        releaseBaseUrl: "http://localhost/releases",
         httpClient: HttpClient.make((request) => {
           requests.push(request.url);
           const isChecksums = request.url.endsWith("/SHA256SUMS");
@@ -277,6 +279,7 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
         path,
         platform: "linux",
         arch: "x64",
+        releaseBaseUrl: "http://localhost/releases",
         httpClient: HttpClient.make((request) => {
           if (request.url.endsWith("/SHA256SUMS")) {
             checksumRanges.push(request.headers["range"]);
@@ -397,6 +400,7 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
         path,
         platform: "linux",
         arch: "x64",
+        releaseBaseUrl: "http://localhost/releases",
         httpClient: HttpClient.make((request) => {
           requests += 1;
           return Effect.fail(
@@ -426,6 +430,7 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
         path,
         platform: "linux",
         arch: "x64",
+        releaseBaseUrl: "http://localhost/releases",
         httpClient: releaseHttpClient(`${"0".repeat(64)}  ${archiveName}\n`),
         runner: extractingRunner(fs, path, commands),
         validate: () => Effect.die("must not validate an unverified archive"),
@@ -452,6 +457,7 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
         path,
         platform: "linux",
         arch: "x64",
+        releaseBaseUrl: "http://localhost/releases",
         httpClient: releaseHttpClient(yield* validChecksums),
         runner: extractingRunner(fs, path),
         validate: (staging) =>
@@ -483,6 +489,7 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
         path,
         platform: "linux",
         arch: "x64",
+        releaseBaseUrl: "http://localhost/releases",
         httpClient: releaseHttpClient(yield* validChecksums),
         runner: extractingRunner(fs, path),
         validate: () =>
@@ -515,6 +522,7 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
         path,
         platform: "linux",
         arch: "x64",
+        releaseBaseUrl: "http://localhost/releases",
         httpClient: releaseHttpClient(yield* validChecksums),
         runner: extractingRunner(fs, path),
         validate: () => Effect.void,

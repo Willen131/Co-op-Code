@@ -24,6 +24,7 @@ import {
   DpopFailureReason,
   type DpopFailureReason as DpopFailureReasonType,
   mcpClientScopes,
+  MOBILE_ACCESS_SUBJECT,
 } from "@coop-code/contracts";
 import { isLocalLoopbackHost } from "@coop-code/shared/hostClassification";
 import { encodeOAuthScope } from "@coop-code/shared/oauthScope";
@@ -42,6 +43,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerConfig from "../config.ts";
 import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
+import { deriveAuthClientMetadata } from "./utils.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
@@ -56,12 +58,15 @@ import {
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
 } from "../persistence/AuthPairingLinks.ts";
 import { requestUrl } from "../requestUrl.ts";
+import { isMobileTransport } from "../mobileAccess/request.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
 /** Sessions and pairing links Coop Connect minted for a device signed in to the linked account. */
 // Old Connect credentials still use this subject and must remain distinguishable.
 export const CLOUD_CONNECT_SUBJECT = "cloud-connect";
+
+export const LOCAL_BROWSER_PAIRING_SUBJECT = "local-browser-pairing";
 
 export interface IssuedPairingLink {
   readonly id: string;
@@ -414,6 +419,7 @@ export class EnvironmentAuth extends Context.Service<
       credential: string,
       requestMetadata: AuthClientMetadata,
       previousSessionToken?: string,
+      mobile?: boolean,
     ) => Effect.Effect<
       {
         readonly response: AuthBrowserSessionResult;
@@ -714,6 +720,10 @@ export const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
   const devAuth = resolveReusableDevAuth(config);
+  const acceptsLocalBrowser = (ipAddress: string | undefined) =>
+    descriptor.policy === "loopback-browser" &&
+    ManagedLimits.allowsAuthPolicy(managedPolicy, "loopback-browser") &&
+    isLocalLoopbackHost(ipAddress ?? "");
 
   const authenticateToken = (
     token: string,
@@ -786,6 +796,18 @@ export const make = Effect.gen(function* () {
     }
     return authenticateToken(credential.token).pipe(
       Effect.flatMap((session) => {
+        if (
+          (session.subject === MOBILE_ACCESS_SUBJECT) !==
+          (config.desktopMobileAccess === true && isMobileTransport(request.headers))
+        ) {
+          return Effect.fail(new ServerAuthInvalidCredentialError({}));
+        }
+        if (
+          session.subject === LOCAL_BROWSER_PAIRING_SUBJECT &&
+          !acceptsLocalBrowser(deriveAuthClientMetadata({ request }).ipAddress)
+        ) {
+          return Effect.fail(new ServerAuthInvalidCredentialError({}));
+        }
         if (session.proofKeyThumbprint) {
           if (!dpopToken || dpopToken !== credential.token) {
             return Effect.fail(
@@ -818,13 +840,17 @@ export const make = Effect.gen(function* () {
     );
   };
 
-  const getSessionState: EnvironmentAuth["Service"]["getSessionState"] = (request) =>
-    authenticateRequest(request).pipe(
+  const getSessionState: EnvironmentAuth["Service"]["getSessionState"] = (request) => {
+    const auth =
+      config.desktopMobileAccess === true && isMobileTransport(request.headers)
+        ? { ...descriptor, bootstrapMethods: ["one-time-token"] as const }
+        : descriptor;
+    return authenticateRequest(request).pipe(
       Effect.map(
         (session) =>
           ({
             authenticated: true,
-            auth: descriptor,
+            auth,
             ...authScopeResponse(session.scopes),
             sessionMethod: session.method,
             ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
@@ -833,16 +859,17 @@ export const make = Effect.gen(function* () {
       Effect.catchIf(isServerAuthCredentialError, () =>
         Effect.succeed({
           authenticated: false,
-          auth: descriptor,
+          auth,
         } satisfies AuthSessionState),
       ),
       Effect.withSpan("EnvironmentAuth.getSessionState"),
     );
+  };
 
   const createBrowserSession: EnvironmentAuth["Service"]["createBrowserSession"] = Effect.fn(
     "EnvironmentAuth.createBrowserSession",
-  )(function* (credential, requestMetadata, previousSessionToken) {
-    if (devAuth?.matches(credential)) {
+  )(function* (credential, requestMetadata, previousSessionToken, mobile = false) {
+    if (!mobile && devAuth?.matches(credential)) {
       return yield* sessions.verify(credential).pipe(
         mapSessionVerificationErrors,
         Effect.flatMap((session) =>
@@ -874,8 +901,15 @@ export const make = Effect.gen(function* () {
             Effect.mapError((cause) => new ServerAuthSessionCredentialValidationError({ cause })),
           );
     const grant = yield* bootstrapCredentials
-      .consume(credential)
+      .consume(credential, mobile ? { allowedSubject: MOBILE_ACCESS_SUBJECT } : undefined)
       .pipe(Effect.mapError(toBootstrapExchangeError));
+    if (
+      (grant.subject === MOBILE_ACCESS_SUBJECT) !== mobile ||
+      (grant.subject === LOCAL_BROWSER_PAIRING_SUBJECT &&
+        !acceptsLocalBrowser(requestMetadata.ipAddress))
+    ) {
+      return yield* new ServerAuthInvalidCredentialError({});
+    }
     const session = yield* sessions
       .issue({
         method: "browser-session-cookie",
@@ -941,7 +975,11 @@ export const make = Effect.gen(function* () {
               : toBootstrapExchangeError(cause),
         ),
         Effect.filterOrFail(
-          (grant) => grant.subject !== CLOUD_CONNECT_SUBJECT,
+          (grant) =>
+            grant.subject !== CLOUD_CONNECT_SUBJECT &&
+            grant.subject !== MOBILE_ACCESS_SUBJECT &&
+            (grant.subject !== LOCAL_BROWSER_PAIRING_SUBJECT ||
+              acceptsLocalBrowser(input?.requestMetadata?.ipAddress)),
           () => new ServerAuthInvalidCredentialError({}),
         ),
       );
@@ -1097,8 +1135,22 @@ export const make = Effect.gen(function* () {
   const createPairingLink: EnvironmentAuth["Service"]["createPairingLink"] = Effect.fn(
     "EnvironmentAuth.createPairingLink",
   )(function* (input) {
-    // The startup link is for a browser on this machine; every other link lets a device pair.
-    if (input?.purpose !== "startup" && !ManagedLimits.allowsRemoteClients(managedPolicy)) {
+    if (input?.subject === LOCAL_BROWSER_PAIRING_SUBJECT) {
+      yield* ManagedLimits.checkServerReachability(managedPolicy, {
+        authPolicy: descriptor.policy,
+        host: config.host,
+        tailscaleServeEnabled: false,
+      });
+      if (descriptor.policy !== "loopback-browser") {
+        return yield* ManagedLimits.refuseRemoteClients(managedPolicy, "for a local browser link");
+      }
+      return yield* issuePairingLink(input);
+    }
+    const allowed =
+      input?.subject === MOBILE_ACCESS_SUBJECT
+        ? config.desktopMobileAccess === true && ManagedLimits.allowsMobileAccess(managedPolicy)
+        : ManagedLimits.allowsRemoteClients(managedPolicy);
+    if (input?.purpose !== "startup" && !allowed) {
       return yield* ManagedLimits.refuseRemoteClients(
         managedPolicy,
         "so this server cannot create pairing links",
@@ -1406,6 +1458,12 @@ export const make = Effect.gen(function* () {
               diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
             });
           }
+          if (
+            (session.subject === MOBILE_ACCESS_SUBJECT) !==
+            (config.desktopMobileAccess === true && isMobileTransport(request.headers))
+          ) {
+            return yield* new ServerAuthInvalidCredentialError({});
+          }
           if (session.proofKeyThumbprint) {
             // WebSocket clients cannot set headers, so the proof travels in the query.
             // The proof hashes the ticket; consuming its jti prevents replay after first use.
@@ -1615,6 +1673,10 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
   const remoteAllowed = ManagedLimits.allowsRemoteClients(policy);
   const disallowed = new Set<string>();
   if (!remoteAllowed) disallowed.add(LINK_PAIRED_SUBJECTS.link);
+  if (!ManagedLimits.allowsAuthPolicy(policy, "loopback-browser")) {
+    disallowed.add(LOCAL_BROWSER_PAIRING_SUBJECT);
+  }
+  if (!ManagedLimits.allowsMobileAccess(policy)) disallowed.add(MOBILE_ACCESS_SUBJECT);
   if (!ManagedLimits.allowsConnect(policy)) disallowed.add(LINK_PAIRED_SUBJECTS.connect);
   if (disallowed.size === 0) return;
   const sessions = (yield* stores.sessions.listActive()).filter(

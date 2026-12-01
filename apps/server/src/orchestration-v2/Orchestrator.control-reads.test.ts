@@ -2514,6 +2514,7 @@ it.effect("replays a thread.create receipt without changing the thread", () =>
     } as const;
     const original = yield* orchestrator.dispatch(create);
     const before = yield* projections.getThread(threadId);
+    yield* TestClock.adjust("8 days");
     const replayed = yield* orchestrator.dispatch(create);
     assert.equal(replayed.sequence, original.sequence);
     // Marked so client analytics do not count the retry again.
@@ -2705,6 +2706,131 @@ it.effect("keeps a snooze when a live question is cancelled or an approval is an
       );
     }
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "resolves an expert edit without completing its parent turn or calling the provider",
+  () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:expert-approval");
+      const runId = RunId.make("run:expert-approval");
+      const nodeId = NodeId.make("node:expert-approval");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:expert-approval"),
+        threadId,
+        projectId: ProjectId.make("project:expert-approval"),
+        title: "Review a file",
+        modelSelection,
+        runtimeMode: "approval-required",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* projections.apply({
+        id: EventId.make("seed:expert-approval:run"),
+        type: "run.created",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId: instanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make("message:expert-approval"),
+          rootNodeId: nodeId,
+          activeAttemptId: null,
+          status: "running",
+          requestedAt: now,
+          startedAt: now,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("seed:expert-approval:node"),
+        type: "node.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: nodeId,
+          threadId,
+          runId,
+          parentNodeId: null,
+          rootNodeId: nodeId,
+          kind: "root_turn",
+          status: "running",
+          countsForRun: true,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          runtimeRequestId: null,
+          checkpointScopeId: null,
+          startedAt: now,
+          completedAt: null,
+        },
+      });
+      const progressId = TurnItemId.make("tool:expert-approval");
+      const record = { type: "expert_delegation.record" as const, threadId, runId, nodeId };
+      yield* orchestrator.dispatch({
+        ...record,
+        commandId: CommandId.make("step:expert-approval"),
+        turnItemId: progressId,
+        payload: { kind: "tool_activity", title: "Review", text: "write_file", status: "running" },
+      });
+      assert.include(yield* projections.getTurnItem({ threadId, itemId: progressId }), {
+        type: "dynamic_tool",
+        toolName: "expert_api_activity",
+        status: "running",
+      });
+      const requestId = RuntimeRequestId.make("request:expert-approval");
+      const itemId = TurnItemId.make(requestId);
+      yield* orchestrator.dispatch({
+        ...record,
+        commandId: CommandId.make("ask:expert-approval"),
+        turnItemId: itemId,
+        payload: {
+          kind: "file_approval",
+          requestId,
+          path: "src/main.ts",
+          preview: "replace one line",
+        },
+      });
+      assert.deepInclude(yield* projections.getRuntimeRequest(threadId, requestId), {
+        status: "pending",
+        responseCapability: { type: "local_approval" },
+      });
+      const commandId = CommandId.make("accept:expert-approval");
+      const accepted = yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        threadId,
+        commandId,
+        requestId,
+        decision: "accept",
+      });
+      assert.isAbove(accepted.sequence, 0);
+      assert.include(yield* projections.getRuntimeRequest(threadId, requestId), {
+        status: "resolved",
+        decision: "accept",
+      });
+      assert.include(yield* projections.getTurnItem({ threadId, itemId }), { status: "completed" });
+      const active = yield* projections.getThreadRecords(threadId, ["runs", "nodes"], {
+        runIds: [runId],
+        nodeIds: [nodeId],
+      });
+      assert.equal(active.runs[0]?.status, "running");
+      assert.equal(active.nodes[0]?.status, "running");
+      assert.lengthOf(yield* outbox.listByCommandId(commandId), 0);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("dispatch records the command outcome and its duration", () =>

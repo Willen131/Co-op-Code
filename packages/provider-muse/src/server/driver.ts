@@ -27,7 +27,7 @@ import { makeUsageLimits } from "@coop-code/provider-core/server/usageLimits";
 import { enrichMuseSnapshot, latestMuseVersion, museMaintenance } from "./maintenance.ts";
 import { makeMuseEnvironment } from "./sdk.ts";
 import { museUsageReader } from "./usage.ts";
-import type * as MuseUsageHome from "./MuseUsageHome.ts";
+
 import {
   defaultProviderContinuationIdentity,
   type ProviderDriver,
@@ -62,7 +62,7 @@ export type MuseDriverEnv =
 export const MuseDriver: ProviderDriver<
   MuseSettings,
   MuseDriverEnv,
-  Path.Path | MuseUsageHome.MuseUsageHome
+  Path.Path | FileSystem.FileSystem
 > = {
   driverKind: DRIVER_KIND,
   metadata: { displayName: "Muse Code", supportsMultipleInstances: true },

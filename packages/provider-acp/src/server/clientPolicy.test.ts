@@ -215,6 +215,13 @@ describe("acpPermissionDisposition", () => {
         "allow",
         "non-existent descendants of a real in-root ancestor remain writable",
       );
+      assert.equal(
+        acpPermissionDisposition(
+          realPolicy,
+          permissionRequest("edit", [{ path: "src/../src/existing.ts" }]),
+        ),
+        "allow",
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -12,6 +12,9 @@ import * as ServerConfig from "../config.ts";
 import * as DesktopBrowserChannel from "./DesktopBrowserChannel.ts";
 
 vi.mock("@effect/platform-node/NodeStream", () => ({ fromReadable: vi.fn() }));
+vi.mock("../resourceTelemetry/DesktopTelemetryReceiver.ts", () => ({
+  writeAllToFileDescriptor: vi.fn(() => Effect.void),
+}));
 vi.mock("node:net", () => ({
   Socket: class {
     destroy() {}

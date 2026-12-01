@@ -36,11 +36,15 @@ export const prepareGpuCaches = Effect.fn("desktop.userData.prepareGpuCaches")(f
       }
       if (cachedVersion === input.electronVersion) return;
 
+      let rotation: string | undefined;
       for (const name of GPU_CACHE_DIRECTORIES) {
         const active = path.join(input.userDataPath, name);
         if (!NodeFS.existsSync(active)) continue;
-        NodeFS.mkdirSync(retiredPath, { recursive: true });
-        NodeFS.renameSync(active, path.join(retiredPath, name));
+        if (rotation === undefined) {
+          NodeFS.mkdirSync(retiredPath, { recursive: true });
+          rotation = NodeFS.mkdtempSync(path.join(retiredPath, "rotation-"));
+        }
+        NodeFS.renameSync(active, path.join(rotation, name));
       }
       NodeFS.mkdirSync(input.userDataPath, { recursive: true });
       NodeFS.writeFileSync(markerPath, input.electronVersion);

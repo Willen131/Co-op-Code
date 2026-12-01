@@ -229,6 +229,7 @@ export function connectionRouteLabelText(
   }
 }
 
+/** @public */
 export function connectionRouteAddress(route: ConnectionRoute): string | null {
   if (route.target._tag === "SshConnectionTarget") {
     const profile = Option.getOrNull(route.profile);

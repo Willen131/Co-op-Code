@@ -3,6 +3,7 @@ import { DeviceHostUpdates } from "../device/DeviceHostUpdates";
 import { DeviceToolVersions } from "../device/DeviceToolVersions";
 import { useScopedSettings, useUpdateScopedSettings } from "./useScopedSettings";
 import { ScopedSwitch } from "./ScopedSwitch";
+import { AgentBrowserAccessSetting } from "./AgentBrowserAccessSetting";
 import { DeviceSourcesSettings } from "./DeviceSourcesSettings";
 import {
   AuthSettingsWriteScope,
@@ -23,7 +24,6 @@ import {
   DEFAULT_BROWSER_VIEWPORT,
   DEFAULT_PREVIEW_APPEARANCE,
   DEFAULT_PREVIEW_ZOOM_FACTOR,
-  DEFAULT_SERVER_SETTINGS,
   FILL_PREVIEW_VIEWPORT,
   PREVIEW_VIEWPORT_MAX_AREA,
   PREVIEW_VIEWPORT_MAX_DIMENSION,
@@ -1113,50 +1113,6 @@ function DeviceIntegrationControls({
         />
       ) : null}
     </>
-  );
-}
-
-function AgentBrowserAccessSetting() {
-  const searchableSetting = useSearchableSetting();
-  const gt = useGT();
-  const { scope } = useSettingsScope();
-  const settings = useScopedSettings();
-  const updateSettings = useUpdateScopedSettings();
-  const isProjectScope = scope.kind === "project" || scope.kind === "checkout";
-
-  return (
-    <SettingsRow
-      serverScoped
-      settingKeys={["enableAgentBrowserAccess"]}
-      {...searchableSetting("agent-browser-access")}
-      description={
-        isProjectScope
-          ? gt(
-              "Allow agents in this project to use the shared browser. Applies when the agent session next starts.",
-            )
-          : gt("Allow agents to use the shared browser. Projects can override it.")
-      }
-      resetAction={
-        settings.enableAgentBrowserAccess !== DEFAULT_SERVER_SETTINGS.enableAgentBrowserAccess ? (
-          <SettingResetButton
-            ariaLabel={gt("Reset default browser access to default")}
-            onClick={() =>
-              updateSettings({
-                enableAgentBrowserAccess: DEFAULT_SERVER_SETTINGS.enableAgentBrowserAccess,
-              })
-            }
-          />
-        ) : null
-      }
-      control={
-        <ScopedSwitch
-          settingKeys={["enableAgentBrowserAccess"]}
-          aria-label={gt("Agent browser access")}
-          checked={settings.enableAgentBrowserAccess}
-          onCheckedChange={(enabled) => updateSettings({ enableAgentBrowserAccess: enabled })}
-        />
-      }
-    />
   );
 }
 

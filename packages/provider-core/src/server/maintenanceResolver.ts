@@ -1447,10 +1447,10 @@ export const invalidateLatestProviderVersion = Effect.fn("invalidateLatestProvid
 
 export const enrichProviderSnapshotWithVersionAdvisory = Effect.fn(
   "enrichProviderSnapshotWithVersionAdvisory",
-)(function (
+)(function* (
   snapshot: ServerProvider,
   maintenanceCapabilities?: ProviderMaintenanceCapabilities,
-  _options?: {
+  options?: {
     readonly enableProviderUpdateChecks: boolean | undefined;
   },
 ) {
@@ -1458,13 +1458,21 @@ export const enrichProviderSnapshotWithVersionAdvisory = Effect.fn(
     maintenanceCapabilities ?? makeManualProviderMaintenanceCapabilities(snapshot.driver);
   const currentVersion =
     snapshot.installedVersion !== undefined ? snapshot.installedVersion : snapshot.version;
-  return Effect.succeed({
+  const latestVersion =
+    snapshot.enabled &&
+    snapshot.installed &&
+    currentVersion &&
+    (options === undefined || options.enableProviderUpdateChecks === true)
+      ? yield* resolveLatestProviderVersion(capabilities)
+      : null;
+  return {
     ...snapshot,
     versionAdvisory: createProviderVersionAdvisory({
       driver: snapshot.driver,
       currentVersion,
+      latestVersion,
       checkedAt: snapshot.checkedAt,
       maintenanceCapabilities: capabilities,
     }),
-  });
+  };
 });

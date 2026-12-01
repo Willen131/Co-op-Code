@@ -190,6 +190,7 @@ import * as ServerSettings from "./serverSettings.ts";
 import { invalidateSettingsSecrets } from "./sourceControl/sourceControlHostSecrets.ts";
 import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
+import * as CacheStorage from "./storage/CacheStorage.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/restoreMissingWorktree.ts";
 import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
@@ -241,6 +242,7 @@ import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as UsageService from "./usage/UsageService.ts";
+import { UsageMonitor } from "./usage/UsageMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as TriageService from "./triage/TriageService.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
@@ -264,6 +266,8 @@ import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
 import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
+import * as MobileAccess from "./mobileAccess/MobileAccess.ts";
+import { isMobileTransport } from "./mobileAccess/request.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
 import * as SourceControlRateLimit from "@coop-code/source-control-core/server/SourceControlRateLimit";
 import { isNetworkPath } from "@coop-code/shared/path";
@@ -921,31 +925,35 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
           .pipe(
             Stream.map(threadStreamEventItem),
             coalesceThreadLiveStream,
-            Stream.mapEffect(
-              (
-                item,
-              ): Effect.Effect<
-                OrchestrationV2ThreadStreamItem | null,
-                Effect.Error<ReturnType<typeof loadSnapshot>>
-              > => {
-                if ("sequence" in item && item.sequence <= snapshotSequence)
-                  return Effect.succeed(null);
-                if (item.kind !== "event" || !isForkHistoryReplacement(item.event))
-                  return Effect.succeed(item);
-                return loadSnapshot().pipe(
-                  Effect.tap((snapshot) =>
-                    Effect.sync(() => {
-                      snapshotSequence = snapshot.snapshotSequence;
-                    }),
-                  ),
-                  Effect.catchIf(
-                    (cause) =>
-                      cause._tag === "OrchestratorProjectionError" &&
-                      isProjectionStoreThreadNotFoundError(cause.cause),
-                    () => Effect.succeed(null),
-                  ),
-                );
-              },
+            // RPC sends one WebSocket message per chunk, so keep coalesced events together.
+            Stream.mapArrayEffect((items) =>
+              Effect.forEach(
+                items,
+                (
+                  item,
+                ): Effect.Effect<
+                  OrchestrationV2ThreadStreamItem | null,
+                  Effect.Error<ReturnType<typeof loadSnapshot>>
+                > => {
+                  if ("sequence" in item && item.sequence <= snapshotSequence)
+                    return Effect.succeed(null);
+                  if (item.kind !== "event" || !isForkHistoryReplacement(item.event))
+                    return Effect.succeed(item);
+                  return loadSnapshot().pipe(
+                    Effect.tap((snapshot) =>
+                      Effect.sync(() => {
+                        snapshotSequence = snapshot.snapshotSequence;
+                      }),
+                    ),
+                    Effect.catchIf(
+                      (cause) =>
+                        cause._tag === "OrchestratorProjectionError" &&
+                        isProjectionStoreThreadNotFoundError(cause.cause),
+                      () => Effect.succeed(null),
+                    ),
+                  );
+                },
+              ),
             ),
             Stream.filter((item) => item !== null),
             Stream.mapError(
@@ -1478,6 +1486,7 @@ export const layerWsRpc = (
       const config = yield* ServerConfig.ServerConfig;
       const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
+      const cacheStorage = yield* CacheStorage.CacheStorage;
       const databaseStorage = yield* DatabaseStorage.DatabaseStorage;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const secretResolver = yield* SecretResolver.SecretResolver;
@@ -2609,6 +2618,8 @@ export const layerWsRpc = (
             return yield* keybindings.removeKeybindingRule(rule);
           }),
         [WS_METHODS.serverRunStorageCleanup]: () => storageCleanup.runNow,
+        [WS_METHODS.serverListCaches]: () => cacheStorage.list,
+        [WS_METHODS.serverClearCache]: ({ id }) => cacheStorage.clear(id),
         [WS_METHODS.serverDeleteThreadWithScratchFolder]: (input) =>
           startup
             .enqueueCommand(
@@ -2668,6 +2679,13 @@ export const layerWsRpc = (
         [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
           resourceTelemetry.readHistory(input),
         [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),
+        [WS_METHODS.serverUsageMonitor]: () =>
+          Stream.unwrap(UsageMonitor.use((monitor) => Effect.succeed(monitor.snapshots))),
+        [WS_METHODS.serverRefreshUsageMonitor]: ({ tier }) =>
+          UsageMonitor.use((monitor) => monitor.refresh(tier)),
+        [WS_METHODS.serverSetUsageMonitorCredential]: (input) =>
+          UsageMonitor.use((monitor) => monitor.setCredential(input)),
+        [WS_METHODS.serverClearUsageMonitor]: () => UsageMonitor.use((monitor) => monitor.clear),
         [WS_METHODS.serverRefreshUsageRates]: (_input) => usage.refreshRates,
         [WS_METHODS.serverRetryResourceTelemetry]: (_input) => resourceTelemetry.retry,
         [WS_METHODS.serverCheckOtlpEndpoint]: (input) => otlpEndpointCheck.check(input),
@@ -3518,7 +3536,7 @@ export const layerWsRpc = (
         yield* OtherWsRpcGroup.toHandlers(otherHandlers),
       );
     }),
-  );
+  ).pipe(Layer.provide(CacheStorage.layer));
 
 // Default socket-level Defect frames end every pending client request.
 export const WS_RPC_SERVER_OPTIONS = {
@@ -3640,12 +3658,20 @@ export const layer = Layer.unwrap(
               ),
             )
           : rpcWebSocketHttpEffect;
+        const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
+        const closed =
+          isMobileTransport(request.headers) && Option.isSome(mobile)
+            ? mobile.value.awaitDisabled
+            : Effect.never;
         return yield* Effect.acquireUseRelease(
           sessions.markConnected(session.sessionId),
           () =>
             Effect.raceFirst(
               framedRpcWebSocketHttpEffect,
-              sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint).pipe(
+              Effect.raceFirst(
+                sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint),
+                closed,
+              ).pipe(
                 Effect.as(HttpServerResponse.empty()),
                 Effect.catchTags({
                   SessionCredentialVerificationError: (error) =>

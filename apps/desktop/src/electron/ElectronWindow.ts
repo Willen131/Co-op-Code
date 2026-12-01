@@ -144,7 +144,8 @@ export const make = Effect.gen(function* () {
     );
     return windowsForegroundFocus;
   };
-  const captureRevealWindows = new Set<number>();
+  const captureRevealWindows = new WeakSet<Electron.BrowserWindow>();
+  const observedFocusWindows = new WeakSet<Electron.BrowserWindow>();
   yield* Effect.addFinalizer(() => Effect.sync(() => windowsForegroundFocus?.close()));
   const mainWindowRef = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
   const auxiliaryWindows = new WeakSet<Electron.BrowserWindow>();
@@ -275,7 +276,12 @@ export const make = Effect.gen(function* () {
         if (platform !== "win32" || window.isDestroyed()) {
           return false;
         }
-        captureRevealWindows.add(window.id);
+        if (!observedFocusWindows.has(window)) {
+          const windowId = window.id;
+          window.once("closed", () => windowsForegroundFocus?.forget(windowId));
+          observedFocusWindows.add(window);
+        }
+        captureRevealWindows.add(window);
         return ensureWindowsForegroundFocus()
           .prepare(windowsForegroundFocusTarget(window))
           .catch(() => false);
@@ -288,7 +294,7 @@ export const make = Effect.gen(function* () {
             return;
           }
 
-          const captureReveal = platform === "win32" && captureRevealWindows.delete(window.id);
+          const captureReveal = platform === "win32" && captureRevealWindows.delete(window);
           const shellHostedForeground =
             captureReveal && (await isWindowsShellHostedForeground().catch(() => false));
 

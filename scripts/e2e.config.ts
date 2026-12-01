@@ -14,6 +14,7 @@ const resolved = await Effect.gen(function* () {
   const home = path.resolve(scripts, "../.coop-code/scenarios");
   return {
     node: yield* HostProcess.ExecutablePath,
+    windows: yield* HostProcess.isWindows,
     scripts,
     /** The checkout whose app runs. `prove-scenario.ts` points it at a base or head worktree. */
     appDir: path.resolve(scripts, env.COOP_CODE_SCENARIO_APP_DIR ?? ".."),
@@ -29,6 +30,7 @@ const resolved = await Effect.gen(function* () {
 }).pipe(Effect.provide(NodeServices.layer), Effect.runPromise);
 
 export const APP_DIR = resolved.appDir;
+export const WINDOWS = resolved.windows;
 /** Coop homes only scenarios use, recreated on every run. `.coop-code` is gitignored. */
 export const COOP_CODE_HOME = resolved.home;
 const startApp = resolved.startApp;
@@ -43,7 +45,18 @@ export default {
   targets: [
     {
       name: "web",
-      engine: web({ viewport: { width: 1280, height: 800 } }),
+      engine: web({
+        viewport: { width: 1280, height: 800 },
+        initScripts: [
+          () => {
+            if (location.hostname !== "127.0.0.1" || location.pathname !== "/pair") return;
+            const key = "coop:client-settings:v1";
+            if (localStorage.getItem(key) === null) {
+              localStorage.setItem(key, JSON.stringify({ language: "en" }));
+            }
+          },
+        ],
+      }),
       app: {
         url: `http://${LOOPBACK}:0`,
         // Lets a scenario put an image on the clipboard for a real keyboard paste.
@@ -51,10 +64,30 @@ export default {
         // Vite answers before the server does; this path is proxied to the server.
         readyUrl: `http://${LOOPBACK}:{port}/.well-known/coop/environment`,
         command: {
-          executable: resolved.node,
-          args: [startApp, "web", COOP_CODE_HOME, LOOPBACK, "{port}"],
+          executable: resolved.windows ? "powershell.exe" : resolved.node,
+          args: [
+            ...(resolved.windows
+              ? [
+                  "-NoProfile",
+                  "-NonInteractive",
+                  "-ExecutionPolicy",
+                  "RemoteSigned",
+                  "-File",
+                  resolved.scripts + "/scenarios/start-app.windows.ps1",
+                  resolved.node,
+                ]
+              : []),
+            startApp,
+            "web",
+            COOP_CODE_HOME,
+            LOOPBACK,
+            "{port}",
+          ],
           cwd: APP_DIR,
-          inheritEnv: resolved.inheritEnv,
+          // PowerShell uses PATHEXT even when invoking an absolute node.exe path.
+          inheritEnv: resolved.windows
+            ? ["PATHEXT", "SystemDrive", ...resolved.inheritEnv]
+            : resolved.inheritEnv,
           startupTimeout: 300_000,
           log: ".e2e/app.log",
         },

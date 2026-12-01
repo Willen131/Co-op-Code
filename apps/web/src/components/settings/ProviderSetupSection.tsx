@@ -35,7 +35,7 @@ interface ProviderSetupSectionProps {
   readonly authMethod?: AntigravityAuthMethod | undefined;
   readonly enabled: boolean;
   readonly readOnly: boolean;
-  readonly onEnable: () => void;
+  readonly onEnable?: () => void;
 }
 
 export function readAntigravityAuthMethod(config: unknown): AntigravityAuthMethod {
@@ -64,7 +64,7 @@ export function ProviderSetupSection(props: ProviderSetupSectionProps) {
             <span className="text-muted-foreground [overflow-wrap:anywhere]">
               {props.environmentLabel}
             </span>
-            {!props.enabled && !props.readOnly ? (
+            {!props.enabled && !props.readOnly && props.onEnable ? (
               <Button size="sm" variant="outline" onClick={props.onEnable}>
                 <T>Enable Antigravity</T>
               </Button>
@@ -105,6 +105,7 @@ function ProviderSetupActions({
   provider,
   enabled,
   binaryPath,
+  authMethod,
 }: Pick<
   ProviderSetupSectionProps,
   "environmentId" | "environmentLabel" | "instanceId" | "enabled" | "binaryPath"
@@ -222,7 +223,11 @@ function ProviderSetupActions({
       <SettingsRow
         title={gt("Runtime")}
         className="@max-lg/setup:[&>div:first-child]:flex @max-lg/setup:[&>div:first-child]:items-stretch @max-lg/setup:[&>div:first-child]:gap-3"
-        description={gt("Install and manage Antigravity.")}
+        description={
+          authMethod === "oauth-personal" && !installed
+            ? gt("Install Antigravity to enable Google sign-in.")
+            : gt("Install and manage Antigravity.")
+        }
         status={
           <div className="space-y-2">
             {usesCustomBinary ? (
@@ -338,6 +343,9 @@ function ProviderSetupActions({
         instanceId={instanceId}
         provider={provider}
         readOnly={false}
+        antigravityGoogle={
+          authMethod === "oauth-personal" ? { installed, installing: installActive } : undefined
+        }
       />
 
       {error || queryError ? (

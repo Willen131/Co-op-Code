@@ -390,6 +390,8 @@ const fixture = Effect.fn("fixture")(function* (
         start: Effect.void,
         ready: Effect.void,
         getSettings: Ref.get(settings),
+        getNonSecretSettings: Ref.get(settings),
+        streamNonSecretSettingsChanges: Stream.empty,
         updateSettings: (patch) =>
           Ref.updateAndGet(settings, (current) => ({
             ...current,

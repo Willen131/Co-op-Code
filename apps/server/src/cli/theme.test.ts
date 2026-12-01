@@ -156,7 +156,10 @@ describe("coop-code theme", () => {
     }),
   );
 
-  it.effect("refuses to publish over a directory created just before backup", () =>
+  it.effect.each([
+    { phase: "backup", method: "linkSync" },
+    { phase: "publish", method: "renameSync" },
+  ] as const)("refuses to publish over a directory created just before $phase", ({ method }) =>
     Effect.gen(function* () {
       const baseDir = makeBaseDir();
       const themeFile = NodePath.join(baseDir, "nightfall.json");
@@ -164,11 +167,11 @@ describe("coop-code theme", () => {
       const themesDir = NodePath.join(baseDir, "userdata", "themes");
       const destination = NodePath.join(themesDir, "nightfall.json");
       const notes = NodePath.join(destination, "notes.txt");
-      const { renameSync } = yield* Effect.promise(() => vi.importActual<typeof NodeFS>("node:fs"));
-      using _insertDirectory = vi.spyOn(NodeFS, "renameSync").mockImplementationOnce((from, to) => {
+      const actual = yield* Effect.promise(() => vi.importActual<typeof NodeFS>("node:fs"));
+      using _insertDirectory = vi.spyOn(NodeFS, method).mockImplementationOnce((from, to) => {
         NodeFS.mkdirSync(destination);
         NodeFS.writeFileSync(notes, "notes");
-        renameSync(from, to);
+        actual[method](from, to);
       });
 
       const failure = yield* runCli(["theme", "set", themeFile, "--base-dir", baseDir]).pipe(

@@ -2,7 +2,7 @@
 // The DOM lib types the function this scenario runs in the page.
 import { expect } from "e2e";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 const MESSAGE = "Type \\*word\\* and \\[label](https://example.com) literally.";
 const SHOWN = "Type *word* and [label](https://example.com) literally.";
@@ -34,7 +34,7 @@ test(
     await composer.tap();
     await browser.keyboard.press("ControlOrMeta+V");
     await browser.keyboard.press("Enter");
-    await expect(screen.getByText("second fixture turn complete")).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true }).nth(1)).toBeVisible();
     await app.screenshot("sent");
     await expect(screen.getByText(SHOWN)).toHaveCount(2);
   },

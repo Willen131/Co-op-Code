@@ -18,6 +18,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ComponentProps,
   type FormEvent,
   type ReactNode,
 } from "react";
@@ -50,6 +51,7 @@ import {
 export function ModeSwitch() {
   const gt = useGT();
   const chat = useChatWorkspaceMode();
+  if (!window.desktopBridge?.setChatWorkspace) return null;
   return (
     <div className="coop-mode" role="group" aria-label={gt("Chat") + " / " + gt("Code")}>
       <button type="button" aria-pressed={chat} onClick={() => setChatWorkspaceActive(true)}>
@@ -62,8 +64,11 @@ export function ModeSwitch() {
   );
 }
 export function DualWorkspace({ children }: { children: ReactNode }) {
-  const chat = useChatWorkspaceMode();
-  const visited = useChatWorkspaceVisited();
+  const chatMode = useChatWorkspaceMode();
+  const chatVisited = useChatWorkspaceVisited();
+  const available = !!window.desktopBridge?.setChatWorkspace;
+  const chat = available && chatMode;
+  const visited = available && chatVisited;
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Give native menu commands back to the host after Chat is hidden.
   useLayoutEffect(() => {
     if (!chat) window.desktopBridge?.setChatWorkspace?.(false, null);
@@ -367,19 +372,36 @@ const GuestTab = memo(function GuestTab({
 
 const BACKGROUND_TAB_TTL_MS = 5 * 60_000;
 
+function RetainedGuestTab({
+  popupOpen,
+  ...props
+}: ComponentProps<typeof GuestTab> & { popupOpen: boolean }) {
+  const { foreground } = props;
+  const [retained, setRetained] = useState(foreground);
+  if (foreground && !retained) setRetained(true);
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Cancel native guest expiry on reactivation or tab removal.
+  useEffect(() => {
+    if (foreground || popupOpen || !retained) return;
+    const timer = window.setTimeout(() => setRetained(false), BACKGROUND_TAB_TTL_MS);
+    return () => window.clearTimeout(timer);
+  }, [foreground, popupOpen, retained]);
+  return retained ? <GuestTab {...props} /> : null;
+}
+
 function ChatBrowser({ chat }: { chat: boolean }) {
   const gt = useGT();
   const desktop = Boolean(window.desktopBridge);
+  const [popupOpen, setPopupOpen] = useState(false);
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Unmounting a native guest also destroys its login popups.
+  useEffect(() => window.desktopBridge?.onChatPopupChanged?.(setPopupOpen), []);
   const { sites, saveSite, removeSite } = useChatSites();
   const [tabs, setTabs] = useLocalStorage(TAB_STORAGE_KEY, EMPTY_CHAT_TABS, chatTabList);
-  const [selectedTabId, setActive] = useState<string | null>(tabs[0]?.id ?? null);
+  const [selectedTabId, setSelectedTabId] = useState<string | null>(tabs[0]?.id ?? null);
   const active = tabs.some((tab) => tab.id === selectedTabId) ? selectedTabId : null;
-  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Clear the native Chat target when the tab strip is empty or showing its start page.
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Release native tab controls on the Chat start page.
   useLayoutEffect(() => {
     if (chat && active === null) selectChatGuest(null);
   }, [chat, active]);
-  const [retained, setRetained] = useState(() => new Set(active === null ? [] : [active]));
-  const expire = useRef(new Map<string, number>());
   const pending = useRef(new Map<string, string>());
   const writeTimer = useRef<number | undefined>(undefined);
   const guestControls = useRef<GuestControls | null>(null);
@@ -420,15 +442,22 @@ function ChatBrowser({ chat }: { chat: boolean }) {
     if (writeTimer.current !== undefined) window.clearTimeout(writeTimer.current);
     writeTimer.current = window.setTimeout(flushNavigation, 300);
   });
-  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Flush the last visited URL and clean up native guest retention timers.
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Discard pending navigation for tabs removed through Settings or another window.
   useEffect(() => {
-    const timers = expire.current;
+    if (pending.current.size === 0) return;
+    const live = new Set(tabs.map((tab) => tab.id));
+    for (const id of pending.current.keys()) if (!live.has(id)) pending.current.delete(id);
+    if (pending.current.size === 0) {
+      window.clearTimeout(writeTimer.current);
+      writeTimer.current = undefined;
+    }
+  }, [tabs]);
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Persist the last visited URL before the workspace closes.
+  useEffect(() => {
     window.addEventListener("pagehide", flushNavigation);
     return () => {
       window.removeEventListener("pagehide", flushNavigation);
       flushNavigation();
-      for (const timer of timers.values()) window.clearTimeout(timer);
-      timers.clear();
     };
   }, [flushNavigation]);
 
@@ -437,26 +466,7 @@ function ChatBrowser({ chat }: { chat: boolean }) {
       if (id !== null) guestControls.current?.focusGuest();
       return;
     }
-    if (id !== null) {
-      window.clearTimeout(expire.current.get(id));
-      expire.current.delete(id);
-      setRetained((current) => new Set(current).add(id));
-    }
-    if (active !== null) {
-      const previous = active;
-      expire.current.set(
-        previous,
-        window.setTimeout(() => {
-          expire.current.delete(previous);
-          setRetained((current) => {
-            const next = new Set(current);
-            next.delete(previous);
-            return next;
-          });
-        }, BACKGROUND_TAB_TTL_MS),
-      );
-    }
-    setActive(id);
+    setSelectedTabId(id);
   }
   const [editing, setEditing] = useState<ChatSite | null>(null);
 
@@ -477,14 +487,6 @@ function ChatBrowser({ chat }: { chat: boolean }) {
   function close(id: string) {
     const i = tabs.findIndex((t) => t.id === id);
     if (active === id) activate(tabs[i + 1]?.id ?? tabs[i - 1]?.id ?? null);
-    window.clearTimeout(expire.current.get(id));
-    expire.current.delete(id);
-    pending.current.delete(id);
-    setRetained((current) => {
-      const next = new Set(current);
-      next.delete(id);
-      return next;
-    });
     setTabs((t) => t.filter((v) => v.id !== id));
   }
   const chatShortcut = useEffectEvent((action: string) => {
@@ -506,7 +508,13 @@ function ChatBrowser({ chat }: { chat: boolean }) {
       "chat.force-reload",
     ].map((action) => registerMenuAction(action, () => chatShortcut(action)));
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey || !(event.metaKey || event.ctrlKey)) return;
+      const mac = window.desktopBridge?.getClientPlatform() === "darwin";
+      if (
+        event.defaultPrevented ||
+        event.altKey ||
+        (mac ? !event.metaKey || event.ctrlKey : !event.ctrlKey || event.metaKey)
+      )
+        return;
       const action = resolveChatShortcut(event.key, event.shiftKey);
       if (!action) return;
       event.preventDefault();
@@ -589,19 +597,18 @@ function ChatBrowser({ chat }: { chat: boolean }) {
           </div>
         )}
         {desktop &&
-          tabs
-            .filter((tab) => retained.has(tab.id))
-            .map((tab) => (
-              <GuestTab
-                key={tab.id}
-                tab={tab}
-                active={tab.id === active}
-                foreground={chat && tab.id === active}
-                onNavigate={scheduleNavigation}
-                onZoomChange={saveZoom}
-                setGuestControls={setGuestControls}
-              />
-            ))}
+          tabs.map((tab) => (
+            <RetainedGuestTab
+              key={tab.id}
+              popupOpen={popupOpen}
+              tab={tab}
+              active={tab.id === active}
+              foreground={chat && tab.id === active}
+              onNavigate={scheduleNavigation}
+              onZoomChange={saveZoom}
+              setGuestControls={setGuestControls}
+            />
+          ))}
       </div>
       {editing && (
         <ChatSiteDialog

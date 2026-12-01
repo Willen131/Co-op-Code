@@ -27,6 +27,7 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { checkpointWorkspace } from "@coop-code/provider-testing/replayWorkspace";
 import { toolOutputImages } from "@coop-code/shared/toolOutput";
 import {
   ChatAttachmentId,
@@ -11953,12 +11954,22 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         driver: ProviderDriverKind.make("claudeAgent"),
         modelSelection: CLAUDE_MODEL_SELECTION,
       }).pipe(Effect.provide(IdAllocator.layer), provideDeterministicTestRuntime);
-      const scenario = { name: transcript.scenario, transcript, ...materialized };
+      const cwd = yield* checkpointWorkspace(transcript.scenario);
+      const scenario = {
+        name: transcript.scenario,
+        transcript,
+        ...materialized,
+        runtimePolicyOverride: { cwd },
+      };
       yield* Effect.gen(function* () {
         const result = yield* runOrchestratorV2Scenario(scenario);
         assertBaseProjection({ result, transcript, runCount: 1, runStatuses: ["completed"] });
         const projection = projectionFor(result, transcript.scenario);
         assertSemanticProjectionIntegrity(projection);
+        assert.include(
+          projection.checkpointScopes.map((scope) => scope.cwd),
+          cwd,
+        );
         const plans = projection.plans.filter((plan) => plan.kind === "todo_list");
         assert.lengthOf(plans, 1);
         assert.deepEqual(
@@ -11972,9 +11983,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       }).pipe(
         Effect.provide(layerProviderReplay(scenario, ClaudeOrchestratorReplayHarness)),
         provideDeterministicTestRuntime,
-        Effect.scoped,
       );
-    }),
+    }).pipe(Effect.scoped),
   );
 
   it.effect(

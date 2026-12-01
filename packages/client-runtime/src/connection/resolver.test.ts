@@ -60,6 +60,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
   readonly authorizeBearer?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeBearer"];
   readonly authorizeDpop?: RemoteEnvironmentAuthorization.RemoteEnvironmentAuthorization["Service"]["authorizeDpop"];
   readonly primaryBearerToken?: string;
+  readonly mobileAccessOrigin?: string;
   readonly prepareSsh?: ClientCapabilities.SshEnvironmentGateway["Service"]["prepare"];
   readonly descriptorProtocolVersion?: number | null | undefined;
 }) => {
@@ -155,6 +156,7 @@ const makeDependencies = Effect.fn("TestConnectionResolver.makeDependencies")((o
       ClientCapabilities.PrimaryEnvironmentAuth,
       ClientCapabilities.PrimaryEnvironmentAuth.of({
         bearerToken: Effect.succeed(Option.fromNullishOr(options?.primaryBearerToken)),
+        ...(options?.mobileAccessOrigin ? { mobileAccessOrigin: options.mobileAccessOrigin } : {}),
       }),
     ),
     Layer.succeed(
@@ -218,6 +220,29 @@ describe("ConnectionResolver", () => {
           capabilities: { repositoryIdentity: true },
         },
       });
+    }),
+  );
+
+  it.effect("prepares the mobile browser's same-origin secure socket and rejects other hosts", () =>
+    Effect.gen(function* () {
+      const origin = "https://computer.example.ts.net";
+      const layerBroker = yield* makeDependencies({ mobileAccessOrigin: origin });
+      const broker = yield* ConnectionResolver.ConnectionResolver.pipe(Effect.provide(layerBroker));
+      const target = new PrimaryConnectionTarget({
+        environmentId: ENVIRONMENT_ID,
+        label: "Primary",
+        httpBaseUrl: origin,
+        wsBaseUrl: "wss://computer.example.ts.net/",
+      });
+
+      const prepared = yield* broker.prepare(catalogEntry(target));
+      expect(new URL(prepared.socketUrl).origin).toBe("wss://computer.example.ts.net");
+      expect(prepared.httpAuthorization).toBeNull();
+      for (const wsBaseUrl of ["ws://computer.example.ts.net/", "wss://other.example.ts.net/"]) {
+        const other = new PrimaryConnectionTarget({ ...target, wsBaseUrl });
+        const error = yield* Effect.flip(broker.prepare(catalogEntry(other)));
+        expect(error.reason).toBe("configuration");
+      }
     }),
   );
 

@@ -228,11 +228,12 @@ const layerElectronMenu = Layer.succeed(ElectronMenu.ElectronMenu, {
   showContextMenu: () => Effect.succeedNone,
 } satisfies ElectronMenu.ElectronMenu["Service"]);
 
-const layerElectronTheme = Layer.succeed(ElectronTheme.ElectronTheme, {
-  shouldUseDarkColors: Effect.succeed(false),
-  setSource: () => Effect.void,
-  onUpdated: () => Effect.void,
-} satisfies ElectronTheme.ElectronTheme["Service"]);
+const layerElectronTheme = (dark = false) =>
+  Layer.succeed(ElectronTheme.ElectronTheme, {
+    shouldUseDarkColors: Effect.succeed(dark),
+    setSource: () => Effect.void,
+    onUpdated: () => Effect.void,
+  } satisfies ElectronTheme.ElectronTheme["Service"]);
 
 const layerDesktopEnvironmentFor = (platform: NodeJS.Platform) =>
   DesktopEnvironment.layer({ ...environmentInput, platform }).pipe(
@@ -275,6 +276,7 @@ function layerTest(input: {
   readonly focusedWindow?: Electron.BrowserWindow | (() => Electron.BrowserWindow);
   readonly fallbackWindow?: Electron.BrowserWindow;
   readonly platform?: NodeJS.Platform;
+  readonly darkAppearance?: boolean;
   readonly appearanceWindows?: ReadonlyArray<{
     readonly window: Electron.BrowserWindow;
     readonly titleBarOverlay: boolean;
@@ -386,7 +388,7 @@ function layerTest(input: {
           openSystemSettings: () => Effect.succeed(true),
           copyText: input.onCopyText ?? (() => Effect.void),
         } satisfies ElectronShell.ElectronShell["Service"]),
-        layerElectronTheme,
+        layerElectronTheme(input.darkAppearance),
         layerElectronWindow,
         Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, {
           enabled: input.primaryPasteEnabled ?? true,
@@ -500,7 +502,7 @@ const makeSplashScenario = (createOutcomes: readonly (Electron.BrowserWindow | n
             openSystemSettings: () => Effect.succeed(true),
             copyText: () => Effect.void,
           } satisfies ElectronShell.ElectronShell["Service"]),
-          layerElectronTheme,
+          layerElectronTheme(),
           Layer.succeed(ElectronWindow.ElectronWindow, electronWindowShape),
           Layer.succeed(DesktopPrimaryPaste.DesktopPrimaryPaste, { enabled: true }),
           Layer.mock(PreviewPasskeys.PreviewPasskeys)({
@@ -942,6 +944,7 @@ describe("DesktopWindow", () => {
           ]);
         }
         Object.assign(popup.window.webContents, { session });
+        foreground.webContentsListeners.get("did-create-window")!(popup.window);
 
         const ipc = fakeWindow.webContentsListeners.get("ipc-message")!;
         const sender = { senderFrame: fakeWindow.window.webContents.mainFrame };
@@ -953,15 +956,16 @@ describe("DesktopWindow", () => {
 
         select(true, foreground.window.webContents.id);
         assert.lengthOf(foreground.focusContents.mock.calls, 1);
-        const closeTab = (guest: typeof foreground) => {
+        const closeTab = (guest: typeof foreground, meta = false) => {
           const preventDefault = vi.fn();
           guest.webContentsListeners.get("before-input-event")!(
             { preventDefault },
-            { type: "keyDown", key: "w", control: true },
+            { type: "keyDown", key: "w", control: true, meta },
           );
           return preventDefault.mock.calls.length;
         };
         assert.equal(closeTab(background), 0);
+        assert.equal(closeTab(foreground, true), 0);
         assert.equal(closeTab(foreground), 1);
         assert.deepEqual(fakeWindow.send.mock.lastCall, [MENU_ACTION_CHANNEL, "chat.close-tab"]);
         ipc(
@@ -995,21 +999,36 @@ describe("DesktopWindow", () => {
         assert.deepEqual(fakeWindow.send.mock.lastCall, [CHAT_ZOOM_CHANGED_CHANNEL, 2, 0.5]);
 
         focusedWindow = popup.window;
+        const notifications = fakeWindow.send.mock.calls.length;
         yield* desktopWindow.runMainContentsCommand("reload");
         yield* desktopWindow.zoomMain("in");
-        assert.lengthOf(popup.reload.mock.calls, 0);
-        assert.lengthOf(popup.setZoomLevel.mock.calls, 0);
-        assert.lengthOf(fakeWindow.reload.mock.calls, 1);
-        assert.deepEqual(fakeWindow.setZoomLevel.mock.calls, [[0.5]]);
+        assert.lengthOf(popup.reload.mock.calls, 1);
+        assert.deepEqual(popup.setZoomLevel.mock.calls, [[0.5]]);
+        assert.lengthOf(fakeWindow.send.mock.calls, notifications);
+        assert.lengthOf(fakeWindow.reload.mock.calls, 0);
+        assert.lengthOf(fakeWindow.setZoomLevel.mock.calls, 0);
+        select(false, null);
+        yield* desktopWindow.runMainContentsCommand("forceReload");
+        assert.lengthOf(popup.reloadIgnoringCache.mock.calls, 1);
+        popup.windowListeners.get("closed")!();
+        assert.deepEqual(
+          fakeWindow.send.mock.calls.filter(
+            ([channel]) => channel === "desktop:chat-popup-changed",
+          ),
+          [
+            ["desktop:chat-popup-changed", true],
+            ["desktop:chat-popup-changed", false],
+          ],
+        );
 
         focusedWindow = fakeWindow.window;
         select(true, popup.window.webContents.id);
         yield* desktopWindow.runMainContentsCommand("reload");
         yield* desktopWindow.zoomMain("out");
-        assert.lengthOf(fakeWindow.reload.mock.calls, 1);
+        assert.lengthOf(fakeWindow.reload.mock.calls, 0);
         assert.lengthOf(foreground.reload.mock.calls, 1);
-        assert.lengthOf(popup.reload.mock.calls, 0);
-        assert.deepEqual(fakeWindow.setZoomLevel.mock.calls, [[0.5]]);
+        assert.lengthOf(popup.reload.mock.calls, 1);
+        assert.lengthOf(fakeWindow.setZoomLevel.mock.calls, 0);
 
         select(true, background.window.webContents.id);
         assert.lengthOf(background.focusContents.mock.calls, 1);
@@ -1017,7 +1036,7 @@ describe("DesktopWindow", () => {
         assert.lengthOf(background.reloadIgnoringCache.mock.calls, 1);
 
         select(false, null);
-        assert.lengthOf(fakeWindow.focusContents.mock.calls, 1);
+        assert.lengthOf(fakeWindow.focusContents.mock.calls, 2);
         assert.equal(closeTab(background), 0);
         yield* desktopWindow.runMainContentsCommand("reload");
         yield* desktopWindow.runMainContentsCommand("forceReload");
@@ -1032,9 +1051,9 @@ describe("DesktopWindow", () => {
           setBackgroundZoom(level);
         });
         yield* desktopWindow.zoomMain("reset");
-        assert.lengthOf(fakeWindow.reload.mock.calls, 2);
+        assert.lengthOf(fakeWindow.reload.mock.calls, 1);
         assert.lengthOf(fakeWindow.reloadIgnoringCache.mock.calls, 1);
-        assert.deepEqual(fakeWindow.setZoomLevel.mock.calls, [[0.5], [0]]);
+        assert.deepEqual(fakeWindow.setZoomLevel.mock.calls, [[0]]);
         assert.equal(foreground.window.webContents.getZoomLevel(), 1);
         assert.equal(background.window.webContents.getZoomLevel(), -0.5);
         assert.lengthOf(background.reload.mock.calls, 0);
@@ -1062,6 +1081,12 @@ describe("DesktopWindow", () => {
         yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
         const session = vi.mocked(Electron.session.fromPartition).mock.results.at(-1)?.value;
         const loadURL = vi.fn(async () => {});
+        const preferences: Electron.WebPreferences = {};
+        fakeWindow.webContentsListeners.get("will-attach-webview")!({}, preferences, {
+          partition: "persist:coop-chat-browser",
+          src: "https://profile.aws.amazon.com/",
+        });
+        assert.isTrue(preferences.disableHtmlFullscreenWindowResize);
         Object.assign(tab.window.webContents, {
           session,
           loadURL,
@@ -1509,34 +1534,75 @@ describe("DesktopWindow", () => {
       }),
   );
 
-  it.effect("updates title bar overlays only on windows created with one", () =>
-    Effect.gen(function* () {
-      const framed = makeFakeBrowserWindow();
-      vi.mocked(framed.window.setTitleBarOverlay).mockImplementation(() => {
-        throw new TypeError("Titlebar overlay is not enabled");
-      });
-      const overlay = makeFakeBrowserWindow();
-      const layer = layerTest({
-        window: overlay.window,
-        createCount: yield* Ref.make(0),
-        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
-        platform: "win32",
-        appearanceWindows: [
-          { window: framed.window, titleBarOverlay: false },
-          { window: overlay.window, titleBarOverlay: true },
-        ],
-      });
+  it.effect.each([
+    { dark: false, background: "#ffffff", overlay: "#faf9f5", symbol: "#1f2937" },
+    { dark: true, background: "#000000", overlay: "#262624", symbol: "#f8fafc" },
+  ])(
+    "keeps Windows controls on the rendered appearance when the native theme repaints (dark=$dark)",
+    (appearance) =>
+      Effect.gen(function* () {
+        const framed = makeFakeBrowserWindow();
+        vi.mocked(framed.window.setTitleBarOverlay).mockImplementation(() => {
+          throw new TypeError("Titlebar overlay is not enabled");
+        });
+        const overlay = makeFakeBrowserWindow();
+        const layer = layerTest({
+          window: overlay.window,
+          createCount: yield* Ref.make(0),
+          mainWindow: yield* Ref.make(Option.some(overlay.window)),
+          platform: "win32",
+          darkAppearance: appearance.dark,
+          appearanceWindows: [
+            { window: framed.window, titleBarOverlay: false },
+            { window: overlay.window, titleBarOverlay: true },
+          ],
+        });
 
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
-        yield* desktopWindow.syncAppearance;
-      }).pipe(Effect.provide(layer));
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.syncAppearance;
+          yield* desktopWindow.setWindowControlsAppearance(appearance.dark ? "light" : "dark");
+          yield* desktopWindow.syncAppearance;
+          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#ffffff" });
+          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#ffffff" });
+          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#191d20" });
+          yield* desktopWindow.syncAppearance;
+        }).pipe(Effect.provide(layer));
 
-      assert.deepEqual(vi.mocked(framed.window.setBackgroundColor).mock.calls, [["#ffffff"]]);
-      assert.lengthOf(vi.mocked(framed.window.setTitleBarOverlay).mock.calls, 0);
-      assert.deepEqual(vi.mocked(overlay.window.setBackgroundColor).mock.calls, [["#ffffff"]]);
-      assert.lengthOf(vi.mocked(overlay.window.setTitleBarOverlay).mock.calls, 1);
-    }),
+        assert.deepEqual(vi.mocked(framed.window.setBackgroundColor).mock.calls, [
+          [appearance.background],
+          [appearance.background],
+          [appearance.background],
+        ]);
+        assert.lengthOf(vi.mocked(framed.window.setTitleBarOverlay).mock.calls, 0);
+        assert.deepEqual(vi.mocked(overlay.window.setBackgroundColor).mock.calls, [
+          [appearance.background],
+          [appearance.dark ? "#ffffff" : "#000000"],
+          [appearance.dark ? "#ffffff" : "#000000"],
+          ["#ffffff"],
+          ["#191d20"],
+          ["#191d20"],
+        ]);
+        const renderedOverlay = {
+          color: appearance.dark ? "#faf9f5" : "#262624",
+          height: 40,
+          symbolColor: appearance.dark ? "#1f2937" : "#f8fafc",
+        };
+        assert.deepEqual(vi.mocked(overlay.window.setTitleBarOverlay).mock.calls, [
+          [
+            {
+              color: appearance.overlay,
+              height: 40,
+              symbolColor: appearance.symbol,
+            },
+          ],
+          [renderedOverlay],
+          [renderedOverlay],
+          [{ color: "#ffffff", height: 40, symbolColor: "#000000" }],
+          [{ color: "#191d20", height: 40, symbolColor: "#ffffff" }],
+          [{ color: "#191d20", height: 40, symbolColor: "#ffffff" }],
+        ]);
+      }),
   );
 
   it.effect.each([

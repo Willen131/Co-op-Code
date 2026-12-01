@@ -14,32 +14,6 @@ function shouldLiveRefresh(input: {
   return input.visible && input.now - input.lastRefreshedAt >= LIVE_REFRESH_MIN_INTERVAL_MS;
 }
 
-/**
- * A view nobody has read this session is left alone: mounting it starts its own read, and
- * refreshing on top of that cancels the request in flight and pays for the same answer twice.
- */
-function shouldRefreshOnArrival(input: {
-  readonly visible: boolean;
-  readonly now: number;
-  readonly lastRefreshedAt: number | undefined;
-}): boolean {
-  return (
-    input.lastRefreshedAt !== undefined &&
-    shouldLiveRefresh({ ...input, lastRefreshedAt: input.lastRefreshedAt })
-  );
-}
-
-function shouldRefreshOnInterval(input: {
-  readonly visible: boolean;
-  readonly now: number;
-  readonly lastRefreshedAt: number;
-  readonly lastInteractedAt: number;
-}): boolean {
-  return (
-    input.now - input.lastInteractedAt < LIVE_REFRESH_IDLE_AFTER_MS && shouldLiveRefresh(input)
-  );
-}
-
 // Survive remounts so returning to a view does not make fresh reads look overdue.
 const lastRefreshedAtByView = new Map<string, number>();
 
@@ -106,26 +80,37 @@ export function useLiveRefresh(
     const visible = () => document.visibilityState === "visible";
     const onArrival = () => {
       const now = Date.now();
-      if (now - lastInteractedAt >= LIVE_REFRESH_IDLE_AFTER_MS) return;
+      if (!visible() || now - lastInteractedAt >= LIVE_REFRESH_IDLE_AFTER_MS) return;
       const lastRefreshedAt = lastRefreshedAtByView.get(viewId);
-      if (lastRefreshedAt === undefined) {
+      // A newly mounted query starts its own read unless the caller explicitly refreshes on show.
+      if (lastRefreshedAt === undefined && !refreshOnShow) {
         lastRefreshedAtByView.set(viewId, now);
         return;
       }
-      if (shouldRefreshOnArrival({ visible: visible(), now, lastRefreshedAt })) read(now);
+      if (lastRefreshedAt === undefined || now - lastRefreshedAt >= LIVE_REFRESH_MIN_INTERVAL_MS)
+        read(now);
     };
+    let timer: ReturnType<typeof setInterval> | undefined;
     const onInterval = () => {
       const now = Date.now();
+      if (now - lastInteractedAt >= LIVE_REFRESH_IDLE_AFTER_MS) {
+        clearInterval(timer);
+        return;
+      }
       const lastRefreshedAt = lastRefreshedAtByView.get(viewId) ?? now;
-      if (shouldRefreshOnInterval({ visible: visible(), now, lastRefreshedAt, lastInteractedAt })) {
+      if (shouldLiveRefresh({ visible: visible(), now, lastRefreshedAt })) {
         read(now);
       }
     };
 
-    let timer: ReturnType<typeof setInterval> | undefined;
     const syncTimer = () => {
       clearInterval(timer);
-      timer = visible() && intervalMs !== null ? setInterval(onInterval, intervalMs) : undefined;
+      timer =
+        visible() &&
+        intervalMs !== null &&
+        Date.now() - lastInteractedAt < LIVE_REFRESH_IDLE_AFTER_MS
+          ? setInterval(onInterval, intervalMs)
+          : undefined;
     };
     const onVisibilityChange = () => {
       onArrival();
@@ -136,13 +121,7 @@ export function useLiveRefresh(
       onArrival();
       syncTimer();
     });
-    if (refreshOnShow) {
-      const now = Date.now();
-      const lastRefreshedAt = lastRefreshedAtByView.get(viewId);
-      if (lastRefreshedAt === undefined || now - lastRefreshedAt >= LIVE_REFRESH_MIN_INTERVAL_MS) {
-        read(now);
-      }
-    } else onArrival();
+    onArrival();
     syncTimer();
     window.addEventListener("focus", onArrival);
     document.addEventListener("visibilitychange", onVisibilityChange);

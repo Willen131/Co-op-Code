@@ -60,7 +60,7 @@ const describeStatus = (label: string, status: number, message: string | undefin
   return `${label} ${reason}${detail ? `: ${detail}` : "."}`;
 };
 
-const endpoint = (connection: TextGeneratorConnection, path: string) =>
+export const endpoint = (connection: TextGeneratorConnection, path: string) =>
   `${connection.baseUrl.replace(/\/+$/, "")}${path}`;
 
 /** Sends a request and decodes a 2xx JSON body; anything else becomes a readable error. */
@@ -118,7 +118,7 @@ const withTimeout =
 const sortModels = (models: Iterable<TextGeneratorModel>) =>
   [...models].sort((left, right) => left.id.localeCompare(right.id));
 
-const readModel = (entry: { readonly id: string; readonly name?: string | undefined }) => {
+const readModel = (entry: { readonly id: string; readonly name?: string | null | undefined }) => {
   const id = entry.id.trim();
   return id ? { id, name: entry.name?.trim() || id } : undefined;
 };
@@ -132,7 +132,9 @@ const ChatCompletion = Schema.Struct({
   ),
 });
 const OpenAIModelList = Schema.Struct({
-  data: Schema.Array(Schema.Struct({ id: Schema.String, name: Schema.optional(Schema.String) })),
+  data: Schema.Array(
+    Schema.Struct({ id: Schema.String, name: Schema.optional(Schema.NullOr(Schema.String)) }),
+  ),
 });
 
 const openAICompatible: TextGeneratorDriver = {
@@ -164,7 +166,14 @@ const openAICompatible: TextGeneratorDriver = {
     let request = HttpClientRequest.get(endpoint(connection, "/models"));
     if (connection.apiKey) request = HttpClientRequest.bearerToken(request, connection.apiKey);
     return sendJson(label, request, OpenAIModelList).pipe(
-      Effect.map((list) => sortModels(list.data.flatMap((entry) => readModel(entry) ?? []))),
+      Effect.map((list) => {
+        const models = new Map<string, TextGeneratorModel>();
+        for (const entry of list.data) {
+          const model = readModel(entry);
+          if (model) models.set(model.id, model);
+        }
+        return sortModels(models.values());
+      }),
       withTimeout(label, LIST_MODELS_TIMEOUT),
     );
   },
@@ -179,17 +188,27 @@ const AnthropicMessage = Schema.Struct({
 });
 const AnthropicModelPage = Schema.Struct({
   data: Schema.Array(
-    Schema.Struct({ id: Schema.String, display_name: Schema.optional(Schema.String) }),
+    Schema.Struct({
+      id: Schema.String,
+      display_name: Schema.optional(Schema.NullOr(Schema.String)),
+    }),
   ),
   has_more: Schema.optional(Schema.Boolean),
   last_id: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
-const anthropicRequest = (request: HttpClientRequest.HttpClientRequest, apiKey: string) =>
-  request.pipe(
-    HttpClientRequest.setHeader("x-api-key", apiKey),
-    HttpClientRequest.setHeader("anthropic-version", ANTHROPIC_VERSION),
-  );
+const usesMiniMaxEndpoint = ({ baseUrl }: TextGeneratorConnection) =>
+  /^https:\/\/api\.minimax(?:i\.com|\.io)\/anthropic\/v1\/?$/u.test(baseUrl);
+
+export const anthropicRequest = (
+  request: HttpClientRequest.HttpClientRequest,
+  connection: TextGeneratorConnection,
+) => {
+  const authenticated = usesMiniMaxEndpoint(connection)
+    ? HttpClientRequest.bearerToken(request, connection.apiKey)
+    : HttpClientRequest.setHeader(request, "x-api-key", connection.apiKey);
+  return HttpClientRequest.setHeader(authenticated, "anthropic-version", ANTHROPIC_VERSION);
+};
 
 const anthropic: TextGeneratorDriver = {
   kind: "anthropic",
@@ -203,7 +222,7 @@ const anthropic: TextGeneratorDriver = {
           messages: [{ role: "user", content: prompt }],
         }),
       ),
-      connection.apiKey,
+      connection,
     );
     return sendJson(label, request, AnthropicMessage).pipe(
       Effect.flatMap((message) => {
@@ -229,13 +248,14 @@ const anthropic: TextGeneratorDriver = {
       const models = new Map<string, TextGeneratorModel>();
       let after: string | undefined;
       for (let page = 0; page < MAX_MODEL_PAGES; page++) {
-        let request = HttpClientRequest.get(endpoint(connection, "/models")).pipe(
-          HttpClientRequest.setUrlParam("limit", "1000"),
-        );
+        let request = HttpClientRequest.get(endpoint(connection, "/models"));
+        if (!usesMiniMaxEndpoint(connection)) {
+          request = HttpClientRequest.setUrlParam(request, "limit", "1000");
+        }
         if (after) request = HttpClientRequest.setUrlParam(request, "after_id", after);
         const result = yield* sendJson(
           label,
-          anthropicRequest(request, connection.apiKey),
+          anthropicRequest(request, connection),
           AnthropicModelPage,
         );
         for (const entry of result.data) {

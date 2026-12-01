@@ -26,6 +26,7 @@ test(
     const thread = await coop.thread({ project, title: "First commit", messages: ["first"] });
 
     await coop.open(thread);
+    await screen.getByRole("button", "Toggle thread details panel").tap();
     await screen.getByRole("button", "Git action options").tap();
     await screen.getByRole("menuitem", "Commit").tap();
     const row = screen.getByRole("button", "Open new.txt in editor");

@@ -74,7 +74,7 @@ export function useDraftFolderPicker(input: {
     const bridge = window.desktopBridge;
     if (!bridge || !canPick || !environment || picking.current) return null;
     picking.current = true;
-    try {
+    const pickProject = async () => {
       const bootstraps = bridge.getLocalEnvironmentBootstraps();
       const primary = bootstraps.find((bootstrap) => bootstrap.id === PRIMARY_LOCAL_ENVIRONMENT_ID);
       const wslCandidates = environments.flatMap((entry) => {
@@ -151,18 +151,21 @@ export function useDraftFolderPicker(input: {
       if (isAtomCommandInterrupted(result)) return null;
       if (result._tag === "Failure") throw squashAtomCommandFailure(result);
       return await waitForProject({ environmentId: targetEnvironmentId, projectId });
-    } catch (error) {
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: gt("Failed to open project"),
-          description: thrownErrorMessage(error, messages) ?? gt("An error occurred."),
-        }),
-      );
-      return null;
-    } finally {
-      picking.current = false;
-    }
+    };
+    return pickProject()
+      .catch((error) => {
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: gt("Failed to open project"),
+            description: thrownErrorMessage(error, messages) ?? gt("An error occurred."),
+          }),
+        );
+        return null;
+      })
+      .finally(() => {
+        picking.current = false;
+      });
   };
 
   return { canPick, pick };

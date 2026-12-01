@@ -402,6 +402,9 @@ describe("threadWokeAt", () => {
 });
 
 describe("resolveSnoozePresets", () => {
+  const shortWeekday = new Intl.DateTimeFormat(undefined, { weekday: "short", timeZone: "UTC" });
+  const monday = shortWeekday.format(new Date("2026-04-13T12:00:00Z"));
+  const thursday = shortWeekday.format(new Date("2026-04-09T12:00:00Z"));
   const formatTime = (date: Date) =>
     `${date.getHours()}:${String(date.getMinutes()).padStart(2, "0")}`;
   const menu = (now: Date, presets?: ReadonlyArray<SnoozePresetSetting>) =>
@@ -418,7 +421,12 @@ describe("resolveSnoozePresets", () => {
         { kind: "after", minutes: 360 },
         { kind: "after", minutes: 180 },
       ]),
-    ).toEqual(["In 3 hours 23:00", "In 6 hours Thu 2:00", "Tomorrow 21:00", "Next week Mon 18:00"]);
+    ).toEqual([
+      "In 3 hours 23:00",
+      `In 6 hours ${thursday} 2:00`,
+      "Tomorrow 21:00",
+      `Next week ${monday} 18:00`,
+    ]);
   });
 
   it("drops a today preset once its time passes and moves a weekday on that day to next week", () => {
@@ -449,7 +457,7 @@ describe("resolveSnoozePresets", () => {
     // Friday 10:00: today's 17:00 is a week away.
     expect(menu(localDate(2026, 9, 4, 10), theo)).toEqual([
       "Tomorrow 21:00",
-      "Next week Mon 18:00",
+      `Next week ${monday} 18:00`,
       "Next Friday 17:00",
     ]);
   });

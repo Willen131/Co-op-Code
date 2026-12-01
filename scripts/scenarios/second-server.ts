@@ -1,6 +1,7 @@
 // A second Co-op Code server for scenarios that need another machine: its own Co-op Code home, the replay
 // agent, and a pairing token for Settings > Connections > Add environment.
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { mergePathEntries } from "@coop-code/shared/shell";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as NetService from "@coop-code/shared/Net";
 import * as Cause from "effect/Cause";
@@ -25,6 +26,7 @@ const runSecondServer = Effect.fn("scenario.secondServer")(function* (
   const path = yield* Path.Path;
   const node = yield* HostProcess.ExecutablePath;
   const hostEnvironment = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
   const port = yield* (yield* NetService.NetService).reserveLoopbackPort();
   yield* prepareHome(SECOND_HOME);
   const token = yield* Deferred.make<string>();
@@ -44,7 +46,11 @@ const runSecondServer = Effect.fn("scenario.secondServer")(function* (
       devUrl,
     ],
     env: {
-      PATH: `${path.join(SECOND_HOME, "bin")}:${hostEnvironment.PATH ?? ""}`,
+      PATH: mergePathEntries(
+        path.join(SECOND_HOME, "bin"),
+        hostEnvironment.PATH ?? hostEnvironment.Path,
+        platform,
+      ),
       HOME: hostEnvironment.HOME,
       COOP_CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
     },

@@ -280,6 +280,3 @@ describe("OpenCode2Client native image jobs", () => {
     }),
   );
 });
-
-describe("OpenCode2Client usage limits", () => {
-});

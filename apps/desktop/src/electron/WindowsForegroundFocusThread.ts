@@ -18,6 +18,7 @@ export type WindowsForegroundFocusTarget = {
 export type WindowsForegroundFocusThread = {
   readonly prepare: (target: WindowsForegroundFocusTarget) => Promise<boolean>;
   readonly focus: (target: WindowsForegroundFocusTarget) => Promise<boolean>;
+  readonly forget: (windowId: number) => void;
   readonly close: () => void;
 };
 
@@ -36,6 +37,7 @@ type FocusResult = {
 const unavailableThread = (): WindowsForegroundFocusThread => ({
   prepare: async () => false,
   focus: async () => false,
+  forget: () => undefined,
   close: () => undefined,
 });
 
@@ -135,6 +137,15 @@ export function startWindowsForegroundFocusThread(
   return {
     prepare: (target) => request("prepare", target),
     focus: (target) => request("focus", target),
+    forget: (windowId) => {
+      for (const [id, entry] of pending) {
+        if (entry.request.target.windowId === windowId) finish(id, false);
+      }
+      if (ready && worker) {
+        // oxlint-disable-next-line unicorn/require-post-message-target-origin -- Node worker.
+        worker.postMessage({ type: "forget", windowId });
+      }
+    },
     close: () => {
       if (closed) return;
       closed = true;

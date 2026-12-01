@@ -60,6 +60,8 @@ import {
 import { AddProviderInstanceWizardSteps } from "./AddProviderInstanceWizardSteps";
 import { AcpRegistrySearchStep, useAcpRegistrySearch } from "./AcpRegistrySearchStep";
 import { ProviderWizardAuthenticationStep } from "./ProviderWizardAuthenticationStep";
+import { AntigravityWizardSetupStep } from "./AntigravityWizardSetupStep";
+import { readAntigravityAuthMethod } from "./ProviderSetupSection";
 import { resolveOfficialAcpRegistryIconUrl } from "./AcpRegistryIcon";
 import { AddManagedCodexAccountDialog } from "./CodexSetupSection";
 import { MultipleAccountsNote } from "./MultipleAccountsNote";
@@ -76,6 +78,8 @@ const DRIVER_OPTIONS = providerClients.definitions.filter(
 const FEATURED_DRIVER_OPTIONS = DRIVER_OPTIONS.filter((option) => option.featured !== false);
 const MORE_DRIVER_OPTIONS = DRIVER_OPTIONS.filter((option) => option.featured === false);
 const EMPTY_CONFIG_DRAFT: Record<string, unknown> = {};
+const GOOGLE_ACCOUNT_UNUSED_FIELDS = new Set(["apiKey", "gcpProject", "gcpLocation"]);
+
 function validateInstanceId(
   id: string,
   existing: ReadonlySet<string>,
@@ -243,6 +247,12 @@ export function AddProviderInstanceDialog({
   const previewLabel = label.trim() || gt("{provider} Workspace", { provider: driverOption.label });
 
   const configDraft = configByDriver[driver] ?? EMPTY_CONFIG_DRAFT;
+  const driverLocks = managedInstanceLocks(managedPolicy, driver, m);
+  const isPersonalAntigravity =
+    driver === "antigravity" &&
+    !driverLocks?.configKeys.has("authMethod") &&
+    readAntigravityAuthMethod(configDraft) === "oauth-personal";
+  const finishingAntigravity = createdInstanceId !== null && driver === "antigravity";
   const isLocalAcp = isAcpRegistry && isManualAcpConfiguration && configDraft.source === "local";
   const localCommandPath =
     typeof configDraft.commandPath === "string" ? configDraft.commandPath.trim() : "";
@@ -379,9 +389,6 @@ export function AddProviderInstanceDialog({
     setHasAttemptedSubmit(false);
   };
 
-  // A policy that owns this driver's launch settings also rules out ChatGPT's own runtime.
-  const driverLocks = managedInstanceLocks(managedPolicy, driver, m);
-
   const handleSave = async () => {
     if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
     if (isSaving || createdInstanceId) return;
@@ -390,8 +397,12 @@ export function AddProviderInstanceDialog({
 
     const config =
       driver === "codex"
-        ? { ...configByDriver[driver], setupMode: "existing" }
-        : (configByDriver[driver] ?? {});
+        ? { ...configDraft, setupMode: "existing" }
+        : isPersonalAntigravity
+          ? Object.fromEntries(
+              Object.entries(configDraft).filter(([key]) => !GOOGLE_ACCOUNT_UNUSED_FIELDS.has(key)),
+            )
+          : configDraft;
     const hasConfig = Object.keys(config).length > 0;
     const normalizedAccentColor = normalizeProviderAccentColor(accentColor);
 
@@ -424,7 +435,7 @@ export function AddProviderInstanceDialog({
       return;
     }
     onCreated?.(brandedId, driver);
-    if (isAcpRegistry && !isLocalAcp) {
+    if ((isAcpRegistry && !isLocalAcp) || isPersonalAntigravity) {
       setCreatedInstanceId(brandedId);
       setIsSaving(false);
       setWizardStep(2);
@@ -455,14 +466,16 @@ export function AddProviderInstanceDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <WizardPopup size="wide">
         <WizardHeader
-          title={gt("Add provider")}
+          title={finishingAntigravity ? gt("Antigravity setup") : gt("Add provider")}
           description={
-            <T>
-              Add an account or configure a provider on <Var>{environmentLabel}</Var>.
-            </T>
+            finishingAntigravity ? undefined : (
+              <T>
+                Add an account or configure a provider on <Var>{environmentLabel}</Var>.
+              </T>
+            )
           }
         >
-          {isAcpRegistry ? (
+          {finishingAntigravity ? null : isAcpRegistry ? (
             <AddProviderInstanceWizardSteps
               currentStep={wizardStep}
               summaries={wizardStepSummaries}
@@ -484,7 +497,18 @@ export function AddProviderInstanceDialog({
           )}
         </WizardHeader>
 
-        {createdInstanceId ? (
+        {finishingAntigravity ? (
+          <AntigravityWizardSetupStep
+            environmentId={environmentId}
+            environmentLabel={environmentLabel}
+            instanceId={createdInstanceId}
+            binaryPath={
+              typeof configDraft.binaryPath === "string" ? configDraft.binaryPath : undefined
+            }
+            readOnly={!canManageProviders}
+            onFinish={() => onOpenChange(false)}
+          />
+        ) : createdInstanceId ? (
           <ProviderWizardAuthenticationStep
             environmentId={environmentId}
             environmentLabel={environmentLabel}
@@ -742,6 +766,13 @@ export function AddProviderInstanceDialog({
 
               {!isAcpRegistry && driverSettingsFields.length > 0 ? (
                 <SettingsGroup variant="plain" className={cn(wizardStep !== 2 && "hidden")}>
+                  {isPersonalAntigravity ? (
+                    <p className="px-3 py-2 text-sm text-muted-foreground sm:px-4">
+                      {gt(
+                        "Google sign-in needs no API key or GCP settings. Leave the executable path on Automatic unless you use a custom runtime.",
+                      )}
+                    </p>
+                  ) : null}
                   <ProviderSettingsForm
                     definition={driverOption}
                     value={configDraft}
@@ -751,6 +782,7 @@ export function AddProviderInstanceDialog({
                     managed={
                       driverLocks && { keys: driverLocks.configKeys, reason: driverLocks.reason }
                     }
+                    hiddenFields={isPersonalAntigravity ? GOOGLE_ACCOUNT_UNUSED_FIELDS : undefined}
                     environmentId={environmentId}
                   />
                 </SettingsGroup>
@@ -806,9 +838,11 @@ export function AddProviderInstanceDialog({
                 >
                   {isSaving
                     ? gt("Adding...")
-                    : isAcpRegistry && !isLocalAcp
-                      ? gt("Continue to sign-in")
-                      : gt("Add instance")}
+                    : isPersonalAntigravity
+                      ? gt("Continue setup")
+                      : isAcpRegistry && !isLocalAcp
+                        ? gt("Continue to sign-in")
+                        : gt("Add instance")}
                 </Button>
               )}
             </WizardFooter>

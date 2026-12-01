@@ -2089,8 +2089,14 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return;
     }
     if (item.type === "model") {
-      if (trigger.kind !== "path") return;
-      const replacement = `${formatComposerModelMention(item.instanceId, item.model)} `;
+      if (trigger.kind !== "path" && trigger.kind !== "delegate-model") return;
+      if (!composerMenuItemsRef.current.some((candidate) => candidate.id === item.id)) return;
+      const model = formatComposerModelMention(item.instanceId, item.model);
+      const text =
+        trigger.kind === "delegate-model"
+          ? gt("Delegate the following task to {model} in a child session.", { model })
+          : model;
+      const replacement = text + " ";
       const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
         snapshot.value,
         trigger.rangeEnd,
@@ -3707,7 +3713,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                               ? gt("Enable a provider in Settings to send a message")
                               : (offeredPromptSuggestion ??
                                 (routeKind === "draft"
-                                  ? gt("Describe a task or ask a question")
+                                  ? gt("Describe a task or ask a question. & choose a model")
                                   : m(DEFAULT_COMPOSER_PLACEHOLDER)))
                     }
                     placeholderSuffix={

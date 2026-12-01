@@ -6,7 +6,7 @@ import {
   finishNextImageCompression,
   holdImageCompression,
 } from "./image-compression-hold.ts";
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 /** Copies a PNG over the 2000 px limit, so pasting it compresses; noise keeps it large. */
 const copyWidePng = (browser: Browser, noise: boolean) =>
@@ -35,7 +35,7 @@ test(
     const project = await coop.project("demo");
     const thread = await coop.thread({ project, title: "Screenshots", messages: ["first"] });
     await coop.open(thread);
-    await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
 
     const composer = screen.getByRole("textbox");
     await composer.fill("Compare screenshots");

@@ -10,6 +10,7 @@ export class ScenarioError extends Schema.TaggedError<ScenarioError>()("Scenario
 
 interface RunOptions {
   readonly cwd?: string;
+  readonly stdin?: string;
   /** Replaces the inherited environment when given. */
   readonly env?: NodeJS.ProcessEnv;
   /** Exit codes that are answers, not failures. Defaults to 0 only. */
@@ -37,7 +38,8 @@ export const run = Effect.fn("scenario.run")(
       ChildProcess.make(program, [...args], {
         ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
         ...(options.env === undefined ? {} : { env: options.env, extendEnv: false }),
-        stdin: "ignore",
+        stdin:
+          options.stdin === undefined ? "ignore" : Stream.encodeText(Stream.make(options.stdin)),
         stdout: "pipe",
         stderr: "pipe",
       }),

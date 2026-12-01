@@ -291,15 +291,19 @@ it("adds the backend from a pairing link after the user confirms its host", asyn
 
 it("does not spend the pairing token when the user declines", async () => {
   setup();
-  const otherPairingUrl = "https://other.example.com/pair#token=XYZ789";
+  const declined = "http://127.0.0.1:3773/pair#token=ABC123";
+  const accepted = "http://127.0.0.1:3774/pair#token=XYZ789";
   state.confirm.mockResolvedValueOnce(false);
   await using _coordinator = await mount(
-    pairLink,
-    `coop-code://pair?pairingUrl=${encodeURIComponent(otherPairingUrl)}`,
+    `coop-code://pair?pairingUrl=${encodeURIComponent(declined)}`,
+    `coop-code://pair?pairingUrl=${encodeURIComponent(accepted)}`,
   );
   await vi.waitFor(() => expect(state.connectPairing).toHaveBeenCalled());
-  expect(state.confirm).toHaveBeenCalledTimes(2);
-  expect(state.connectPairing).toHaveBeenCalledExactlyOnceWith({ pairingUrl: otherPairingUrl });
+  expect(state.confirm.mock.calls).toEqual([
+    ["Add the backend at http://127.0.0.1:3773?"],
+    ["Add the backend at http://127.0.0.1:3774?"],
+  ]);
+  expect(state.connectPairing).toHaveBeenCalledExactlyOnceWith({ pairingUrl: accepted });
 });
 
 it("skips a repeat of a pairing link that already paired", async () => {

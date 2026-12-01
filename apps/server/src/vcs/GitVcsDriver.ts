@@ -1965,16 +1965,13 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       });
       let cleaned = yield* clean;
       // Removing a new .gitignore exposes the files it hid; clean again until nothing is left.
-      for (
-        let pass = 1;
-        pass < 4 && cleaned.exitCode === 0 && /^Removing /m.test(cleaned.stdout);
-        pass++
-      ) {
-        yield* recreateWorkspace;
-        cleaned = yield* clean;
-      }
-      if (cleaned.exitCode === 0 && /^Removing /m.test(cleaned.stdout)) {
-        yield* recreateWorkspace;
+      for (let pass = 1; cleaned.exitCode === 0 && /^Removing /m.test(cleaned.stdout); pass++) {
+        // Git for Windows can remove the nested workspace itself; resetIndex recreates it.
+        if (/^Removing \.\/\r?$/m.test(cleaned.stdout)) break;
+        if (pass < 4) {
+          cleaned = yield* clean;
+          continue;
+        }
         const remaining = yield* execute({
           operation,
           cwd: input.cwd,
@@ -1991,6 +1988,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
             detail: "Could not clean the checkpoint workspace: untracked files remain.",
           });
         }
+        break;
       }
       if (cleaned.exitCode !== 0) {
         // Git can remove every child, then fail trying to remove './' itself.

@@ -105,7 +105,7 @@ export function useDraftEnvironmentPicker({
       backendId: `wsl:${distro ?? "default"}`,
     };
     setPending(request);
-    try {
+    const connectWsl = async () => {
       const next = wslState.enabled
         ? await bridge.setWslBackendEnabled(true)
         : await applyWslEnableSelection({
@@ -127,18 +127,21 @@ export function useDraftEnvironmentPicker({
         timeoutMs: 45_000,
       });
       if (!connected) throw new Error(gt("The selected environment is not connected."));
-    } catch (error) {
-      setPending((current) => (current === request ? null : current));
-      toastManager.add(
-        stackedThreadToast({
-          type: "error",
-          title: gt("Could not switch machine"),
-          description: thrownErrorMessage(error, messages) ?? gt("An error occurred."),
-        }),
-      );
-    } finally {
-      startInFlight.current = false;
-    }
+    };
+    return connectWsl()
+      .catch((error) => {
+        setPending((current) => (current === request ? null : current));
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: gt("Could not switch machine"),
+            description: thrownErrorMessage(error, messages) ?? gt("An error occurred."),
+          }),
+        );
+      })
+      .finally(() => {
+        startInFlight.current = false;
+      });
   };
 
   const starting =
@@ -189,7 +192,7 @@ export function DraftEnvironmentPicker({
   if (!picker.available) {
     return (
       <Button
-        size={card ? "sm" : "xs"}
+        size={card ? "hero" : "xs"}
         variant="ghost-muted"
         render={<span />}
         className={
@@ -209,7 +212,7 @@ export function DraftEnvironmentPicker({
       <MenuTrigger
         render={
           <Button
-            size={card ? "sm" : "xs"}
+            size={card ? "hero" : "xs"}
             variant="ghost-muted"
             className={card ? "w-full justify-start" : "min-w-0"}
             aria-label={gt("Choose environment")}

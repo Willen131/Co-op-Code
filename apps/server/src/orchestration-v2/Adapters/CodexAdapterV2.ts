@@ -1492,7 +1492,7 @@ const CODEX_COOP_MCP_TOOL_TIMEOUT_SEC = 65 * 60;
 // Holds Co-op Code tools Codex must call directly, never from Code Mode. Calls arrive as
 // `coop-code-direct.<tool>`; coopMcpToolPresentation.ts must keep resolving that form.
 const CODEX_COOP_DIRECT_MCP_SERVER = "coop-code-direct";
-const CODEX_DIRECT_ONLY_COOP_TOOLS = ["coop_thread_wait", "delegate_task"];
+const CODEX_DIRECT_ONLY_COOP_TOOLS = ["coop_thread_wait", "delegate_task", "api_delegate"];
 
 /** Names of the stdio MCP servers in a `config/read` config, the ones Codex starts per thread. */
 function codexStdioMcpServerNames(mcpServers: unknown): ReadonlyArray<string> {

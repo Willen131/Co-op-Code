@@ -415,16 +415,24 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       : null;
   const viewedImagePath = workEntryViewedImagePath(workEntry);
   const payload = workEntry.structuredPayload;
+  const expertActivity =
+    payload?.type === "dynamic_tool" &&
+    payload.toolName === "expert_api_activity" &&
+    typeof payload.output === "string"
+      ? payload.output
+      : undefined;
   const skill =
     payload?.type === "dynamic_tool"
       ? claudeSkillInvocation(payload.toolName, payload.input)
       : undefined;
   const plainOutput =
-    toolGroupAction(workEntry) === "read"
-      ? workEntryReadOutput(workEntry, workspaceRoot)
-      : skill
-        ? (skill.args ?? null)
-        : undefined;
+    expertActivity !== undefined
+      ? expertActivity
+      : toolGroupAction(workEntry) === "read"
+        ? workEntryReadOutput(workEntry, workspaceRoot)
+        : skill
+          ? (skill.args ?? null)
+          : undefined;
   const viewedImage =
     viewedImagePath && threadRef
       ? resolveViewedImageAsset(viewedImagePath, {
@@ -566,6 +574,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
                   environmentId={ctx.activeThreadEnvironmentId}
                   linked
                 />
+              ) : expertActivity !== undefined ? (
+                (workEntry.projectedItem?.item.title ?? gt("API delegation"))
               ) : (
                 previewText
               )}
@@ -585,6 +595,11 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               </span>
             ) : null}
           </p>
+          {expertActivity && !expanded ? (
+            <p className="truncate text-xs text-muted-foreground" role="status">
+              {expertActivity}
+            </p>
+          ) : null}
         </div>
       }
       trailing={

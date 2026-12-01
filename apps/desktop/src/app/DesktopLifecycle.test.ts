@@ -106,6 +106,7 @@ function layerDesktopWindow(
     zoomMain: () => Effect.void,
     runMainContentsCommand: () => Effect.void,
     syncAppearance: Effect.void,
+    setWindowControlsAppearance: () => Effect.void,
   });
 }
 

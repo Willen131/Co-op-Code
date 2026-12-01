@@ -400,6 +400,7 @@ export function applyServerSettingsPatch(
     backgroundActivityProfile,
     backgroundActivity,
     worktreeCleanup: worktreeCleanupPatch,
+    usageMonitoring: usageMonitoringPatch,
     // Merged per entry below; its `null` removals must not reach deepMerge.
     usageLimitSources: usageLimitSourcesPatch,
     textGenerators: textGeneratorsPatch,
@@ -502,10 +503,22 @@ export function applyServerSettingsPatch(
     };
   }
   const next = deepMerge(current, patchForMerge);
+  const { dashboards: dashboardPatch, ...usageMonitoringOptions } = usageMonitoringPatch ?? {};
   const nextWithReplacementsBase = {
     ...next,
     favorites,
     providerModelPreferences: nextModelPreferences,
+    ...(usageMonitoringPatch === undefined
+      ? {}
+      : {
+          usageMonitoring: {
+            ...deepMerge(current.usageMonitoring, usageMonitoringOptions),
+            dashboards:
+              dashboardPatch === undefined
+                ? current.usageMonitoring.dashboards
+                : mergeSettingsEntries(current.usageMonitoring.dashboards, dashboardPatch),
+          },
+        }),
     ...(worktreeCleanupPatch === undefined
       ? {}
       : {

@@ -1,0 +1,322 @@
+import { type MobileAccessCommand, type MobileAccessState } from "@coop-code/contracts";
+import { QrCode } from "@coop-code/shared/qrCode";
+import { T, useGT } from "gt-react";
+import { useEffect, useState } from "react";
+import { Button } from "../ui/button";
+import { Switch } from "../ui/switch";
+import { toastManager } from "../ui/toast";
+import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
+
+function PairingCode({ pairing }: { readonly pairing: NonNullable<MobileAccessState["pairing"]> }) {
+  const gt = useGT();
+  const [now, setNow] = useState(() => Date.now());
+  const [copied, setCopied] = useState(false);
+  const seconds = Math.max(0, Math.ceil((pairing.expiresAt - now) / 1000));
+  const expired = seconds === 0;
+  const draw = (canvas: HTMLCanvasElement | null) => {
+    if (!canvas) return;
+    const qr = QrCode.encodeText(pairing.url, QrCode.Ecc.MEDIUM);
+    const scale = 4;
+    const margin = 4;
+    canvas.width = canvas.height = (qr.size + 2 * margin) * scale;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.fillStyle = "#fff";
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.fillStyle = "#000";
+    for (let y = 0; y < qr.size; y++) {
+      for (let x = 0; x < qr.size; x++) {
+        if (qr.getModule(x, y))
+          context.fillRect((x + margin) * scale, (y + margin) * scale, scale, scale);
+      }
+    }
+  };
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Updates the visible expiry countdown while the pairing code is usable.
+  useEffect(() => {
+    if (expired) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [expired]);
+  if (expired)
+    return (
+      <p className="px-4 py-3 text-sm text-muted-foreground">
+        <T>Pairing code expired.</T>
+      </p>
+    );
+  return (
+    <div className="grid justify-items-start gap-3 px-4 py-3">
+      <canvas
+        aria-label={gt("Phone pairing QR code")}
+        role="img"
+        className="max-w-full rounded-sm [image-rendering:pixelated]"
+        ref={draw}
+      />
+      <div className="flex flex-wrap items-center gap-2.5">
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() =>
+            void navigator.clipboard.writeText(pairing.url).then(
+              () => setCopied(true),
+              () =>
+                toastManager.add({ type: "error", title: gt("Could not copy the pairing link.") }),
+            )
+          }
+        >
+          {copied ? gt("Copied") : gt("Copy link")}
+        </Button>
+        <span className="text-sm tabular-nums text-muted-foreground">
+          {gt("Expires in {time}", {
+            time: `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`,
+          })}
+        </span>
+      </div>
+      <p className="text-sm text-muted-foreground">
+        <T>After pairing, add the page to your phone’s home screen for quick access.</T>
+      </p>
+    </div>
+  );
+}
+
+function DesktopMobileAccessSettings({
+  command,
+}: {
+  readonly command: (input: MobileAccessCommand) => Promise<MobileAccessState>;
+}) {
+  const gt = useGT();
+  const [state, setState] = useState<MobileAccessState>();
+  const [detection, setDetection] = useState<MobileAccessState["status"]>("unchecked");
+  const [pairing, setPairing] = useState<MobileAccessState["pairing"]>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Reads the desktop backend's persisted settings on entry without invoking Tailscale.
+  useEffect(() => {
+    let active = true;
+    void command({ action: "status" }).then(
+      (result) => {
+        if (active) setState(result);
+      },
+      () => {
+        if (active) setFailed(true);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [command]);
+
+  async function run(input: MobileAccessCommand) {
+    if (busy) return;
+    setBusy(true);
+    setFailed(false);
+    try {
+      const result = await command(input);
+      setState(result);
+      if (result.status !== "unchecked") setDetection(result.status);
+      if (
+        result.pairing ||
+        !result.enabled ||
+        input.action === "revokeAll" ||
+        input.action === "pair"
+      ) {
+        setPairing(result.pairing);
+      }
+    } catch {
+      setFailed(true);
+    }
+    setBusy(false);
+  }
+
+  const status = state?.status === "unsupported" ? "unsupported" : detection;
+  const statusText = {
+    unchecked: gt("Check this computer’s Tailscale status."),
+    unsupported: gt(
+      "Mobile Access requires the native desktop backend and permission to connect from other devices.",
+    ),
+    notInstalled: gt("Install Tailscale on this computer, then check again."),
+    offline: gt("Sign in to Tailscale and connect this computer to your tailnet."),
+    magicDns: gt("Enable MagicDNS in the Tailscale admin console."),
+    https: gt("Enable HTTPS Certificates in the Tailscale admin console."),
+    identity: gt("Sign in to Tailscale on this computer with a user account."),
+    available: gt("Tailscale is online and HTTPS is ready."),
+    portInUse: gt("Another Tailscale route is using port 443."),
+    publicPort: gt("Tailscale port 443 is configured for public access."),
+    checkFailed: gt("Tailscale status could not be read."),
+  }[status];
+  const error =
+    state?.problem === "cleanupFailed"
+      ? gt("Access is blocked. Tailscale route removal could not be confirmed.")
+      : state?.problem === "serveFailed"
+        ? gt("Tailscale could not start the private HTTPS route.")
+        : failed || state?.problem
+          ? gt("Mobile Access could not complete this request.")
+          : null;
+
+  return (
+    <>
+      <SettingsSection title={gt("Tailscale status")} id="mobile-access">
+        <SettingsRow
+          title={statusText}
+          description={state?.origin && <span className="wrap-anywhere">{state.origin}</span>}
+          control={
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void run({ action: "detect" })}
+            >
+              <T>Check again</T>
+            </Button>
+          }
+        />
+        <SettingsRow
+          title={gt("Enable Tailscale mobile access")}
+          description={gt(
+            "Phone access is limited to paired devices signed in to your Tailscale account.",
+          )}
+          control={
+            <Switch
+              checked={state?.enabled ?? false}
+              disabled={busy || !state || status === "unsupported"}
+              aria-label={gt("Enable Tailscale mobile access")}
+              onCheckedChange={(value) => void run({ action: value ? "enable" : "disable" })}
+            />
+          }
+        />
+        <SettingsRow
+          title={gt("Turn off mobile access when quitting")}
+          control={
+            <Switch
+              checked={state?.autoClose ?? true}
+              disabled={busy || !state || status === "unsupported"}
+              aria-label={gt("Turn off mobile access when quitting")}
+              onCheckedChange={(enabled) => void run({ action: "autoClose", enabled })}
+            />
+          }
+        />
+        {error && (
+          <p role="alert" className="px-4 py-3 text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        {state?.problem === "cleanupFailed" && (
+          <div className="px-4 py-3">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void run({ action: "disable" })}
+            >
+              <T>Retry removal</T>
+            </Button>
+          </div>
+        )}
+      </SettingsSection>
+      {state?.enabled && (
+        <SettingsSection title={gt("Pair a phone")}>
+          <SettingsRow
+            title={gt("Scan once with your phone")}
+            control={
+              <Button size="sm" disabled={busy} onClick={() => void run({ action: "pair" })}>
+                <T>Generate pairing QR code</T>
+              </Button>
+            }
+          />
+          {pairing && <PairingCode key={pairing.url} pairing={pairing} />}
+        </SettingsSection>
+      )}
+      {state && status !== "unsupported" && (
+        <SettingsSection
+          title={gt("Paired devices")}
+          headerAction={
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => void run({ action: "status" })}
+            >
+              <T>Refresh</T>
+            </Button>
+          }
+        >
+          {state.devices.length === 0 ? (
+            <p className="px-4 py-3 text-sm text-muted-foreground">
+              <T>No paired phones.</T>
+            </p>
+          ) : (
+            <>
+              {state.devices.map((device) => (
+                <SettingsRow
+                  key={device.sessionId}
+                  title={<span className="wrap-anywhere">{device.name}</span>}
+                  description={
+                    <span className="grid gap-1">
+                      <span>
+                        {gt("Paired {time}", { time: new Date(device.issuedAt).toLocaleString() })}
+                      </span>
+                      {device.connected ? (
+                        <span>
+                          <T>Connected</T>
+                        </span>
+                      ) : (
+                        device.lastActiveAt !== null && (
+                          <span>
+                            {gt("Last active {time}", {
+                              time: new Date(device.lastActiveAt).toLocaleString(),
+                            })}
+                          </span>
+                        )
+                      )}
+                    </span>
+                  }
+                  control={
+                    <Button
+                      size="sm"
+                      variant="destructive-outline"
+                      disabled={busy}
+                      onClick={() => void run({ action: "revoke", sessionId: device.sessionId })}
+                    >
+                      <T>Revoke</T>
+                    </Button>
+                  }
+                />
+              ))}
+              <div className="px-4 py-3">
+                <Button
+                  size="sm"
+                  variant="destructive-outline"
+                  disabled={busy}
+                  onClick={() => void run({ action: "revokeAll" })}
+                >
+                  <T>Revoke all devices</T>
+                </Button>
+              </div>
+            </>
+          )}
+        </SettingsSection>
+      )}
+      <p className="px-3 text-sm text-muted-foreground wrap-anywhere">
+        <T>
+          With a proxy such as Clash TUN on either device, route 100.64.0.0/10 and *.ts.net directly
+          (DIRECT).
+        </T>
+      </p>
+    </>
+  );
+}
+
+export function MobileAccessSettingsPage() {
+  const command = window.desktopBridge?.manageMobileAccess;
+  return (
+    <SettingsPageContainer>
+      {command ? (
+        <DesktopMobileAccessSettings command={command} />
+      ) : (
+        <p className="text-sm text-muted-foreground">
+          <T>Manage Mobile Access on the computer running Co-op Code.</T>
+        </p>
+      )}
+    </SettingsPageContainer>
+  );
+}

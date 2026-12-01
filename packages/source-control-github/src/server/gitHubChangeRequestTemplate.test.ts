@@ -240,6 +240,7 @@ it.effect.each([
   runWithTempDirectory((cwd) =>
     Effect.gen(function* () {
       const path = yield* Path.Path;
+      yield* runGit(cwd, ["config", "core.longpaths", "true"]);
       yield* runGit(cwd, ["config", "grep.patternType", "fixed"]);
       yield* runGit(cwd, ["config", "color.grep", "always"]);
       yield* writeTemplate(cwd, relativePath, "committed template");

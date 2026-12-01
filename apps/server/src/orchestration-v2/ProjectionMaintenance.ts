@@ -228,13 +228,14 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           SELECT
             receipt.rowid AS row_id,
             receipt.command_id,
-            receipt.command_type = 'legacy' AND receipt.aggregate_kind = 'thread' AND EXISTS (
+            EXISTS (
               SELECT 1 FROM orchestration_v2_legacy_imports AS legacy_import
               WHERE legacy_import.thread_id = receipt.aggregate_id
                 AND legacy_import.transcript_imported_at IS NOT NULL
             ) AS imported
           FROM orchestration_command_receipts AS receipt
-          WHERE receipt.rowid > ${cursor} AND receipt.rowid <= ${throughReceiptRowId}
+          WHERE receipt.command_type = 'legacy' AND receipt.aggregate_kind = 'thread'
+            AND receipt.rowid > ${cursor} AND receipt.rowid <= ${throughReceiptRowId}
           ORDER BY receipt.rowid ASC
           LIMIT ${PAGE_SIZE}
         `.pipe(NodeSqliteClient.readOnly);
@@ -297,6 +298,29 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           betweenPages,
         );
         deletedEventCount += legacy.deletedEventCount;
+
+        const cutoff = DateTime.formatIso(DateTime.subtract(now, { days: 7 }));
+        // A denied pairing request remains the device's answer until its credential expires.
+        for (const [table, inactiveAt] of [
+          [sql("auth_sessions"), sql`min(expires_at, coalesce(revoked_at, expires_at))`],
+          [
+            sql("auth_pairing_links"),
+            sql`min(expires_at, coalesce(consumed_at, expires_at),
+              coalesce(CASE WHEN connect_denied = 0 THEN revoked_at END, expires_at))`,
+          ],
+        ] as const) {
+          while (true) {
+            const rows = yield* sql<{ readonly row_id: number }>`
+              SELECT rowid AS row_id FROM ${table} WHERE ${inactiveAt} < ${cutoff} LIMIT ${PAGE_SIZE}
+            `.pipe(NodeSqliteClient.readOnly);
+            if (rows.length === 0) break;
+            const ids = rows.map((row) => row.row_id);
+            yield* sql`DELETE FROM ${table} WHERE rowid IN ${sql.in(ids)} AND ${inactiveAt} < ${cutoff}`;
+            if (rows.length < PAGE_SIZE) break;
+            yield* betweenPages;
+            yield* Effect.yieldNow;
+          }
+        }
 
         const freelistRows = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
         const pageSizeRows = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;

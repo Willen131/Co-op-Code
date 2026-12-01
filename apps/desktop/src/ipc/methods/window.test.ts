@@ -6,17 +6,22 @@ import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { vi } from "vite-plus/test";
 import type * as Electron from "electron";
+import * as NodeEvents from "node:events";
 
-const { focusedWebContents, ownerWindow } = vi.hoisted(() => ({
+const { focusedWebContents, ownerWindow, allContents, fromPartition } = vi.hoisted(() => ({
   focusedWebContents: vi.fn(),
   ownerWindow: vi.fn(),
+  allContents: vi.fn(),
+  fromPartition: vi.fn(),
 }));
 vi.mock("electron", () => ({
-  webContents: { getFocusedWebContents: focusedWebContents },
+  webContents: { getFocusedWebContents: focusedWebContents, getAllWebContents: allContents },
+  session: { fromPartition },
   BrowserWindow: { fromWebContents: ownerWindow },
 }));
 
@@ -30,6 +35,7 @@ import * as DesktopWslEnvironment from "../../wsl/DesktopWslEnvironment.ts";
 import * as ElectronDialog from "../../electron/ElectronDialog.ts";
 import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import {
+  clearChatSiteData,
   getLocalEnvironmentBootstraps,
   pickFolder,
   pickProjectFavicon,
@@ -38,6 +44,27 @@ import {
   syncHtmlFullscreen,
   toLocalBackendPath,
 } from "./window.ts";
+
+it.effect("clears Chat storage after the last guest closes", () =>
+  Effect.gen(function* () {
+    const closing = Promise.withResolvers<void>();
+    const session = { clearStorageData: vi.fn(), cookies: { flushStore: vi.fn() } };
+    const guest = Object.assign(new NodeEvents.EventEmitter(), {
+      session,
+      isDestroyed: () => false,
+      close: () => closing.resolve(),
+    });
+    fromPartition.mockReturnValueOnce(session);
+    allContents.mockReturnValueOnce([guest]);
+    const result = yield* clearChatSiteData.handler(undefined).pipe(Effect.forkChild);
+    yield* Effect.promise(() => closing.promise);
+    assert.lengthOf(session.clearStorageData.mock.calls, 0);
+    guest.emit("destroyed");
+    yield* Fiber.join(result);
+    assert.lengthOf(session.clearStorageData.mock.calls, 1);
+    assert.lengthOf(session.cookies.flushStore.mock.calls, 1);
+  }),
+);
 
 const readyWslConfig: DesktopBackendManager.DesktopBackendStartConfig = {
   executablePath: "wsl.exe",

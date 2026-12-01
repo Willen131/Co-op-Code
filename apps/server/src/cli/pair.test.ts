@@ -6,7 +6,11 @@ import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthStandardClientScopes, ORCHESTRATION_PROTOCOL_VERSION } from "@coop-code/contracts";
+import {
+  AuthStandardClientScopes,
+  EnvironmentHttpApi,
+  ORCHESTRATION_PROTOCOL_VERSION,
+} from "@coop-code/contracts";
 import * as NetService from "@coop-code/shared/Net";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import { assert, describe, expect, it } from "@effect/vitest";
@@ -15,6 +19,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Layer from "effect/Layer";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
@@ -24,6 +29,9 @@ import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command, CliError } from "effect/cli";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerConfig from "../config.ts";
+import { resolveCliAuthConfig } from "./config.ts";
 import { cli } from "../binCli.ts";
 import {
   SERVICE_LAUNCHER_CONTEXT_ENV,
@@ -37,7 +45,7 @@ import {
   persistServerRuntimeState,
   type PersistedServerRuntimeState,
 } from "../serverRuntimeState.ts";
-import { resolveHostCliCommand } from "./invocation.ts";
+import { hostShellWord, resolveHostCliCommand } from "./invocation.ts";
 import {
   DevServerNotProxiableError,
   resolveTailscaleLocalTarget,
@@ -113,7 +121,7 @@ const withDescriptorServer = <A, E, R>(
   Effect.acquireUseRelease(
     Effect.callback<NodeHttp.Server>((resume) => {
       const server = NodeHttp.createServer((request, response) => {
-        if (request.url === "/.well-known/coop-code/environment") {
+        if (request.url === EnvironmentHttpApi.groups.metadata.endpoints.descriptor.path) {
           response.writeHead(200, { "content-type": "application/json" });
           response.end(JSON.stringify(descriptor));
           return;
@@ -147,7 +155,7 @@ describe("coop-code pair", () => {
               if (command.args[0] === "serve" && command.args[1] === "--bg") {
                 const target = String(command.args.at(-1));
                 const descriptor = yield* Effect.promise(async () =>
-                  (await fetch(new URL("/.well-known/coop-code/environment", target))).json(),
+                  (await fetch(new URL("/.well-known/coop/environment", target))).json(),
                 );
                 expect(descriptor).toEqual(testDescriptor);
                 serving = true;
@@ -188,7 +196,7 @@ describe("coop-code pair", () => {
                 if (String(input).startsWith(origin)) return fetch(input, init);
                 assert.equal(
                   String(input),
-                  "https://pair-test.tail.ts.net/.well-known/coop-code/environment",
+                  "https://pair-test.tail.ts.net/.well-known/coop/environment",
                 );
                 return serving
                   ? Response.json(testDescriptor)
@@ -432,10 +440,8 @@ describe("coop-code pair", () => {
           typeof error === "object" && error !== null && "cause" in error ? error.cause : error,
         );
         assert.include(rendered, "No running Co-op Code server found.");
-        for (const subcommand of ["serve", "connect"]) {
-          const { command } = yield* resolveHostCliCommand(subcommand, ["--base-dir", baseDir]);
-          assert.include(rendered, `\`${command}\``);
-        }
+        const { command } = yield* resolveHostCliCommand("serve", ["--base-dir", baseDir]);
+        assert.include(rendered, `\`${command}\``);
       }),
     ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
@@ -506,9 +512,11 @@ describe("coop-code pair", () => {
           ]);
           assert.isTrue(Exit.isFailure(exit));
           if (Exit.isFailure(exit)) {
+            const message = String(Cause.squash(exit.cause));
+            assert.include(message, "server (0.0.45) speaks orchestration protocol 1");
             assert.include(
-              String(Cause.squash(exit.cause)),
-              `coop-code@0.0.45 pair --base-dir ${baseDir}`,
+              message,
+              `coop-code pair --base-dir ${hostShellWord(yield* HostProcess.Platform, baseDir)}`,
             );
           }
         }),
@@ -620,12 +628,12 @@ describe("coop-code pair", () => {
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(HostProcess.Platform, "darwin"),
           Effect.provideService(FetchHttpClient.Fetch, async (input) => {
-            if (String(input) === "http://127.0.0.2:3773/.well-known/coop-code/environment") {
+            if (String(input) === "http://127.0.0.2:3773/.well-known/coop/environment") {
               return Response.json(testDescriptor);
             }
             assert.equal(
               String(input),
-              "https://pair-test.tail.ts.net/.well-known/coop-code/environment",
+              "https://pair-test.tail.ts.net/.well-known/coop/environment",
             );
             return new Response(null, { status: 503 });
           }),
@@ -689,12 +697,12 @@ describe("coop-code pair", () => {
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           Effect.provideService(HostProcess.Platform, "linux"),
           Effect.provideService(FetchHttpClient.Fetch, async (input) => {
-            if (String(input) === "http://127.0.0.1:3773/.well-known/coop-code/environment") {
+            if (String(input) === "http://127.0.0.1:3773/.well-known/coop/environment") {
               return Response.json(testDescriptor);
             }
             assert.equal(
               String(input),
-              "https://pair-test.tail.ts.net/.well-known/coop-code/environment",
+              "https://pair-test.tail.ts.net/.well-known/coop/environment",
             );
             return new Response(null, { status: 503 });
           }),
@@ -850,45 +858,74 @@ describe("auth session revoke", () => {
   );
 });
 
-describe("auth scope options", () => {
-  it.effect.each([
-    { group: "pairing", action: "create" },
-    { group: "session", action: "issue" },
-  ] as const)(
-    "issues and persists only the selected scopes for auth $group $action",
-    ({ group, action }) =>
-      Effect.gen(function* () {
-        const baseDir = NodeFS.mkdtempSync(
-          NodePath.join(NodeOS.tmpdir(), "coop-cli-auth-scopes-test-"),
-        );
-        const output = yield* captureStdout(
-          runCli([
-            "auth",
-            group,
-            action,
-            "--base-dir",
-            baseDir,
-            "--json",
-            "--scope",
-            "orchestration:read",
-            "--scope",
-            "access:read",
-            "--scope",
-            "orchestration:read",
-          ]),
-        );
-        const issued = JSON.parse(output) as { readonly scopes: ReadonlyArray<string> };
-        const listOutput = yield* captureStdout(
-          runCli(["auth", group, "list", "--base-dir", baseDir, "--json"]),
-        );
-        const listed = JSON.parse(listOutput) as ReadonlyArray<{
-          readonly scopes: ReadonlyArray<string>;
-        }>;
+const pairLocally = (baseDir: string, args: ReadonlyArray<string>, devUrl?: URL) =>
+  withDescriptorServer((origin) =>
+    Effect.gen(function* () {
+      yield* persistServerRuntimeState({
+        path: NodePath.join(baseDir, "userdata", "server-runtime.json"),
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl },
+          port: Number(new URL(origin).port),
+        }),
+      });
+      const output = yield* captureStdout(runCli(["pair", "--base-dir", baseDir, ...args]));
+      const token = /^Token: (\S+)$/m.exec(output)?.[1];
+      assert.isString(token);
+      return { token: token!, output };
+    }),
+  ).pipe(Effect.provide(layerCliRuntime));
 
-        assert.deepEqual(issued.scopes, ["orchestration:read", "access:read"]);
-        assert.lengthOf(listed, 1);
-        assert.deepEqual(listed[0]?.scopes, issued.scopes);
-      }),
+describe("auth scope options", () => {
+  const scopeArgs = [
+    "--scope",
+    "orchestration:read",
+    "--scope",
+    "access:read",
+    "--scope",
+    "orchestration:read",
+  ];
+  type Scoped = { readonly scopes: ReadonlyArray<string> };
+  it.effect("issues and persists only the selected scopes for auth session issue", () =>
+    Effect.gen(function* () {
+      const baseDir = NodeFS.mkdtempSync(
+        NodePath.join(NodeOS.tmpdir(), "coop-cli-auth-scopes-test-"),
+      );
+      const issued = JSON.parse(
+        yield* captureStdout(
+          runCli(["auth", "session", "issue", "--base-dir", baseDir, "--json", ...scopeArgs]),
+        ),
+      ) as Scoped;
+      const listed = JSON.parse(
+        yield* captureStdout(runCli(["auth", "session", "list", "--base-dir", baseDir, "--json"])),
+      ) as ReadonlyArray<Scoped>;
+      assert.deepEqual(issued.scopes, ["orchestration:read", "access:read"]);
+      assert.lengthOf(listed, 1);
+      assert.deepEqual(listed[0]?.scopes, issued.scopes);
+    }),
+  );
+
+  it.effect("issues and persists only the selected scopes for a local pairing", () =>
+    Effect.gen(function* () {
+      const baseDir = NodeFS.mkdtempSync(
+        NodePath.join(NodeOS.tmpdir(), "coop-cli-auth-scopes-test-"),
+      );
+      const { token } = yield* pairLocally(baseDir, scopeArgs);
+      const listed = JSON.parse(
+        yield* captureStdout(runCli(["auth", "pairing", "list", "--base-dir", baseDir, "--json"])),
+      ) as ReadonlyArray<Scoped>;
+      assert.lengthOf(listed, 1);
+      assert.deepEqual(listed[0]?.scopes, ["orchestration:read", "access:read"]);
+      const config = yield* resolveCliAuthConfig({ baseDir: Option.some(baseDir) }, Option.none());
+      const paired = yield* EnvironmentAuth.EnvironmentAuth.pipe(
+        Effect.flatMap((auth) =>
+          auth.createBrowserSession(token, { deviceType: "desktop", ipAddress: "127.0.0.1" }),
+        ),
+        Effect.provide(
+          EnvironmentAuth.layerRuntime.pipe(Layer.provide(ServerConfig.layer(config))),
+        ),
+      );
+      assert.deepEqual(paired.response.scopes, listed[0]?.scopes);
+    }).pipe(Effect.provide(layerCliRuntime)),
   );
 
   it.effect.each(
@@ -955,7 +992,27 @@ describe("auth pairing create --base-url", () => {
       }),
   );
 
-  it.effect.each(["http://192.168.1.5:3773", "https://example.com", "http:localhost:3773"])(
+  it.effect("prints a pair URL for http:localhost:3773", () =>
+    Effect.gen(function* () {
+      const baseDir = NodeFS.mkdtempSync(
+        NodePath.join(NodeOS.tmpdir(), "coop-cli-local-url-test-"),
+      );
+      const remote = yield* runCli([
+        "auth",
+        "pairing",
+        "create",
+        "--base-dir",
+        baseDir,
+        "--base-url",
+        "http:localhost:3773",
+      ]).pipe(Effect.provide(layerCliRuntime), Effect.flip);
+      assert.include(String(remote), "cannot create pairing links");
+      const { output, token } = yield* pairLocally(baseDir, [], new URL("http:localhost:3773"));
+      assert.include(output, `Pairing URL: http://localhost:3773/pair#token=${token}`);
+    }),
+  );
+
+  it.effect.each(["http://192.168.1.5:3773", "https://example.com"])(
     "prints a pair URL for %s",
     (baseUrl) =>
       Effect.gen(function* () {

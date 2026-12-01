@@ -66,11 +66,18 @@ test(
       } as typeof WebSocket.prototype.addEventListener;
     }, project);
 
-    await coop.open("/settings/labs");
-    await screen.getByLabel("Boring sidebar (group by project)", { exact: true }).tap();
+    await coop.open("/settings/general");
+    const grouping = screen.getByRole("switch", { name: "Group threads by project" });
+    await grouping.waitFor();
+    if (
+      await screen
+        .getByRole("switch", { name: "Group threads by project", checked: false })
+        .isVisible()
+    ) {
+      await grouping.tap();
+    }
     await screen.getByLabel("Two-line folder rows", { exact: true }).waitFor();
 
-    await coop.open("/settings/general");
     const openFolder = screen.getByTestId("sidebar-project-folder");
     await expect(openFolder).toContainText("No project", { timeout: 60_000 });
     await screen.getByLabel("Language", { exact: true }).tap();

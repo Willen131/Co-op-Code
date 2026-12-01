@@ -22,6 +22,14 @@ export const currentDesktopBootstrapToken = Effect.fn("desktopBootstrapToken.cur
   (secret: string, nowMs: number) => deriveToken(secret, windowIndex(nowMs)),
 );
 
+export const desktopMobileAccessToken = Effect.fn("desktopBootstrapToken.mobileAccess")(function* (
+  secret: string,
+) {
+  const mac = yield* Mac.Mac;
+  const key = yield* Mac.key(Mac.hmacSha256, utf8(secret));
+  return Hex.encode(yield* mac.sign(key, utf8("coop-desktop-mobile-access")));
+}, Effect.orDie);
+
 export const isValidDesktopBootstrapToken = Effect.fn("desktopBootstrapToken.isValid")(function* (
   secret: string,
   token: string,

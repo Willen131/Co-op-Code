@@ -181,6 +181,26 @@ function resetSetup() {
 }
 
 describe("Antigravity setup", () => {
+  it("guides Google sign-in after the managed runtime finishes installing", async () => {
+    resetSetup();
+    setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
+    await using screen = await renderSetup({ provider: { ...provider, installed: false } });
+    expect(screen.button("Sign in with Google")?.disabled).toBe(true);
+    await screen.click("Install Antigravity");
+    setup.installation = { ...setup.installation!, installedVersion: "test-version" };
+    await publish();
+    await screen.click("Sign in with Google");
+    expect(setup.startAuth).toHaveBeenCalledExactlyOnceWith({
+      environmentId,
+      input: { instanceId },
+    });
+
+    setup.auth = authState();
+    await publish();
+    await expect.element(screen.getByRole("button", { name: "Open browser" })).toBeVisible();
+    expect(screen.occurrences("If Google shows a code, paste it in the field below.")).toBe(1);
+  });
+
   it("can start installation before the first install snapshot arrives", async () => {
     resetSetup();
     setup.auth = authState({ phase: "idle", flowId: null, authorizationUrl: null });
@@ -278,7 +298,7 @@ describe("Antigravity setup", () => {
       provider: { ...provider, installed: false },
       binaryPath: "/missing/antigravity",
     });
-    expect(screen.button("Sign in")?.disabled).toBe(true);
+    expect(screen.button("Sign in with Google")?.disabled).toBe(true);
     expect(setup.startAuth).not.toHaveBeenCalled();
   });
 });

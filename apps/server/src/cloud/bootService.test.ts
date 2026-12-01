@@ -190,8 +190,17 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
   installBinDir?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const path = yield* Path.Path;
-  const home = yield* fs.makeTempDirectoryScoped({ prefix: "coop-boot-service-test-" });
+  const hostPath = yield* Path.Path;
+  const darwinOnWindows = platform === "darwin" && hostPath.sep === "\\";
+  const path = darwinOnWindows ? yield* Effect.provide(Path.Path, Path.layer) : hostPath;
+  // On the working drive, a POSIX absolute path reaches the same files without a drive colon in PATH.
+  const tempHome = yield* fs.makeTempDirectoryScoped({
+    directory: darwinOnWindows ? hostPath.resolve(".") : undefined,
+    prefix: "coop-boot-service-test-",
+  });
+  const home = darwinOnWindows
+    ? "/" + tempHome.slice(hostPath.parse(tempHome).root.length).replaceAll("\\", "/")
+    : tempHome;
   const managerUnitDir = path.join(
     managerXdgConfigHome !== undefined && path.isAbsolute(managerXdgConfigHome)
       ? managerXdgConfigHome
@@ -359,6 +368,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
       Effect.provideService(ProcessRunner.ProcessRunner, runner),
       Effect.provide(
         Layer.mergeAll(
+          Layer.succeed(Path.Path, path),
           Layer.succeed(HostProcess.Platform, platform),
           Layer.succeed(HostProcess.UserId, underSudo ? 0 : 501),
           Layer.succeed(HostProcess.ExecutablePath, hostExecPath),
@@ -931,7 +941,9 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.4",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.4/coop-code");
+        expect(BootService.bootServiceProgramOf(yield* fs.readFileString(plan.unitPath))).toBe(
+          `${baseDir}/runtime/versions/1.2.4/coop-code`,
+        );
         expect(
           commands.filter(
             (command) =>
@@ -953,7 +965,9 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
           protocol: SERVICE_LAUNCHER_PROTOCOL,
           activeVersion: "1.2.5",
         });
-        expect(yield* fs.readFileString(plan.unitPath)).toContain("versions/1.2.5/coop-code");
+        expect(BootService.bootServiceProgramOf(yield* fs.readFileString(plan.unitPath))).toBe(
+          `${baseDir}/runtime/versions/1.2.5/coop-code`,
+        );
         expect((yield* latest.status).current).toBe(true);
         expect(
           yield* fs.exists(path.join(path.dirname(statePath), SERVICE_RESTART_PENDING_FILE)),
@@ -1408,15 +1422,11 @@ process.disconnect();
 
   it.effect("installs, reports current state, and uninstalls on macOS", () =>
     Effect.gen(function* () {
-      const { service, fs, statePath, commands, timeouts, runtime } = yield* makeHarness("darwin");
-      const path = yield* Path.Path;
+      const { service, fs, home, statePath, commands, timeouts, runtime } =
+        yield* makeHarness("darwin");
       const plan = yield* service.install();
 
-      expect(
-        plan.unitPath.endsWith(
-          path.join("Library", "LaunchAgents", "io.coopcode.desktop.service.plist"),
-        ),
-      ).toBe(true);
+      expect(plan.unitPath).toBe(`${home}/Library/LaunchAgents/io.coopcode.desktop.service.plist`);
       expect(yield* fs.readFileString(plan.unitPath)).toContain(
         `    <key>PATH</key>\n    <string>${macInstallerPath}:/usr/local/bin:/usr/sbin:/sbin</string>`,
       );
@@ -1596,9 +1606,8 @@ process.disconnect();
   it.effect("puts the runtime an update installs on the launch agent PATH", () =>
     Effect.gen(function* () {
       const { makeService, fs, baseDir, runtime } = yield* makeHarness("darwin");
-      const path = yield* Path.Path;
       const previous = runtime.versionDir;
-      const installed = pinnedRuntimePaths(path, baseDir, "1.2.4", "darwin").versionDir;
+      const installed = `${baseDir}/runtime/versions/1.2.4`;
       // The 1.2.3 CLI, or the 1.2.3 service's own PATH, installs 1.2.4.
       const updated = yield* makeService(
         `/usr/bin:${previous}:/bin`,

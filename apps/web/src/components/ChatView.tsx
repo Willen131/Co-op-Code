@@ -396,6 +396,8 @@ import { ChatRightPanel } from "./chat/ChatRightPanel";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
 import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
 import { ThreadNow } from "./chat/ThreadNow";
+import { TaskProgressCard } from "./chat/TaskProgressCard";
+import { useTaskProgress } from "./chat/taskProgress.logic";
 import type { ThreadStructure } from "@coop-code/client-runtime/state/shell";
 import { useDelayedStatus } from "../hooks/useDelayedStatus";
 import { useTimelineFollow } from "./chat/useTimelineFollow";
@@ -3252,8 +3254,15 @@ export default function ChatView(props: ChatViewProps) {
     activePendingUserInput && !heldRequestIds.has(activePendingUserInput.requestId)
       ? activePendingUserInput
       : null;
+  const taskProgress = useTaskProgress(
+    routeThreadDetailRef,
+    activeActivityRun?.runId ?? null,
+    activeActivityRun?.status ?? providerSubagentStatus?.status ?? null,
+    activePendingApproval !== null,
+  );
   const timelineFooter =
     pendingHandoff === null &&
+    taskProgress === null &&
     !hasThreadNow &&
     timelineQuestion === null &&
     threadStatusLine === null &&
@@ -3277,6 +3286,14 @@ export default function ChatView(props: ChatViewProps) {
           syncPhase={shownThreadSyncPhase}
           goal={goalNow}
         />
+        {taskProgress === null ? null : (
+          <TaskProgressCard
+            key={JSON.stringify([routeThreadKey, activeActivityRun?.runId ?? null])}
+            progress={taskProgress}
+            environmentId={environmentId}
+            onOpenThread={onOpenRelatedThreadStable}
+          />
+        )}
         {timelineQuestion ? (
           <TimelinePendingUserInput
             prompt={timelineQuestion}
@@ -3692,10 +3709,10 @@ export default function ChatView(props: ChatViewProps) {
               }
             >
               {isDraftHeroState ? (
-                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scrollbar-gutter-both">
+                <div className="chat-composer-lane flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scrollbar-gutter-both">
                   <div
                     data-draft-start-actions=""
-                    className="pointer-events-auto m-auto flex w-full max-w-sm flex-col gap-2.5 px-4 py-3"
+                    className="pointer-events-auto m-auto flex w-full max-w-md flex-col gap-2.5 px-2 py-3 sm:px-5"
                     style={
                       forceExpandedMobileComposer
                         ? { viewTransitionName: MOBILE_DRAFT_HEADLINE_VIEW_TRANSITION_NAME }

@@ -1,6 +1,6 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 test(
   "A fork renamed before its first message keeps that name",
@@ -10,7 +10,7 @@ test(
     const thread = await coop.thread({ project, title: "Earlier work", messages: ["first"] });
     await coop.open(thread);
 
-    await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
     await screen.getByRole("button", "Fork from this response").first().tap();
     const forkActions = screen.getByRole("button", "Thread actions for Earlier work fork");
     await expect(forkActions).toBeVisible();
@@ -27,9 +27,7 @@ test(
     await composer.pressSequentially("Try SQLite instead");
     await composer.press("Enter");
     // The fork shows its source's reply too, so the second one is the fork's own.
-    await expect(
-      screen.getByText("first fixture turn complete", { exact: false }).nth(1),
-    ).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true }).nth(1)).toBeVisible();
     await app.screenshot("after-first-message");
     await expect(renamedActions).toBeVisible();
   },

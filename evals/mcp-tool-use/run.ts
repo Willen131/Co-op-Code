@@ -70,6 +70,11 @@ import {
 import { ThemeToolkit } from "../../apps/server/src/mcp/toolkits/theme/tools.ts";
 import { ThreadToolkit } from "../../apps/server/src/mcp/toolkits/thread/tools.ts";
 import { WorktreeToolkit } from "../../apps/server/src/mcp/toolkits/worktree/tools.ts";
+import { ApiDelegationToolkit } from "../../apps/server/src/mcp/toolkits/apiDelegation/tools.ts";
+import {
+  apiDelegationInstructions,
+  continueWithDelegationResult,
+} from "../../apps/server/src/mcp/toolkits/apiDelegation/instructions.ts";
 import {
   CLAUDE_PROVIDER,
   makeClaudeQueryOptions,
@@ -326,6 +331,7 @@ export const McpToolUseCase = Schema.Struct({
     /** delegate_task `role` for a delegated child. Co-op Code builds the child's first message from it. */
     delegateRole: Schema.optional(OrchestratorMcpTaskRole),
     context: Schema.optional(Schema.String),
+    apiDelegationRule: Schema.optional(Schema.String),
     priorTurns: Schema.optional(
       Schema.Array(
         Schema.Struct({
@@ -476,6 +482,7 @@ const coopSourceTools: ReadonlyArray<Tool.Any> = [
   DeviceToolkit,
   HtmlToolkit,
   MessageToolkit,
+  ApiDelegationToolkit,
 ].flatMap((toolkit): ReadonlyArray<Tool.Any> => Object.values(toolkit.tools));
 // McpHttpServer decodes arguments with each tool's JSON codec, which drops undeclared keys.
 const coopInputDecoders = new Map(
@@ -493,7 +500,7 @@ const coopTools: ReadonlyArray<ApiTool> = coopSourceTools.map((tool) => ({
 }));
 // Co-op Code gates these on the `preview` capability, which agent browser access decides.
 const PREVIEW_TOOLS = new Set(
-  [PreviewToolkit, PreviewControlsToolkit].flatMap((toolkit) =>
+  [PreviewToolkit, PreviewControlsToolkit, ApiDelegationToolkit].flatMap((toolkit) =>
     Object.values(toolkit.tools).map((tool: Tool.Any) => tool.name),
   ),
 );
@@ -537,11 +544,13 @@ const visibleCoopTools = (options: {
   readonly subagent?: boolean;
   readonly links?: boolean;
   readonly forge?: boolean;
+  readonly apiDelegation?: boolean;
 }) =>
   coopTools.filter(
     (tool) =>
       (options.links === true || !hiddenWhileLinksOff.has(tool.name)) &&
       (options.forge !== false || !hiddenWithoutForge.has(tool.name)) &&
+      (options.apiDelegation === true || tool.name !== `${COOP_PREFIX}api_delegate`) &&
       !(options.subagent === true && hiddenFromSubagents.has(tool.name)),
   );
 
@@ -653,6 +662,7 @@ export const buildBase = (
     readonly subagent?: boolean;
     readonly links?: boolean;
     readonly forge?: boolean;
+    readonly apiDelegation?: boolean;
     /** A native subagent starts from its task: Co-op Code appends nothing to its system prompt. */
     readonly nativeSubagent?: boolean;
     /** false: the thread has no agent device access, so Co-op Code's text leaves devices out. */
@@ -750,6 +760,7 @@ const buildCodexBase = (
     readonly subagent?: boolean;
     readonly links?: boolean;
     readonly forge?: boolean;
+    readonly apiDelegation?: boolean;
     /** false: the thread has no agent device access, so Co-op Code's text leaves devices out. */
     readonly deviceAccess?: boolean;
     /** false: the thread has no agent browser access, so Co-op Code's text leaves the browser out. */
@@ -1173,8 +1184,12 @@ export const buildMessages = (sample: Sample) => {
     testCase.promptContext === undefined
       ? testCase.prompt
       : projectComposerContextForProvider({ text: testCase.prompt, ...testCase.promptContext });
-  const prompt =
+  const request =
     sideChatContext === undefined ? userText : withInlineContext(sideChatContext, userText);
+  const prompt =
+    testCase.setup.apiDelegationRule !== undefined
+      ? withInlineContext(apiDelegationInstructions(testCase.setup.apiDelegationRule), request)
+      : request;
   const childPrompt = () => taskPrompt({ task: prompt, role: delegateRole });
   if (testCase.prompt !== "")
     push("user", text(role === "delegated-child" ? childPrompt() : prompt));
@@ -2044,7 +2059,11 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   if (isPageTool(name) && typeof input.path === "string" && !input.path.startsWith("/")) {
     return failed(`${input.path} is not a readable HTML document. Pass an absolute path.`);
   }
-  const mock = nextMock(sample, name, testCase.setup.mocks?.[name]);
+  const reply = nextMock(sample, name, testCase.setup.mocks?.[name]);
+  const mock =
+    name === "api_delegate" && isRecord(reply) && reply.status === "ok"
+      ? { ...reply, nextStep: continueWithDelegationResult }
+      : reply;
   if (isCoopName(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(
@@ -2966,6 +2985,7 @@ const main = Effect.gen(function* () {
     browserAccess: boolean,
     links: boolean,
     forge: boolean,
+    apiDelegation: boolean,
   ): Effect.Effect<Base, Schema.SchemaError> =>
     codex
       ? decodeCodexCapture(template).pipe(
@@ -2977,6 +2997,7 @@ const main = Effect.gen(function* () {
               subagent: role === "delegated-child",
               links,
               forge,
+              apiDelegation,
               deviceAccess,
               browserAccess,
             }),
@@ -2991,6 +3012,7 @@ const main = Effect.gen(function* () {
               nativeSubagent: role === "native-subagent",
               links,
               forge,
+              apiDelegation,
               deviceAccess,
               browserAccess,
             });
@@ -3003,14 +3025,15 @@ const main = Effect.gen(function* () {
         );
   // Codex has no native subagents; its cases with that role run as top-level threads.
   const baseKey = ({ setup }: McpToolUseCase) =>
-    `${codex && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.forge !== false}`;
-  const base = yield* buildFor("top", true, true, false, true);
-  const bases = new Map<string, Base>([["top:true:true:false:true", base]]);
+    `${codex && setup.role === "native-subagent" ? "top" : setup.role}:${setup.world?.deviceAgentAccess !== false}:${setup.world?.browserAgentAccess !== false}:${setup.linkedEnvironments === true}:${setup.forge !== false}:${setup.apiDelegationRule !== undefined}`;
+  const base = yield* buildFor("top", true, true, false, true, false);
+  const bases = new Map<string, Base>([["top:true:true:false:true:false", base]]);
   for (const testCase of selected) {
     const key = baseKey(testCase);
     if (bases.has(key)) continue;
-    const [role = "top", device, browser, links, forge] = key.split(":") as [
+    const [role = "top", device, browser, links, forge, apiDelegation] = key.split(":") as [
       McpToolUseCase["setup"]["role"],
+      string,
       string,
       string,
       string,
@@ -3024,6 +3047,7 @@ const main = Effect.gen(function* () {
         browser === "true",
         links === "true",
         forge === "true",
+        apiDelegation === "true",
       ),
     );
   }

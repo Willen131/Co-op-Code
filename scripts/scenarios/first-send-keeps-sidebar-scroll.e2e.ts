@@ -1,6 +1,9 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./coop.ts";
+import { WEB } from "./coop.ts";
+import { replayTest } from "./replay-fixture.ts";
+
+const test = replayTest("working");
 
 test(
   "Sending a new thread's first message leaves the sidebar where it was",
@@ -22,15 +25,19 @@ test(
       );
     expect(await sidebarScrollTop()).toBe(0);
 
-    await screen.getByRole("textbox").fill("Give me a short tour");
-    await screen.getByRole("textbox").press("Enter");
-    await expect(screen.getByRole("button", "Stop generation")).toBeVisible();
-    // The new thread's row mounts in the Working shelf, below the fold.
-    await expect(
-      screen.getByRole("button", "Give me a short tour, Working", { exact: false }),
-    ).toBeAttached();
+    const composer = screen.getByRole("textbox");
+    const stop = screen.getByRole("button", "Stop generation");
+    const workingRow = screen.getByRole("button", "Give me a short tour, Working", {
+      exact: false,
+    });
+    await composer.fill("Give me a short tour");
+    await composer.press("Enter");
+    await expect(stop).toBeVisible();
+    await expect(workingRow).toBeAttached();
     await app.screenshot("after-first-send");
 
     expect(await sidebarScrollTop()).toBe(0);
+    await stop.tap();
+    await expect(stop).toBeHidden();
   },
 );

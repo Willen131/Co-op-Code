@@ -246,7 +246,12 @@ describe("resolveInitialServerAuthGateState", () => {
         submitServerAuthCredential,
         takePairingTokenFromUrl,
       } = await import("./environments/primary");
-      const { fetchSessionState } = await import("./environments/primary/auth");
+      const { fetchSessionState, waitForPrimaryBrowserSession } =
+        await import("./environments/primary/auth");
+      let canConnect = false;
+      const ready = waitForPrimaryBrowserSession().then(() => {
+        canConnect = true;
+      });
 
       if (cached) {
         await expect(resolveInitialServerAuthGateState()).resolves.toEqual({
@@ -261,10 +266,13 @@ describe("resolveInitialServerAuthGateState", () => {
       });
       expect(testApi.calls.browserSession).toEqual([]);
 
+      expect(canConnect).toBe(cached);
       const token = takePairingTokenFromUrl();
       expect(token).toBe("replacement-token");
       await submitServerAuthCredential(token!);
 
+      await ready;
+      expect(canConnect).toBe(true);
       expect(testApi.calls.browserSession).toEqual([{ credential: "replacement-token" }]);
       await expect(fetchSessionState()).resolves.toMatchObject({
         authenticated: true,

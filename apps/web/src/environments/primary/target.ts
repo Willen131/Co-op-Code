@@ -1,4 +1,5 @@
 import {
+  MOBILE_ACCESS_ORIGIN_PATTERN,
   PRIMARY_LOCAL_ENVIRONMENT_ID,
   type DesktopEnvironmentBootstrap,
 } from "@coop-code/contracts";
@@ -240,12 +241,20 @@ export function resolvePrimaryEnvironmentHttpUrl(
   return url.toString();
 }
 
-/** Null only for desktop with its local environment disabled; other hosts fall back to page origin. */
+export function readMobileAccessOrigin(): string | undefined {
+  if (typeof window === "undefined" || window.desktopBridge !== undefined) return undefined;
+  const origin = window.location.origin;
+  return MOBILE_ACCESS_ORIGIN_PATTERN.test(origin) ? origin : undefined;
+}
+
 export function readPrimaryEnvironmentTarget(): PrimaryEnvironmentTarget | null {
   if (isLocalEnvironmentDisabled()) {
     return null;
   }
   const primary = resolveDesktopPrimaryTarget() ?? resolveWindowOriginPrimaryTarget();
+  if (primary.source === "window-origin" && readMobileAccessOrigin() !== undefined) {
+    return primary;
+  }
   return [primary.target.httpBaseUrl, primary.target.wsBaseUrl].every((raw) => {
     const url = URL.parse(raw);
     return url !== null && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);

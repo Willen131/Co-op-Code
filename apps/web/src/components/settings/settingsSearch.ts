@@ -23,6 +23,9 @@ export type SettingsPath =
   | "/settings/appearance"
   | "/settings/chat"
   | "/settings/chat-browser"
+  | "/settings/api-delegation"
+  | "/settings/mobile-access"
+  | "/settings/usage-monitor"
   | "/settings/diffs"
   | "/settings/keybindings"
   | "/settings/snap-shot"
@@ -35,6 +38,7 @@ export type SettingsPath =
   | "/settings/worktrees"
   | "/settings/secrets"
   | "/settings/maintenance"
+  | "/settings/cache"
   | "/settings/about"
   | "/settings/archived";
 
@@ -81,6 +85,9 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/appearance": msg("Appearance"),
   "/settings/chat": msg("Composer"),
   "/settings/chat-browser": msg("Chat browser"),
+  "/settings/api-delegation": msg("API delegation"),
+  "/settings/mobile-access": msg("Mobile Access"),
+  "/settings/usage-monitor": msg("Subscription limits & advanced usage"),
   "/settings/diffs": msg("Diffs & pull requests"),
   "/settings/keybindings": msg("Keybindings"),
   "/settings/snap-shot": msg("SnapShots"),
@@ -93,6 +100,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/worktrees": msg("Worktrees"),
   "/settings/secrets": msg("Secrets"),
   "/settings/maintenance": msg("Maintenance"),
+  "/settings/cache": msg("Cache"),
   "/settings/about": msg("About"),
   "/settings/voice": msg("Voice"),
   "/settings/archived": msg("Archive"),
@@ -101,9 +109,10 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
 interface SettingsCategory {
   readonly label: string;
   readonly paths: readonly [SettingsPath, ...SettingsPath[]];
+  readonly desktopOnly?: boolean;
 }
 
-export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
+const settingsCategories: readonly SettingsCategory[] = [
   {
     label: msg("General & appearance"),
     paths: ["/settings/general", "/settings/appearance"],
@@ -121,6 +130,19 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   {
     label: msg("Chat browser"),
     paths: ["/settings/chat-browser"],
+  },
+  {
+    label: SETTINGS_SECTION_LABELS["/settings/api-delegation"],
+    paths: ["/settings/api-delegation"],
+  },
+  {
+    label: SETTINGS_SECTION_LABELS["/settings/mobile-access"],
+    paths: ["/settings/mobile-access"],
+    desktopOnly: true,
+  },
+  {
+    label: SETTINGS_SECTION_LABELS["/settings/usage-monitor"],
+    paths: ["/settings/usage-monitor"],
   },
   {
     label: msg("Code & workspace"),
@@ -144,15 +166,21 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     ],
   },
   {
+    label: msg("Cache"),
+    paths: ["/settings/cache"],
+  },
+  {
     label: msg("About"),
     paths: ["/settings/about"],
   },
 ];
 
+export const SETTINGS_CATEGORIES = settingsCategories.filter(
+  (category) => isElectron || category.desktopOnly !== true,
+);
+
 const settingsCategoryByPath: ReadonlyMap<string, SettingsCategory> = new Map(
-  SETTINGS_CATEGORIES.flatMap((category) =>
-    category.paths.map((path) => [path, category] as const),
-  ),
+  settingsCategories.flatMap((category) => category.paths.map((path) => [path, category] as const)),
 );
 
 export function settingsCategoryForPath(pathname: string): SettingsCategory | undefined {
@@ -244,11 +272,51 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("default built-in AI bookmarks")],
   },
   {
+    id: "chat-browser-proxy",
+    title: msg("Chat browser proxy"),
+    to: "/settings/chat-browser",
+    desktopOnly: true,
+  },
+  {
     id: "chat-site-data",
     title: msg("Chat login data"),
     to: "/settings/chat-browser",
     desktopOnly: true,
     searchTerms: [msg("Clear site data"), msg("cookies session sign in clear browser data")],
+  },
+  {
+    id: "subscription-quota",
+    title: msg("Subscription limits"),
+    to: "/settings/usage-monitor",
+    targetId: "subscription-quota",
+    environmentOnly: true,
+  },
+  {
+    id: "usage-api",
+    title: msg("API usage"),
+    to: "/settings/usage-monitor",
+    targetId: "usage-api",
+    environmentOnly: true,
+  },
+  {
+    id: "api-delegation",
+    title: msg("API delegation"),
+    to: "/settings/api-delegation",
+    environmentOnly: true,
+    searchTerms: [
+      "api_delegate",
+      msg("On-demand automatic delegation"),
+      msg("When to delegate"),
+      msg("Delegation targets"),
+    ],
+  },
+  {
+    id: "mobile-access",
+    title: msg("Mobile Access"),
+    to: "/settings/mobile-access",
+    targetId: "mobile-access",
+    desktopOnly: true,
+    searchTerms: ["Tailscale", "MagicDNS", "HTTPS", "QR", msg("Pair a phone")],
   },
   {
     id: "settings-licenses",
@@ -273,6 +341,13 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/maintenance",
     scope: "environment-defaults",
     searchTerms: [msg("storage cleanup run now results report removed kept failed")],
+  },
+  {
+    id: "cache-storage",
+    title: msg("Cache"),
+    to: "/settings/cache",
+    environmentOnly: true,
+    searchTerms: [msg("Clear cache"), msg("Model price cache")],
   },
   {
     id: "storage-worktrees",
@@ -1301,6 +1376,9 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/appearance": null,
   "/settings/chat": null,
   "/settings/chat-browser": null,
+  "/settings/api-delegation": null,
+  "/settings/mobile-access": null,
+  "/settings/usage-monitor": "environment",
   "/settings/diffs": null,
   "/settings/snap-shot": null,
   "/settings/keybindings": null,
@@ -1313,6 +1391,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/secrets": null,
   "/settings/scheduled-tasks": null,
   "/settings/maintenance": null,
+  "/settings/cache": null,
   "/settings/about": null,
   "/settings/archived": "project-defaults",
 };
@@ -1326,6 +1405,7 @@ const RENAMED_SETTINGS_PATHS: Readonly<Record<string, SettingsPath>> = {
 const SPLIT_SETTINGS_PATHS: ReadonlySet<string> = new Set([
   "/settings/general",
   "/settings/appearance",
+  "/settings/chat-browser",
   "/settings/source-control",
   "/settings/about",
   ...Object.keys(RENAMED_SETTINGS_PATHS),

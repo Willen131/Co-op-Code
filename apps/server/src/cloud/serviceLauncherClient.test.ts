@@ -118,7 +118,11 @@ it.effect.each([3, SERVICE_LAUNCHER_PROTOCOL])(
       const restartedClient = yield* makeClient(restarted, "1.1.0");
       expect(yield* restartedClient.prepareTrial({ baseDir })).toEqual(committed);
       assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(
+      Effect.scoped,
+      Effect.provideService(HostProcess.Platform, "linux"),
+      Effect.provide(NodeServices.layer),
+    ),
 );
 
 it.effect("returns the launcher-generated ID only after update acceptance", () =>
@@ -240,7 +244,7 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
           Effect.provideService(HostProcess.Environment, {
             HOME: root,
             COOP_CODE_INSTALL_BIN_DIR: path.dirname(installed),
-            PATH: path.dirname(onPath),
+            PATH: path.relative(process.cwd(), path.dirname(onPath)),
           }),
         );
 
@@ -291,14 +295,17 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
       yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
         Effect.provideService(HostProcess.Environment, {
           HOME: root,
-          PATH: path.dirname(onPath),
+          PATH: path.relative(process.cwd(), path.dirname(onPath)),
         }),
         Effect.provideService(FileSystem.FileSystem, failingFs),
         Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
       );
 
       assert.lengthOf(warnings, 1);
-      assert.include(JSON.stringify(warnings), installed);
+      expect(warnings[0]).toEqual([
+        "Could not move the coop-code command to the updated version",
+        expect.objectContaining({ launchedAs: installed }),
+      ]);
       assert.equal(yield* fs.readLink(installed), exe("1.0.0"));
       assert.equal(yield* fs.readFileString(onPath), posixLauncherScript(exe("2.0.0")));
     }).pipe(Effect.provideService(HostProcess.Platform, "linux")),
@@ -324,7 +331,7 @@ it.layer(NodeServices.layer)("self-update launchers", (it) => {
       yield* ServiceLauncherClient.repointLaunchers({ baseDir, targetVersion: "2.0.0" }).pipe(
         Effect.provideService(HostProcess.Environment, {
           HOME: root,
-          PATH: path.dirname(onPath),
+          PATH: path.relative(process.cwd(), path.dirname(onPath)),
         }),
       );
 

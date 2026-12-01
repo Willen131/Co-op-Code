@@ -1337,6 +1337,7 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
       supportsFeedback: Schema.optional(Schema.Boolean),
     }),
     Schema.Struct({ type: Schema.Literal("message") }),
+    Schema.Struct({ type: Schema.Literal("local_approval") }),
     Schema.Struct({ type: Schema.Literal("not_resumable"), reason: Schema.String }),
   ]),
   createdAt: Schema.DateTimeUtc,
@@ -3847,6 +3848,29 @@ const OrchestrationV2InternalCommand = Schema.Union([
     placeholder: Schema.optional(Schema.String),
     delivery: Schema.optional(OrchestrationV2SecretRequestDelivery),
     secretStatus: OrchestrationV2SecretRequestStatus,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("expert_delegation.record"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    nodeId: NodeId,
+    turnItemId: TurnItemId,
+    payload: Schema.Union([
+      Schema.Struct({
+        kind: Schema.Literals(["reasoning_delta", "tool_activity", "content_delta"]),
+        title: TrimmedNonEmptyString,
+        text: Schema.String,
+        elapsedMs: Schema.optionalKey(NonNegativeInt),
+        status: Schema.Literals(["running", "completed", "failed", "cancelled"]),
+      }),
+      Schema.Struct({
+        kind: Schema.Literal("file_approval"),
+        requestId: RuntimeRequestId,
+        path: TrimmedNonEmptyString,
+        preview: Schema.String,
+      }),
+    ]),
   }),
   /**
    * Records or updates a link an agent asked the user to make. Internal so no

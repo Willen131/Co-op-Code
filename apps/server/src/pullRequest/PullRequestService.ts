@@ -2791,6 +2791,7 @@ export const make = Effect.gen(function* () {
       query: input.query,
       keyOf: (author) => author.login,
       textsOf: (author) => [author.login, author.name],
+      hostOrder: Boolean(input.query?.trim()),
     });
     return { labels: [], authors: items, references: [], truncated };
   });

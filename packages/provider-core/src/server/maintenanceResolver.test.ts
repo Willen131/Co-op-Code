@@ -114,6 +114,23 @@ function linkIntoPackage(tempDir: string, name: string, packageSegments: Readonl
   return link;
 }
 
+function writeNpmGlobalLauncher(prefix: string, platform = HostProcess.Platform.defaultValue()) {
+  if (platform !== "win32") {
+    return linkIntoPackage(prefix, "package-tool", [
+      "lib",
+      "node_modules",
+      "@example",
+      "package-tool",
+    ]);
+  }
+  const packageDir = NodePath.join(prefix, "node_modules", "@example", "package-tool");
+  NodeFS.mkdirSync(packageDir, { recursive: true });
+  NodeFS.writeFileSync(NodePath.join(packageDir, "package.json"), "{}");
+  const shim = NodePath.join(prefix, "package-tool.cmd");
+  NodeFS.writeFileSync(shim, "@echo off\r\n");
+  return shim;
+}
+
 const noSpawn = ChildProcessSpawner.make(() =>
   Effect.die("maintenance resolution should not spawn a process here"),
 );
@@ -675,24 +692,22 @@ it.layer(
     ),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
+  it.effect.skipIf(!windowsHost && !symlinksSupported)(
     "pins npm updates to the global prefix that owns the package and the provider's PATH",
     () =>
       Effect.gen(function* () {
-        const tempDir = yield* makeTempDir("coop-npm-capabilities");
-        const link = linkIntoPackage(tempDir, "package-tool", [
-          "lib",
-          "node_modules",
-          "@example",
-          "package-tool",
-        ]);
+        const tempDir = yield* makeTempDir("coop npm capabilities");
+        const quotedPrefix = windowsHost
+          ? tempDir.replace(/['\u2018\u2019]/g, "$&$&")
+          : tempDir.replaceAll("'", "'\\''");
+        const launcher = writeNpmGlobalLauncher(tempDir);
         // A version manager's Node, which only the provider's settings put on PATH.
-        const providerEnv = { PATH: NodePath.join(tempDir, "bin") };
+        const providerEnv = { PATH: NodePath.dirname(launcher) };
 
         const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(
           packageToolUpdate,
           {
-            binaryPath: link,
+            binaryPath: launcher,
             env: providerEnv,
           },
         ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
@@ -704,7 +719,7 @@ it.layer(
           lookupLatestVersion: expect.anything(),
           latestVersionCacheKey: expect.any(String),
           update: {
-            command: `npm install -g --prefix ${tempDir} --allow-scripts=@example/package-tool @example/package-tool@latest`,
+            command: `npm install -g --prefix '${quotedPrefix}' --allow-scripts=@example/package-tool @example/package-tool@latest`,
             executable: "npm",
             args: [
               "install",
@@ -1123,33 +1138,30 @@ it.layer(
           JSON.stringify({ shimMode }),
         );
       }
-      const shim = NodePath.join(vpHome, "bin", "package-tool");
+      const shim = NodePath.join(vpHome, "bin", windowsHost ? "package-tool.exe" : "package-tool");
       writeExecutable(shim);
-      const otherInstall = linkIntoPackage(NodePath.join(tempDir, "npm"), "package-tool", [
-        "lib",
-        "node_modules",
-        "@example",
-        "package-tool",
-      ]);
+      const npmPrefix = NodePath.join(tempDir, "npm");
+      const otherInstall = writeNpmGlobalLauncher(npmPrefix);
 
       const capabilities = yield* packageToolUpdate
         .resolve({
           binaryPath: "package-tool",
           resolvedCommandPath: shim,
-          realCommandPath: NodePath.join(vpHome, "current", "bin", "vp"),
+          realCommandPath: windowsHost ? shim : NodePath.join(vpHome, "current", "bin", "vp"),
           env: {
             ...(fixture.setVpHome ? { VP_HOME: vpHome } : {}),
-            PATH: [NodePath.dirname(shim), NodePath.dirname(otherInstall)].join(":"),
+            PATH: [NodePath.dirname(shim), NodePath.dirname(otherInstall)].join(NodePath.delimiter),
           },
-          platform: "linux",
+          platform: HostProcess.Platform.defaultValue(),
         })
         .pipe(
-          Effect.provideService(HostProcess.Platform, "linux"),
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
           Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
         );
 
-      expect(capabilities.update?.lockKey === "vite-plus-global").toBe(fixture.vitePlus);
+      expect(capabilities.update?.lockKey).toBe(
+        fixture.vitePlus ? "vite-plus-global" : `npm-global:${normalizeCommandPath(npmPrefix)}`,
+      );
     }),
   );
 
@@ -1226,16 +1238,7 @@ it.layer(
   it.effect("proves Windows npm ownership from the package manifest beside the shim", () =>
     Effect.gen(function* () {
       const tempDir = yield* makeTempDir("coop-npm-windows-capabilities");
-      const shim = NodePath.join(tempDir, "package-tool.cmd");
-      NodeFS.mkdirSync(tempDir, { recursive: true });
-      NodeFS.writeFileSync(shim, "@echo off\r\n");
-      NodeFS.mkdirSync(NodePath.join(tempDir, "node_modules", "@example", "package-tool"), {
-        recursive: true,
-      });
-      NodeFS.writeFileSync(
-        NodePath.join(tempDir, "node_modules", "@example", "package-tool", "package.json"),
-        "{}",
-      );
+      const shim = writeNpmGlobalLauncher(tempDir, "win32");
 
       const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
         binaryPath: shim,
@@ -1285,6 +1288,7 @@ it.layer(
             env: { PATH: "" },
           }).pipe(
             Effect.map((capabilities) => capabilities.update),
+            Effect.provideService(HostProcess.Platform, "linux"),
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
           );
         const pnpmVersion = (version: string) =>
@@ -1739,11 +1743,14 @@ it.layer(
             binaryPath: link,
             env: { PATH: "" },
           },
-        ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+        ).pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        );
 
         expect(capabilities.update).toMatchObject({
           executable: "npm",
-          args: expect.arrayContaining(["--prefix", keg]),
+          args: expect.arrayContaining(["--prefix", keg.split(NodePath.sep).join("/")]),
           lockKey: `npm-global:${normalizeCommandPath(keg)}`,
         });
       }),
@@ -2467,7 +2474,10 @@ it.layer(
       const capabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
         binaryPath: link,
         env: { PATH: "" },
-      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+      );
 
       expect(capabilities.update).toMatchObject({
         command: "yarn global add @example/package-tool@latest",
@@ -2493,7 +2503,10 @@ it.layer(
         const resolve = resolveProviderMaintenanceCapabilitiesEffect(packageToolUpdate, {
           binaryPath: link,
           env: { PATH: "" },
-        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn));
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+        );
 
         expect((yield* resolve).update).toBeNull();
         NodeFS.mkdirSync(

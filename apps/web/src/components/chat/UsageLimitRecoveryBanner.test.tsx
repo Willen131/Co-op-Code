@@ -23,7 +23,15 @@ function bannerDescription(resetAt: Date, timestampFormat: TimestampFormat) {
 
 describe("usageLimitRecoveryBannerItem", () => {
   it.each([
-    ["12-hour", "Resets 5:30 PM"],
+    [
+      "12-hour",
+      `Resets ${new Intl.DateTimeFormat(undefined, {
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true,
+        timeZone: "UTC",
+      }).format(new Date("2026-10-20T17:30:00Z"))}`,
+    ],
     ["24-hour", "Resets 17:30"],
   ] as const)("formats a same-day reset with the %s setting", (timestampFormat, expected) => {
     using _now = vi.spyOn(Date, "now").mockReturnValue(stoppedAt.getTime());

@@ -25,31 +25,25 @@ describe("environmentBootstrap", () => {
     vi.unstubAllGlobals();
   });
 
-  it("uses https descriptor urls when the primary environment uses wss", () => {
-    vi.stubEnv("VITE_HTTP_URL", "https://remote.example.com");
-    vi.stubEnv("VITE_WS_URL", "wss://remote.example.com");
-
+  it("uses the phone browser's private HTTPS origin for HTTP and WebSocket", () => {
+    installTestBrowser("https://computer.example.ts.net/pair");
     expect(resolvePrimaryEnvironmentHttpUrl("/.well-known/coop/environment")).toBe(
-      "https://remote.example.com/.well-known/coop/environment",
+      "https://computer.example.ts.net/.well-known/coop/environment",
     );
-  });
-
-  it("keeps an uppercase wss scheme secure when deriving the http url", () => {
-    vi.stubEnv("VITE_WS_URL", "WSS://remote.example.com");
-
     expect(readPrimaryEnvironmentTarget()?.target).toEqual({
-      httpBaseUrl: "https://remote.example.com/",
-      wsBaseUrl: "wss://remote.example.com/",
+      httpBaseUrl: "https://computer.example.ts.net/",
+      wsBaseUrl: "wss://computer.example.ts.net/",
     });
   });
 
-  it("keeps an uppercase https scheme secure when deriving the websocket url", () => {
-    vi.stubEnv("VITE_HTTP_URL", "HTTPS://remote.example.com");
-
-    expect(readPrimaryEnvironmentTarget()?.target).toEqual({
-      httpBaseUrl: "https://remote.example.com/",
-      wsBaseUrl: "wss://remote.example.com/",
-    });
+  it.each([
+    "http://192.168.1.2/",
+    "https://remote.example.com/",
+    "http://computer.example.ts.net/",
+    "https://computer.example.ts.net:8443/",
+  ])("keeps the primary environment disabled on %s", (url) => {
+    installTestBrowser(url);
+    expect(readPrimaryEnvironmentTarget()).toBeNull();
   });
 
   it("uses the vite proxy for desktop-managed loopback descriptor requests during local dev", () => {

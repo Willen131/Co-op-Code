@@ -39,7 +39,9 @@ version or range. When its package manager supports installing a specific versio
 you can install the recommendation there. Otherwise use the provider's installer
 on the environment's machine. An unlisted version is unverified.
 
-When a provider CLI is behind its latest release, its provider card shows the
+To see available provider updates, turn on **Check for provider updates** under
+**Settings → Providers → Advanced**. Checks are off by default. When a provider
+CLI is behind its latest release, its provider card shows the
 available version. **Update now** runs the installer that owns the CLI
 (Homebrew, mise, or a global npm, pnpm, Yarn, Bun, Volta, or Vite+ install), or
 the CLI's own update command when Co-op Code cannot tell. Claude, Codex, and

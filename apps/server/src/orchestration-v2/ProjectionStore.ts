@@ -486,7 +486,7 @@ export interface ShellSnapshotOptions {
   readonly unsettledOnly?: boolean;
   /**
    * Only the threads sharing this thread's `lineage.rootThreadId`: the root, its forks, and their
-   * subagent trees. The thread may be deleted: forks keep a deleted source's root.
+   * subagent trees. Surviving forks can still be found by their deleted root's ID.
    */
   readonly familyOf?: ThreadId;
   readonly worktreePath?: string;
@@ -8552,11 +8552,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               familyOf === undefined
                 ? sql``
                 : sql` AND CASE WHEN json_valid(t.payload_json)
-                    THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = (
+                    THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END = COALESCE((
                     SELECT json_extract(member.payload_json, '$.lineage.rootThreadId')
                     FROM orchestration_v2_projection_threads member
                     WHERE member.thread_id = ${familyOf}
-                  )`
+                  ), (SELECT thread_id FROM orchestration_v2_deleted_thread_ids WHERE thread_id = ${familyOf}))`
             }${
               worktreePath === undefined
                 ? sql``

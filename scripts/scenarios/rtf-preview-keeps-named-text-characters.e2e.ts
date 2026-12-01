@@ -1,6 +1,6 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 // Java's RTFEditorKit writing "Account<em space>Name<en space>Jean<nonbreaking hyphen>Luc".
 const JDK_RTF = String.raw`{\rtf1\ansi
@@ -17,7 +17,7 @@ test(
     const project = await coop.project("demo", { "contacts.rtf": JDK_RTF });
     const thread = await coop.thread({ project, title: "Review contacts", messages: ["Start"] });
     await coop.open(thread);
-    await expect(screen.getByText("fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
 
     await browser.keyboard.press("Control+p");
     await screen.getByPlaceholder("Search files…").fill("contacts.rtf");

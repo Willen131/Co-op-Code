@@ -51,6 +51,7 @@ export class PrimaryEnvironmentAuth extends Context.Service<
   PrimaryEnvironmentAuth,
   {
     readonly bearerToken: Effect.Effect<Option.Option<string>, ConnectionAttemptError>;
+    readonly mobileAccessOrigin?: string;
   }
 >()("@coop-code/client-runtime/platform/capabilities/PrimaryEnvironmentAuth") {}
 

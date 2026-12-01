@@ -3,12 +3,17 @@ import { scopeProjectRef, scopeThreadRef } from "@coop-code/client-runtime/envir
 import {
   EnvironmentId,
   IssueTrackerKind,
+  NodeId,
   ORCHESTRATION_V2_WS_METHODS,
+  PlanId,
+  ProviderDriverKind,
   RunId,
   ThreadId,
   WS_METHODS,
   type IssueDetail,
   type IssueRef,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2Subagent,
   type ThreadIssueLink,
 } from "@coop-code/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@coop-code/contracts/settings";
@@ -46,12 +51,113 @@ import {
   emitThreadEvent,
   hasPendingAssetUrl,
   installFakeEnvironment,
+  isThreadSubscribed,
   rejectPendingCommand,
+  runningRun,
   threadWithHistory,
   threadWithQuestion,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
 import { act, fakeTimers, render } from "../../test/render";
+
+it("projects live task progress into the parent and opens the child's own checklist", async () => {
+  const parent = threadWithHistory("progress-parent", 1);
+  const child = threadWithHistory("progress-child", 1);
+  const parentRun = runningRun(parent.id, parent.runs[0]!.id, 1, parent.runs[0]!.userMessageId);
+  const childRun = runningRun(child.id, child.runs[0]!.id, 1, child.runs[0]!.userMessageId);
+  const startedAt = parentRun.requestedAt;
+  const nodeId = NodeId.make("progress-root");
+  const childAgent: OrchestrationV2Subagent = {
+    id: NodeId.make("progress-child-agent"),
+    threadId: parent.id,
+    runId: parentRun.id,
+    parentNodeId: nodeId,
+    origin: "app_owned",
+    createdBy: "agent",
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: parentRun.providerInstanceId,
+    providerThreadId: null,
+    childThreadId: child.id,
+    nativeTaskRef: null,
+    prompt: "Inspect dependencies",
+    title: "Dependency audit",
+    model: null,
+    status: "running",
+    result: null,
+    startedAt,
+    completedAt: null,
+    updatedAt: startedAt,
+  };
+  using _environment = installFakeEnvironment([
+    { ...parent, runs: [parentRun] },
+    { ...child, runs: [childRun] },
+  ]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${parent.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  const card = page.getByTestId("task-progress");
+  await expect.element(card.getByText("Task progress", { exact: true })).toBeVisible();
+  const parentPlan: OrchestrationV2PlanArtifact = {
+    id: PlanId.make("progress-parent-plan"),
+    kind: "todo_list",
+    threadId: parent.id,
+    runId: parentRun.id,
+    nodeId,
+    status: "active",
+    steps: [
+      { id: "inspect", text: "Inspect workspace", status: "running" },
+      { id: "check", text: "Run verification", status: "pending" },
+    ],
+  };
+  await emitThreadEvent(parent.id, { type: "plan.updated", payload: parentPlan });
+  await emitThreadEvent(parent.id, { type: "subagent.updated", payload: childAgent });
+  await emitThreadEvent(parent.id, {
+    type: "subagent.updated",
+    payload: {
+      ...childAgent,
+      id: NodeId.make("progress-second-agent"),
+      childThreadId: null,
+      title: "Documentation review",
+      status: "waiting",
+      progress: "Waiting for reference material",
+    },
+  });
+  const trigger = card.getByRole("button", { name: /Task progress/ });
+  await expect.element(trigger.getByText("Inspect workspace", { exact: true })).toBeVisible();
+  await expect.element(trigger.getByText("2 active delegations", { exact: true })).toBeVisible();
+  await expect.element(trigger).toHaveAttribute("aria-expanded", "false");
+  await trigger.click();
+  await expect.element(card.getByText("Run verification", { exact: true })).toBeVisible();
+  await expect.element(card.getByText("Waiting for reference material")).toBeVisible();
+  const childButton = card.getByRole("button", { name: "Dependency audit" });
+  await expect.element(childButton).toBeVisible();
+  await vi.waitFor(() => expect(isThreadSubscribed(child.id)).toBe(true));
+  await emitThreadEvent(child.id, {
+    type: "plan.updated",
+    payload: {
+      ...parentPlan,
+      id: PlanId.make("progress-child-plan"),
+      threadId: child.id,
+      runId: childRun.id,
+      steps: [{ id: "deps", text: "Compare dependency versions", status: "running" }],
+    },
+  });
+  await expect.element(card.getByText("Compare dependency versions")).toBeVisible();
+  await childButton.click();
+  await expect
+    .element(card.getByRole("button", { name: /Task progress.*Compare dependency versions/ }))
+    .toBeVisible();
+  await expect.element(card.getByText("Run verification", { exact: true })).not.toBeInTheDocument();
+});
 
 const PNG = Uint8Array.from(
   atob(
@@ -118,6 +224,7 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
 }));
 
 it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
+  appAtomRegistry.reset();
   const style = document.createElement("style");
   style.textContent = stylesheet;
   document.head.append(style);

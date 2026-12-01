@@ -19,10 +19,14 @@ import { WS_METHODS } from "./rpc.ts";
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
+  [WS_METHODS.serverRefreshUsageMonitor]: AuthProvidersManageScope,
+  [WS_METHODS.serverSetUsageMonitorCredential]: AuthProvidersManageScope,
+  [WS_METHODS.serverClearUsageMonitor]: AuthProvidersManageScope,
   [WS_METHODS.previewClose]: AuthPreviewOperateScope,
   // Stopping a server signals its processes, as closing a terminal does.
   [WS_METHODS.previewStopLocalServer]: AuthTerminalOperateScope,
   [WS_METHODS.serverRunStorageCleanup]: AuthSettingsWriteScope,
+  [WS_METHODS.serverClearCache]: AuthSettingsWriteScope,
   [WS_METHODS.serverDeleteThreadWithScratchFolder]: AuthFilesystemWriteScope,
   // Restarts the server, as an update does.
   [WS_METHODS.serverReclaimDatabaseSpace]: AuthEnvironmentMaintainScope,

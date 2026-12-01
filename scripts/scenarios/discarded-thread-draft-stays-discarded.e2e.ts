@@ -5,7 +5,7 @@ import {
   holdImageCompression,
   pasteWideScreenshot,
 } from "./image-compression-hold.ts";
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 test(
   "A thread draft discarded while its pasted image compresses stays discarded and can be restored",
@@ -16,7 +16,7 @@ test(
     const source = await coop.thread({ project, title: "Screenshot work", messages: ["first"] });
     await coop.thread({ project, title: "Other work", messages: ["first"] });
     await coop.open(source);
-    await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
 
     const composer = screen.getByRole("textbox");
     await composer.fill("Half-written prompt");

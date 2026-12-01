@@ -84,7 +84,7 @@ export function claudeRateLimitEventToUpdate(
   names: ClaudeScopedLimitNames,
 ): ProviderUsageLimitsUpdate | undefined {
   const type: string | undefined = info.rateLimitType;
-  if (!type || typeof info.utilization !== "number") {
+  if (!type || typeof info.utilization !== "number" || !Number.isFinite(info.utilization)) {
     return undefined;
   }
   const usedPercent = info.utilization * 100;

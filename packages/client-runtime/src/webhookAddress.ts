@@ -10,8 +10,17 @@ export interface WebhookAddress {
 
 export function webhookAddress(
   endpoint: ScheduledTaskWebhookEndpoint,
-  _httpBaseUrl: string | null,
+  httpBaseUrl: string | null,
   resolve: MFunctionType = mFallback,
 ): WebhookAddress {
+  if (httpBaseUrl && URL.canParse(httpBaseUrl)) {
+    const base = new URL(httpBaseUrl);
+    if (
+      (base.protocol === "http:" || base.protocol === "https:") &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname)
+    ) {
+      return { address: new URL(endpoint.path, base.origin).href, copyable: true, note: null };
+    }
+  }
   return { address: endpoint.path, copyable: false, note: resolve(msg("Offline")) };
 }

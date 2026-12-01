@@ -1,7 +1,7 @@
 import { expect } from "e2e";
 import type { Browser } from "@e2e-dev/web";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 // Two 1x1 PNGs, one red and one blue, that encode to the same number of bytes.
 const RED_PIXEL =
@@ -29,7 +29,7 @@ test(
     const project = await coop.project("demo");
     const thread = await coop.thread({ project, title: "Screenshots", messages: ["first"] });
     await coop.open(thread);
-    await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
 
     const composer = screen.getByRole("textbox");
     await composer.fill("Compare ");

@@ -125,9 +125,9 @@ describe("Azure DevOps repository keys", () => {
 
   it("gives a repository the same key over SSH as over HTTPS", () => {
     for (const remote of [
-      "git@ssh.dev.azure.com:v3/CoopCode/Platform/CoopCode",
-      "ssh://git@ssh.dev.azure.com:22/v3/CoopCode/Platform/CoopCode",
-      "https://CoopCode@dev.azure.com/CoopCode/Platform/_git/CoopCode",
+      "git@ssh.dev.azure.com:v3/CoopCode/Platform/Coop",
+      "ssh://git@ssh.dev.azure.com:22/v3/CoopCode/Platform/Coop",
+      "https://CoopCode@dev.azure.com/CoopCode/Platform/_git/Coop",
     ]) {
       expect(registry.repositoryKeyFromRemote(remote), remote).toBe(
         "dev.azure.com/coopcode/platform/_git/coop",
@@ -196,8 +196,8 @@ describe("Azure DevOps repository keys", () => {
 
   it("keeps the organization in the host for the legacy visualstudio.com remotes", () => {
     for (const remote of [
-      "CoopCode@vs-ssh.visualstudio.com:v3/CoopCode/Platform/CoopCode",
-      "https://CoopCode.visualstudio.com/Platform/_git/CoopCode",
+      "CoopCode@vs-ssh.visualstudio.com:v3/CoopCode/Platform/Coop",
+      "https://CoopCode.visualstudio.com/Platform/_git/Coop",
     ]) {
       expect(registry.repositoryKeyFromRemote(remote), remote).toBe(
         "coopcode.visualstudio.com/platform/_git/coop",

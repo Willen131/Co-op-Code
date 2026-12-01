@@ -1,7 +1,7 @@
 import { ProviderDriverKind, ProviderInstanceId } from "@coop-code/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { nextTextGeneratorId, textGeneratorBrand } from "./textGenerators";
+import { nextTextGeneratorId, textGeneratorBrand, textGeneratorPreset } from "./textGenerators";
 
 describe("nextTextGeneratorId", () => {
   it("skips ids that would make a selection name another target", () => {
@@ -32,9 +32,23 @@ describe("textGeneratorBrand", () => {
     ["anthropic", "https://proxy.example/v1", "anthropic"],
     ["openaiCompatible", "https://openrouter.ai/api/v1", "openrouter"],
     ["openaiCompatible", "https://api.openai.com/v1", "openai"],
+    ["openaiCompatible", "https://api.deepseek.com/", "deepseek"],
+    ["anthropic", "https://api.minimax.io/anthropic/v1", "minimax"],
     ["openaiCompatible", "http://localhost:11434/v1", "ollama"],
     ["openaiCompatible", "http://localhost:1234/v1", "openaiCompatible"],
   ] as const)("%s at %s shows the %s icon", (kind, baseUrl, brand) => {
     expect(textGeneratorBrand({ kind, baseUrl })).toBe(brand);
   });
+});
+
+it("recognizes saved preset endpoints without hiding custom endpoints on the same host", () => {
+  expect(
+    textGeneratorPreset({ kind: "openaiCompatible", baseUrl: "https://api.deepseek.com/" })?.id,
+  ).toBe("deepseek");
+  expect(
+    textGeneratorPreset({
+      kind: "openaiCompatible",
+      baseUrl: "https://api.deepseek.com/anthropic",
+    }),
+  ).toBeUndefined();
 });

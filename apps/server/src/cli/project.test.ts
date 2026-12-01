@@ -347,7 +347,8 @@ const readNativeThreadState = Effect.fn("ProjectCliTest.readNativeThreadState")(
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const events = yield* EventStore.EventStoreV2;
     return {
-      thread: yield* projections.getThread(threadId),
+      thread: yield* projections.findThread(threadId),
+      deleted: yield* projections.wasThreadDeleted(threadId),
       events: yield* events.read({ threadId }).pipe(Stream.runCollect),
     };
   }).pipe(Effect.provide(layer));
@@ -370,6 +371,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         const threadId = ThreadId.make("project-cli-preserved-thread");
         yield* seedNativeThreads(baseDir, [{ id: threadId, projectId: project.id, archived }]);
         const before = yield* readNativeThreadState(baseDir, threadId);
+        assert.isNotNull(before.thread);
         if (missing) yield* fs.rename(workspaceRoot, `${workspaceRoot}-removed`);
 
         const error = yield* runCli([
@@ -417,6 +419,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
             { id: unrelatedId, projectId: otherProject!.id, archived: false },
           ]);
           const unrelatedBefore = yield* readNativeThreadState(baseDir, unrelatedId);
+          assert.isNotNull(unrelatedBefore.thread);
           if (workspace === "missing") {
             yield* fs.rename(workspaceRoot, `${workspaceRoot}-removed`);
           }
@@ -436,11 +439,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           );
           for (const threadId of [activeId, archivedId]) {
             const state = yield* readNativeThreadState(baseDir, threadId);
-            assert.isNotNull(state.thread.deletedAt);
-            assert.lengthOf(
-              state.events.filter((record) => record.event.type === "thread.deleted"),
-              1,
-            );
+            assert.deepEqual(state, { thread: null, deleted: true, events: [] });
           }
           assert.deepEqual(yield* readNativeThreadState(baseDir, unrelatedId), unrelatedBefore);
           assert.equal(yield* fs.exists(workspaceRoot), workspace === "present");

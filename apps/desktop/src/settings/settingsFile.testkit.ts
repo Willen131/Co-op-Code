@@ -1,3 +1,4 @@
+import { assert } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -27,7 +28,9 @@ export const settingsFileLink = Effect.fn("settingsFileLink")(function* (
     ),
   );
   if (linked) {
-    return { fs, intact: fs.readLink(link).pipe(Effect.map((value) => value === target)) };
+    const originalTarget = yield* fs.readLink(link);
+    assert.equal(path.normalize(originalTarget), path.normalize(target));
+    return { fs, intact: fs.readLink(link).pipe(Effect.map((value) => value === originalTarget)) };
   }
 
   // Windows can deny symlink creation. Keep the real rename and check that it spares the link path.

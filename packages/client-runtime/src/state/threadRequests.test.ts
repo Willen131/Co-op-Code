@@ -131,6 +131,23 @@ describe("declining approvals before sending", () => {
       await sendApprovalFeedback({ ...approval, supportsFeedback: true }, "Safer please.", respond),
     ).toBe(false);
   });
+
+  it("lets the user answer a local expert edit approval", () => {
+    const pending = derivePendingThreadRequests({
+      runtimeRequests: [
+        {
+          ...projection.runtimeRequests[0]!,
+          kind: "file-change",
+          responseCapability: { type: "local_approval" },
+        },
+      ],
+      turnItems: [],
+    });
+    expect(pending.approvals).toMatchObject([
+      { requestId, requestKind: "file-change", responseCapability: "live" },
+    ]);
+    expect(pending.approvals[0]?.supportsFeedback).toBeUndefined();
+  });
 });
 
 describe("pruning resolved user input drafts", () => {

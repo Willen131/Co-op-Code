@@ -737,12 +737,17 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         cwd: process.cwd(),
         baseDir,
         ...derivedPaths,
-        host: undefined,
+        host: "127.0.0.1",
         staticDir: resolved.staticDir,
         devUrl: undefined,
         noBrowser: true,
         startupPresentation: "headless",
         desktopBootstrapToken: undefined,
+        desktopBrowserControlFd: undefined,
+        desktopBrowserFd: undefined,
+        desktopTelemetryControlFd: undefined,
+        desktopTelemetryFd: undefined,
+        resourceMonitorPath: undefined,
         autoBootstrapProjectFromCwd: false,
         logWebSocketEvents: false,
         tailscaleServeEnabled: false,
@@ -969,7 +974,7 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       }),
   );
 
-  it.effect("listens on private networks per COOP_CODE_LAN, else under the service launcher", () =>
+  it.effect("keeps the local server on loopback with launcher and LAN settings", () =>
     Effect.gen(function* () {
       const { join } = yield* Path.Path;
       const baseDir = join(NodeOS.tmpdir(), "coop-cli-config-service-host");
@@ -1000,31 +1005,18 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
         );
 
       // A service installed before COOP_CODE_LAN existed.
-      expect(yield* resolveHost({ connected: true })).toEqual({
-        host: "0.0.0.0",
-        privateNetworkOnly: true,
-      });
-      // `service.env` reaches the server as its environment.
-      expect(yield* resolveHost({ connected: true, env: { COOP_CODE_HOST: "127.0.0.1" } })).toEqual(
-        {
-          host: "127.0.0.1",
-          privateNetworkOnly: undefined,
-        },
+      const local = { host: "127.0.0.1", privateNetworkOnly: undefined };
+      expect(yield* resolveHost({ connected: true })).toEqual(local);
+      expect(yield* resolveHost({ connected: false })).toEqual(local);
+      expect(yield* resolveHost({ connected: true, env: { COOP_CODE_HOST: "0.0.0.0" } })).toEqual(
+        local,
       );
-      expect(yield* resolveHost({ connected: true, env: { COOP_CODE_LAN: "false" } })).toEqual({
-        host: undefined,
-        privateNetworkOnly: undefined,
-      });
-      expect(yield* resolveHost({ connected: false, env: { COOP_CODE_LAN: "true" } })).toEqual({
-        host: "0.0.0.0",
-        privateNetworkOnly: true,
-      });
-      // Without the launcher's IPC channel the context was inherited, e.g. by
-      // `coop-code serve` started from an agent inside the service.
-      expect(yield* resolveHost({ connected: false })).toEqual({
-        host: undefined,
-        privateNetworkOnly: undefined,
-      });
+      expect(yield* resolveHost({ connected: true, env: { COOP_CODE_LAN: "false" } })).toEqual(
+        local,
+      );
+      expect(yield* resolveHost({ connected: false, env: { COOP_CODE_LAN: "true" } })).toEqual(
+        local,
+      );
     }),
   );
 });

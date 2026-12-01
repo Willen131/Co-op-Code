@@ -70,6 +70,8 @@ it("the new-thread project picker follows the manual sidebar project order", asy
 
   const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
   await router.load();
+  // Focus the test iframe before mount so the picker click doesn't also trigger ChatView's window-focus handler.
+  window.focus();
   await using _app = await render(<AppRoot router={router} />, {
     // AppRoot brings its own router.
     router: false,

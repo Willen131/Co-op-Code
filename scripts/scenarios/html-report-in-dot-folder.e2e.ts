@@ -1,6 +1,6 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 test(
   "An explicitly opened HTML report in a dot-prefixed folder renders its contents",
@@ -11,7 +11,7 @@ test(
     });
     const thread = await coop.thread({ project, title: "Review report", messages: ["Start"] });
     await coop.open(thread);
-    await expect(screen.getByText("fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
 
     await browser.keyboard.press("Control+p");
     await screen.getByPlaceholder("Search files…").fill("report.html");

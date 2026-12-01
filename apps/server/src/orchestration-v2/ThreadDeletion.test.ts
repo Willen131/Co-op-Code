@@ -297,7 +297,7 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
           revokeMcpCredential: true,
         },
         { type: "scheduled-tasks.cleanup" },
-        { type: "terminal.cleanup" },
+        { type: "terminal.cleanup", deletedThread: true },
         { type: "preview.cleanup" },
         { type: "attachment.cleanup", attachmentIds: ["shared_file"] },
       ],

@@ -8,7 +8,7 @@ On mobile, choose **Usage** in the workspace navigation.
 
 ## Understand your usage
 
-**Usage** combines Codex, Claude Code, Grok Build, OpenCode, Antigravity, Pi, Muse Code, and Cursor history
+**Usage** combines Codex, Claude Code, Grok Build, OpenCode, Antigravity, Pi, and Muse Code history
 from your connected environments. It shows token use, cache savings, model breakdowns, and estimated API-equivalent
 cost, split by token type and by speed. These estimates are not your subscription bill.
 **Premium** is what Fast and Ultrafast requests cost above standard rates. Cost that cannot be
@@ -31,23 +31,20 @@ OpenCode reads its SQLite database and older JSON history. Antigravity reads loc
 databases, including Coop-managed profiles. Set `OPENCODE_DATA_DIR` or `ANTIGRAVITY_DATA_DIR` on the
 server to read a different data directory; comma-separated paths read multiple directories.
 
-Cursor reads account usage from Cursor's API for the account you signed in with in Co-op Code or set as
-`CURSOR_API_KEY`. This includes headless Co-op Code sessions and desktop usage across machines; the same
-account counts once across connected environments. Co-op Code does not estimate missing tokens from
-conversation text.
-
 Usage includes each configured account's history, including disabled accounts. Custom homes follow
 the account's home setting or its `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, or `GROK_HOME` environment
 variable. Pi reads `~/.pi/agent/sessions`, or the `sessions` directory under
 `PI_CODING_AGENT_DIR`. Set `PI_CODING_AGENT_SESSION_DIR` to read a different session directory.
 To include sessions saved through `--session-dir` or Pi's `sessionDir` setting, set this environment
 variable to the same directory. Pi includes recorded tool and summary costs under `Tools/summaries`.
-Muse Code reads native session history, including child sessions, from the home reported by the
-configured Muse CLI. Its environment settings, including `XDG_DATA_HOME`, apply. Models without
-known prices still contribute tokens and appear as unpriced; set custom prices to estimate their cost.
-Use absolute paths or `~/` paths in the account's environment settings; relative environment paths
-depend on each project's working directory and cannot be reliably discovered by Usage. Accounts
-sharing a history directory count once.
+Muse Code reads native session history, including child sessions, from its local data directory.
+Environment settings, including `XDG_DATA_HOME`, apply. Models without
+known prices still contribute tokens and appear as unpriced. Set custom prices to estimate their cost.
+Use absolute paths or paths starting with `~/` in the account`s environment settings.
+Codex, Claude Code, and Muse Code also support Windows profile and application data variables.
+Codex and Claude Code support an explicit WSL home, such as
+`\\wsl.localhost\Ubuntu\home\dev\.codex`, or a directory under `XDG_CONFIG_HOME` on Linux.
+Accounts sharing a history directory count once.
 
 The server saves its first hostname in `<Co-op Code home>/usage-host-id`, so a recreated container keeps
 its usage identity when Co-op Code home is persisted. Set `COOP_CODE_HOST_ID` to choose the identity
@@ -58,11 +55,11 @@ your app understands. Update the app to include newly supported providers.
 
 On web and desktop, use the environment dropdown to filter costs, tokens, and limits. All
 environments are selected by default. The dropdown shows which environments are still scanning;
-results appear as each one responds, and figures still updating are dimmed. Cursor shows its last
-saved totals first, then updates them when Cursor's API responds.
+results appear as each one responds, and figures still updating are dimmed.
 
-If recent work is missing or a new model shows no cost, refresh to rescan session history and
-update model pricing.
+Refresh Usage to rescan local history and fetch the public LiteLLM price table for estimates. Each running
+environment also checks for updated prices once every 24 hours. If the download fails, Usage
+uses the last saved prices.
 
 ## Set custom model prices
 
@@ -106,7 +103,7 @@ To count only some models, or to leave some out, add `usageModelFilter` to the s
 ```
 
 `include` keeps only the listed models and `exclude` leaves the listed models out. `provider` is
-one of `claude`, `codex`, `cursor`, `grok`, `opencode`, `antigravity`, `pi`, or `muse`; omit it
+one of `claude`, `codex`, `grok`, `opencode`, `antigravity`, `pi`, or `muse`; omit it
 to match a model ID from any provider. Use the model ID that Usage shows without **Map to**, such
 as a provider-prefixed ID for Pi. Filters apply before **Map to**, so a model you leave out is not
 counted under its mapped name. Usage applies each environment's own filter. Remove the setting to
@@ -115,94 +112,60 @@ show every model again.
 If the setting is invalid, Usage ignores it and shows every model, and the next save of any other
 setting removes it from `settings.json`.
 
+## Check API balances and costs
+
+In **Settings → Subscription limits & advanced usage**, select an environment and choose
+**Add usage provider** under **API usage**. Save a key for that provider, enable its switch, then use
+**Refresh API usage** in **Usage**. Choose the region that issued your key for Kimi or MiniMax.
+
+| Provider                    | What Usage shows                             | Credential                                             |
+| --------------------------- | -------------------------------------------- | ------------------------------------------------------ |
+| DeepSeek, Kimi, MiniMax API | Account balance                              | The provider's API key                                 |
+| OpenRouter                  | Remaining credits                            | Management key                                         |
+| OpenAI, Anthropic           | Billed costs across the last seven UTC dates | Organization Admin API key with cost access            |
+| xAI                         | Billed costs across the last seven UTC dates | Management API key with billing access and the team ID |
+| Novita AI                   | Remaining prepaid balance in USD             | API key with balance access                            |
+| Vercel AI Gateway           | Remaining credits for the team               | The team's AI Gateway API key                          |
+| AI/ML API                   | Remaining account credits                    | AI/ML API key                                          |
+
+Search the provider picker by name. It includes billing and console links for services such as
+Gemini API, Qwen, Microsoft Foundry, Hugging Face Inference Providers, GitHub Models,
+Volcengine Ark, Baidu Qianfan, and OpenCode Console. Use **Custom dashboard** to save another
+provider's HTTPS console. Open these links from **Usage** or **Settings** to check the account.
+
 ## Track subscription limits
 
-**Usage → Limits** pools every subscription account it can see per provider, so with several Codex
-or Claude accounts across your enabled environments and hubs you read one number per window rather than a
-list. Each window card shows how much of the pool is left and a bar with one segment per account,
-kept in the same column across windows. Accounts are ordered by their next 5-hour refill, soonest
-first. For an account with no weekly quota left, this is when its session becomes usable again.
-The first available window is used when no account reports a 5-hour limit. A gap means the
-account does not report that window. When the provider reports reset times, the card also says
-when the next reset lands and how much it hands back. The hatched
-part of a segment is what that reset restores. Tap a segment or account row for the account's plan,
-where it is signed in, and its reset time. On web, you can hover too. Codex and Claude accounts
-with banked reset credits show a ticket count and the **Use reset** action in the account details.
-Claude resets are not available when the server runs on macOS, where Claude keeps its login in the
-Keychain. On narrow screens, numbered rows below
-the bar show each account's quota, countdown, and credits. Tap a row to open its details.
+Subscription quota queries default to off. In **Settings → Subscription limits & advanced usage**,
+choose **Add usage provider** under **Subscription limits**. Enable subscription queries, read the
+provider's terms, and confirm the provider's switch.
+Choose **Refresh limits** in **Usage** to see the reported windows, remaining percentages, and
+reset times. The cards identify the source and when the environment last checked it.
 
-The same account signed in on more than one environment, or reported by a hub as well, counts once.
-Filter with the environment dropdown to see what a single machine has.
+Codex can query the official CLI's App Server for limits. Using this source may start the CLI
+for a short read. Local sources use what the runtime has already reported. Claude Code can provide
+limits from ordinary conversations after you enable it. If a runtime, such as Antigravity, provides
+no local windows, Usage reports that no data is available. For MiniMax, add the Token Plan for
+your region and save the plan key. Usage reads the session and weekly limits reported by the
+plan. OpenCode Go shows its five-hour, weekly, and monthly windows with a Go plan API key.
+GLM Coding Plan uses a plan key for the selected Zhipu or Z.ai region and shows the token
+and MCP allowances reported by its quota interface.
 
-When a Claude or Codex account has no overall weekly quota left, its pooled session contribution
-shows 0% left. The next refill depends on both reset times: an exhausted session must also reset,
-and a partly spent session may only regain its unused portion when the week resets. Missing or
-stale reset times have no refill estimate; refresh Limits for a new reading. Claude's
-model-specific weekly allowances keep their reported values.
+You can add dashboard links for plans such as Claude on the web, Kiro, Kimi Code, Cursor,
+GitHub Copilot, and Qwen. The tools' official **/usage** or **/status** commands also show
+limits when offered.
 
-Opening Limits checks the selected connected environments automatically. Each client waits at
-least five minutes between automatic checks of an environment, including after a failed check.
-If a window still looks stale, refresh Limits to re-check every provider and hub.
+Scheduled queries are optional. Choose 15 or 30 minutes for periodic refreshes on the selected
+environment. A failed source reports its error. **Clear credentials and cache** turns off account
+queries and clears the monitoring keys and results saved by this feature.
 
-Pick `/usage-limits` from the composer's command menu, or send it as a message, to check the
-current model's limits without leaving the conversation. The result opens above the composer and
-closes when you dismiss it or send your next message. It uses the same snapshot as **Usage → Limits**, so it does not run the agent or refresh
-anything. The command is offered only for providers that appear under **Usage → Limits**.
-
-To keep them in view on web and desktop, turn on **Usage limits** in **Settings → Appearance → Thread details**, or right-click the thread details card.
-The bottom of the thread details card then shows how much is left in each limit window of the
-current provider account. Some windows, such as a weekly Opus limit, count only one model. Hover a
-row to see when it resets and your pace. Turn on **Context window** to also show the thread's
-context use against the model's limit. A tick on the bar marks where the provider compacts
-automatically, when it reports that point.
-
-OpenCode Go reports its session, weekly, and monthly allowance when OpenCode runs locally in
-the environment. Co-op Code cannot report limits for external OpenCode servers because their credentials
-belong to the remote server. Limits need an OpenCode Go API key, or an OpenCode Console connected
-in OpenCode with an API key. A Console browser sign-in alone does not report them. You can also add
-your Go API key as `OPENCODE_API_KEY` in the OpenCode instance's **Environment variables**, then
-refresh provider status. Cursor reports
-its monthly allowance, including separate Auto and API usage, for `CURSOR_AUTH_TOKEN` when it is set,
-otherwise for the account you signed in with in Co-op Code or set as `CURSOR_API_KEY`.
-Sign-in and API keys report limits only with Cursor's default API endpoint. If you configure a custom
-Cursor endpoint, use an explicit `CURSOR_AUTH_TOKEN` for limits.
-
-Grok reports the remaining subscription allowance and reset time for its current billing period
-after signing in with `grok login`. Explicit `XAI_API_KEY` connections and custom authentication
-or endpoint configurations do not report subscription limits.
-
-Muse Code reports its session and weekly windows and its tier once the Muse CLI has run in a thread.
-Until then it shows no limits. Readings are not kept across a server restart.
-
-API-key accounts may not report subscription limits. This also applies to Claude connections
-using a proxy through `ANTHROPIC_AUTH_TOKEN`.
-
-## Connect a CLIProxyAPI hub
-
-To see pooled accounts, open **Settings → Providers → Usage providers → Add hub**. Choose the
-environment that will connect to the hub and enter its URL and management key.
-
-The hub's Codex, Claude, xAI (shown as Grok) and Antigravity accounts appear under **Usage → Limits**;
-accounts for other providers are not read. Codex accounts show banked reset credits; select an
-account and choose **Use reset** to redeem one. No hub plugin is required.
-
-This connection supplies usage information; configure
-the provider separately to send agent requests through the hub. Remove the hub from the same
-settings section when you no longer need it.
-
-## Subscription usage widget
-
-Add **Subscription usage** from your iOS or Android widget gallery to see remaining Codex and
-Claude quotas. Tap it to open **Usage → Limits**; on Android this works while Co-op Code is running in
-the background, otherwise open the app from the launcher. On iOS, use **Edit Widget** to choose
-Session, Weekly, or both for each provider. Reopen Co-op Code to refresh expired readings.
+The provider and snapshot design was inspired by [CodexBar](https://github.com/steipete/CodexBar),
+copyright © 2026 Peter Steinberger, [MIT](https://github.com/steipete/CodexBar/blob/main/LICENSE).
 
 ## Keyboard shortcuts
 
 On web and desktop, open Usage from the command palette. While on Usage,
-press `C`, `T`, or `L` for Cost, Tokens, or Limits while not typing in a field.
+press `C` or `T` for Cost or Tokens while not typing in a field.
 Use `Ctrl+Shift+1/2/3/4` (`Cmd+Shift+1/2/3/4` on macOS) for the past
-24 hours, 7 days, 30 days, or 90 days. Period shortcuts do nothing on Limits.
+24 hours, 7 days, 30 days, or 90 days.
 Press `Escape` to return to the previous page. Customize these shortcuts in
 **Settings → Keybindings**.

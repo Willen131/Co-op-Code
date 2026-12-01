@@ -6,6 +6,7 @@ import { CONTEXT_CHIP_ACCENTS, contextChipColorVariable } from "./lib/contextChi
 import { appAtomRegistry } from "./rpc/atomRegistry";
 
 import {
+  applyThemeColorPreview,
   applyThemePalette,
   canonicalThemePreference,
   contextChipVariables,
@@ -25,6 +26,7 @@ import {
   resolveDesktopTheme,
   resolveThemeAppearance,
   serializeThemeFile,
+  subscribeToThemePreview,
   COOP_CODE_CHAT_THEME,
   GROVE_THEME,
   updateCustomTheme,
@@ -64,6 +66,31 @@ function contrastRatio(first: string, second: string): number {
   const darker = Math.min(luminance(first), luminance(second));
   return (lighter + 0.05) / (darker + 0.05);
 }
+
+it("notifies chrome subscribers when a preview changes color within the same appearance", () => {
+  const properties = new Map<string, string>();
+  vi.stubGlobal("document", {
+    documentElement: {
+      dataset: {},
+      classList: { toggle: vi.fn() },
+      style: {
+        setProperty: (name: string, value: string) => properties.set(name, value),
+        removeProperty: (name: string) => properties.delete(name),
+      },
+    },
+  });
+  const listener = vi.fn(() => properties.get("--app-theme-chrome"));
+  const unsubscribe = subscribeToThemePreview(listener);
+  try {
+    applyThemeColorPreview({ ...getDefaultThemeColors("dark"), chrome: "#ffffff" }, "dark");
+    applyThemeColorPreview({ ...getDefaultThemeColors("dark"), chrome: "#191d20" }, "dark");
+    expect(listener.mock.results.map(({ value }) => value)).toEqual(["#ffffff", "#191d20"]);
+  } finally {
+    unsubscribe();
+    applyThemePalette("system");
+    vi.unstubAllGlobals();
+  }
+});
 
 describe("theme files", () => {
   it("gives non-Latin theme names distinct stable ids", () => {

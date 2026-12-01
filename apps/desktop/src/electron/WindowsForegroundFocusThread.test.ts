@@ -48,6 +48,8 @@ it("queues focus until the helper is ready", async () => {
 
   assert.isTrue(await focused);
   assert.deepEqual(workerConstructorMock.mock.calls, [["focus.cjs"]]);
+  thread.forget(target.windowId);
+  assert.deepEqual(worker.postMessage.mock.calls.at(-1)?.[0], { type: "forget", windowId: 7 });
   thread.close();
 });
 

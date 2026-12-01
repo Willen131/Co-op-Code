@@ -42,6 +42,15 @@ test(
     await browser.setViewport({ width: 1920, height: 1000 });
     await coop.open(firstThread);
     const openCommit = async (file: string) => {
+      const toggle = screen.getByRole("button", "Toggle thread details panel");
+      await toggle.waitFor();
+      if (
+        await screen
+          .getByRole("button", { name: "Toggle thread details panel", pressed: false })
+          .isVisible()
+      ) {
+        await toggle.tap();
+      }
       await screen.getByRole("button", "Git action options").tap();
       await screen.getByRole("menuitem", "Commit", { exact: true }).tap();
       await screen.getByRole("button", `Open ${file} in editor`, { exact: true }).waitFor();

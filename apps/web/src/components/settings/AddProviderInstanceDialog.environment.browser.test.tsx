@@ -3,7 +3,7 @@ import {
   ProviderDriverKind,
   type AcpRegistrySearchAgent,
 } from "@coop-code/contracts";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { act, render } from "../../../test/render";
@@ -153,6 +153,55 @@ function setup() {
 }
 
 describe("AddProviderInstanceDialog environment routing", () => {
+  it("continues a personal Antigravity instance directly to runtime and account setup", async () => {
+    setup();
+    await using _screen = await render(dialog());
+    if (!radio("Antigravity")) await click("Show more");
+    await act(async () => radio("Antigravity")!.click());
+    await click("Next");
+    await click("Next");
+
+    expect(document.body.textContent).toContain("Google sign-in needs no API key or GCP settings.");
+    expect(document.querySelector("#add-provider-antigravity-apiKey")).toBeNull();
+    expect(document.querySelector("#add-provider-antigravity-gcpProject")).toBeNull();
+    expect(document.querySelector("#add-provider-antigravity-gcpLocation")).toBeNull();
+    expect(input("#add-provider-antigravity-binaryPath").value).toBe("");
+    await click("Continue setup");
+
+    expect(settingsHooks.mutate).toHaveBeenCalledExactlyOnceWith({
+      operation: "create",
+      instanceId: "antigravity",
+      instance: { driver: "antigravity", enabled: true, displayName: "Antigravity" },
+    });
+    expect(actions.onOpenChange).not.toHaveBeenCalled();
+    await expect.element(page.getByRole("heading", { name: "Antigravity setup" })).toBeVisible();
+    await expect.element(page.getByText("Preparing Antigravity setup…")).toBeVisible();
+  });
+
+  it("keeps the API-key option on its existing configuration flow", async () => {
+    setup();
+    await using _screen = await render(dialog());
+    await act(async () => radio("Antigravity")!.click());
+    await click("Next");
+    await click("Next");
+
+    await page.getByRole("combobox", { name: "Sign-in method" }).click();
+    await page.getByRole("option", { name: "Gemini API key" }).click();
+    expect(document.body.textContent).toContain("Gemini or Vertex AI express key.");
+    await click("Add instance");
+    expect(settingsHooks.mutate).toHaveBeenCalledExactlyOnceWith({
+      operation: "create",
+      instanceId: "antigravity",
+      instance: {
+        driver: "antigravity",
+        enabled: true,
+        displayName: "Antigravity",
+        config: { authMethod: "gemini-api-key" },
+      },
+    });
+    expect(actions.onOpenChange).toHaveBeenCalledWith(false);
+  });
+
   it("chooses an unused identity for another account without replacing configured instances", async () => {
     setup();
     settingsHooks.read.mockReturnValue({

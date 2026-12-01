@@ -88,7 +88,7 @@ const serveB = (descriptor: ExecutionEnvironmentDescriptor) =>
 /** Environment A, which links to B. */
 const makeA = (
   descriptor: ExecutionEnvironmentDescriptor,
-  secrets?: typeof ServerSecretStore.layer,
+  secrets?: Parameters<typeof layerLinkingEnvironment>[1],
 ) =>
   layerLinkingEnvironment(descriptor, secrets).pipe(
     Layer.build,
@@ -113,6 +113,17 @@ const probe = (
     arguments: {},
     limits,
     success: Probe,
+  });
+
+const seedStoredLink = (a: Effect.Success<ReturnType<typeof makeA>>, url: string) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    yield* a.sql`
+      INSERT INTO peer_environment_links
+        (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, fenced)
+      VALUES (${box.environmentId}, 'stored-box', 'Box', ${JSON.stringify([url])}, 'auto',
+        ${DateTime.formatIso(now)}, ${DateTime.formatIso(DateTime.add(now, { days: 1 }))}, 1)
+    `;
   });
 
 const linkedSessions = (b: ServedPeer) => b.linkedSessions;
@@ -160,6 +171,24 @@ it.effect("routes peer reads to readers and sees uncommitted link updates", () =
     expect(yield* links.unlink(box.environmentId)).toBe(true);
     expect(yield* links.list).toEqual([]);
   }),
+);
+
+it.effect("refuses new links before contacting the peer even when the beta is requested", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveB(box);
+      const a = yield* makeA(laptop);
+      yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: true });
+      expect(yield* a.links.enabled).toBe(false);
+      const refused = yield* a.links
+        .link({ url: b.url, pairingCode: "unused-code", access: "auto" })
+        .pipe(Effect.flip);
+      expect(refused.reason).toBe("disabled");
+      expect(yield* Ref.get(b.probes)).toBe(0);
+      expect(yield* Ref.get(b.bearers)).toEqual([]);
+      expect(yield* a.links.list).toEqual([]);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect("links with a pairing code, and the peer holds its agents to the limits they carry", () =>
@@ -375,11 +404,24 @@ it.effect("never sends a link's token to an address that stops answering as that
   Effect.scoped(
     Effect.gen(function* () {
       const b = yield* serveB(box);
-      const a = yield* makeA(laptop);
-      const pairing = yield* b.auth.issuePairingCredential();
-      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
-      yield* probe(a);
-      expect((yield* Ref.get(b.bearers)).length).toBeGreaterThan(0);
+      const issued = yield* b.auth.issueMcpClientSession({
+        label: "Co-op Code · Laptop",
+        access: "auto",
+        peerLink: true,
+        client: { deviceType: "bot" },
+      });
+      const secrets = Layer.effect(
+        ServerSecretStore.ServerSecretStore,
+        ServerSecretStore.make.pipe(
+          Effect.tap((store) => store.set("stored-box", new TextEncoder().encode(issued.token))),
+        ),
+      );
+      const a = yield* makeA(laptop, secrets);
+      yield* seedStoredLink(a, b.url);
+      expect((yield* probe(a).pipe(Effect.flip)).message).toContain(
+        "has Linked environments turned off",
+      );
+      expect(yield* Ref.get(b.bearers)).toContain(`Bearer ${issued.token}`);
 
       // The address now answers as another environment, as a reused LAN address would.
       yield* Ref.set(b.descriptor, descriptorOf("environment-impostor", "Impostor"));
@@ -568,8 +610,7 @@ it.effect("reads one stored link without asking the peer", () =>
     Effect.gen(function* () {
       const b = yield* serveB(box);
       const a = yield* makeA(laptop);
-      const pairing = yield* b.auth.issuePairingCredential();
-      yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+      yield* seedStoredLink(a, b.url);
       yield* Ref.set(b.probes, 0);
 
       const stored = yield* a.links.get(box.environmentId);
@@ -633,8 +674,7 @@ it.effect(
           ),
         );
         const a = yield* makeA(laptop, racing);
-        const pairing = yield* b.auth.issuePairingCredential();
-        yield* a.links.link({ url: b.url, pairingCode: pairing.credential, access: "auto" });
+        yield* seedStoredLink(a, b.url);
 
         yield* Ref.set(beforeGet, Effect.orDie(Effect.asVoid(a.links.unlink(box.environmentId))));
         const forgotten = yield* probe(a).pipe(Effect.flip);

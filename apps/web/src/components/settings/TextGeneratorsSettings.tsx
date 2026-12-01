@@ -11,7 +11,7 @@ import { pickModelSelection } from "@coop-code/shared/model";
 import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { CheckIcon, MoreVertical, PlusIcon, ServerIcon } from "lucide-react";
+import { CheckIcon, ChevronRightIcon, MoreVertical, PlusIcon } from "lucide-react";
 import { useState } from "react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 
@@ -28,6 +28,7 @@ import {
   type TextGeneratorPreset,
   textGeneratorBrand,
   textGeneratorDisplayName,
+  textGeneratorPreset,
 } from "../../textGenerators";
 import { getTextGenerationModelOptionsByInstance } from "../../modelSelection";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
@@ -42,6 +43,7 @@ import {
   AlertDialogTitle,
 } from "../ui/alert-dialog";
 import { Button } from "../ui/button";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { RefreshIcon } from "../ui/refresh-icon";
 import { toastManager } from "../ui/toast";
 import {
@@ -57,8 +59,9 @@ import { Input } from "../ui/input";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
 import { Label } from "../ui/label";
 import { Spinner } from "../ui/spinner";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
-import { WizardFooter, WizardHeader, WizardPanel, WizardPopup, WizardSteps } from "../ui/wizard";
+import { WizardFooter, WizardHeader, WizardPanel, WizardPopup } from "../ui/wizard";
 import { SecretSourceInput, useSecretSources } from "./SecretSourceInput";
 import { useSearchableSetting } from "./settingsSearch";
 import { SETTINGS_PICKER_TRIGGER_CLASSNAME, SettingsRow, SettingsSection } from "./settingsLayout";
@@ -246,8 +249,6 @@ export function TextGeneratorsSettings({
   );
 }
 
-const STEPS = [msg("Connect", { $context: "wizard step" }), msg("Use it")] as const;
-
 /** Text tasks a generator can write, in the order the settings pages show them. */
 const TASKS = [
   { key: "textGenerationModelSelection", label: msg("Thread titles and other generated text") },
@@ -258,11 +259,6 @@ const TASKS = [
   { key: "speechPostProcessingModelSelection", label: msg("Voice transcript cleanup") },
 ] as const;
 
-/**
- * Connect checks the settings by listing the service's models and saves the generator; Use it then
- * shows each text task's model picker, so any of them can switch to it. The key goes once to the
- * environment's secret storage; settings keep only a redaction marker.
- */
 function TextGeneratorWizard({
   environmentId,
   editing,
@@ -281,7 +277,6 @@ function TextGeneratorWizard({
   const messages = useMessages();
   const gt = useGT();
   const existing = editing === "new" ? null : editing.config;
-  const [step, setStep] = useState(0);
   const [preset, setPreset] = useState(TEXT_GENERATOR_PRESETS[0]!);
   const [baseUrl, setBaseUrl] = useState(existing?.baseUrl ?? preset.baseUrl);
   const [label, setLabel] = useState(existing?.label ?? "");
@@ -292,7 +287,7 @@ function TextGeneratorWizard({
   const [keyValid, setKeyValid] = useState(true);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
-  const [modelCount, setModelCount] = useState(0);
+  const [modelCount, setModelCount] = useState<number | null>(null);
   // Fixed once saved, so editing the form again after Back updates the same generator.
   const [savedId, setSavedId] = useState<ProviderInstanceId | null>(
     editing === "new" ? null : editing.id,
@@ -310,11 +305,8 @@ function TextGeneratorWizard({
     enabled: existing?.enabled ?? true,
   });
   const keyRequired = existing === null && preset.id !== "custom";
-  // Presets know their URL; only a custom endpoint, or one already saved as such, asks for it.
-  const showBaseUrl =
-    existing === null
-      ? preset.id === "custom"
-      : !["openai", "anthropic", "openrouter"].includes(textGeneratorBrand(existing));
+  const baseUrlEditable =
+    existing === null ? preset.id === "custom" : !textGeneratorPreset(existing);
   const canConnect = keyValid && Option.isSome(config) && (!keyRequired || apiKey !== "");
   const name = Option.isSome(config)
     ? textGeneratorDisplayName(config.value, messages)
@@ -335,7 +327,6 @@ function TextGeneratorWizard({
     onSave(id, config.value);
     setSavedId(id);
     setModelCount(result.models.length);
-    setStep(1);
   };
 
   return (
@@ -355,16 +346,9 @@ function TextGeneratorWizard({
           description={gt(
             "Writes thread titles, commit messages, and other short text without starting a coding agent. Your API key is stored on this environment.",
           )}
-        >
-          <WizardSteps
-            steps={STEPS.map((step) => messages(step))}
-            currentStep={step}
-            isStepDisabled={(index) => index > step}
-            onStepChange={setStep}
-          />
-        </WizardHeader>
+        />
         <WizardPanel>
-          {step === 0 ? (
+          {modelCount === null ? (
             <form
               className="grid gap-4"
               onSubmit={(event) => {
@@ -378,64 +362,50 @@ function TextGeneratorWizard({
                     <span className="text-sm font-medium">
                       <T>Service</T>
                     </span>
-                    <div
-                      role="radiogroup"
-                      aria-label={gt("Service")}
-                      className="grid grid-cols-2 gap-2 sm:grid-cols-4"
-                    >
-                      {TEXT_GENERATOR_PRESETS.map((candidate) => {
-                        const selected = candidate.id === preset.id;
-                        return (
-                          <button
-                            key={candidate.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={selected}
-                            className={
-                              selected
-                                ? "flex flex-col items-center gap-2 rounded-lg border border-primary bg-primary/5 px-2 py-3 text-sm font-medium text-foreground ring-1 ring-primary ring-inset outline-none focus-visible:ring-2 focus-visible:ring-inset"
-                                : "flex flex-col items-center gap-2 rounded-lg border bg-background px-2 py-3 text-sm text-muted-foreground outline-none hover:bg-accent/50 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
-                            }
-                            onClick={() => {
-                              setPreset(candidate);
-                              setBaseUrl(candidate.baseUrl);
-                              setCheckError(null);
-                            }}
-                          >
-                            {candidate.id === "custom" ? (
-                              <ServerIcon className="size-5" aria-hidden />
-                            ) : (
-                              <ProviderInstanceIcon
-                                driverKind={textGeneratorBrand(candidate)}
-                                displayName={candidate.label}
-                                badgeContent="none"
-                              />
-                            )}
-                            {candidate.id === "custom" ? gt("Custom") : candidate.label}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                ) : null}
-                {showBaseUrl ? (
-                  <div className="grid gap-1.5">
-                    <Label htmlFor="text-generator-url">
-                      <T>Base URL</T>
-                    </Label>
-                    <Input
-                      id="text-generator-url"
-                      placeholder="http://localhost:11434/v1"
-                      value={baseUrl}
-                      onChange={(event) => {
-                        setBaseUrl(event.target.value);
+                    <Select
+                      value={preset.id}
+                      disabled={checking}
+                      onValueChange={(id) => {
+                        const candidate = TEXT_GENERATOR_PRESETS.find((option) => option.id === id);
+                        if (!candidate || candidate.id === preset.id) return;
+                        setPreset(candidate);
+                        setBaseUrl(candidate.baseUrl);
+                        setKeyDraft("");
                         setCheckError(null);
                       }}
-                      spellCheck={false}
-                      autoFocus={existing === null && preset.id === "custom"}
-                    />
+                    >
+                      <SelectTrigger aria-label={gt("Service")}>
+                        <SelectValue>
+                          {preset.id === "custom" ? gt("Custom") : messages(preset.label)}
+                        </SelectValue>
+                      </SelectTrigger>
+                      <SelectPopup align="start" alignItemWithTrigger={false}>
+                        {TEXT_GENERATOR_PRESETS.map((candidate) => (
+                          <SelectItem key={candidate.id} value={candidate.id}>
+                            {candidate.id === "custom" ? gt("Custom") : messages(candidate.label)}
+                          </SelectItem>
+                        ))}
+                      </SelectPopup>
+                    </Select>
                   </div>
                 ) : null}
+                <div className="grid gap-1.5">
+                  <Label htmlFor="text-generator-url">
+                    <T>Base URL</T>
+                  </Label>
+                  <Input
+                    id="text-generator-url"
+                    placeholder="http://localhost:11434/v1"
+                    value={baseUrl}
+                    readOnly={!baseUrlEditable}
+                    onChange={(event) => {
+                      setBaseUrl(event.target.value);
+                      setCheckError(null);
+                    }}
+                    spellCheck={false}
+                    autoFocus={existing === null && preset.id === "custom"}
+                  />
+                </div>
                 <div className="grid gap-1.5">
                   <Label htmlFor="text-generator-key">
                     {keyRequired ? gt("API key") : gt("API key (optional)")}
@@ -481,37 +451,47 @@ function TextGeneratorWizard({
             </form>
           ) : (
             <div className="grid gap-4">
-              <p className="text-sm text-muted-foreground">
+              <p role="status" className="text-sm text-muted-foreground">
                 {gt(
-                  "{count, plural, one {{name} is connected and lists {count} model. Switch any of these to it, or keep what they use now.} other {{name} is connected and lists {count} models. Switch any of these to it, or keep what they use now.}}",
+                  "{count, plural, one {{name} is connected and lists {count} model.} other {{name} is connected and lists {count} models.}}",
                   { name, count: modelCount },
                 )}
               </p>
-              {/* One grid for all rows, so pickers and Test buttons line up in columns. */}
-              <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-4">
-                {TASKS.map((task) => (
-                  <TextGenerationTaskPicker
-                    key={task.key}
-                    environmentId={environmentId}
-                    providers={providers}
-                    settingKey={task.key}
-                    label={messages(task.label)}
+              <Collapsible>
+                <CollapsibleTrigger className="group flex min-h-8 items-center gap-1.5 rounded-md text-start text-sm font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+                  <ChevronRightIcon
+                    aria-hidden
+                    className="size-4 shrink-0 group-data-panel-open:rotate-90 rtl:rotate-180"
                   />
-                ))}
-              </div>
+                  <T>Text generation models (optional)</T>
+                </CollapsibleTrigger>
+                <CollapsiblePanel animate={false}>
+                  <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-4 pt-3">
+                    {TASKS.map((task) => (
+                      <TextGenerationTaskPicker
+                        key={task.key}
+                        environmentId={environmentId}
+                        providers={providers}
+                        settingKey={task.key}
+                        label={messages(task.label)}
+                      />
+                    ))}
+                  </div>
+                </CollapsiblePanel>
+              </Collapsible>
             </div>
           )}
         </WizardPanel>
         <WizardFooter
           leading={
-            step > 0 ? (
-              <Button variant="ghost" onClick={() => setStep(0)}>
+            modelCount !== null ? (
+              <Button variant="ghost" onClick={() => setModelCount(null)}>
                 <T>Back</T>
               </Button>
             ) : null
           }
         >
-          {step === 0 ? (
+          {modelCount === null ? (
             <>
               <Button variant="outline" onClick={onClose}>
                 <T>Cancel</T>
@@ -522,7 +502,6 @@ function TextGeneratorWizard({
               </Button>
             </>
           ) : (
-            // Connect's button unmounts here; without this, focus lands on the step list.
             <Button autoFocus onClick={onClose}>
               <T>Done</T>
             </Button>

@@ -28,6 +28,7 @@ export async function acquireServiceSelectionLock(selectionPath: string): Promis
   NodeFS.mkdirSync(candidate, { mode: 0o700 });
   try {
     NodeFS.writeFileSync(NodePath.join(candidate, owner), "", { mode: 0o600 });
+    let retriedMissingLock = false;
     while (true) {
       try {
         // Publish the owner atomically; rename cannot replace another populated directory.
@@ -37,8 +38,20 @@ export async function acquireServiceSelectionLock(selectionPath: string): Promis
           removeEmptyLock();
         };
       } catch (error) {
-        if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? ""))
+        const code = (error as NodeJS.ErrnoException).code;
+        // Windows reports EPERM when the destination is an occupied lease directory.
+        // oxlint-disable-next-line coop/no-global-process-runtime -- The standalone launcher runs without Effect.
+        if (code === "EPERM" && process.platform === "win32") {
+          const target = NodeFS.lstatSync(lock, { throwIfNoEntry: false });
+          if (!target && !retriedMissingLock) {
+            retriedMissingLock = true;
+            continue;
+          }
+          if (!target?.isDirectory()) throw error;
+        } else if (code !== "EEXIST" && code !== "ENOTEMPTY") {
           throw error;
+        }
+        retriedMissingLock = false;
       }
       let owners: string[];
       try {

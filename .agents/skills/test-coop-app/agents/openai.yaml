@@ -1,4 +1,0 @@
-interface:
-  display_name: "Co-op Code App Testing"
-  short_description: "Test web and desktop in Co-op Code's Browser panel"
-  default_prompt: "Use $test-coop-app to verify the affected web or desktop flow through Co-op Code's Browser panel."

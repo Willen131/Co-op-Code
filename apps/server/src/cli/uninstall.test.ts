@@ -173,13 +173,21 @@ it.layer(NodeServices.layer)("coop-code uninstall launcher", (it) => {
       // A script launcher execs by absolute path, so argv0 names the executable.
       const scriptDir = path.join(root, "script-bin");
       const script = path.join(scriptDir, "coop-code");
+      const nativeWindows = path.sep !== "/";
       yield* fs.makeDirectory(scriptDir);
       yield* fs.writeFileString(script, posixLauncherScript(exe), { mode: 0o755 });
+      const onPath = nativeWindows ? path.join(scriptDir, "coop-code.cmd") : script;
+      const nativeExe = nativeWindows ? `${exe}.exe` : exe;
+      if (nativeWindows) {
+        yield* fs.writeFileString(nativeExe, "");
+        yield* fs.writeFileString(onPath, `@echo off\r\n"${nativeExe}" %*`);
+      }
       assert.equal(
-        yield* findOwnedLauncher({ launchedAs: exe, versionsDir }).pipe(
+        yield* findOwnedLauncher({ launchedAs: nativeExe, versionsDir }).pipe(
+          Effect.provideService(HostProcess.Platform, nativeWindows ? "win32" : "linux"),
           Effect.provideService(HostProcess.Environment, { PATH: scriptDir }),
         ),
-        script,
+        onPath,
       );
       const editedScript = path.join(scriptDir, "coop-edited");
       yield* fs.writeFileString(editedScript, `${posixLauncherScript(exe)}# mine\n`);

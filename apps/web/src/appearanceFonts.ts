@@ -88,14 +88,23 @@ export function applyAppearanceFontVariables(
     }
   }
 
-  const markerWidth = probeWidth(
-    appearanceFontStack(preferences.sans, DEFAULT_SANS_FONT_STACK),
-    LIST_MARKER_PROBE_TEXT,
-  );
-  if (markerWidth === null) {
-    root.style.removeProperty("--list-marker-sans");
+  // DOM and canvas can resolve a generic font to different metrics on Windows.
+  const marker = root.ownerDocument.createElement("span");
+  marker.style.cssText =
+    "position:fixed;visibility:hidden;white-space:pre;width:max-content;font-variant-numeric:tabular-nums";
+  marker.style.fontSize = `${PROBE_FONT_SIZE}px`;
+  marker.style.fontFamily = appearanceFontStack(preferences.sans, DEFAULT_SANS_FONT_STACK);
+  marker.textContent = LIST_MARKER_PROBE_TEXT;
+  root.append(marker);
+  const markerWidth = Number.parseFloat(getComputedStyle(marker).width);
+  marker.remove();
+  if (Number.isFinite(markerWidth)) {
+    root.style.setProperty(
+      "--list-marker-sans",
+      `${Math.ceil((markerWidth / PROBE_FONT_SIZE) * 1000) / 1000}em`,
+    );
   } else {
-    root.style.setProperty("--list-marker-sans", `${(markerWidth / PROBE_FONT_SIZE).toFixed(3)}em`);
+    root.style.removeProperty("--list-marker-sans");
   }
 
   root.style.fontSize = `${clampInterfaceFontSize(preferences.sizeInterface)}px`;

@@ -150,7 +150,7 @@ const TailscaleStatusSelf = Schema.Struct({
 
 const TailscaleStatusJson = Schema.Struct({
   BackendState: Schema.optional(Schema.Unknown),
-  Self: Schema.optional(TailscaleStatusSelf),
+  Self: Schema.optional(Schema.NullOr(TailscaleStatusSelf)),
 });
 
 export type TailscaleStatusJson = typeof TailscaleStatusJson.Type;
@@ -306,6 +306,57 @@ const readTailscaleOutput = Effect.fn("tailscale.readTailscaleOutput")(function*
 
 export const readTailscaleStatus = readTailscaleOutput("status", ["status", "--json"]).pipe(
   Effect.flatMap(parseTailscaleStatus),
+);
+
+const MobileIdentityJson = Schema.Struct({
+  CurrentTailnet: Schema.optional(
+    Schema.NullOr(
+      Schema.Struct({
+        MagicDNSEnabled: Schema.optional(Schema.Boolean),
+      }),
+    ),
+  ),
+  Self: Schema.optional(Schema.NullOr(Schema.Struct({ UserID: Schema.optional(Schema.Number) }))),
+  User: Schema.optional(
+    Schema.NullOr(
+      Schema.Record(
+        Schema.String,
+        Schema.Struct({
+          LoginName: Schema.optional(Schema.String),
+        }),
+      ),
+    ),
+  ),
+});
+const decodeMobileIdentity = Schema.decodeEffect(Schema.fromJsonString(MobileIdentityJson));
+
+export const parseTailscaleMobileStatus = Effect.fn("tailscale.parseMobileStatus")(function* (
+  raw: string,
+) {
+  const status = yield* parseTailscaleStatus(raw);
+  const identity = yield* decodeMobileIdentity(raw).pipe(
+    Effect.mapError((cause) => new TailscaleStatusParseError({ cause })),
+  );
+  const host = status.magicDnsName?.toLowerCase();
+  const login =
+    identity.Self?.UserID === undefined
+      ? null
+      : identity.User?.[String(identity.Self.UserID)]?.LoginName?.trim().toLowerCase() || null;
+  return {
+    running: status.running === true,
+    origin:
+      identity.CurrentTailnet?.MagicDNSEnabled !== false &&
+      host &&
+      /^[a-z0-9-]+\.[a-z0-9-]+\.ts\.net$/u.test(host)
+        ? `https://${host}`
+        : null,
+    httpsReady: status.httpsServeEnabled === true,
+    login,
+  };
+});
+
+export const readTailscaleMobileStatus = readTailscaleOutput("status", ["status", "--json"]).pipe(
+  Effect.flatMap(parseTailscaleMobileStatus),
 );
 
 const TailscaleExitNodeJson = Schema.Struct({
@@ -551,10 +602,52 @@ const TailscaleServeStatusJson = Schema.Struct({
   // A Tailscale Service's routes, and those of each `tailscale serve` still running in the foreground.
   Services: Schema.optional(Schema.Record(Schema.String, TailscaleServeConfigJson)),
   Foreground: Schema.optional(Schema.Record(Schema.String, TailscaleServeConfigJson)),
+  AllowFunnel: Schema.optional(Schema.Record(Schema.String, Schema.Boolean)),
 });
 // A node without any Serve configuration prints `null`.
 const decodeTailscaleServeStatusJson = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.NullOr(TailscaleServeStatusJson)),
+);
+
+export function parseMobileServeRoute(raw: string, origin: string, targetPort: number) {
+  const parsed = decodeTailscaleServeStatusJson(raw);
+  if (Option.isNone(parsed)) return "unknown" as const;
+  const config = parsed.value;
+  const port = DEFAULT_TAILSCALE_SERVE_PORT;
+  const hasPort = (hostPort: string) => hostPort.endsWith(`:${port}`);
+  if (
+    Object.entries(config?.AllowFunnel ?? {}).some(
+      ([address, allowed]) => hasPort(address) && allowed,
+    )
+  ) {
+    return "public" as const;
+  }
+  const holder = (entry: typeof TailscaleServeConfigJson.Type) =>
+    entry.TCP?.[String(port)] !== undefined || Object.keys(entry.Web ?? {}).some(hasPort);
+  if (
+    Object.values(config?.Foreground ?? {}).some(holder) ||
+    Object.values(config?.Services ?? {}).some(holder)
+  )
+    return "other" as const;
+  const sites = Object.entries(config?.Web ?? {}).filter(([address]) => hasPort(address));
+  if (config?.TCP?.[String(port)]?.TCPForward !== undefined) return "other" as const;
+  if (sites.length === 0)
+    return Object.hasOwn(config?.TCP ?? {}, String(port)) ? ("other" as const) : ("none" as const);
+  const [site] = sites;
+  if (sites.length !== 1 || site?.[0] !== `${new URL(origin).hostname}:${port}`)
+    return "other" as const;
+  const handlers = site[1].Handlers ?? {};
+  return Object.keys(handlers).length === 1 &&
+    handlers["/"]?.Proxy === `http://127.0.0.1:${targetPort}`
+    ? ("ours" as const)
+    : ("other" as const);
+}
+
+export const readMobileServeRoute = Effect.fn("tailscale.readMobileServeRoute")(
+  (origin: string, targetPort: number) =>
+    readTailscaleOutput("serve", ["serve", "status", "--json"]).pipe(
+      Effect.map((raw) => parseMobileServeRoute(raw, origin, targetPort)),
+    ),
 );
 
 /**

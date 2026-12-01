@@ -104,7 +104,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
       <Button
         key={option.decision}
         variant={option.decision === "accept" ? "default" : "outline"}
-        size="multiline"
+        size="touch-multiline"
         disabled={blocked}
         aria-description={option.warning}
         onClick={() => {

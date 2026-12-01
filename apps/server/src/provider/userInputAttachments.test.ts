@@ -26,9 +26,19 @@ import { appendUserInputAttachmentPaths } from "./userInputAttachments.ts";
 
 vi.mock("node:child_process", { spy: true });
 
-const layer = Layer.merge(
-  ServerConfig.layerTest(process.cwd(), { prefix: "coop-answer-paths-" }),
-  DocumentText.layer,
+const layer = Layer.unwrap(
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* Effect.acquireRelease(
+      fs.makeTempDirectory({ prefix: "coop-answer-paths-" }),
+      // Windows can briefly report ENOTEMPTY while removing the attachment sidecars.
+      (dir) => Effect.promise(() => NodeFS.promises.rm(dir, { recursive: true, maxRetries: 3 })),
+    );
+    return Layer.merge(
+      ServerConfig.layerTest(process.cwd(), yield* fs.realPath(root)),
+      DocumentText.layer,
+    );
+  }),
 ).pipe(Layer.provideMerge(NodeServices.layer));
 const attachment = {
   type: "file" as const,

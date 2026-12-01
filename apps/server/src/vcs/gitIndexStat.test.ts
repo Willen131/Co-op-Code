@@ -1,10 +1,11 @@
-// @effect-diagnostics nodeBuiltinImport:off - Fixtures drive git and cp directly and read raw stat data.
+// @effect-diagnostics nodeBuiltinImport:off - Fixtures drive git directly and read raw stat data.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import { symlinksSupported } from "@coop-code/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 
@@ -25,6 +26,7 @@ const makeCopiedCheckout = Effect.acquireRelease(
     const repo = NodePath.join(root, "repo");
     NodeFS.mkdirSync(repo);
     git(repo, ["init", "-q"]);
+    git(repo, ["config", "core.symlinks", "true"]);
     git(repo, ["config", "filter.probe.clean", "echo read >> ../clean-runs; cat"]);
     NodeFS.writeFileSync(NodePath.join(repo, ".gitattributes"), "*.txt filter=probe\n");
     NodeFS.mkdirSync(NodePath.join(repo, "nested"));
@@ -44,17 +46,18 @@ const makeCopiedCheckout = Effect.acquireRelease(
       ["-c", "index.version=2", `--work-tree=${source}`, "read-tree", "--reset", "-u", tree],
       env,
     );
-    // Old mtimes keep every entry clear of Git's racy-clean re-read.
-    for (const name of ["a.txt", "nested/b.txt", "run.sh", ".gitattributes"]) {
-      NodeFS.utimesSync(NodePath.join(source, name), 1_000_000, 1_000_000);
+    // Give both checkouts identical old mtimes, including the link itself, to avoid racy-clean reads.
+    const copy = NodePath.join(root, "copy");
+    NodeFS.cpSync(source, copy, { recursive: true, verbatimSymlinks: true });
+    for (const name of ["a.txt", "nested/b.txt", "run.sh", ".gitattributes", "link"]) {
+      NodeFS.lutimesSync(NodePath.join(source, name), 1_000_000, 1_000_000);
+      NodeFS.lutimesSync(NodePath.join(copy, name), 1_000_000, 1_000_000);
     }
     git(
       repo,
       ["-c", "index.version=2", `--work-tree=${source}`, "update-index", "-q", "--refresh"],
       env,
     );
-    const copy = NodePath.join(root, "copy");
-    NodeChildProcess.execFileSync("cp", ["-a", source, copy]);
     // Setup ran the filter itself; only reads after this point count.
     NodeFS.rmSync(NodePath.join(root, "clean-runs"), { force: true });
     return { root, repo, source, sourceIndex, copy };
@@ -71,30 +74,38 @@ const statAll = (root: string, paths: ReadonlyArray<string>) =>
     }
   });
 
-// The feature is macOS-only; the fixtures need symlinks.
 describe.skipIf(!symlinksSupported)("restatIndex", () => {
-  it.effect("makes Git trust copied files without reading them", () =>
-    Effect.gen(function* () {
-      const { root, repo, sourceIndex, copy } = yield* makeCopiedCheckout;
-      const parsed = parseIndex(NodeFS.readFileSync(sourceIndex));
-      assert.isNotNull(parsed);
-      const paths = parsed!.entries.map((entry) => entry.path);
-      assert.deepStrictEqual(paths, [".gitattributes", "a.txt", "link", "nested/b.txt", "run.sh"]);
+  // Git for Windows stores zero inodes and re-reads files after POSIX stat data is written.
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "makes Git trust copied files without reading them",
+    () =>
+      Effect.gen(function* () {
+        const { root, repo, sourceIndex, copy } = yield* makeCopiedCheckout;
+        const parsed = parseIndex(NodeFS.readFileSync(sourceIndex));
+        assert.isNotNull(parsed);
+        const paths = parsed!.entries.map((entry) => entry.path);
+        assert.deepStrictEqual(paths, [
+          ".gitattributes",
+          "a.txt",
+          "link",
+          "nested/b.txt",
+          "run.sh",
+        ]);
 
-      const restated = restatIndex(parsed!, statAll(copy, paths), { verify: true });
-      assert.isNotNull(restated);
-      const copyIndex = NodePath.join(root, "copy.index");
-      NodeFS.writeFileSync(copyIndex, restated!);
-      const status = git(
-        repo,
-        [`--work-tree=${copy}`, "status", "--porcelain", "--untracked-files=no"],
-        {
-          GIT_INDEX_FILE: copyIndex,
-        },
-      );
-      assert.equal(status, "");
-      assert.isFalse(NodeFS.existsSync(NodePath.join(root, "clean-runs")));
-    }),
+        const restated = restatIndex(parsed!, statAll(copy, paths), { verify: true });
+        assert.isNotNull(restated);
+        const copyIndex = NodePath.join(root, "copy.index");
+        NodeFS.writeFileSync(copyIndex, restated!);
+        const status = git(
+          repo,
+          [`--work-tree=${copy}`, "status", "--porcelain", "--untracked-files=no"],
+          {
+            GIT_INDEX_FILE: copyIndex,
+          },
+        );
+        assert.equal(status, "");
+        assert.isFalse(NodeFS.existsSync(NodePath.join(root, "clean-runs")));
+      }),
   );
 
   it.effect("rejects a copy whose file no longer matches what Git recorded", () =>

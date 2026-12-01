@@ -6,13 +6,18 @@ which models and account access are available through this agent.
 
 ## Set up Antigravity
 
-On web or desktop, open **Settings > Providers**, choose the environment that runs
-your project, and enable Antigravity. Install its runtime there, then choose
-**Sign in** and complete the browser sign-in. Wait for Co-op Code to confirm
-account access and load models before starting a thread.
+On web or desktop, open **Settings > Providers** and choose the environment that runs
+your project. Add Antigravity and select **Google account** for personal sign-in. Keep the
+executable path on **Automatic** unless you have a custom runtime. Choose **Continue setup**
+to save the instance and open its setup controls.
+
+If the runtime is missing, choose **Install Antigravity**. Once it is installed, choose
+**Sign in with Google** and **Open browser**. Paste the authorization code back into
+Co-op Code if Google shows one. Wait for Co-op Code to confirm the account and load models.
+If you choose **Finish later**, reopen the instance under **Settings > Providers** to resume.
 
 Installation continues if you leave settings or reconnect. Setup requires
-permission to operate the environment; update an older server if it does not offer
+permission to manage providers on the environment. Update an older server if it does not offer
 Antigravity setup.
 
 ### Sign in from a remote device

@@ -5,7 +5,9 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
+import { CHAT_BROWSER_PARTITION } from "@coop-code/contracts";
 import * as NetService from "@coop-code/shared/Net";
+import * as Electron from "electron";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
@@ -19,6 +21,7 @@ import * as DesktopCliShim from "./DesktopCliShim.ts";
 import * as DesktopCliCommand from "./DesktopCliCommand.ts";
 import * as DesktopApplicationMenu from "../window/DesktopApplicationMenu.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
+import { fixedChatBrowserProxy } from "../webChat/ChatBrowserProxy.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
 import * as DesktopBackendManager from "../backend/DesktopBackendManager.ts";
 import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
@@ -30,8 +33,10 @@ import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandler.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopPreReadyPlatform from "./DesktopPreReadyPlatform.ts";
 import * as DesktopShutdown from "./DesktopShutdown.ts";
+import * as MobileAccessControl from "../backend/MobileAccessControl.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
+import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as DesktopShellEnvironment from "../shell/DesktopShellEnvironment.ts";
 import * as DesktopStartupRecovery from "./DesktopStartupRecovery.ts";
 import * as DesktopState from "./DesktopState.ts";
@@ -159,6 +164,22 @@ const fatalStartupCause = <E>(stage: string, cause: Cause.Cause<E>) =>
 const stopAllPoolInstances = Effect.fn("desktop.app.stopAllPoolInstances")(
   function* (): Effect.fn.Return<void, never, DesktopBackendPool.DesktopBackendPool> {
     const pool = yield* DesktopBackendPool.DesktopBackendPool;
+    const primary = yield* pool.primary;
+    const config = yield* primary.currentConfig;
+    if (Option.isSome(config) && config.value.bootstrap.desktopMobileAccess === true) {
+      yield* MobileAccessControl.command(config.value, { action: "shutdown" }).pipe(
+        Effect.timeout("12 seconds"),
+        Effect.tap((result) =>
+          result.problem
+            ? logStartupError("mobile access cleanup could not be confirmed", {
+                problem: result.problem,
+              })
+            : Effect.void,
+        ),
+        Effect.catch(() => logStartupError("mobile access shutdown request failed", {})),
+        Effect.interruptible,
+      );
+    }
     const instances = yield* pool.list;
     yield* Effect.forEach(
       instances,
@@ -321,6 +342,27 @@ const bootstrap = Effect.fn("desktop.bootstrap")(function* (backendStarted: bool
   yield* Effect.forkScoped((yield* DesktopWslBackend.DesktopWslBackend).reconcile);
 });
 
+class DesktopChatProxyConfigureError extends Schema.TaggedError<DesktopChatProxyConfigureError>()(
+  "DesktopChatProxyConfigureError",
+  { cause: Schema.Defect() },
+) {}
+
+const configureChatBrowserProxy = Effect.fn("desktop.startup.configureChatBrowserProxy")(
+  function* () {
+    const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
+    const settings = yield* clientSettings.get;
+    const proxy = Option.map(settings, (value) => value.chatBrowserProxy);
+    if (Option.isNone(proxy) || proxy.value === "") return;
+    yield* Effect.tryPromise({
+      try: () =>
+        Electron.session
+          .fromPartition(CHAT_BROWSER_PARTITION)
+          .setProxy(fixedChatBrowserProxy(proxy.value)),
+      catch: (cause) => new DesktopChatProxyConfigureError({ cause }),
+    });
+  },
+);
+
 const startup = Effect.gen(function* () {
   const appIdentity = yield* DesktopAppIdentity.DesktopAppIdentity;
   const applicationMenu = yield* DesktopApplicationMenu.DesktopApplicationMenu;
@@ -361,6 +403,16 @@ const startup = Effect.gen(function* () {
     Effect.catchCause((cause) => fatalStartupCause("whenReady", cause)),
   );
   yield* logStartupInfo("app ready");
+  yield* configureChatBrowserProxy().pipe(
+    Effect.catch((error) =>
+      logStartupError(
+        "could not configure Chat browser proxy",
+        error._tag === "DesktopClientSettingsReadError"
+          ? { operation: error.operation }
+          : { operation: "set-proxy", cause: error.cause },
+      ),
+    ),
+  );
   if (environment.platform === "linux") {
     const selectedBackend = yield* safeStorage.selectedStorageBackend;
     yield* logStartupInfo("safe storage ready", {

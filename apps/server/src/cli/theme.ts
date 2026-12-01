@@ -360,26 +360,24 @@ const publishThemeFile = Effect.fn(function* (input: {
     try: () => {
       // A fresh path leaves any backup from a crashed publish intact.
       const rollbackPath = `${destinationPath}.rollback-${NodeCrypto.randomUUID()}`;
-      // A rename onto a regular file rejects a directory even if it appeared after lstat.
-      const fd = NodeFS.openSync(rollbackPath, "wx", 0o600);
-      let saved = false;
       try {
-        NodeFS.closeSync(fd);
-        NodeFS.renameSync(destinationPath, rollbackPath);
-        saved = true;
+        // Windows can rename a populated directory over a regular file. Back up the entry in place.
+        NodeFS.linkSync(destinationPath, rollbackPath);
         return rollbackPath;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") return null;
         if (NodeFS.lstatSync(destinationPath, { throwIfNoEntry: false })?.isDirectory()) {
           throw new ThemeDestinationDirectoryError({ themeId, destinationPath });
         }
-        throw error;
-      } finally {
-        if (!saved) {
-          try {
-            NodeFS.unlinkSync(rollbackPath);
-          } catch {}
-        }
+        if (!["EPERM", "ENOTSUP", "ENOSYS"].includes(code ?? "")) throw error;
+        NodeFS.cpSync(destinationPath, rollbackPath, {
+          force: false,
+          errorOnExist: true,
+          preserveTimestamps: true,
+          verbatimSymlinks: true,
+        });
+        return rollbackPath;
       }
     },
     catch: (cause) => (isThemeDestinationDirectoryError(cause) ? cause : publishFailure(cause)),
@@ -424,8 +422,17 @@ const publishThemeFile = Effect.fn(function* (input: {
   });
 
   yield* Effect.try({
-    try: () => NodeFS.renameSync(stagingPath, destinationPath),
-    catch: publishFailure,
+    try: () => {
+      try {
+        NodeFS.renameSync(stagingPath, destinationPath);
+      } catch (cause) {
+        if (NodeFS.lstatSync(destinationPath, { throwIfNoEntry: false })?.isDirectory()) {
+          throw new ThemeDestinationDirectoryError({ themeId, destinationPath });
+        }
+        throw cause;
+      }
+    },
+    catch: (cause) => (isThemeDestinationDirectoryError(cause) ? cause : publishFailure(cause)),
   }).pipe(Effect.onError(() => revert));
 
   return { themeId, revert, cleanup };

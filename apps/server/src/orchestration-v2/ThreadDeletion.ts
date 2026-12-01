@@ -33,7 +33,6 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
   const { command, projection, now, idAllocator } = input;
   const events: Array<OrchestrationV2DomainEvent> = [];
   const effects: Array<PendingOrchestrationEffectV2> = [];
-  let current = projection;
   const emitEvent = Effect.fn("ThreadDeletion.emitEvent")(function* <
     Event extends OrchestrationV2DomainEvent,
   >(event: Omit<Event, "id">) {
@@ -41,22 +40,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       threadId: event.threadId,
       commandId: command.commandId,
     });
-    const withId = { ...event, id } as Event;
-    events.push(withId);
-    if (withId.type === "run.updated") {
-      current = {
-        ...current,
-        runs: current.runs.map((run) => (run.id === withId.payload.id ? withId.payload : run)),
-      };
-    }
-    if (withId.type === "subagent.updated") {
-      current = {
-        ...current,
-        subagents: current.subagents.map((task) =>
-          task.id === withId.payload.id ? withId.payload : task,
-        ),
-      };
-    }
+    events.push({ ...event, id } as Event);
   });
 
   yield* emitEvent({
@@ -72,18 +56,29 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     },
   });
 
-  const activeRuns = projection.runs.filter((run) =>
-    ["preparing", "queued", "starting", "running", "waiting"].includes(run.status),
+  const runsById = new Map(projection.runs.map((run) => [run.id, run]));
+  const activeRunById = new Map(
+    projection.runs
+      .filter((run) =>
+        ["preparing", "queued", "starting", "running", "waiting"].includes(run.status),
+      )
+      .map((run) => [run.id, run]),
   );
-  const activeRunById = new Map(activeRuns.map((run) => [run.id, run]));
-  for (const run of activeRuns) {
+  for (const run of activeRunById.values()) {
+    const cancelled = {
+      ...run,
+      status: "cancelled" as const,
+      queuePosition: null,
+      completedAt: now,
+    };
+    runsById.set(run.id, cancelled);
     yield* emitEvent({
       type: "run.updated",
       threadId: command.threadId,
       runId: run.id,
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
-      payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+      payload: cancelled,
     });
   }
   for (const attempt of projection.attempts) {
@@ -133,20 +128,18 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     });
   }
 
+  const tasksByRun = Map.groupBy(
+    projection.subagents.filter((task) => task.origin === "app_owned" && task.runId !== null),
+    (task) => task.runId!,
+  );
   const cohortRunIds = new Set([
-    ...current.runs.filter((run) => run.delegatedCompletion !== undefined).map((run) => run.id),
-    ...current.subagents
-      .filter((task) => task.origin === "app_owned" && task.runId !== null)
-      .map((task) => task.runId!),
+    ...projection.runs.filter((run) => run.delegatedCompletion !== undefined).map((run) => run.id),
+    ...tasksByRun.keys(),
   ]);
   for (const parentRunId of cohortRunIds) {
-    // Use the projected cancellation so disposing a cohort cannot revive its run.
-    const parentRun = current.runs.find((run) => run.id === parentRunId);
+    const parentRun = runsById.get(parentRunId);
     if (parentRun === undefined) continue;
     const cohort = parentRun.delegatedCompletion;
-    const tasks = current.subagents.filter(
-      (task) => task.origin === "app_owned" && task.runId === parentRunId,
-    );
     yield* emitEvent({
       type: "run.updated",
       threadId: parentRun.threadId,
@@ -163,7 +156,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
         },
       },
     });
-    for (const task of tasks) {
+    for (const task of tasksByRun.get(parentRunId) ?? []) {
       if (
         task.completionDelivery?.state === "acknowledged" ||
         task.completionDelivery?.state === "delivered" ||
@@ -174,7 +167,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       yield* emitEvent({
         type: "subagent.updated",
         threadId: parentRun.threadId,
-        ...(task.runId === null ? {} : { runId: task.runId }),
+        runId: parentRunId,
         nodeId: task.id,
         driver: task.driver,
         providerInstanceId: task.providerInstanceId,
@@ -225,7 +218,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
     id: `effect:${command.commandId}:terminal.cleanup`,
     commandId: command.commandId,
     threadId: command.threadId,
-    request: { type: "terminal.cleanup" },
+    request: { type: "terminal.cleanup", deletedThread: true },
   });
   effects.push({
     id: `effect:${command.commandId}:preview.cleanup`,
@@ -345,6 +338,11 @@ export const preserveForkHistory = Effect.fn("ThreadDeletion.preserveForkHistory
         payload: {
           ...projection.thread,
           forkedFrom: null,
+          lineage:
+            projection.thread.lineage.parentThreadId !== null &&
+            deleted.has(projection.thread.lineage.parentThreadId)
+              ? { ...projection.thread.lineage, parentThreadId: null, relationshipToParent: null }
+              : projection.thread.lineage,
           historyOrigin: "v1_import",
           forkHistoryAttachmentIds: files,
           updatedAt: deletion.occurredAt,
@@ -425,6 +423,24 @@ export const purgeThreadRecords = Effect.fn("ThreadDeletion.purgeThreadRecords")
   commandId?: CommandId,
 ) {
   yield* sql`INSERT OR IGNORE INTO orchestration_v2_deleted_thread_ids VALUES (${threadId})`;
+  // Keep only resource ownership. The transcript and its projections are erased in this transaction.
+  yield* sql`INSERT OR IGNORE INTO orchestration_v2_worktree_cleanup
+    SELECT t.thread_id, p.workspace_root, json_object(
+      'id', t.thread_id, 'projectId', t.project_id, 'title', t.thread_id,
+      'worktreePath', json_extract(t.payload_json, '$.worktreePath'),
+      'branch', json_extract(t.payload_json, '$.branch'),
+      'lineage', json_extract(t.payload_json, '$.lineage'), 'archivedAt', NULL)
+    FROM orchestration_v2_projection_threads t JOIN projection_projects p USING (project_id)
+    WHERE t.thread_id = ${threadId} AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
+      AND json_extract(t.payload_json, '$.branch') IS NOT NULL`;
+  yield* sql`INSERT OR IGNORE INTO orchestration_v2_checkpoint_cleanup
+    SELECT t.thread_id, p.workspace_root, json_extract(t.payload_json, '$.worktreePath'),
+      (SELECT json_group_array(json_object('id', s.scope_id, 'cwd', json_extract(s.payload_json, '$.cwd')))
+       FROM orchestration_v2_projection_checkpoint_scopes s WHERE s.thread_id = t.thread_id)
+    FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p USING (project_id)
+    WHERE t.thread_id = ${threadId}
+      AND (p.workspace_root IS NOT NULL OR json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
+        OR EXISTS (SELECT 1 FROM orchestration_v2_projection_checkpoint_scopes s WHERE s.thread_id = t.thread_id))`;
   yield* sql`INSERT INTO orchestration_v2_projection_metadata
     (projection_name, schema_version, last_sequence, updated_at)
     VALUES (${EVENT_LOG_DELETED_THROUGH}, 2, ${sequence}, ${DateTime.formatIso(occurredAt)})

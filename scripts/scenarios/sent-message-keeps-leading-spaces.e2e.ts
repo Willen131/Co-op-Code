@@ -2,7 +2,7 @@
 // The DOM lib types the function this scenario runs in the page.
 import { expect } from "e2e";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 const LINES = ["Plan", "   Step one", "   Step two", "        Detail a", "        Detail b"];
 
@@ -20,7 +20,7 @@ test(
       await composer.pressSequentially(line);
     }
     await composer.press("Enter");
-    await expect(screen.getByText("second fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true }).nth(1)).toBeVisible();
     await app.screenshot("sent");
 
     // The visible text, which keeps whitespace only where the page shows it.

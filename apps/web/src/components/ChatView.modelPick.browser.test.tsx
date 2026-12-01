@@ -12,6 +12,8 @@ import "~/components/ChatView";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import {
+  CLAUDE_PROVIDER,
+  CODEX_PROVIDER,
   ENVIRONMENT_ID,
   dispatchedCommands,
   installFakeEnvironment,
@@ -47,7 +49,10 @@ it("a model picked for an existing thread reaches the server before any message 
     ...threadWithHistory("thread-model-alias", 1),
     modelSelection: { ...stored, model: "gpt-5-codex" },
   };
-  using _environment = installFakeEnvironment([thread, aliasThread], { acceptCommands: true });
+  using _environment = installFakeEnvironment([thread, aliasThread], {
+    acceptCommands: true,
+    providers: [CODEX_PROVIDER, CLAUDE_PROVIDER],
+  });
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
@@ -87,4 +92,29 @@ it("a model picked for an existing thread reaches the server before any message 
       expect.objectContaining({ threadId: aliasThread.id, modelSelection: stored }),
     ),
   );
+
+  await userEvent.keyboard("{Escape}");
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.type(editor, "&");
+  const models = page.getByRole("listbox", { name: "Delegation models" });
+  await expect.element(models.getByRole("option", { name: /Claude Opus 4\.6/ })).toBeVisible();
+  await userEvent.type(editor, "claude");
+  await expect.element(models.getByRole("option", { name: /GPT-5\.5/ })).not.toBeInTheDocument();
+  await userEvent.keyboard("{Enter}");
+  await userEvent.type(editor, "Review the plan.");
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands()).toContainEqual(
+      expect.objectContaining({
+        type: "message.dispatch",
+        text: "Delegate the following task to model:claudeAgent/claude-opus-4-6 in a child session. Review the plan.",
+        modelSelection: expect.objectContaining({
+          instanceId: stored.instanceId,
+          model: stored.model,
+        }),
+      }),
+    ),
+  );
+  expect(modelSets()).toHaveLength(2);
 });

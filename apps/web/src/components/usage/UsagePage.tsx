@@ -1,3 +1,4 @@
+import { UsageMonitoring } from "./UsageMonitoring";
 import { ChatGptUsageButton } from "../settings/ChatGptUsageButton";
 import { usesChatGptSharing } from "@coop-code/shared/usageLimits";
 import { RefreshIcon } from "~/components/ui/refresh-icon";
@@ -493,6 +494,15 @@ export function UsagePage() {
                 onSelectModel={selectUsageModel}
               />
             )}
+            {selectedEnvironments
+              .filter((environment) => environment.canReadDiagnostics)
+              .map((environment) => (
+                <UsageMonitoring
+                  key={environment.environmentId}
+                  environmentId={environment.environmentId}
+                  {...(selectedEnvironments.length > 1 ? { label: environment.label } : {})}
+                />
+              ))}
           </WorkspacePageContainer>
         </ScrollArea>
       </div>

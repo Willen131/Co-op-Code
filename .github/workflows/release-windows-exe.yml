@@ -8,7 +8,7 @@ on:
         type: string
         required: false
   push:
-    tags: ['v*']
+    tags: ["v*"]
 
 permissions:
   contents: write
@@ -25,7 +25,7 @@ jobs:
       run:
         shell: pwsh
     env:
-      COOP_CODE_DESKTOP_SIGNED: 'false'
+      COOP_CODE_DESKTOP_SIGNED: "false"
 
     steps:
       - name: Check out source

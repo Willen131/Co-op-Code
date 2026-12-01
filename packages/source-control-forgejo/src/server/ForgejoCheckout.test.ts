@@ -48,7 +48,7 @@ it.effect(
         operation: "test.setup",
         command: "git",
         cwd: root,
-        args: ["clone", source, cwd],
+        args: ["clone", "--config", "core.autocrlf=false", source, cwd],
       });
       yield* fs.writeFileString(path.join(source, "feature.txt"), "pull request change\n");
       for (const args of [

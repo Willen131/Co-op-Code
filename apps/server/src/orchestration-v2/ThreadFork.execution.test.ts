@@ -976,6 +976,17 @@ it.live("deletes a fork source on upgraded SQLite and keeps the child transcript
       );
       const survivor = yield* orchestrator.getThreadProjection(child);
       assert.isNull(survivor.thread.forkedFrom);
+      assert.deepEqual(survivor.thread.lineage, {
+        rootThreadId: parent,
+        parentThreadId: null,
+        relationshipToParent: null,
+      });
+      assert.deepEqual(
+        (yield* orchestrator.getShellSnapshot({ familyOf: parent })).threads.map(
+          (thread) => thread.id,
+        ),
+        [child],
+      );
       assert.deepEqual(
         survivor.visibleTurnItems.map(({ item }) =>
           item.type === "user_message" ? item.text : item.type,

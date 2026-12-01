@@ -8,11 +8,13 @@ import {
   ProviderInstanceId,
 } from "./providerInstance.ts";
 import {
+  apiDelegationTargets,
   ClientSettingsSchema,
   ClientSettingsPatch,
   ClientServerSettingsPatch,
   ClaudeSettings,
   DEFAULT_SERVER_SETTINGS,
+  defaultApiDelegationProfile,
   globalIdleCompaction,
   idleCompactionPatch,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
@@ -53,6 +55,35 @@ it("drops theme defaults from a client's settings patch", () => {
       defaultAppearanceSetAt: "2026-11-13T00:00:00.000Z",
     }),
   ).toEqual({ newWorktreesStartFromOrigin: false });
+});
+
+describe("Chat browser proxy settings", () => {
+  it("leaves the system proxy in use for existing settings", () => {
+    expect(decodeClientSettings({}).chatBrowserProxy).toBe("");
+  });
+
+  it.each(["127.0.0.1:7890", "localhost:8080", "[::1]:65535", ""])(
+    "round-trips a local proxy address %j",
+    (chatBrowserProxy) => {
+      const patch = decodeClientSettingsPatch({ chatBrowserProxy });
+      expect(patch).toEqual({ chatBrowserProxy });
+      expect(
+        decodeClientSettings(encodeClientSettings(decodeClientSettings(patch))).chatBrowserProxy,
+      ).toBe(chatBrowserProxy);
+    },
+  );
+
+  it.each([
+    "127.0.0.1:0",
+    "127.0.0.1:65536",
+    "127.0.0.1:7890\n",
+    "user:pass@127.0.0.1:7890",
+    "127.0.0.1:7890;DIRECT",
+    "127.0.0.1:7890/route",
+    "192.168.1.20:7890",
+  ])("rejects invalid or non-local proxy rules %j", (chatBrowserProxy) => {
+    expect(() => decodeClientSettingsPatch({ chatBrowserProxy })).toThrow();
+  });
 });
 
 describe("storage cleanup settings", () => {
@@ -476,6 +507,54 @@ describe("ServerSettings project overrides across versions", () => {
       addedByNewerServer: { mode: "kept" },
     });
   });
+});
+
+it("defaults an omitted stored delegation rule without resetting it in a partial patch", () => {
+  const target = { instanceId: ProviderInstanceId.make("deepseek"), model: "deepseek-test" };
+  expect(decodeServerSettings({ apiDelegation: { enabled: true, target } }).apiDelegation).toEqual({
+    enabled: true,
+    target,
+    rule: "",
+  });
+  expect(decodeServerSettingsPatch({ apiDelegation: { enabled: false } }).apiDelegation).toEqual({
+    enabled: false,
+  });
+  const specialist = {
+    name: "Architecture",
+    ...target,
+    allowWorkspaceContext: true,
+    allowWorkspaceWrites: false,
+  };
+  const configured = decodeServerSettings({
+    apiDelegation: { enabled: true, target, rule: "", specialists: [specialist] },
+  });
+  expect(configured.apiDelegation.specialists).toEqual([specialist]);
+  const legacy = apiDelegationTargets(configured.apiDelegation);
+  expect(legacy).toEqual({
+    profiles: [{ name: "Default", ...target }, specialist],
+    defaultName: "Default",
+  });
+  const shared = { ...specialist, allowWorkspaceContext: false };
+  expect(apiDelegationTargets({ ...configured.apiDelegation, specialists: [shared] })).toEqual({
+    profiles: [shared],
+    defaultName: shared.name,
+  });
+  expect(
+    defaultApiDelegationProfile({
+      ...configured.apiDelegation,
+      defaultSpecialist: specialist.name,
+    }),
+  ).toEqual(specialist);
+  expect(
+    defaultApiDelegationProfile({ ...configured.apiDelegation, defaultSpecialist: "Removed" }),
+  ).toBeUndefined();
+  expect(
+    decodeServerSettingsPatch(
+      encodeServerSettingsPatch({
+        apiDelegation: { specialists: [], defaultSpecialist: null },
+      }),
+    ).apiDelegation,
+  ).toEqual({ specialists: [], defaultSpecialist: null });
 });
 
 describe("resolveProjectProviderInstanceEnabled", () => {

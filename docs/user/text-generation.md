@@ -12,8 +12,9 @@ request. A **text generator** — a model API that only writes text — is usual
 
 Go to **Settings → Providers → Text generators** and choose **Add generator**:
 
-- **OpenAI** or **Anthropic** — enter an API key.
-- **OpenRouter** — enter an OpenRouter key to use any model it serves.
+- **Built-in service** — choose a provider such as DeepSeek, Google Gemini, OpenAI, Anthropic,
+  or OpenRouter and enter a key for that API. Use the matching regional preset if the provider issues
+  separate keys by region.
 - **Custom (OpenAI-compatible)** — enter the base URL of any other endpoint, such as Ollama at
   `http://localhost:11434/v1` or LM Studio. Local endpoints usually need no key. The environment's
   server makes the requests, so on a remote environment `localhost` means that machine, not yours.
@@ -22,16 +23,32 @@ Give it a name if you add more than one from the same service. Your key is store
 environment, like other [secrets](./secrets.md), and can come from a secret provider instead of
 being typed in.
 
-Co-op Code lists the service's models to check the connection, then shows the model picker for each
-text task so you can switch any of them to the new generator, or keep what they use. **Test** next
-to a picker has the chosen model answer a tiny prompt, which proves the key works; some services
-list their models without checking it. **Show models** in the generator's menu lists its models
-and refreshes the list after the service adds some.
+Co-op Code lists the service's models to check the connection. Select **Done** once it connects,
+or expand **Text generation models (optional)** to choose models for individual text tasks.
+**Test** next to a picker has the chosen model answer a tiny prompt, which proves the key works.
+Some services list their models without checking it. **Show models** in the generator's menu
+lists its models and refreshes the list after the service adds some.
 
 Each request sends the API what the task needs, such as the staged diff for a commit message.
 
 Turning a generator off or removing it sends its work back to the environment's text generation
 model.
+
+## Delegate to an expert API
+
+In **Settings → API delegation**, add a named delegation target backed by an enabled text generator.
+The first target becomes the default. To use another target by default, choose **Set as default** in
+the list. Set when Code should delegate and turn on automatic delegation. You can also ask Code to
+use a specific target for a task.
+
+For public research, Code can provide the official links it wants checked. The tool reads the
+publisher's pages first and returns source links, short supporting excerpts, and any outstanding
+questions. Code can ask the same expert to look into those gaps without starting the research over.
+Text-only analysis stays separate from public web research.
+
+Allow workspace context on an expert profile only if you want its API to receive the files, diffs,
+images, or conversation excerpts that Code references. You can also allow that expert to propose
+exact edits to existing files. Each edit waits for your approval in the Code conversation.
 
 ## What text generators can't do
 

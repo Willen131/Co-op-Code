@@ -245,6 +245,33 @@ const remainingEventIds = (threadId: ThreadId) =>
     `,
   ).pipe(Effect.map((rows) => rows.map((row) => row.event_id)));
 
+it.effect(
+  "reclaims old closed credentials across pages and preserves live grants and retry receipts",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const at = DateTime.formatIso(yield* DateTime.now);
+      yield* sql`WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 125)
+      INSERT INTO auth_sessions(session_id, subject, scopes, method, issued_at, expires_at)
+      SELECT 'old-' || n, 'cli', '[]', 'bearer-access-token', ${at}, ${at} FROM seq`;
+      yield* sql`INSERT INTO auth_pairing_links(id, credential, method, scopes, subject, created_at, expires_at, consumed_at)
+      VALUES ('spent','code','one-time-token','[]','browser',${at},'2099-01-01',${at})`;
+      yield* sql`INSERT INTO orchestration_command_receipts(command_id, aggregate_kind, aggregate_id,
+      command_type, accepted_at, result_sequence, status)
+      VALUES ('retry', 'thread', 't', 'message.dispatch', ${at}, 1, 'accepted')`;
+      yield* TestClock.adjust("8 days");
+      yield* sql`INSERT INTO auth_sessions(session_id, subject, scopes, method, issued_at, expires_at)
+      VALUES ('live', 'browser','[]','browser-session-cookie',${at},'2099-01-01')`;
+      yield* maintenance.pruneEventStore();
+      assert.deepEqual(yield* sql`SELECT session_id FROM auth_sessions`, [{ session_id: "live" }]);
+      assert.deepEqual(yield* sql`SELECT id FROM auth_pairing_links`, []);
+      assert.deepEqual(yield* sql`SELECT command_id FROM orchestration_command_receipts`, [
+        { command_id: "retry" },
+      ]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("prunes events the projections cover once the retained day has passed", () =>
   Effect.gen(function* () {
     const sink = yield* EventSink.EventSinkV2;

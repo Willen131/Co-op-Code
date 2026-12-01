@@ -1,6 +1,6 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 test(
   "Thread search finds a curly apostrophe next to a two-character Chinese word",
@@ -14,7 +14,7 @@ test(
     const composer = screen.getByRole("textbox");
     await composer.pressSequentially("部署 John’s service after migration");
     await composer.press("Enter");
-    await expect(screen.getByText("second fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true }).nth(1)).toBeVisible();
 
     await screen.getByRole("combobox", "Search threads").fill("部署 John’s");
     await expect(screen.getByRole("listbox", "Thread search results")).toContainText(

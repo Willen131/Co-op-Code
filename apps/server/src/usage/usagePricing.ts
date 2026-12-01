@@ -7,6 +7,8 @@ import type {
 
 import type { UsageRecord, UsageSpeed } from "@coop-code/provider-core/server/usage";
 
+export const USAGE_RATES_CACHE_FILE = "usage-model-rates.json";
+
 export interface TokenRates {
   readonly inputCostPerToken: number;
   readonly outputCostPerToken: number;

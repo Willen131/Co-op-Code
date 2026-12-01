@@ -37,12 +37,16 @@ export function ProviderAuthenticationSection({
   instanceId,
   provider,
   readOnly,
+  antigravityGoogle,
 }: {
   readonly environmentId: EnvironmentId;
   readonly environmentLabel: string;
   readonly instanceId: ProviderInstanceId;
   readonly provider: ServerProvider;
   readonly readOnly: boolean;
+  readonly antigravityGoogle?:
+    | { readonly installed: boolean; readonly installing: boolean }
+    | undefined;
 }) {
   const gt = useGT();
   const target = { environmentId, input: { instanceId } };
@@ -79,8 +83,16 @@ export function ProviderAuthenticationSection({
     (provider.setup?.canAuthenticate === false ||
       (provider.driver === "acpRegistry" && auth?.methods?.length === 0));
   const usesCredentials =
+    antigravityGoogle === undefined &&
     provider.driver === "antigravity" &&
     (provider.auth.type === "gemini-api-key" || provider.auth.type === "agent-platform");
+  const runtimeReady = antigravityGoogle
+    ? antigravityGoogle.installed && !antigravityGoogle.installing
+    : provider.installed;
+  const url =
+    interaction?.type === "browser" || interaction?.type === "deviceCode"
+      ? interaction.url
+      : auth?.authorizationUrl;
   const accountDescription = active
     ? auth?.phase === "starting"
       ? (auth.message ?? (usesCredentials ? gt("Connecting…") : gt("Starting sign-in…")))
@@ -92,24 +104,28 @@ export function ProviderAuthenticationSection({
           ? gt("Complete sign-in in the terminal below.")
           : interaction?.type === "credentials"
             ? gt("Enter your credentials below.")
-            : gt("Finish signing in in your browser.")
+            : antigravityGoogle &&
+                url &&
+                (!interaction || (interaction.type === "browser" && interaction.acceptsCallback))
+              ? gt(
+                  "Open your browser to sign in with Google. If Google shows a code, paste it in the field below.",
+                )
+              : gt("Finish signing in in your browser.")
     : signedIn
       ? gt("Signed in.")
       : isDiscovering
         ? gt("Discovering sign-in methods…")
         : needsExternalSetup
           ? gt("No in-app sign-in advertised. Follow the provider's docs to finish setup.")
-          : usesCredentials
-            ? gt("Connect on {environment} to load models.", { environment: environmentLabel })
-            : gt("Sign in on {environment}.", { environment: environmentLabel });
+          : antigravityGoogle && !runtimeReady
+            ? gt("Google sign-in is available after the runtime is installed.")
+            : usesCredentials
+              ? gt("Connect on {environment} to load models.", { environment: environmentLabel })
+              : gt("Sign in on {environment}.", { environment: environmentLabel });
   const statusMessage = auth?.phase === "failed" ? auth.message : null;
   const disabled = readOnly || pending || query.error !== null || isDiscovering;
   const draftId = `${auth?.flowId ?? ""}:${interaction?.id ?? ""}`;
   const values = draft.id === draftId ? draft.values : {};
-  const url =
-    interaction?.type === "browser" || interaction?.type === "deviceCode"
-      ? interaction.url
-      : auth?.authorizationUrl;
 
   async function run(command: () => Promise<AtomCommandResult<unknown, unknown>>) {
     if (pendingRef.current) return false;
@@ -305,7 +321,7 @@ export function ProviderAuthenticationSection({
               <Button
                 size="sm"
                 variant="outline"
-                disabled={disabled || !provider.enabled || !provider.installed || !auth}
+                disabled={disabled || !provider.enabled || !runtimeReady || !auth}
                 onClick={() =>
                   void run(() =>
                     start({
@@ -328,7 +344,9 @@ export function ProviderAuthenticationSection({
                       : gt("Retry sign-in")
                     : usesCredentials
                       ? gt("Connect")
-                      : gt("Sign in")}
+                      : antigravityGoogle
+                        ? gt("Sign in with Google")
+                        : gt("Sign in")}
               </Button>
             ) : null}
             {!active && signedIn && (provider.auth.canLogout ?? provider.setup?.canAuthenticate) ? (

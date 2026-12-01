@@ -1,4 +1,6 @@
 import { AgentScope } from "@coop-code/shared/AgentScope";
+import { apiDelegationInstructions } from "../mcp/toolkits/apiDelegation/instructions.ts";
+import { withInlineContext } from "./ContextHandoffDelivery.ts";
 import * as KeyedLock from "@coop-code/shared/KeyedLock";
 import { resolveProjectSettings } from "@coop-code/shared/projectSettings";
 import {
@@ -14,6 +16,9 @@ import {
   type OrchestrationV2Subagent,
   ProviderInstanceId,
   ProviderSessionId,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  defaultApiDelegationProfile,
+  textGeneratorForSelection,
   ThreadId,
   type OrchestrationV2TurnItem,
   type ProviderThreadId,
@@ -442,6 +447,38 @@ export const layerWithOptions = (
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+      const prepareApiDelegation = Effect.fn("ProviderSessionManagerV2.prepareApiDelegation")(
+        function* (input: ProviderAdapter.ProviderAdapterV2TurnInput) {
+          if (Option.isNone(serverSettings)) return input;
+          const request = input.message.text.slice(input.inlineContextLength ?? 0).trimStart();
+          if (request.length === 0 || request.startsWith("/")) return input;
+          const settings = yield* serverSettings.value.getSettings.pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (!settings?.apiDelegation?.enabled) return input;
+          const { specialists = [], rule } = settings.apiDelegation;
+          const target = defaultApiDelegationProfile(settings.apiDelegation);
+          const activeSpecialists = specialists.filter(
+            ({ instanceId }) => textGeneratorForSelection(settings, instanceId)?.enabled,
+          );
+          if (
+            (activeSpecialists.length === 0 &&
+              (!target || !textGeneratorForSelection(settings, target.instanceId)?.enabled)) ||
+            !(yield* mcpSessions.read(input.threadId))
+          )
+            return input;
+          const instructions = apiDelegationInstructions(rule, activeSpecialists);
+          if (!instructions) return input;
+          const text = withInlineContext(instructions, input.message.text);
+          if (text.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) return input;
+          return {
+            ...input,
+            message: { ...input.message, text },
+            inlineContextLength:
+              (input.inlineContextLength ?? 0) + text.length - input.message.text.length,
+          };
+        },
+      );
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
@@ -2519,7 +2556,10 @@ export const layerWithOptions = (
                     ),
                   ),
                   () =>
-                    runtime.startTurn(input).pipe(turnMetrics("send", input.modelSelection.model)),
+                    prepareApiDelegation(input).pipe(
+                      Effect.flatMap(runtime.startTurn),
+                      turnMetrics("send", input.modelSelection.model),
+                    ),
                   (_, exit) =>
                     Exit.isFailure(exit)
                       ? observeActivity(

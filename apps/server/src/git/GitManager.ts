@@ -1,3 +1,4 @@
+import { PrLookupEpochs } from "./prLookupEpochs.ts";
 import { resolveServerBackgroundActivitySettings } from "@coop-code/shared/backgroundActivitySettings";
 import * as Arr from "effect/Array";
 import * as Cache from "effect/Cache";
@@ -1272,14 +1273,9 @@ export const make = Effect.gen(function* () {
         ]),
       ),
     );
-  const prLookupEpochByCwd = new Map<string, number>();
-  const prLookupEpoch = (cwd: string) => prLookupEpochByCwd.get(cwd) ?? 0;
+  const prLookupEpochs = new PrLookupEpochs(PR_LOOKUP_CACHE_CAPACITY);
   const bumpPrLookupEpoch = (cwd: string) =>
-    normalizeStatusCacheKey(cwd).pipe(
-      Effect.map((cacheKey) => {
-        prLookupEpochByCwd.set(cacheKey, prLookupEpoch(cacheKey) + 1);
-      }),
-    );
+    normalizeStatusCacheKey(cwd).pipe(Effect.map((key) => prLookupEpochs.bump(key)));
   const prLookupCacheKey = (
     cwd: string,
     details: {
@@ -1297,7 +1293,7 @@ export const make = Effect.gen(function* () {
       details.defaultBranch ?? "",
       details.localBranchExists === false ? "0" : "1",
       details.remoteName ?? "",
-      String(prLookupEpoch(cwd)),
+      String(prLookupEpochs.current(cwd)),
     ].join("\u0000");
   const prLookupFailureStreakByKey = new Map<string, number>();
   const nextPrLookupFailureTtl = (key: string) => {
@@ -2763,10 +2759,13 @@ export const make = Effect.gen(function* () {
     }
     // invalidateStatus bumps the epoch. A read that started before a Coop git
     // action, or before a newer read finished, must not replace their state.
-    const epoch = prLookupEpoch(cwd);
+    const epoch = prLookupEpochs.current(cwd);
     const value = yield* read;
     const latest = prLookupGitStateByKey.get(entryKey);
-    if (prLookupEpoch(cwd) !== epoch || (latest !== undefined && latest.readAtMs > readAtMs)) {
+    if (
+      prLookupEpochs.current(cwd) !== epoch ||
+      (latest !== undefined && latest.readAtMs > readAtMs)
+    ) {
       return value;
     }
     prLookupGitStateByKey.delete(entryKey);

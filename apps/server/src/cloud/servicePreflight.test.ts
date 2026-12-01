@@ -28,7 +28,7 @@ it.each([1])("blocks legacy launcher protocol %i with exact recovery steps", (la
   expect(reason).toMatch(new RegExp(`\\b${launcherProtocol}\\b`));
   expect(reason).toMatch(new RegExp(`\\b${SERVICE_LAUNCHER_PROTOCOL}\\b`));
   expect(reason).toContain(
-    "curl -fsSL https://upstream.invalid/install.sh | COOP_CODE_VERSION=9.8.7 sh",
+    "Build and install the local CLI for version 9.8.7 on the server machine.",
   );
   expect(reason).toContain("~/.local/bin/coop-code service install");
   expect(reason).toContain("coop-code --version");

@@ -2,12 +2,14 @@
 // The DOM lib types the function this scenario runs in the page.
 import { expect } from "e2e";
 
+import { WINDOWS } from "../e2e.config.ts";
 import { test, WEB } from "./coop.ts";
 
-const FILE = "reports/100% #1? draft.md";
+const name = WINDOWS ? "100% #1 draft.md" : "100% #1? draft.md";
+const FILE = "reports/" + name;
 
 test(
-  "A relative Codex citation whose name has % # ? opens its file",
+  "A relative Codex citation with a punctuated filename opens its file",
   WEB,
   async ({ coop, app, browser, screen }) => {
     // The editor renders in a shadow root that locators do not reach.
@@ -31,7 +33,7 @@ test(
     // A message sent through the CLI shows collapsed under its sender.
     await screen.getByRole("button", /^Agent See/).tap();
 
-    const citation = screen.getByRole("link", /^100% #1\? draft\.md/);
+    const citation = screen.getByRole("link", name, { exact: false });
     await expect(citation).toBeVisible();
     await citation.tap();
     await expect.poll(editorText).toContain("Quarterly draft body");

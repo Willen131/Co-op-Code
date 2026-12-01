@@ -1,6 +1,7 @@
-import type {
-  AuthClientPresentationMetadata,
-  ExecutionEnvironmentDescriptor,
+import {
+  MOBILE_ACCESS_ORIGIN_PATTERN,
+  type AuthClientPresentationMetadata,
+  type ExecutionEnvironmentDescriptor,
 } from "@coop-code/contracts";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -44,6 +45,15 @@ export class ConnectionResolver extends Context.Service<
 function localEndpoint(value: string): boolean {
   const url = URL.parse(value);
   return url !== null && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+}
+
+function isMobileAccessTarget(target: PrimaryConnectionTarget, origin: string | undefined) {
+  return (
+    origin !== undefined &&
+    MOBILE_ACCESS_ORIGIN_PATTERN.test(origin) &&
+    URL.parse(target.httpBaseUrl)?.origin === origin &&
+    URL.parse(target.wsBaseUrl)?.origin === origin.replace(/^https:/u, "wss:")
+  );
 }
 
 function primarySocketUrl(
@@ -95,6 +105,7 @@ const makePrimaryBroker = Effect.fn("clientRuntime.connection.broker.makePrimary
 /** @public */
 export const make = Effect.gen(function* () {
   const primary = yield* makePrimaryBroker();
+  const { mobileAccessOrigin } = yield* ClientCapabilities.PrimaryEnvironmentAuth;
   const httpClient = yield* HttpClient.HttpClient;
 
   const authorize = Effect.fn("clientRuntime.connection.broker.authorize")(function* (
@@ -107,8 +118,8 @@ export const make = Effect.gen(function* () {
     });
     if (
       target._tag !== "PrimaryConnectionTarget" ||
-      !localEndpoint(target.httpBaseUrl) ||
-      !localEndpoint(target.wsBaseUrl)
+      (!(localEndpoint(target.httpBaseUrl) && localEndpoint(target.wsBaseUrl)) &&
+        !isMobileAccessTarget(target, mobileAccessOrigin))
     ) {
       return yield* new ConnectionBlockedError({
         reason: "configuration",

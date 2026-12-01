@@ -32,6 +32,9 @@ it.effect.each([
     yield* fs.writeFileString(path.join(userDataPath, "Local State"), "profile");
     if (marker !== undefined) {
       yield* fs.writeFileString(path.join(userDataPath, "gpu-cache-electron-version"), marker);
+      const leftover = path.join(userDataPath, "retired-gpu-caches", "GPUCache");
+      yield* fs.makeDirectory(leftover, { recursive: true });
+      yield* fs.writeFileString(path.join(leftover, "data_0"), "older shaders");
     }
 
     const cleanup = yield* prepareGpuCaches({ userDataPath, electronVersion: "44.10.1" });
@@ -41,6 +44,10 @@ it.effect.each([
       if (yield* fs.exists(path.join(userDataPath, name))) survivingCaches.push(name);
     }
     assert.deepStrictEqual(survivingCaches, []);
+    assert.equal(
+      yield* fs.readFileString(path.join(userDataPath, "gpu-cache-electron-version")),
+      "44.10.1",
+    );
     assert.equal(
       yield* fs.readFileString(path.join(userDataPath, "Local Storage", "LOCK")),
       "profile",

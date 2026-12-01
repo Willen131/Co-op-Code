@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
 import { run } from "./shell.ts";
-import { runPromise, test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, runPromise, test, WEB } from "./coop.ts";
 
 const LINES = Array.from({ length: 40 }, (_, index) => `line ${index + 1}`);
 
@@ -25,7 +25,7 @@ test(
         yield* fs.remove(notes);
         yield* run("git", ["checkout-index", "--force", "notes.txt"], { cwd: project });
         const smudged = yield* fs.readFileString(notes);
-        yield* fs.writeFileString(notes, smudged.replace("line 2\n", "edited 2\n"));
+        yield* fs.writeFileString(notes, smudged.replace(/^line 2(?=\r?$)/m, "edited 2"));
       }),
     );
     const thread = await coop.thread({ project, title: "Ident", messages: ["first"] });
@@ -53,10 +53,13 @@ test(
       });
 
     await coop.open(thread);
-    await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
     await screen.getByRole("button", "Toggle right panel").tap();
     await screen.getByText("Diff").tap();
-    await screen.getByRole("button", "Expand notes.txt").tap();
+    const file = screen.getByRole("button", /^(Expand|Collapse) notes\.txt$/);
+    await file.waitFor();
+    const collapsed = screen.getByRole("button", "Expand notes.txt");
+    if (await collapsed.isVisible()) await collapsed.tap();
     await expect.poll(diffLines).toContain("edited 2");
     await expect.poll(expandBelowHunk).toBe(true);
     await app.screenshot("after-expand");

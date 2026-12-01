@@ -54,6 +54,7 @@ export const SETTINGS_DEVICE_ONLY_PATHS: ReadonlySet<string> = new Set([
   "/settings/appearance",
   "/settings/chat",
   "/settings/chat-browser",
+  "/settings/api-delegation",
   "/settings/diffs",
   "/settings/snap-shot",
   "/settings/about",

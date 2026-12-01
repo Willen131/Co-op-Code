@@ -1,7 +1,7 @@
 import { expect } from "e2e";
 import JSZip from "jszip";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 // A 2 by 2 table stored the compact way ODF allows: one row repeated twice, one cell repeated twice.
 async function repeatedTableOdt() {
@@ -23,7 +23,7 @@ test(
     const project = await coop.project("demo", { "decisions.odt": await repeatedTableOdt() });
     const thread = await coop.thread({ project, title: "Review decisions", messages: ["Start"] });
     await coop.open(thread);
-    await expect(screen.getByText("fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
 
     await browser.keyboard.press("Control+p");
     await screen.getByPlaceholder("Search files…").fill("decisions.odt");

@@ -35,7 +35,6 @@ export interface DesktopTabKey {
 }
 
 const keyOf = ({ threadId, tabId }: DesktopTabKey) => `${threadId}\u0000${tabId}`;
-
 export class DesktopBrowserChannel extends Context.Service<
   DesktopBrowserChannel,
   {
@@ -102,14 +101,15 @@ const make = Effect.gen(function* () {
     });
   }
 
-  const command = (message: DesktopBrowserCommandType) =>
+  const writeCommand = (message: DesktopBrowserCommandType) =>
     writeLock.withPermits(1)(
       encodeCommand(message).pipe(
         Effect.flatMap((line) => writeAllToFileDescriptor(controlFd, Buffer.from(`${line}\n`))),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("desktop browser command failed", { cause }),
-        ),
       ),
+    );
+  const command = (message: DesktopBrowserCommandType) =>
+    writeCommand(message).pipe(
+      Effect.catchCause((cause) => Effect.logWarning("desktop browser command failed", { cause })),
     );
 
   // Use cancellable socket reads; filesystem pipe reads keep Node alive after scope shutdown.

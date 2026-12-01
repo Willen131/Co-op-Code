@@ -148,7 +148,7 @@ export const UsageSummaryInput = Schema.Struct({
 });
 export type UsageSummaryInput = typeof UsageSummaryInput.Type;
 
-export const UsageSummary = Schema.Struct({
+export const CostSummary = Schema.Struct({
   contractVersion: Schema.Number,
   readAt: Schema.String,
   timeZone: TrimmedNonEmptyString,
@@ -161,7 +161,9 @@ export const UsageSummary = Schema.Struct({
   /** The filter the server applied; absent means unfiltered, including servers that predate filters. */
   modelFilter: Schema.optional(UsageModelFilter),
 });
-export type UsageSummary = typeof UsageSummary.Type;
+export type CostSummary = typeof CostSummary.Type;
+export const UsageSummary = CostSummary;
+export type UsageSummary = CostSummary;
 
 export class UsageReadError extends Schema.TaggedError<UsageReadError>()("UsageReadError", {
   reason: Schema.Literals(["scanFailed", "invalidWindow"]),
