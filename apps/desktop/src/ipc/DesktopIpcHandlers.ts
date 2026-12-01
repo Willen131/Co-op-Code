@@ -1,4 +1,5 @@
 import { startFileDrag } from "./methods/fileDrag.ts";
+import { detectChatBrowserProxy, testChatBrowserProxy } from "./methods/chatBrowserProxy.ts";
 import * as Effect from "effect/Effect";
 
 import { receiveProviderAuthCallback, cancelProviderAuthCallback } from "./methods/providerAuth.ts";
@@ -6,6 +7,7 @@ import * as DesktopIpc from "./DesktopIpc.ts";
 import { installNotificationBadge } from "./methods/notificationBadge.ts";
 import { getClientSettings, setClientSettings } from "./methods/clientSettings.ts";
 import { manageSkills } from "./methods/localSkills.ts";
+import { manageMobileAccess } from "./methods/mobileAccess.ts";
 import { getConnectionCatalog, setConnectionCatalog } from "./methods/connectionCatalog.ts";
 import {
   getHostEnvironmentId,
@@ -52,6 +54,7 @@ import {
   pickProjectFavicon,
   pickThemeFiles,
   setTheme,
+  setWindowControlsAppearance,
   syncHtmlFullscreen,
   showContextMenu,
 } from "./methods/window.ts";
@@ -134,6 +137,7 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(getServerExposureState);
   yield* ipc.handle(setServerExposureMode);
   yield* ipc.handle(setTailscaleServeEnabled);
+  yield* ipc.handle(manageMobileAccess);
   yield* ipc.handle(getAdvertisedEndpoints);
 
   yield* ipc.handle(getWslState);
@@ -146,9 +150,12 @@ export const installDesktopIpcHandlers = Effect.fn("desktop.ipc.installHandlers"
   yield* ipc.handle(pickProjectFavicon);
   yield* ipc.handle(pickThemeFiles);
   yield* ipc.handle(setTheme);
+  yield* ipc.handle(setWindowControlsAppearance);
   yield* ipc.handle(showContextMenu);
   yield* ipc.handle(openExternal);
   yield* ipc.handle(clearChatSiteData);
+  yield* ipc.handle(testChatBrowserProxy);
+  yield* ipc.handle(detectChatBrowserProxy);
   yield* ipc.handle(readMedia);
   yield* ipc.handle(receiveProviderAuthCallback);
   yield* ipc.handle(cancelProviderAuthCallback);

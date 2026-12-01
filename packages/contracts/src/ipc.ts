@@ -11,8 +11,14 @@ import type {
 } from "./browserImport.ts";
 import { AuthAccessTokenResult, AuthSessionState } from "./auth.ts";
 import { AdvertisedEndpoint } from "./remoteAccess.ts";
+import type { MobileAccessCommand, MobileAccessState } from "./mobileAccess.ts";
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
-import { type ClientSettings, type QuitConfirmationMode, SnapShotShortcut } from "./settings.ts";
+import {
+  ChatBrowserProxy,
+  type ClientSettings,
+  type QuitConfirmationMode,
+  SnapShotShortcut,
+} from "./settings.ts";
 import type { EditorId } from "./editor.ts";
 import { KeybindingShortcut, type PreviewForwardedShortcut } from "./keybindings.ts";
 
@@ -90,6 +96,13 @@ export type DesktopAppStageLabel = "Alpha" | "Beta" | "Dev" | "Nightly";
 
 export const DesktopRuntimeArchSchema = Schema.Literals(["arm64", "x64", "other"]);
 export const DesktopThemeSchema = Schema.Literals(["light", "dark", "system"]);
+export const DesktopWindowAppearanceSchema = Schema.Literals(["light", "dark"]);
+export type DesktopWindowAppearance = typeof DesktopWindowAppearanceSchema.Type;
+export const DesktopWindowControlsAppearanceSchema = Schema.Union([
+  DesktopWindowAppearanceSchema,
+  Schema.Struct({ backgroundColor: Schema.String.check(Schema.isPattern(/^#[0-9a-f]{6}$/u)) }),
+]);
+export type DesktopWindowControlsAppearance = typeof DesktopWindowControlsAppearanceSchema.Type;
 export const DesktopUpdateChannelSchema = Schema.Literals(["latest", "nightly"]);
 export const DesktopAppStageLabelSchema = Schema.Literals(["Alpha", "Beta", "Dev", "Nightly"]);
 
@@ -1034,6 +1047,50 @@ export const ManageLocalSkillsResult = Schema.Union([
   Schema.Null,
 ]);
 
+export const MAX_CHAT_BROWSER_PROXY_TEST_URLS = 10;
+/** @public */
+export const MAX_CHAT_BROWSER_PROXY_TEST_URL_LENGTH = 2_048;
+
+export function normalizeChatBrowserProxyTestUrl(value: string): string | null {
+  if (value.length > MAX_CHAT_BROWSER_PROXY_TEST_URL_LENGTH) return null;
+  try {
+    const url = new URL(value);
+    if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return null;
+    url.hash = "";
+    return url.href.length <= MAX_CHAT_BROWSER_PROXY_TEST_URL_LENGTH ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+const ChatBrowserProxyTestUrl = Schema.String.check(
+  Schema.makeFilter((url) => normalizeChatBrowserProxyTestUrl(url) === url),
+);
+
+export const ChatBrowserProxyCheckInput = Schema.Struct({
+  address: ChatBrowserProxy,
+  urls: Schema.Array(ChatBrowserProxyTestUrl).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(MAX_CHAT_BROWSER_PROXY_TEST_URLS),
+  ),
+});
+export type ChatBrowserProxyCheckInput = typeof ChatBrowserProxyCheckInput.Type;
+
+export const ChatBrowserProxyCheckResult = Schema.Struct({
+  url: ChatBrowserProxyTestUrl,
+  route: Schema.Literals(["system", "manual", "direct", "unknown"]),
+  outcome: Schema.Literals([
+    "reachable",
+    "unreachable",
+    "timeout",
+    "proxyAuthRequired",
+    "domainNotFound",
+    "notFound",
+  ]),
+  httpStatus: Schema.NullOr(Schema.Int),
+});
+export type ChatBrowserProxyCheckResult = typeof ChatBrowserProxyCheckResult.Type;
+
 export interface DesktopBridge {
   getAppBranding: () => DesktopAppBranding | null;
   /** `null` until the desktop host has read the login shell's environment; ask again later. */
@@ -1112,6 +1169,7 @@ export interface DesktopBridge {
   resolveSshPasswordPrompt: (requestId: string, password: string | null) => Promise<void>;
   getServerExposureState: () => Promise<DesktopServerExposureState>;
   setServerExposureMode: (mode: DesktopServerExposureMode) => Promise<DesktopServerExposureState>;
+  manageMobileAccess: (input: MobileAccessCommand) => Promise<MobileAccessState>;
   setTailscaleServeEnabled: (input: {
     readonly enabled: boolean;
     readonly port?: number;
@@ -1127,6 +1185,10 @@ export interface DesktopBridge {
   pickProjectFavicon: (initialPath?: string) => Promise<string | null>;
   pickThemeFiles: () => Promise<readonly PickedThemeFile[] | null>;
   setTheme: (theme: DesktopTheme) => Promise<void>;
+  setWindowControlsAppearance?: (
+    appearance: DesktopWindowAppearance,
+    backgroundColor?: string,
+  ) => Promise<void>;
   showContextMenu: <T extends string>(
     items: readonly ContextMenuItem<T>[],
     position?: { x: number; y: number },
@@ -1148,6 +1210,11 @@ export interface DesktopBridge {
     focusGuest?: boolean,
   ) => void;
   clearChatSiteData?: () => Promise<void>;
+  onChatPopupChanged?: (listener: (open: boolean) => void) => () => void;
+  testChatBrowserProxy?: (
+    input: ChatBrowserProxyCheckInput,
+  ) => Promise<readonly ChatBrowserProxyCheckResult[]>;
+  detectChatBrowserProxy?: () => Promise<string | null>;
   zoomChatTab?: (guestWebContentsId: number, direction: "in" | "out" | "reset") => void;
   onChatZoomChanged?: (listener: (guestWebContentsId: number, level: number) => void) => () => void;
   onMenuAction: (listener: (action: string) => void) => () => void;

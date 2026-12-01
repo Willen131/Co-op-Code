@@ -132,7 +132,6 @@ const normalizeServerSettings = (
     Effect.map((next) => ({
       ...next,
       ...deriveLegacyProjectOverrides(next),
-      enableProviderUpdateChecks: false,
       enablePreviewTunnel: false,
       linkedEnvironmentsEnabled: false,
     })),
@@ -268,6 +267,8 @@ export class ServerSettingsService extends Context.Service<
     readonly managedPolicy?: ManagedPolicySummary | undefined;
 
     readonly getSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
+    readonly getNonSecretSettings: Effect.Effect<ServerSettings, ServerSettingsError>;
+    readonly streamNonSecretSettingsChanges: Stream.Stream<void>;
 
     readonly updateSettings: (
       patch: ServerSettingsPatch,
@@ -331,6 +332,10 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
     start: Effect.void,
     ready: Effect.void,
     getSettings,
+    getNonSecretSettings: getSettings.pipe(
+      Effect.map((settings) => redactServerSettingsForClient(settings, { secretReferences: true })),
+    ),
+    streamNonSecretSettingsChanges: Stream.empty,
     updateSettings: (patch) =>
       updateTestSettings((currentSettings) =>
         Effect.succeed(applyServerSettingsPatch(currentSettings, patch)),
@@ -553,6 +558,7 @@ const ATOMIC_SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "sourceControlWriterModelSelection",
   "reviewGuideModelSelection",
   "textGenerationModelSelection",
+  "apiDelegation",
   "fallbackModelSelection",
   "pullRequestMergeMethod",
   // Empty by default, these hold one whole value, which a managed policy can default.
@@ -690,7 +696,6 @@ const make = Effect.gen(function* () {
     resolveTextGenerationProvider(
       {
         ...managedProviders.applyLimits(managed.applyLocks(settings)),
-        enableProviderUpdateChecks: false,
         enablePreviewTunnel: false,
         linkedEnvironmentsEnabled: false,
       },
@@ -1441,6 +1446,14 @@ const make = Effect.gen(function* () {
     start,
     ready: Deferred.await(startedDeferred),
     getSettings: getMaterializedSettings,
+    getNonSecretSettings: getSettingsFromCache.pipe(
+      Effect.map((settings) =>
+        redactServerSettingsForClient(toEffective(settings), { secretReferences: true }),
+      ),
+    ),
+    get streamNonSecretSettingsChanges() {
+      return Stream.fromPubSub(changesPubSub).pipe(Stream.map(() => undefined));
+    },
     updateSettings: (patch) =>
       updateAndPersistSettings(patch, (current) =>
         ensureSecretProviderWritesAllowed(patch, settingsPath).pipe(

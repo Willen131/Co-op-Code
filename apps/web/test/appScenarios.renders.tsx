@@ -349,6 +349,7 @@ it("app-answer-question", async () => {
   await using _app = (await openThread(QUESTION.id)).screen;
   const pick = await measure(async () => {
     await userEvent.click(page.getByRole("button", { name: /Incremental/ }));
+    await userEvent.click(page.getByRole("button", { name: "Next", exact: true }));
     await expect.element(page.getByText("Which tests should I run?")).toBeVisible();
   });
   const editor = page.getByTestId("composer-editor");

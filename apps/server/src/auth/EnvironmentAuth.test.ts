@@ -4,9 +4,11 @@ import {
   authScopeResponse,
   AuthAdministrativeClientScopes,
   mcpClientScopes,
+  MOBILE_ACCESS_SUBJECT,
 } from "@coop-code/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
@@ -61,12 +63,13 @@ const seedLegacyPairingGrant = Effect.fn("test.seedLegacyPairingGrant")(function
 const makeCookieRequest = (
   cookieName: string,
   sessionToken: string,
+  headers: Record<string, string> = {},
 ): Parameters<EnvironmentAuth.EnvironmentAuth["Service"]["authenticateHttpRequest"]>[0] =>
   ({
     cookies: {
       [cookieName]: sessionToken,
     },
-    headers: {},
+    headers,
   }) as unknown as Parameters<
     EnvironmentAuth.EnvironmentAuth["Service"]["authenticateHttpRequest"]
   >[0];
@@ -93,6 +96,53 @@ const requestMetadata = {
 it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
   "EnvironmentAuth.layer",
   (it) => {
+    it.effect(
+      "redeems phone grants only once, expires unused grants, and invalidates revoked phone sessions",
+      () =>
+        Effect.gen(function* () {
+          const auth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const issue = () =>
+            auth.createPairingLink({
+              subject: MOBILE_ACCESS_SUBJECT,
+              scopes: ["orchestration:read", "orchestration:operate"],
+              ttl: Duration.minutes(3),
+            });
+          const expiring = yield* issue();
+          const used = yield* issue();
+          const phone = yield* auth.createBrowserSession(
+            used.credential,
+            requestMetadata,
+            undefined,
+            true,
+          );
+          expect(
+            yield* auth
+              .createBrowserSession(used.credential, requestMetadata, undefined, true)
+              .pipe(Effect.flip),
+          ).toBeInstanceOf(EnvironmentAuth.ServerAuthInvalidCredentialError);
+          const request = makeCookieRequest(sessions.cookieName, phone.sessionToken, {
+            "tailscale-user-login": "test@example.com",
+          });
+          const authenticated = yield* auth.authenticateHttpRequest(request);
+          expect(authenticated.subject).toBe(MOBILE_ACCESS_SUBJECT);
+          expect([...authenticated.scopes]).toEqual([
+            "orchestration:read",
+            "orchestration:operate",
+          ]);
+          yield* auth.revokeSession(authenticated.sessionId);
+          yield* sessions.awaitInvalidation(authenticated.sessionId);
+          expect(yield* auth.authenticateHttpRequest(request).pipe(Effect.flip)).toBeInstanceOf(
+            EnvironmentAuth.ServerAuthInvalidCredentialError,
+          );
+          yield* TestClock.adjust("3 minutes");
+          expect(
+            yield* auth
+              .createBrowserSession(expiring.credential, requestMetadata, undefined, true)
+              .pipe(Effect.flip),
+          ).toBeInstanceOf(EnvironmentAuth.ServerAuthInvalidCredentialError);
+        }).pipe(Effect.provide(layerEnvironmentAuth({ desktopMobileAccess: true }))),
+    );
     it.effect("uses the reusable dev cookie without overriding a normal scoped cookie", () =>
       Effect.gen(function* () {
         const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;

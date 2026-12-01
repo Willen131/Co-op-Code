@@ -526,6 +526,7 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
     it.effect("expands a home-relative Co-op Code home the way the server does", () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
+        const home = path.resolve("home", "dev");
         const homeFor = (coopHome: string) =>
           createDevRunnerEnv({
             mode: "dev",
@@ -540,20 +541,20 @@ it.layer(NodeServices.layer)("dev-runner", (it) => {
             port: undefined,
             devUrl: undefined,
           }).pipe(
-            Effect.provideService(HostProcess.HomeDirectory, "/home/dev"),
+            Effect.provideService(HostProcess.HomeDirectory, home),
             Effect.map((env) => env.COOP_CODE_HOME),
           );
 
-        assert.equal(yield* homeFor("~/coop-dev"), path.join("/home/dev", "coop-dev"));
-        assert.equal(yield* homeFor("~"), "/home/dev");
-        assert.equal(yield* homeFor("~\\coop-dev"), path.join("/home/dev", "coop-dev"));
-        assert.equal(yield* homeFor("  ~/coop-dev  "), path.join("/home/dev", "coop-dev"));
+        assert.equal(yield* homeFor("~/coop-dev"), path.join(home, "coop-dev"));
+        assert.equal(yield* homeFor("~"), home);
+        assert.equal(yield* homeFor("~\\coop-dev"), path.join(home, "coop-dev"));
+        assert.equal(yield* homeFor("  ~/coop-dev  "), path.join(home, "coop-dev"));
         assert.equal(yield* homeFor("~someone/coop-dev"), path.resolve("~someone/coop-dev"));
         assert.equal(yield* homeFor("relative/coop-dev"), path.resolve("relative/coop-dev"));
         assert.equal(yield* homeFor("/tmp/coop-dev"), path.resolve("/tmp/coop-dev"));
         // An explicit ~/.coop-code would put state in the live userdata; leaving it implicit selects ~/.coop-code/dev.
         assert.equal(yield* homeFor("~/.coop-code"), undefined);
-        assert.equal(yield* homeFor("/home/dev/.coop-code/"), undefined);
+        assert.equal(yield* homeFor(`${path.join(home, ".coop-code")}/`), undefined);
       }),
     );
 

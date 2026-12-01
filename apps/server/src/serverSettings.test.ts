@@ -15,7 +15,11 @@ import {
   SecretProviderId,
   ServerSettings,
   ServerSettingsPatch,
+  UsageApiProviderIds,
   UsageLimitSourceId,
+  normalizeUsageDashboardUrl,
+  subscriptionQuotaProviderAdded,
+  usageApiProviderAdded,
   type SimlockDeviceHostConfig,
 } from "@coop-code/contracts";
 import { createModelSelection } from "@coop-code/shared/model";
@@ -293,6 +297,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
       // Shipped clients decode the switch as a boolean and drop the config otherwise.
       assert.strictEqual(settings.compactIdleThreads, false);
       assert.equal(settings.idleCompaction, "off");
+    }).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("keeps provider update checks off until explicitly enabled", () =>
+    Effect.gen(function* () {
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      assert.isFalse((yield* service.getSettings).enableProviderUpdateChecks);
+      assert.isTrue(
+        (yield* service.updateSettings({ enableProviderUpdateChecks: true }))
+          .enableProviderUpdateChecks,
+      );
+      assert.isTrue((yield* service.getSettings).enableProviderUpdateChecks);
+      assert.isFalse(
+        (yield* service.updateSettings({ enableProviderUpdateChecks: false }))
+          .enableProviderUpdateChecks,
+      );
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
@@ -662,6 +682,48 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         assert.deepStrictEqual(restored.usagePriceOverrides, {});
       }),
     ).pipe(Effect.provide(layerServerSettings())),
+  );
+
+  it.effect("persists named experts without choosing a default API delegation model", () =>
+    Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      const fs = yield* FileSystem.FileSystem;
+      const service = yield* ServerSettingsModule.ServerSettingsService;
+      const instanceId = ProviderInstanceId.make("expert-api-test");
+      const specialists = [{ name: "Documentation", instanceId, model: "mock-research" }];
+
+      yield* service.updateSettings({
+        textGenerators: {
+          [instanceId]: {
+            kind: "openaiCompatible",
+            baseUrl: "https://example.test",
+            apiKey: "",
+            enabled: true,
+          },
+        },
+        apiDelegation: { specialists },
+      });
+
+      const read = fs
+        .readFileString(config.settingsPath)
+        .pipe(Effect.flatMap(decodeServerSettingsJson));
+      assert.deepEqual((yield* read).apiDelegation, {
+        enabled: false,
+        target: null,
+        rule: "",
+        specialists,
+      });
+      yield* service.updateSettings({
+        apiDelegation: { enabled: true, defaultSpecialist: "Documentation" },
+      });
+      assert.deepEqual((yield* read).apiDelegation, {
+        enabled: true,
+        target: null,
+        rule: "",
+        specialists,
+        defaultSpecialist: "Documentation",
+      });
+    }).pipe(Effect.provide(layerServerSettings())),
   );
 
   it.effect("preserves model when switching providers via textGenerationModelSelection", () =>
@@ -3293,4 +3355,97 @@ it.effect("publishes edits made before the restored settings watch is registered
       assert.equal(Option.getOrThrow(published).responseStreamingMode, "paragraph");
     }).pipe(Effect.provide(settingsLayer));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("persists usage monitoring options and defaults legacy settings to manual and off", () =>
+  Effect.gen(function* () {
+    const service = yield* ServerSettingsModule.ServerSettingsService;
+    const config = yield* ServerConfig.ServerConfig;
+    const fs = yield* FileSystem.FileSystem;
+    const legacy = yield* decodeServerSettings({});
+    const defaults = legacy.usageMonitoring;
+    assert.isFalse(defaults.subscription.enabled);
+    assert.isFalse(defaults.subscription.codex.enabled);
+    assert.isNull(defaults.subscription.codex.consentAt);
+    assert.strictEqual(defaults.subscription.refresh, "manual");
+    assert.isTrue(UsageApiProviderIds.every((id) => !usageApiProviderAdded(defaults, id)));
+    assert.deepEqual(defaults.dashboards, {});
+
+    const consentAt = "2026-08-01T00:00:00.000Z";
+    const previous = yield* decodeServerSettings({
+      usageMonitoring: {
+        api: { deepseek: true },
+        subscription: {
+          enabled: true,
+          consentAt,
+          codex: { enabled: true, consentAt, source: "cli" },
+        },
+      },
+    });
+    assert.isTrue(usageApiProviderAdded(previous.usageMonitoring, "deepseek"));
+    assert.isTrue(subscriptionQuotaProviderAdded(previous.usageMonitoring.subscription, "codex"));
+    const enabled = {
+      ...defaults,
+      api: { ...defaults.api, deepseek: true },
+      apiAdded: { ...defaults.apiAdded, anthropic: true },
+      subscription: {
+        ...defaults.subscription,
+        enabled: true,
+        consentAt,
+        refresh: "30m" as const,
+        codex: { added: true, enabled: true, consentAt, source: "cli" as const },
+      },
+    };
+    assert.deepEqual(
+      (yield* service.updateSettings({ usageMonitoring: enabled })).usageMonitoring,
+      enabled,
+    );
+    const saved = yield* decodeServerSettingsJson(yield* fs.readFileString(config.settingsPath));
+    assert.deepEqual(saved.usageMonitoring, enabled);
+    const changed = yield* service.updateSettings({
+      usageMonitoring: { subscription: { refresh: "15m" } },
+    });
+    assert.deepEqual(changed.usageMonitoring, {
+      ...enabled,
+      subscription: { ...enabled.subscription, refresh: "15m" },
+    });
+    const dashboards = {
+      "dashboard-api-custom": {
+        tier: "api",
+        label: "Example API",
+        url: "https://billing.example/",
+      },
+      "dashboard-subscription-custom": {
+        tier: "subscription",
+        label: "Example plan",
+        url: "https://usage.example/#settings/Usage",
+      },
+    } as const;
+    yield* service.updateSettings({ usageMonitoring: { dashboards } });
+    const savedLinks = yield* decodeServerSettingsJson(
+      yield* fs.readFileString(config.settingsPath),
+    );
+    assert.deepEqual(savedLinks.usageMonitoring.dashboards, dashboards);
+    yield* service.updateSettings({
+      usageMonitoring: { dashboards: { "dashboard-api-custom": null } },
+    });
+    assert.deepEqual((yield* service.getSettings).usageMonitoring.dashboards, {
+      "dashboard-subscription-custom": dashboards["dashboard-subscription-custom"],
+    });
+    assert.isNull(normalizeUsageDashboardUrl("http://billing.example/"));
+    assert.isNull(normalizeUsageDashboardUrl("https://test@example.com/"));
+    assert.isNull(normalizeUsageDashboardUrl("https://example.com/?api_key=test"));
+    assert.isNull(normalizeUsageDashboardUrl("https://example.com/#/auth?access_token=test"));
+    yield* service.updateSettings({
+      usageMonitoring: { dashboards: { "dashboard-subscription-custom": null } },
+    });
+    yield* service.updateSettings({ usageMonitoring: defaults });
+    assert.deepEqual((yield* service.getSettings).usageMonitoring, defaults);
+  }).pipe(
+    Effect.provide(
+      layerServerSettings().pipe(
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
 );

@@ -120,7 +120,10 @@ describe("GitHubRest", () => {
         (directory) =>
           Effect.promise(() => NodeFSP.rm(directory, { recursive: true, force: true })),
       );
-      const socketPath = NodePath.join(directory, "api.sock");
+      const socketPath =
+        HostProcess.Platform.defaultValue() === "win32"
+          ? "\\\\.\\pipe\\" + NodePath.basename(directory)
+          : NodePath.join(directory, "api.sock");
       const requests: Array<{
         method: string | undefined;
         path: string | undefined;
@@ -196,6 +199,9 @@ describe("GitHubRest", () => {
           ),
         );
       });
+      const closeServer = Effect.promise(async () => {
+        if (server.listening) await server[Symbol.asyncDispose]();
+      });
       yield* Effect.acquireRelease(
         Effect.promise(
           () =>
@@ -204,13 +210,7 @@ describe("GitHubRest", () => {
               server.listen(socketPath, resolve);
             }),
         ),
-        () =>
-          Effect.promise(
-            () =>
-              new Promise<void>((resolve, reject) =>
-                server.close((error) => (error ? reject(error) : resolve())),
-              ),
-          ),
+        () => closeServer,
       );
       const directRequests: Array<string> = [];
       const fallback = Layer.succeed(
@@ -350,7 +350,7 @@ describe("GitHubRest", () => {
         expect(requests.at(-1)?.body).toContain("query PullRequestByNumber");
         expect(yield* instance.isRepositoryStarred!("github.com", "acme/web")).toBe(true);
         expect(requests.at(-1)?.path).toBe("/user/starred/acme/web");
-        yield* Effect.promise(() => NodeFSP.unlink(socketPath));
+        yield* closeServer;
         const error = yield* Effect.flip(
           rest.rest({ host: "github.com", operation: "user", path: "user" }),
         );

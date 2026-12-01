@@ -53,7 +53,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 test(
   "Refreshing native ACP sessions does not bring back a session deleted during the refresh",
   WEB,
-  async ({ coop, app, screen }) => {
+  async ({ coop, app, browser, screen }) => {
     const instanceId = ProviderInstanceId.make("scenario-session-agent");
     const snapshotTaken = Promise.withResolvers<void>();
     const releaseSnapshot = Promise.withResolvers<void>();
@@ -110,15 +110,18 @@ test(
         }).pipe(Effect.scoped),
       );
       await coop.open(`/settings/providers?instanceId=${instanceId}`);
-      await screen.getByRole("button", "List sessions", { exact: true }).tap({ timeout: 60_000 });
+      const sessions = browser
+        .locator('[data-slot="settings-row"]')
+        .filter({ has: screen.getByLabel("Project for ACP sessions", { exact: true }) });
+      await sessions.getByRole("button", "List sessions", { exact: true }).tap({ timeout: 60_000 });
       const entry = screen.getByText(SESSION_TITLE, { exact: true });
       await entry.waitFor();
 
       holdNextList = true;
-      await screen.getByRole("button", "Refresh", { exact: true }).tap();
+      await sessions.getByRole("button", "Refresh", { exact: true }).tap();
       await snapshotTaken.promise;
       const remove = screen.getByRole("button", "Delete", { exact: true });
-      const loading = screen.getByRole("button", "Loading", { exact: true });
+      const loading = sessions.getByRole("button", "Loading", { exact: true });
       if (!(await remove.isVisible()) || !(await remove.isEnabled())) {
         releaseSnapshot.resolve();
         await loading.waitFor({ state: "hidden" });

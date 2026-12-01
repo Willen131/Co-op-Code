@@ -219,7 +219,7 @@ export function DraftHeroHeadline({
     <Button
       type="button"
       variant="ghost-muted"
-      size={footer ? "xs" : "sm"}
+      size={footer ? "xs" : "hero"}
       className={footer ? "min-w-0" : "w-full justify-start"}
       aria-label={gt("Choose a folder")}
       data-draft-project-trigger=""
@@ -262,7 +262,7 @@ export function DraftHeroHeadline({
         <TooltipTrigger
           render={
             <ComboboxTrigger
-              render={<Button variant="ghost-muted" size={footer ? "xs" : "sm"} />}
+              render={<Button variant="ghost-muted" size={footer ? "xs" : "hero"} />}
               data-draft-project-trigger=""
               className={footer ? "min-w-0" : "w-full justify-start"}
             />
@@ -336,7 +336,7 @@ export function DraftHeroHeadline({
     <Button
       type="button"
       onClick={openAddProject}
-      size={footer ? "xs" : "sm"}
+      size={footer ? "xs" : "hero"}
       variant="ghost-muted"
       className={footer ? "min-w-0" : "w-full justify-start"}
     >
@@ -378,11 +378,13 @@ export function DraftHeroHeadline({
     <>
       <section
         aria-label={gt("New thread")}
-        className="rounded-xl border border-border/75 bg-card text-card-foreground"
+        className="rounded-2xl border border-border/75 bg-card text-card-foreground"
       >
-        <div className="min-w-0 px-2 py-1.5">{projectSelector}</div>
+        <div className="min-w-0 px-2 py-1.5 sm:px-2.5 sm:py-1.75">{projectSelector}</div>
         {environmentControl && (
-          <div className="min-w-0 border-t border-border/65 px-2 py-1.5">{environmentControl}</div>
+          <div className="min-w-0 border-t border-border/65 px-2 py-1.5 sm:px-2.5 sm:py-1.75">
+            {environmentControl}
+          </div>
         )}
         {orStartWithoutProject && (
           <div className="border-t border-border/65 px-3 py-2 text-sm">{orStartWithoutProject}</div>

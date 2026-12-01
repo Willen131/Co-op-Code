@@ -258,10 +258,6 @@ describe("ServerLoggerLive", () => {
         const body = requests.map((request) => request.body).join("\n");
         assert.include(body, "Authentication required");
         assert.notInclude(body, pairingToken);
-        const printed = (yield* TestConsole.logLines).map((line) =>
-          Array.isArray(line) ? line.join(" ") : String(line),
-        );
-        assert.isTrue(printed.some((line) => line.includes(`pairingUrl: ${pairingUrl}`)));
       }).pipe(Effect.provide(TestConsole.layer)),
     );
 
@@ -274,6 +270,10 @@ describe("ServerLoggerLive", () => {
         );
         assert.include(events, "Authentication required");
         assert.notInclude(events, pairingToken);
+        const printed = (yield* TestConsole.logLines).map((line) =>
+          Array.isArray(line) ? line.join(" ") : String(line),
+        );
+        assert.isTrue(printed.some((line) => line.includes(`pairingUrl: ${pairingUrl}`)));
       }).pipe(Effect.provide(TestConsole.layer)),
     );
 

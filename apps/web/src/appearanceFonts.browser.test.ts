@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import "~/index.css";
+import interUrl from "@fontsource-variable/inter/files/inter-latin-wght-normal.woff2?url";
 import { applyAppearanceFontVariables } from "./appearanceFonts";
 
 function renderedFontSize(style: (probe: HTMLElement) => void): string {
@@ -53,7 +54,12 @@ describe("applyAppearanceFontVariables", () => {
     }
   });
 
-  it("widens the numbered-list gutter only when the interface font's marker would clip", () => {
+  it("widens the numbered-list gutter only when the interface font's marker would clip", async () => {
+    const wideMetrics: FontFaceDescriptors & { sizeAdjust: string } = { sizeAdjust: "180%" };
+    const wide = await new FontFace("WideMarker", `url(${interUrl})`, wideMetrics).load();
+    const narrow = await new FontFace("NarrowMarker", `url(${interUrl})`).load();
+    document.fonts.add(wide);
+    document.fonts.add(narrow);
     const root = document.documentElement;
     const style = root.getAttribute("style");
     const gutter = (sans: string) => {
@@ -80,10 +86,11 @@ describe("applyAppearanceFontVariables", () => {
       }
     };
     try {
-      // `0. ` in a 14px monospace font is about 25px, past the 20px default.
-      expect(gutter("monospace")).toBeGreaterThan(24);
-      expect(gutter("sans-serif")).toBe(20);
+      expect(gutter(wide.family)).toBeGreaterThan(24);
+      expect(gutter(narrow.family)).toBe(20);
     } finally {
+      document.fonts.delete(wide);
+      document.fonts.delete(narrow);
       if (style === null) root.removeAttribute("style");
       else root.setAttribute("style", style);
     }

@@ -37,10 +37,13 @@ import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient } from "effect/http";
 
+import { waitForPrimaryBrowserSession } from "../environments/primary/auth";
+import { isElectron } from "../env";
 import { APP_VERSION } from "../branding";
 import { readDesktopPrimaryBearerToken } from "../environments/primary/desktopAuth";
 import * as PrimaryEnvironmentHttpLayer from "../environments/primary/httpLayer";
 import {
+  readMobileAccessOrigin,
   readPrimaryEnvironmentTarget,
   type PrimaryEnvironmentTarget,
 } from "../environments/primary/target";
@@ -351,7 +354,9 @@ const layerCapabilities = Layer.effectContext(
     const identity = ClientCapabilities.RelayDeviceIdentity.of({
       deviceId: Effect.succeedNone,
     });
+    const mobileAccessOrigin = readMobileAccessOrigin();
     const primaryAuth = ClientCapabilities.PrimaryEnvironmentAuth.of({
+      ...(mobileAccessOrigin ? { mobileAccessOrigin } : {}),
       bearerToken: Effect.tryPromise({
         try: readDesktopPrimaryBearerToken,
         catch: (cause) =>
@@ -608,10 +613,15 @@ const layerPlatformConnectionSource = Layer.effect(
       return registrations as ReadonlyArray<PlatformConnectionRegistration>;
     }).pipe(Effect.provide(FetchHttpClient.layer));
 
+    const registrations = Stream.tick(PLATFORM_POLL_INTERVAL).pipe(
+      Stream.mapEffect(() => buildPlatformRegistrations),
+    );
     return PlatformConnectionSource.PlatformConnectionSource.of({
-      registrations: Stream.tick(PLATFORM_POLL_INTERVAL).pipe(
-        Stream.mapEffect(() => buildPlatformRegistrations),
-      ),
+      registrations: isElectron
+        ? registrations
+        : Stream.unwrap(
+            Effect.promise(waitForPrimaryBrowserSession).pipe(Effect.as(registrations)),
+          ),
     });
   }),
 );

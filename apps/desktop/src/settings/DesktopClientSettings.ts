@@ -10,6 +10,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Ref from "effect/Ref";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 
@@ -66,6 +68,8 @@ export class DesktopClientSettings extends Context.Service<
   DesktopClientSettings,
   {
     readonly get: Effect.Effect<Option.Option<ClientSettings>, DesktopClientSettingsReadError>;
+    /** An initial notification followed by successful settings writes. */
+    readonly updates: Stream.Stream<void>;
     readonly set: (
       settings: ClientSettings,
     ) => Effect.Effect<void, DesktopClientSettingsWriteError>;
@@ -186,16 +190,25 @@ const writeClientSettings = Effect.fnUntraced(function* (input: {
   }).pipe(Effect.ensuring(input.fileSystem.remove(tempPath, { force: true }).pipe(Effect.ignore)));
 });
 
+const settingsUpdates = (updates: PubSub.PubSub<void>) =>
+  Stream.unwrap(
+    Effect.map(PubSub.subscribe(updates), (subscription) =>
+      Stream.concat(Stream.succeed(undefined), Stream.fromSubscription(subscription)),
+    ),
+  );
+
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
+  const updates = yield* PubSub.unbounded<void>();
 
   return DesktopClientSettings.of({
     get: readClientSettings(fileSystem, environment.clientSettingsPath).pipe(
       Effect.withSpan("desktop.clientSettings.get"),
     ),
+    updates: settingsUpdates(updates),
     set: Effect.fn("desktop.clientSettings.set")(function (settings) {
       return random.uuidV4().pipe(
         Effect.map((uuid) => uuid.replace(/-/g, "")),
@@ -208,6 +221,7 @@ export const make = Effect.gen(function* () {
             suffix,
           }),
         ),
+        Effect.tap(() => PubSub.publish(updates, undefined)),
       );
     }),
   });
@@ -220,10 +234,14 @@ export const layerTest = (initialSettings: Option.Option<ClientSettings> = Optio
     DesktopClientSettings,
     Effect.gen(function* () {
       const settingsRef = yield* Ref.make(initialSettings);
+      const updates = yield* PubSub.unbounded<void>();
       return DesktopClientSettings.of({
         get: Ref.get(settingsRef),
+        updates: settingsUpdates(updates),
         set: Effect.fn("DesktopClientSettings.set")(function (settings) {
-          return Ref.set(settingsRef, Option.some(settings));
+          return Ref.set(settingsRef, Option.some(settings)).pipe(
+            Effect.tap(() => PubSub.publish(updates, undefined)),
+          );
         }),
       });
     }),

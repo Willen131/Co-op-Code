@@ -101,8 +101,10 @@ Deleting a thread also deletes tasks that post into that thread. Tasks that star
 a new thread on each run survive deletion of their previous threads.
 
 You can edit, pause, resume, run immediately, or delete a task from the list.
-Webhook tasks only run when their URL is called, so they can't be run
-immediately.
+For a webhook task, copy its URL while connected to the server on localhost. Call
+that URL from the same machine with a body of up to 1 MiB. If you configured a
+signature, sign the original body bytes. An accepted request returns HTTP 202.
+Rotate the URL in the task settings to retire an old one.
 Leaving an edited form asks before discarding unsaved changes.
 
 ## Defaults and inheritance

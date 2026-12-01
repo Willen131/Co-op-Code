@@ -1,4 +1,5 @@
 import { ThreadId } from "./baseSchemas.ts";
+import { CacheStorageError, CacheStorageId, CacheStorageItem } from "./cacheStorage.ts";
 import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
@@ -385,6 +386,12 @@ import {
 } from "./providerUsageLimits.ts";
 import { UsagePricing, UsageReadError, UsageSummary, UsageSummaryInput } from "./usage.ts";
 import {
+  UsageMonitorCredentialInput,
+  UsageMonitorError,
+  UsageMonitorRefreshInput,
+  UsageSnapshot,
+} from "./usageMonitor.ts";
+import {
   ScratchFolderCleanupError,
   StorageCleanupReport,
   DatabaseReclaimError,
@@ -544,6 +551,8 @@ export const WS_METHODS = {
   serverUpsertKeybinding: "server.upsertKeybinding",
   serverRemoveKeybinding: "server.removeKeybinding",
   serverRunStorageCleanup: "server.runStorageCleanup",
+  serverListCaches: "server.listCaches",
+  serverClearCache: "server.clearCache",
   serverDeleteThreadWithScratchFolder: "server.deleteThreadWithScratchFolder",
   serverGetStorageCleanupReport: "server.getStorageCleanupReport",
   serverGetDatabaseStorage: "server.getDatabaseStorage",
@@ -578,6 +587,10 @@ export const WS_METHODS = {
   serverSignalProcess: "server.signalProcess",
   serverReportClientActivity: "server.reportClientActivity",
   serverGetUsageSummary: "server.getUsageSummary",
+  serverUsageMonitor: "server.usageMonitor",
+  serverRefreshUsageMonitor: "server.refreshUsageMonitor",
+  serverSetUsageMonitorCredential: "server.setUsageMonitorCredential",
+  serverClearUsageMonitor: "server.clearUsageMonitor",
   serverRefreshUsageRates: "server.refreshUsageRates",
 
   scheduledTasksSubscribe: "scheduledTasks.subscribe",
@@ -867,6 +880,16 @@ const WsServerRunStorageCleanupRpc = Rpc.make(WS_METHODS.serverRunStorageCleanup
   success: StorageCleanupReport,
   error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
 });
+const WsServerListCachesRpc = Rpc.make(WS_METHODS.serverListCaches, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(CacheStorageItem),
+  error: EnvironmentAuthorizationError,
+});
+const WsServerClearCacheRpc = Rpc.make(WS_METHODS.serverClearCache, {
+  payload: Schema.Struct({ id: CacheStorageId }),
+  success: CacheStorageItem,
+  error: Schema.Union([CacheStorageError, EnvironmentAuthorizationError]),
+});
 const WsServerDeleteThreadWithScratchFolderRpc = Rpc.make(
   WS_METHODS.serverDeleteThreadWithScratchFolder,
   {
@@ -1069,6 +1092,28 @@ const WsServerPrepareTriageRpc = Rpc.make(WS_METHODS.serverPrepareTriage, {
   payload: ServerPrepareTriageInput,
   success: ServerPrepareTriageResult,
   error: Schema.Union([ServerPrepareTriageError, EnvironmentAuthorizationError]),
+});
+
+const WsServerUsageMonitorRpc = Rpc.make(WS_METHODS.serverUsageMonitor, {
+  payload: Schema.Struct({}),
+  success: Schema.Array(UsageSnapshot),
+  error: UsageMonitorError,
+  stream: true,
+});
+const WsServerRefreshUsageMonitorRpc = Rpc.make(WS_METHODS.serverRefreshUsageMonitor, {
+  payload: UsageMonitorRefreshInput,
+  success: Schema.Void,
+  error: UsageMonitorError,
+});
+const WsServerSetUsageMonitorCredentialRpc = Rpc.make(WS_METHODS.serverSetUsageMonitorCredential, {
+  payload: UsageMonitorCredentialInput,
+  success: Schema.Void,
+  error: UsageMonitorError,
+});
+const WsServerClearUsageMonitorRpc = Rpc.make(WS_METHODS.serverClearUsageMonitor, {
+  payload: Schema.Struct({}),
+  success: Schema.Void,
+  error: UsageMonitorError,
 });
 
 const WsServerGetUsageSummaryRpc = Rpc.make(WS_METHODS.serverGetUsageSummary, {
@@ -2304,6 +2349,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerUpsertKeybindingRpc,
   WsServerRemoveKeybindingRpc,
   WsServerRunStorageCleanupRpc,
+  WsServerListCachesRpc,
+  WsServerClearCacheRpc,
   WsServerDeleteThreadWithScratchFolderRpc,
   WsServerGetStorageCleanupReportRpc,
   WsServerGetDatabaseStorageRpc,
@@ -2336,6 +2383,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerListTextGeneratorModelsRpc,
   WsServerPrepareTriageRpc,
   WsServerGetUsageSummaryRpc,
+  WsServerUsageMonitorRpc,
+  WsServerRefreshUsageMonitorRpc,
+  WsServerSetUsageMonitorCredentialRpc,
+  WsServerClearUsageMonitorRpc,
   WsServerRefreshUsageRatesRpc,
   WsServerSignalProcessRpc,
   WsScheduledTasksSubscribeRpc,

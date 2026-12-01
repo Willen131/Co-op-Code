@@ -1,6 +1,9 @@
 import type { CodexSettings } from "@coop-code/contracts";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
+import * as FileSystem from "effect/FileSystem";
+import * as HostProcess from "@coop-code/shared/HostProcess";
+import { localUsageHomes } from "@coop-code/provider-core/server/pathExpansion";
 import * as Schema from "effect/Schema";
 
 import {
@@ -13,7 +16,6 @@ import {
 import type { UsageTokenTotals } from "@coop-code/contracts";
 
 import * as CodexUsageHistory from "../../usage/CodexUsageHistory.ts";
-import { resolveCodexHomeLayout } from "./CodexHomeLayout.ts";
 
 const TokenCount = Schema.Int.check(Schema.isGreaterThanOrEqualTo(0));
 const CodexTokenUsage = Schema.Struct({
@@ -516,7 +518,7 @@ export const codexUsageFormat: TranscriptUsageFormat<CodexScanState> = {
 
 export const codexUsageReader: ProviderUsageReader<
   CodexSettings,
-  Path.Path | CodexUsageHistory.CodexUsageHistory
+  Path.Path | FileSystem.FileSystem | CodexUsageHistory.CodexUsageHistory
 > = {
   kind: "transcripts",
   provider: "codex",
@@ -551,12 +553,28 @@ export const codexUsageReader: ProviderUsageReader<
   directories: Effect.fn("codexUsageReader.directories")(function* ({ config, environment }) {
     if (config === undefined) return [];
     const path = yield* Path.Path;
-    const environmentHome = environment.CODEX_HOME?.trim();
-    const layout = yield* resolveCodexHomeLayout(
-      config.setupMode !== "managed" && !config.homePath.trim() && environmentHome
-        ? { ...config, homePath: environmentHome }
-        : config,
-    );
-    return [{ dir: path.resolve(layout.sharedHomePath, "sessions") }];
+    const fs = yield* FileSystem.FileSystem;
+    const home = yield* HostProcess.HomeDirectory;
+    const roots = localUsageHomes({
+      tool: "codex",
+      explicit:
+        config.homePath.trim() ||
+        (config.setupMode === "managed" ? undefined : environment.CODEX_HOME),
+      home,
+      environment,
+      windows: path.sep === "\\",
+    });
+    const dirs: Array<{ dir: string }> = [];
+    for (const [index, root] of roots.entries()) {
+      const sessions = path.join(root, "sessions");
+      if (index === 0 || (yield* fs.exists(sessions).pipe(Effect.orElseSucceed(() => false)))) {
+        dirs.push({ dir: sessions });
+      }
+      const archived = path.join(root, "archived_sessions");
+      if (yield* fs.exists(archived).pipe(Effect.orElseSucceed(() => false))) {
+        dirs.push({ dir: archived });
+      }
+    }
+    return dirs;
   }),
 };

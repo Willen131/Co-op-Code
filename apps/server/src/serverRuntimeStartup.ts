@@ -35,6 +35,7 @@ import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProviderRuntimeRecovery from "./orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunch from "./orchestration-v2/ThreadLaunchService.ts";
@@ -561,6 +562,25 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           )
         : importPendingTranscripts
     ).pipe(forkParked);
+
+    yield* forkParked(
+      Effect.gen(function* () {
+        const settings = yield* serverSettings.getSettings;
+        if (
+          !settings.defaultAutoPull &&
+          !Object.values(settings.projectSettingsOverrides).some((entry) => entry.defaultAutoPull)
+        ) {
+          return;
+        }
+        const projects = yield* (yield* ProjectStore.ProjectStoreV2).listShells();
+        yield* autoPullProjects(
+          projects.filter((project) => !project.archivedAt),
+          settings,
+        );
+      }).pipe(
+        Effect.catch((cause) => Effect.logWarning("Automatic project pull failed", { cause })),
+      ),
+    );
 
     yield* forkParked(
       Effect.gen(function* () {

@@ -689,8 +689,9 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
       }),
   );
 
-  it.effect.skipIf(!symlinksSupported)(
-    "links the user's global rule files and never replaces the profile's own",
+  // Windows copies global rule files, as exercised in the following case.
+  it.effect.skipIf(!symlinksSupported || HostProcess.Platform.defaultValue() === "win32")(
+    "links the user's POSIX global rule files and never replaces the profile's own",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;

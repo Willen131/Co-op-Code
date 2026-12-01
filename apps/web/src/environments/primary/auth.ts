@@ -146,6 +146,8 @@ type ServerAuthGateState =
 let bootstrapPromise: Promise<ServerAuthGateState> | null = null;
 let resolvedAuthenticatedGateState: ServerAuthGateState | null = null;
 let explicitPairingRequested = false;
+let primaryBrowserSession = Promise.withResolvers<void>();
+export const waitForPrimaryBrowserSession = () => primaryBrowserSession.promise;
 const AUTH_SESSION_ESTABLISH_TIMEOUT_MS = 2_000;
 const AUTH_SESSION_ESTABLISH_STEP_MS = 100;
 
@@ -355,6 +357,7 @@ export async function submitServerAuthCredential(credential: string): Promise<vo
   await exchangeBootstrapCredential(trimmedCredential);
   await waitForAuthenticatedSessionAfterBootstrap();
   resolvedAuthenticatedGateState = { status: "authenticated" };
+  primaryBrowserSession.resolve();
   bootstrapPromise = null;
   explicitPairingRequested = false;
   stripPairingTokenFromUrl();
@@ -399,6 +402,7 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
     .then((result) => {
       if (bootstrapPromise === nextPromise && result.status === "authenticated") {
         resolvedAuthenticatedGateState = result;
+        primaryBrowserSession.resolve();
       }
       return result;
     })
@@ -410,6 +414,7 @@ export async function resolveInitialServerAuthGateState(): Promise<ServerAuthGat
 }
 
 export function __resetServerAuthBootstrapForTests() {
+  primaryBrowserSession = Promise.withResolvers<void>();
   bootstrapPromise = null;
   resolvedAuthenticatedGateState = null;
   explicitPairingRequested = false;

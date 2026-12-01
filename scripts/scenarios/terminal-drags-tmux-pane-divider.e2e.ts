@@ -1,61 +1,45 @@
 /// <reference lib="dom" />
 // The DOM lib types the function this scenario runs in the page.
 import { expect } from "e2e";
-import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 
+import { WINDOWS } from "../e2e.config.ts";
 import { run } from "./shell.ts";
+import { waitForShell } from "./terminal-fixture.ts";
 import { runPromise, test, WEB } from "./coop.ts";
-
-const SOCKET = `coop-scenario-divider-${process.pid}`;
-
-const tmux = (...args: ReadonlyArray<string>) =>
-  runPromise(
-    run("tmux", ["-L", SOCKET, ...args], {
-      env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
-      allowExit: [0, 1],
-    }),
-  );
-
-const paneWidths = async () =>
-  (await tmux("list-panes", "-F", "#{pane_width}")).stdout.trim().split("\n").filter(Boolean);
 
 test(
   "Dragging a tmux pane divider in the web terminal resizes the panes",
   WEB,
   async ({ coop, app, browser, screen }) => {
-    const project = await coop.project("demo");
-    const thread = await coop.thread({ project, title: "Panes", messages: ["hello"] });
-    const read = (file: string) =>
+    const socket = "coop-scenario-divider-" + process.pid;
+    // Quiet foreground commands keep login banners out of the divider scan line.
+    const project = await coop.project("demo", {
+      "panes.sh": `exec tmux -L ${socket} -f /dev/null new-session cat \\; set -g mouse on \\; set -g status off \\; split-window -h -l 30% cat\n`,
+    });
+    const tmux = (...args: string[]) =>
       runPromise(
-        Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          return yield* fs.readFileString(`${project}/${file}`);
-        }).pipe(Effect.orElseSucceed(() => "")),
+        run(
+          WINDOWS ? "wsl.exe" : "tmux",
+          [...(WINDOWS ? ["--exec", "tmux"] : []), "-L", socket, ...args],
+          { cwd: project, allowExit: [0, 1] },
+        ),
       );
+    const paneWidths = async () =>
+      (await tmux("list-panes", "-F", "#{pane_width}")).stdout
+        .trim()
+        .split(/\r?\n/)
+        .filter(Boolean);
+    const thread = await coop.thread({ project, title: "Panes", messages: ["hello"] });
     await coop.open(thread);
 
     await screen.getByRole("button", "Toggle terminal drawer").tap();
     const terminal = screen.getByLabel("Terminal input");
 
-    // Input sent before the shell runs is dropped, so retype until it lands.
-    await expect
-      .poll(
-        async () => {
-          await terminal.focus();
-          await browser.keyboard.type(`echo ready > '${project}/shell-ready'`);
-          await browser.keyboard.press("Enter");
-          return read("shell-ready");
-        },
-        { timeout: 30_000 },
-      )
-      .toBe("ready\n");
+    await waitForShell(browser, terminal, project);
 
     try {
       await terminal.focus();
-      await browser.keyboard.type(
-        `tmux -L ${SOCKET} -f /dev/null new-session \\; set -g mouse on \\; set -g status off \\; split-window -h -l 30%`,
-      );
+      await browser.keyboard.type(WINDOWS ? "wsl.exe --exec sh ./panes.sh" : "sh ./panes.sh");
       await browser.keyboard.press("Enter");
       await expect.poll(async () => (await paneWidths()).length, { timeout: 15_000 }).toBe(2);
       const [leftWidth] = await paneWidths();

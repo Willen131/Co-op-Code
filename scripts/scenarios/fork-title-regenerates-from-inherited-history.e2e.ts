@@ -1,6 +1,6 @@
 import { expect } from "e2e";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 // Scenarios title with a Codex command that always fails, so reaching it is the fixed behavior;
 // the bug refused first with "This thread has no messages to title yet."
@@ -12,7 +12,7 @@ test(
     const thread = await coop.thread({ project, title: "Earlier work", messages: ["first"] });
     await coop.open(thread);
 
-    await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
     await screen.getByRole("button", "Fork from this response").first().tap();
     const forkActions = screen.getByRole("button", "Thread actions for Earlier work fork");
     await expect(forkActions).toBeVisible();

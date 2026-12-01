@@ -208,8 +208,11 @@ import {
   shouldPersistProviderEvent,
 } from "../../provider/EventNdjsonLogger.ts";
 import * as ProviderEventLoggers from "@coop-code/provider-core/server/ProviderEventLoggers";
-import { type ClaudeScopedLimitNames } from "../../provider/claudeUsageLimits.ts";
-import type { ManagedServerProvider } from "@coop-code/provider-core/server/snapshot";
+import { type ProviderUsageLimitsUpdate, subscriptionQuotaEnabled } from "@coop-code/contracts";
+import {
+  claudeRateLimitEventToUpdate,
+  type ClaudeScopedLimitNames,
+} from "../../provider/claudeUsageLimits.ts";
 import {
   COOP_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   COOP_CODE_ORCHESTRATION_INSTRUCTIONS,
@@ -5669,7 +5672,10 @@ export interface ClaudeAdapterV2Options {
   readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
   readonly queryRunner: ClaudeAgentSdkQueryRunnerShape;
   readonly scopedLimitNames?: Ref.Ref<ClaudeScopedLimitNames>;
-  readonly onUsageLimits?: ManagedServerProvider["applyUsageLimits"];
+  readonly onUsageLimits?: (
+    update: ProviderUsageLimitsUpdate,
+    consentKey: string,
+  ) => Effect.Effect<void>;
   /**
    * Called with the requested cwd on a process's first init message, after its synchronous
    * SessionStart hooks have run, so cwd-keyed workspace scans can be refreshed.
@@ -10691,6 +10697,24 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const names = adapterOptions.scopedLimitNames
               ? yield* Ref.get(adapterOptions.scopedLimitNames)
               : { overageIncluded: undefined };
+            if (adapterOptions.onUsageLimits && Option.isSome(serverSettings)) {
+              const subscription = yield* serverSettings.value.getNonSecretSettings.pipe(
+                Effect.map((settings) => settings.usageMonitoring.subscription),
+                Effect.orElseSucceed(() => null),
+              );
+              if (
+                subscription?.claude.source === "local" &&
+                subscriptionQuotaEnabled(subscription, "claude")
+              ) {
+                const update = claudeRateLimitEventToUpdate(rateLimitInfo, names);
+                if (update) {
+                  yield* adapterOptions.onUsageLimits(
+                    update,
+                    [subscription.consentAt, subscription.claude.consentAt].join(":"),
+                  );
+                }
+              }
+            }
             const now = yield* DateTime.now;
             const context = yield* Ref.get(activeTurn);
             if (context === null) {

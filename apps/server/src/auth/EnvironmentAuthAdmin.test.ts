@@ -67,6 +67,25 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           "Example Corp's policy does not allow remote clients, so this server cannot create pairing links.",
         );
         assert.isAbove(startup.credential.length, 0);
+        const browser = yield* environmentAuth.createPairingLink({
+          subject: EnvironmentAuth.LOCAL_BROWSER_PAIRING_SUBJECT,
+          scopes: ["orchestration:read"],
+        });
+        const paired = yield* environmentAuth.createBrowserSession(browser.credential, {
+          deviceType: "desktop",
+          ipAddress: "127.0.0.1",
+        });
+        assert.deepEqual(paired.response.scopes, ["orchestration:read"]);
+        const other = yield* environmentAuth.createPairingLink({
+          subject: EnvironmentAuth.LOCAL_BROWSER_PAIRING_SUBJECT,
+        });
+        const refused = yield* environmentAuth
+          .createBrowserSession(other.credential, {
+            deviceType: "desktop",
+            ipAddress: "192.0.2.1",
+          })
+          .pipe(Effect.flip);
+        assert.equal(refused._tag, "ServerAuthInvalidCredentialError");
       }).pipe(Effect.provide(layerEnvironmentAuth(undefined, desktopAndLocalOnly))),
     );
 
@@ -74,7 +93,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       Effect.gen(function* () {
         const sessions = yield* SessionStore.SessionStore;
         const pairingLinks = yield* PairingGrantStore.PairingGrantStore;
-        const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
         const phone = yield* sessions.issue({ subject: "one-time-token" });
         const bot = yield* sessions.issue({ subject: "cli-issued-session" });
         const startup = (ipAddress: string) =>
@@ -84,8 +102,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           });
         const startupPhone = yield* startup("192.168.1.20");
         const startupBrowser = yield* startup("127.0.0.1");
-        yield* environmentAuth.createPairingLink({ subject: "one-time-token" });
-        yield* environmentAuth.issuePairingCredential({ access: "auto" });
+        yield* pairingLinks.issueOneTimeToken({ subject: "one-time-token" });
+        yield* pairingLinks.issueOneTimeToken({ mcpApproval: "auto" });
+        assert.lengthOf(yield* pairingLinks.listActive(), 2);
 
         yield* EnvironmentAuth.make.pipe(
           Effect.provide(
@@ -102,29 +121,35 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
       }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
 
-    it.effect("revokes only Coop Connect clients when the policy keeps remote clients", () =>
-      Effect.gen(function* () {
-        const sessions = yield* SessionStore.SessionStore;
-        const phone = yield* sessions.issue({ subject: "one-time-token" });
-        const connect = yield* sessions.issue({ subject: "cloud-connect" });
+    it.effect(
+      "preserves the local browser and revokes legacy remote and Connect sessions when the policy lists remote clients",
+      () =>
+        Effect.gen(function* () {
+          const sessions = yield* SessionStore.SessionStore;
+          const localBrowser = yield* sessions.issue({
+            subject: EnvironmentAuth.LOCAL_BROWSER_PAIRING_SUBJECT,
+          });
+          const remote = yield* sessions.issue({ subject: "one-time-token" });
+          const connect = yield* sessions.issue({ subject: "cloud-connect" });
 
-        yield* EnvironmentAuth.make.pipe(
-          Effect.provide(
-            Layer.merge(
-              ManagedPolicy.layerTest({
-                schemaVersion: 1,
-                organization: "Example Corp",
-                limits: { connect: false },
-              }),
-              layerServerConfig(),
+          yield* EnvironmentAuth.make.pipe(
+            Effect.provide(
+              Layer.merge(
+                ManagedPolicy.layerTest({
+                  schemaVersion: 1,
+                  organization: "Example Corp",
+                  limits: { clients: ["local-browser", "remote"], connect: false },
+                }),
+                layerServerConfig(),
+              ),
             ),
-          ),
-        );
+          );
 
-        const remaining = (yield* sessions.listActive()).map((session) => session.sessionId);
-        assert.include(remaining, phone.sessionId);
-        assert.notInclude(remaining, connect.sessionId);
-      }).pipe(Effect.provide(layerEnvironmentAuth())),
+          const remaining = (yield* sessions.listActive()).map((session) => session.sessionId);
+          assert.include(remaining, localBrowser.sessionId);
+          assert.notInclude(remaining, remote.sessionId);
+          assert.notInclude(remaining, connect.sessionId);
+        }).pipe(Effect.provide(layerEnvironmentAuth())),
     );
 
     it.effect("creates, lists, and revokes client pairing links", () =>

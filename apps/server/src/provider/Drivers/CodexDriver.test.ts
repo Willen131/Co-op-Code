@@ -909,6 +909,112 @@ it.layer(layerTest)("CodexDriver", (it) => {
     { skip: windowsHost },
   );
 
+  it.effect("shows Codex usage that answers after three seconds inside the probe budget", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const homePath = yield* fs.makeTempDirectoryScoped({ prefix: "codex-usage-" });
+      yield* fs.writeFileString(
+        NodePath.join(homePath, "models_cache.json"),
+        JSON.stringify({ fetched_at: "1970-01-01T00:00:00Z" }),
+      );
+      const encoder = new TextEncoder();
+      const usageRequested = yield* Deferred.make<void>();
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (!ChildProcess.isStandardCommand(command) || !command.args.includes("app-server")) {
+            return yield* PlatformError.badArgument({
+              module: "ChildProcessSpawner",
+              method: "spawn",
+              description: "Only the fixture app-server is installed",
+            });
+          }
+          const scope = yield* Effect.scope;
+          const output = yield* Queue.unbounded<Uint8Array>();
+          const send = (message: unknown) =>
+            Queue.offer(output, encoder.encode(`${JSON.stringify(message)}\n`));
+          const results: Record<string, unknown> = {
+            initialize: {
+              userAgent: "codex_cli_rs/0.167.0",
+              codexHome: homePath,
+              platformFamily: "unix",
+              platformOs: "linux",
+            },
+            "account/read": {
+              account: { type: "chatgpt", email: "test@example.com", planType: "pro" },
+              requiresOpenaiAuth: true,
+            },
+            "config/read": { config: {}, origins: {} },
+            "skills/list": { data: [] },
+            "model/list": { data: [] },
+          };
+          const answer = (line: string) => {
+            const { id, method } = JSON.parse(line) as { id?: number; method?: string };
+            if (id === undefined || method === undefined) return Effect.void;
+            if (method !== "account/rateLimits/read") {
+              return send({ id, result: results[method] ?? {} });
+            }
+            return Deferred.succeed(usageRequested, undefined).pipe(
+              Effect.andThen(Effect.sleep("4 seconds")),
+              Effect.andThen(
+                send({
+                  id,
+                  result: {
+                    rateLimits: {
+                      limitId: "codex",
+                      planType: "pro",
+                      primary: { usedPercent: 42, windowDurationMins: 300, resetsAt: 2e9 },
+                    },
+                    rateLimitsByLimitId: null,
+                    rateLimitResetCredits: null,
+                    accountId: null,
+                  },
+                }),
+              ),
+              Effect.forkIn(scope),
+            );
+          };
+          const decoder = new TextDecoder();
+          let buffered = "";
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+            exitCode: Effect.never,
+            isRunning: Effect.succeed(true),
+            stdin: Sink.forEach((chunk: Uint8Array) => {
+              buffered += decoder.decode(chunk, { stream: true });
+              const lines = buffered.split("\n");
+              buffered = lines.pop() ?? "";
+              return Effect.forEach(lines.filter(Boolean), answer, { discard: true });
+            }),
+            stdout: Stream.fromQueue(output),
+          });
+        }),
+      );
+      const instance = yield* CodexDriver.create({
+        instanceId: ProviderInstanceId.make("codex-usage"),
+        displayName: "Codex usage",
+        enabled: true,
+        environment: [],
+        config: { ...CodexDriver.defaultConfig(), binaryPath: process.execPath, homePath },
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      const status = yield* instance.snapshot.refresh;
+      expect(status.auth.status).toBe("authenticated");
+      expect(yield* Deferred.isDone(usageRequested)).toBe(false);
+
+      const fiber = yield* instance.readSubscriptionUsage!.pipe(Effect.forkChild);
+      yield* Deferred.await(usageRequested);
+      yield* TestClock.adjust("25 seconds");
+      const limits = yield* Fiber.join(fiber);
+      expect(limits.unavailable).toBeUndefined();
+      expect(limits.windows[0]?.usedPercent).toBe(42);
+    }),
+  );
+
   it.effect("probes again when auth.json in the Codex home changes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -921,7 +1027,11 @@ it.layer(layerTest)("CodexDriver", (it) => {
         displayName: "Codex auth watch",
         enabled: true,
         environment: [],
-        config: { ...CodexDriver.defaultConfig(), homePath: codexHome },
+        config: {
+          ...CodexDriver.defaultConfig(),
+          binaryPath: process.execPath,
+          homePath: codexHome,
+        },
       }).pipe(
         // OS watchers can miss events written right after they start, so the test supplies them.
         Effect.provideService(FileSystem.FileSystem, {

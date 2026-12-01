@@ -5,6 +5,8 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as HttpClient from "effect/http/HttpClient";
@@ -72,6 +74,7 @@ import * as PreviewManager from "../preview/Manager.ts";
 
 interface StubbedDesktop {
   readonly localEnvironmentEnabled: boolean;
+  readonly clientSettings?: DesktopClientSettings.DesktopClientSettings["Service"]["get"];
   readonly environment: Partial<DesktopEnvironment.DesktopEnvironment["Service"]>;
   readonly fileSystem: Layer.Layer<FileSystem.FileSystem>;
   readonly record: (event: string) => Effect.Effect<void>;
@@ -168,7 +171,7 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
         Effect.provideService(DesktopBackendPool.DesktopBackendPool, {
           primary: Effect.succeed({
             start: stub.record("backend"),
-            currentConfig: Effect.succeedSome({ preflightFailure: Option.none() }),
+            currentConfig: Effect.succeedSome({ preflightFailure: Option.none(), bootstrap: {} }),
           }),
           list: Effect.succeed(stub.backends ?? []),
         } as unknown as DesktopBackendPool.DesktopBackendPool["Service"]),
@@ -195,7 +198,9 @@ const runStubbedDesktop = (stub: StubbedDesktop) =>
           Layer.mock(ChildProcessSpawner.ChildProcessSpawner, {}),
           Layer.mock(DesktopBackendConfiguration.DesktopBackendConfiguration, {}),
           Layer.mock(DesktopCliCommand.DesktopCliCommand, {}),
-          Layer.mock(DesktopClientSettings.DesktopClientSettings, {}),
+          Layer.mock(DesktopClientSettings.DesktopClientSettings, {
+            get: stub.clientSettings ?? Effect.succeedNone,
+          }),
           Layer.mock(DesktopConnectionCatalogStore.DesktopConnectionCatalogStore, {}),
           Layer.mock(DesktopIpc.DesktopIpc, {}),
           Layer.mock(DesktopLocalEnvironmentAuth.DesktopLocalEnvironmentAuth, {
@@ -343,9 +348,21 @@ it.effect(
       yield* fs.writeFileString(updatedAppImage, "", { mode: 0o755 });
       const windowStarted = yield* Deferred.make<void>();
       const activationStarted = yield* Deferred.make<void>();
+      const proxyLogs: unknown[] = [];
+      const logger = Logger.make(({ fiber, message }) => {
+        if (String(message) === "could not configure Chat browser proxy")
+          proxyLogs.push(fiber.getRef(References.CurrentLogAnnotations));
+      });
 
       const app = yield* runStubbedDesktop({
         localEnvironmentEnabled: false,
+        clientSettings: Effect.fail(
+          new DesktopClientSettings.DesktopClientSettingsReadError({
+            operation: "decode-document",
+            path: "settings.json",
+            cause: { input: "private-fixture-setting" },
+          }),
+        ),
         activationStarted,
         environment: {
           path,
@@ -357,11 +374,13 @@ it.effect(
         record: () => Effect.void,
         windowStarted,
         registerLinuxUrlHandler: Effect.void,
-      });
+      }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
       yield* Deferred.await(windowStarted);
       yield* (yield* DesktopShutdown.DesktopShutdown).request;
       yield* Fiber.join(app);
 
+      assert.lengthOf(proxyLogs, 1);
+      assert.notInclude(JSON.stringify(proxyLogs), "private-fixture-setting");
       const content = yield* fs.readFileString(launcher);
       assert.include(
         content,

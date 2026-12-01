@@ -260,6 +260,13 @@ function ScaledRows(props: Omit<Parameters<typeof RowPage>[0], "page">) {
   const contentRef = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState({ offset: 0, height: 0, rowHeight: 29 });
   const [top, setTop] = useState(0);
+  const remappedScroll = useRef<{ actual: number; exact: number } | null>(null);
+  const readScrollTop = (node: HTMLElement) => {
+    const anchor = remappedScroll.current;
+    if (anchor && node.scrollTop === anchor.actual) return anchor.exact;
+    remappedScroll.current = null;
+    return node.scrollTop;
+  };
   const handledReveal = useRef<string | null>(null);
   const pendingReveal = useRef<{ row: number; attempts: number } | null>(null);
   const pendingEnd = useRef(false);
@@ -286,8 +293,9 @@ function ScaledRows(props: Omit<Parameters<typeof RowPage>[0], "page">) {
     const node = ref.current;
     if (!node || (previous.scale === scale && previous.maxFirst === maxFirst)) return;
     const previousEnd = previous.maxFirst * 29 * previous.scale;
-    let logicalTop = Math.min(previous.maxFirst * 29, node.scrollTop / previous.scale);
-    let remaining = Math.max(0, node.scrollTop - previousEnd);
+    const previousTop = readScrollTop(node);
+    let logicalTop = Math.min(previous.maxFirst * 29, previousTop / previous.scale);
+    let remaining = Math.max(0, previousTop - previousEnd);
     // Native-tail pixels cross rows of different heights before returning to the scaled track.
     for (const height of previous.heights) {
       logicalTop += Math.min(1, remaining / height) * 29;
@@ -301,8 +309,14 @@ function ScaledRows(props: Omit<Parameters<typeof RowPage>[0], "page">) {
       remaining = Math.max(0, remaining - 1);
       if (!remaining) break;
     }
-    node.scrollTop = Math.min(maxFirst * 29, logicalTop) * scale + nativeOffset;
-    setTop(node.scrollTop);
+    const exact = Math.min(
+      node.scrollHeight - node.clientHeight,
+      Math.min(maxFirst * 29, logicalTop) * scale + nativeOffset,
+    );
+    node.scrollTop = exact;
+    // Rounding a scaled scroll pixel can shift a tall wrapped line by several visible pixels.
+    remappedScroll.current = { actual: node.scrollTop, exact };
+    setTop(exact);
   });
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Scroll the DOM viewport to a requested line after its virtual track has committed.
   useLayoutEffect(() => {
@@ -459,7 +473,7 @@ function ScaledRows(props: Omit<Parameters<typeof RowPage>[0], "page">) {
           setTop(node.scrollTop);
         }
       }}
-      onScroll={(event) => setTop(event.currentTarget.scrollTop)}
+      onScroll={(event) => setTop(readScrollTop(event.currentTarget))}
     >
       <div className="relative" style={{ height: scrollHeight }}>
         <div

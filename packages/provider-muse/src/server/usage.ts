@@ -1,11 +1,11 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
-import { mergeProviderInstanceEnvironment } from "@coop-code/provider-core/server/instanceEnvironment";
-import { expandHomePath } from "@coop-code/provider-core/server/pathExpansion";
-import { providerProbeEnvironment } from "@coop-code/provider-core/server/snapshotProbe";
+import { localUsageHomes } from "@coop-code/provider-core/server/pathExpansion";
+
 import {
   tokenCount,
   totalTokens,
@@ -15,8 +15,6 @@ import {
 } from "@coop-code/provider-core/server/usage";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import type { MuseSettings } from "../settings.ts";
-import { makeMuseEnvironment } from "./sdk.ts";
-import * as MuseUsageHome from "./MuseUsageHome.ts";
 
 const Entry = Schema.Struct({
   schema_version: Schema.Literal(1),
@@ -115,35 +113,29 @@ export const museUsageFormat: TranscriptUsageFormat<unknown> = {
   parseProjected: parseRecord,
 };
 
-export const museUsageReader: ProviderUsageReader<
-  MuseSettings,
-  Path.Path | MuseUsageHome.MuseUsageHome
-> = {
-  kind: "transcripts",
-  provider: "muse",
-  format: museUsageFormat,
-  directories: Effect.fn("museUsageReader.directories")(function* (
-    { config, environment },
-    { awaitRefresh },
-  ) {
-    const path = yield* Path.Path;
-    const home = yield* HostProcess.HomeDirectory;
-    const usageHome = yield* MuseUsageHome.MuseUsageHome;
-    const processEnvironment = yield* mergeProviderInstanceEnvironment(
-      Object.entries(environment).flatMap(([name, value]) =>
-        value === undefined ? [] : [{ name, value, sensitive: false }],
-      ),
-      yield* HostProcess.Environment,
-    );
-    const binaryPath = expandHomePath(config?.binaryPath ?? "muse", home);
-    const museHome = yield* usageHome.resolve({
-      binaryPath,
-      environment: providerProbeEnvironment(makeMuseEnvironment(processEnvironment)),
-      awaitRefresh,
-    });
-    if (Option.isNone(museHome)) return [{ dir: binaryPath, refreshing: true }];
-    return museHome.value
-      ? [{ dir: path.join(museHome.value, "sessions"), fileName: "session.jsonl" }]
-      : [];
-  }),
-};
+export const museUsageReader: ProviderUsageReader<MuseSettings, Path.Path | FileSystem.FileSystem> =
+  {
+    kind: "transcripts",
+    provider: "muse",
+    format: museUsageFormat,
+    directories: Effect.fn("museUsageReader.directories")(function* ({ environment }) {
+      const path = yield* Path.Path;
+      const fs = yield* FileSystem.FileSystem;
+      const home = yield* HostProcess.HomeDirectory;
+      const roots = localUsageHomes({
+        tool: "muse",
+        explicit: environment.MUSE_HOME,
+        home,
+        environment,
+        windows: path.sep === "\\",
+      });
+      const dirs: Array<{ dir: string; fileName: string }> = [];
+      for (const [index, root] of roots.entries()) {
+        const dir = path.join(root, "sessions");
+        if (index === 0 || (yield* fs.exists(dir).pipe(Effect.orElseSucceed(() => false)))) {
+          dirs.push({ dir, fileName: "session.jsonl" });
+        }
+      }
+      return dirs;
+    }),
+  };

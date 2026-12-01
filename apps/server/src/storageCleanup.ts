@@ -71,7 +71,19 @@ import * as NodeSqliteClient from "@coop-code/shared/nodeSqliteClient";
 import { isNetworkPath } from "@coop-code/shared/path";
 
 const decodeCleanupThread = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2AppThreadJson),
+  Schema.fromJsonString(
+    OrchestrationV2AppThreadJson.mapFields(
+      ({ id, projectId, title, worktreePath, branch, lineage, archivedAt }) => ({
+        id,
+        projectId,
+        title,
+        worktreePath,
+        branch,
+        lineage,
+        archivedAt,
+      }),
+    ),
+  ),
 );
 const decodeCleanupSession = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ProviderSessionJson),
@@ -1380,6 +1392,7 @@ const make = Effect.gen(function* () {
           FROM orchestration_v2_projection_threads t
           JOIN projection_projects p ON p.project_id = t.project_id
           WHERE t.deleted_at IS NOT NULL
+          UNION ALL SELECT payload_json, workspace_root FROM orchestration_v2_worktree_cleanup
         `.pipe(NodeSqliteClient.readOnly);
     const deletedThreads = (yield* Effect.forEach(deletedRows, (row) =>
       decodeCleanupThread(row.payload_json).pipe(
@@ -1506,7 +1519,11 @@ const make = Effect.gen(function* () {
             () => Effect.succeed(false),
           ),
         );
-        if (!exists) return;
+        if (!exists) {
+          if (deleted)
+            yield* sql`DELETE FROM orchestration_v2_worktree_cleanup WHERE thread_id = ${thread.id}`;
+          return;
+        }
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
@@ -1588,10 +1605,11 @@ const make = Effect.gen(function* () {
                 .worktreeOnDelete
             )
               return "thread or cleanup settings changed since check";
-            // Durable deletion cleanup must succeed or be explicitly cancelled before removing its checkout.
+            // A failed historical capture cannot retry after deletion. Running captures and failed teardown still protect the checkout.
             const pendingCleanup = yield* sql<{ status: string }>`
               SELECT status FROM orchestration_v2_effect_outbox
-              WHERE thread_id = ${thread.id} AND status NOT IN ('succeeded', 'cancelled')
+              WHERE thread_id = ${thread.id} AND (status IN ('pending', 'running')
+                OR (status = 'failed' AND effect_type <> 'checkpoint.capture'))
             `.pipe(NodeSqliteClient.readOnly);
             // Failed effects never retry, so only running work can finish and free the path.
             if (pendingCleanup.some((row) => row.status !== "failed"))
@@ -1870,6 +1888,8 @@ const make = Effect.gen(function* () {
               execute: git.execute,
               run: (args) => cleanupGit(repository, [...args], "git worktree remove"),
             });
+            if (deleted)
+              yield* sql`DELETE FROM orchestration_v2_worktree_cleanup WHERE thread_id = ${thread.id}`;
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
             yield* gitManager.invalidateStatus(project.workspaceRoot);
             // Preserve branch/path so ProviderTurnStartService can recreate the checkout on resume.
@@ -1951,6 +1971,7 @@ const make = Effect.gen(function* () {
       workspaceRoot: string | null;
       scopeId: string | null;
       cwd: string | null;
+      pending: number;
     }>`
       WITH RECURSIVE retained_checkpoint_threads(thread_id) AS (
         SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
@@ -1963,7 +1984,7 @@ const make = Effect.gen(function* () {
       SELECT t.thread_id AS "threadId",
         json_extract(t.payload_json, '$.worktreePath') AS "worktreePath",
         p.workspace_root AS "workspaceRoot", s.scope_id AS "scopeId",
-        json_extract(s.payload_json, '$.cwd') AS cwd
+        json_extract(s.payload_json, '$.cwd') AS cwd, 0 AS pending
       FROM orchestration_v2_projection_threads t
       LEFT JOIN projection_projects p ON p.project_id = t.project_id
       LEFT JOIN orchestration_v2_projection_checkpoint_scopes s ON s.thread_id = t.thread_id
@@ -1973,6 +1994,13 @@ const make = Effect.gen(function* () {
           SELECT 1 FROM orchestration_v2_effect_outbox e
           WHERE e.thread_id = t.thread_id AND e.status IN ('pending', 'running')
         )
+      UNION ALL
+      SELECT c.thread_id, c.worktree_path, c.workspace_root,
+        json_extract(s.value, '$.id'), json_extract(s.value, '$.cwd'), 1
+      FROM orchestration_v2_checkpoint_cleanup c LEFT JOIN json_each(c.scopes_json) s
+      WHERE NOT EXISTS (SELECT 1 FROM retained_checkpoint_threads WHERE thread_id = c.thread_id)
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e
+          WHERE e.thread_id = c.thread_id AND e.status IN ('pending', 'running'))
     `.pipe(NodeSqliteClient.readOnly);
     const targets = new Map<string, Set<string>>();
     for (const row of rows) {
@@ -1997,6 +2025,8 @@ const make = Effect.gen(function* () {
       }
     }
     const repositories = new Map<string, { cwd: string; prefixes: Set<string> }>();
+    const commonDirs = new Map<string, string>();
+    const failedPaths = new Set<string>();
     for (const [cwd, prefixes] of targets) {
       yield* Effect.gen(function* () {
         if (!(yield* fs.exists(cwd))) return;
@@ -2006,18 +2036,24 @@ const make = Effect.gen(function* () {
           args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
           allowNonZeroExit: true,
         });
-        if (result.exitCode !== 0) return;
+        if (result.exitCode !== 0) {
+          if (!isNonRepositoryGitStderr(result.stderr)) failedPaths.add(cwd);
+          return;
+        }
         const commonDir = yield* fs.realPath(result.stdout.trim());
+        commonDirs.set(cwd, commonDir);
         const repository = repositories.get(commonDir) ?? { cwd, prefixes: new Set<string>() };
         for (const prefix of prefixes) repository.prefixes.add(prefix);
         repositories.set(commonDir, repository);
       }).pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("checkpoint repository inspection failed", { cause }),
-        ),
+        Effect.catch((cause) => {
+          failedPaths.add(cwd);
+          return Effect.logWarning("checkpoint repository inspection failed", { cause });
+        }),
       );
     }
-    for (const { cwd, prefixes } of repositories.values()) {
+    const swept = new Set<string>();
+    for (const [commonDir, { cwd, prefixes }] of repositories) {
       yield* Effect.gen(function* () {
         const result = yield* git.execute({
           operation: "StorageCleanup.listCheckpointRefs",
@@ -2037,7 +2073,10 @@ const make = Effect.gen(function* () {
             /^(0|[1-9]\d*)$/.test(ref.slice(ordinalStart))
           );
         });
-        if (refs.length === 0) return;
+        if (refs.length === 0) {
+          swept.add(commonDir);
+          return;
+        }
         yield* git.execute({
           operation: "StorageCleanup.deleteCheckpointRefs",
           cwd,
@@ -2045,10 +2084,40 @@ const make = Effect.gen(function* () {
           args: ["update-ref", "--no-deref", "-z", "--stdin"],
           stdin: refs.map((ref) => `delete ${ref}\0\0`).join(""),
         });
+        swept.add(commonDir);
         yield* Effect.logInfo("storage cleanup removed checkpoint refs", { refCount: refs.length });
       }).pipe(
         Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
       );
+    }
+    for (const [cwd, commonDir] of commonDirs) {
+      if (!swept.has(commonDir)) failedPaths.add(cwd);
+    }
+    const wasSwept = (cwd: string | null) =>
+      cwd !== null && swept.has(commonDirs.get(path.resolve(cwd)) ?? "");
+    const completed: string[] = [];
+    for (const [id, scopes] of Map.groupBy(
+      rows.filter((row) => row.pending === 1),
+      (row) => row.threadId,
+    )) {
+      // A removed linked checkout shares refs with its project. An independent scope must be checked in its own repository.
+      if (
+        scopes.every(
+          (row) =>
+            [row.cwd, row.worktreePath, row.workspaceRoot].every(
+              (cwd) => cwd === null || !failedPaths.has(path.resolve(cwd)),
+            ) &&
+            (wasSwept(row.cwd) ||
+              ((row.cwd === null ||
+                (row.worktreePath !== null && pathKey(row.cwd) === pathKey(row.worktreePath))) &&
+                (wasSwept(row.workspaceRoot) || wasSwept(row.worktreePath)))),
+        )
+      ) {
+        completed.push(id);
+      }
+    }
+    for (let start = 0; start < completed.length; start += 256) {
+      yield* sql`DELETE FROM orchestration_v2_checkpoint_cleanup WHERE thread_id IN ${sql.in(completed.slice(start, start + 256))}`;
     }
   });
   // Only deleted threads' worktrees wait on session stops: any stop while one waits, or a stop inside one kept for another reason.

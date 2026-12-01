@@ -6,7 +6,7 @@ test(
   "An idle numbered terminal shows its name in the app's language after switching threads",
   WEB,
   async ({ coop, app, browser, screen }) => {
-    const project = await coop.project("demo");
+    const project = await coop.project("demo", { "busy.cjs": "setTimeout(() => {}, 90000);\n" });
     const thread = await coop.thread({ project, title: "Terminal work", messages: ["Start"] });
     await coop.thread({ project, title: "Other work", messages: ["Start"] });
 
@@ -30,8 +30,9 @@ test(
     // shown while the second terminal is opening.
     await secondTerminal.tap();
     await input.focus();
-    await browser.keyboard.type("sleep 60\n");
-    await screen.getByRole("button", "sleep", { exact: true }).waitFor({ timeout: 40_000 });
+    await browser.keyboard.type("node busy.cjs");
+    await browser.keyboard.press("Enter");
+    await screen.getByRole("button", /^node(?:\.exe)?$/i).waitFor({ timeout: 40_000 });
     await input.focus();
     await browser.keyboard.press("Control+C");
     await secondTerminal.waitFor({ timeout: 40_000 });

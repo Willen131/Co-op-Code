@@ -1,6 +1,6 @@
 import { type AntigravitySettings, UsageReadError } from "@coop-code/contracts";
 import { expandHomePath } from "@coop-code/provider-core/server/pathExpansion";
-import * as ProviderHost from "@coop-code/provider-core/server/ProviderHost";
+import { ServerConfig } from "../../config.ts";
 import type {
   ProviderUsageInstance,
   ProviderUsageReader,
@@ -35,7 +35,7 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const host = yield* ProviderHost.ProviderHost;
+  const { stateDir } = yield* ServerConfig;
   const cache = makeAntigravityUsageCache();
 
   const dataRoots = Effect.fn("AntigravityUsage.dataRoots")(function* (
@@ -69,10 +69,7 @@ const make = Effect.gen(function* () {
     const roots: Array<string> = [];
     for (const instance of instances) roots.push(...(yield* dataRoots(instance.environment)));
     for (const { instanceId } of instances.filter((instance) => instance.configured)) {
-      const directories = yield* resolveAntigravityInstanceDirectories(
-        host.paths.stateDir,
-        instanceId,
-      ).pipe(
+      const directories = yield* resolveAntigravityInstanceDirectories(stateDir, instanceId).pipe(
         Effect.provideService(Digest.Digest, digest),
         Effect.provideService(Path.Path, path),
         Effect.mapError(

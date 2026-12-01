@@ -701,6 +701,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.created.record":
       return command.parentThreadId;
     case "secret_request.record":
+    case "expert_delegation.record":
     case "link_request.record":
       return command.threadId;
     case "thread.fork":
@@ -10876,6 +10877,119 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const dispatchExpertDelegationRecord = Effect.fn(
+    "orchestrationV2.dispatch.expertDelegationRecord",
+  )(function* (
+    command: Extract<OrchestrationV2InternalCommand, { readonly type: "expert_delegation.record" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const projection = yield* projectionStore
+      .getRunProviderRecords(command.threadId, command.runId, command.nodeId)
+      .pipe(mapDispatchError(command));
+    const run = projection.runs.find((candidate) => candidate.id === command.runId);
+    const existing = yield* projectionStore
+      .getTurnItem({ threadId: command.threadId, itemId: command.turnItemId })
+      .pipe(mapDispatchError(command));
+    const payload = command.payload;
+    const mayClose =
+      payload.kind !== "file_approval" &&
+      payload.status !== "running" &&
+      existing?.type === "dynamic_tool" &&
+      existing.runId === command.runId;
+    const active =
+      run?.rootNodeId === command.nodeId && run.completedAt === null && run.startedAt !== null;
+    if (!run || (!active && !mayClose)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "The expert delegation's parent turn is no longer active.",
+      });
+    }
+    const now = yield* DateTime.now;
+    const emitEvent = emit(events, command);
+    const base = {
+      id: command.turnItemId,
+      threadId: command.threadId,
+      runId: command.runId,
+      nodeId: command.nodeId,
+      providerThreadId: run.providerThreadId,
+      providerTurnId: providerTurnForRun(projection, run)?.id ?? null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: existing?.ordinal ?? (yield* nextTurnItemOrdinal(projection)),
+      startedAt: existing?.startedAt ?? now,
+      updatedAt: now,
+    } as const;
+    const recordItem = (item: OrchestrationV2TurnItem) =>
+      emitEvent({
+        type: "turn-item.updated",
+        threadId: command.threadId,
+        runId: run.id,
+        nodeId: command.nodeId,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: item,
+      });
+    if (payload.kind === "file_approval") {
+      if (projection.thread.interactionMode === "plan" || existing !== null) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "The calling thread cannot open this expert approval.",
+        });
+      }
+      yield* emitEvent({
+        type: "runtime-request.updated",
+        threadId: command.threadId,
+        runId: run.id,
+        nodeId: command.nodeId,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: payload.requestId,
+          nodeId: command.nodeId,
+          providerTurnId: base.providerTurnId,
+          nativeRequestRef: null,
+          kind: "file-change",
+          status: "pending",
+          responseCapability: { type: "local_approval" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      yield* recordItem({
+        ...base,
+        type: "approval_request",
+        status: "waiting",
+        completedAt: null,
+        title: "Expert file edit",
+        requestId: payload.requestId,
+        requestKind: "file-change",
+        prompt: payload.path,
+        reason: payload.preview,
+        options: [
+          { decision: "accept", label: "Allow once" },
+          { decision: "decline", label: "Decline" },
+        ],
+      });
+      return;
+    }
+    if (existing && existing.status !== "running") return;
+    yield* recordItem({
+      ...base,
+      type: "dynamic_tool",
+      toolName: "expert_api_activity",
+      title: payload.title,
+      status: payload.status,
+      completedAt: payload.status === "running" ? null : now,
+      input: payload.kind,
+      output:
+        payload.elapsedMs === undefined
+          ? payload.text
+          : `${payload.text} (${payload.elapsedMs} ms)`,
+    });
+  });
+
   const dispatchSecretRequestRecord = Effect.fn("orchestrationV2.dispatch.secretRequestRecord")(
     function* (
       command: Extract<OrchestrationV2InternalCommand, { readonly type: "secret_request.record" }>,
@@ -11267,6 +11381,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       if (
+        runtimeRequest.responseCapability.type === "local_approval" &&
+        command.decision !== "accept" &&
+        command.decision !== "decline" &&
+        command.decision !== "cancel"
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "An expert edit requires a one-time approval, decline, or cancellation.",
+        });
+      }
+      if (
         command.feedback !== undefined &&
         (runtimeRequest.responseCapability.type !== "live" ||
           !runtimeRequest.responseCapability.supportsFeedback ||
@@ -11461,7 +11587,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: resolvedRequest,
       });
-      if (requestNode !== undefined) {
+      if (
+        requestNode !== undefined &&
+        runtimeRequest.responseCapability.type !== "local_approval"
+      ) {
         yield* emitEvent({
           type: "node.updated",
           threadId: command.threadId,
@@ -15878,6 +16007,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "secret_request.record":
         yield* dispatchSecretRequestRecord(command, events);
+        break;
+      case "expert_delegation.record":
+        yield* dispatchExpertDelegationRecord(command, events);
         break;
       case "link_request.record":
         yield* dispatchLinkRequestRecord(command, events, effects);

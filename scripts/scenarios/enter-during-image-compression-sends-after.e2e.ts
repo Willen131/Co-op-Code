@@ -5,7 +5,7 @@ import {
   holdImageCompression,
   pasteWideScreenshot,
 } from "./image-compression-hold.ts";
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 test(
   "Enter while a pasted image compresses sends the message with the image once it finishes",
@@ -15,7 +15,7 @@ test(
     const project = await coop.project("demo");
     const thread = await coop.thread({ project, title: "Screenshot work", messages: ["first"] });
     await coop.open(thread);
-    await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
 
     const composer = screen.getByRole("textbox");
     await composer.fill("What is in this screenshot?");

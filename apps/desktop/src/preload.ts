@@ -7,6 +7,7 @@ import type {
   DesktopPreviewRecordingInputEvent,
   DesktopPreviewTabState,
   DesktopSnapShotEvent,
+  DesktopWindowAppearance,
 } from "@coop-code/contracts";
 import { contextBridge, ipcRenderer, webFrame, webUtils } from "electron";
 
@@ -31,6 +32,24 @@ function isSnapShotEvent(value: unknown): value is DesktopSnapShotEvent {
 
 // oxlint-disable-next-line coop/no-global-process-runtime -- Electron exposes the client platform in its sandboxed preload process.
 const clientPlatform = process.platform;
+
+function resolveWindowControlsColor(color: string, appearance: DesktopWindowAppearance) {
+  if (/^#[0-9a-f]{6}$/iu.test(color)) return color.toLowerCase();
+  if (!CSS.supports("color", color)) return null;
+
+  // Electron's native overlay needs sRGB even when the page uses OKLCH.
+  const canvas = document.createElement("canvas");
+  canvas.width = 1;
+  canvas.height = 1;
+  const context = canvas.getContext("2d");
+  if (!context) return null;
+  context.fillStyle = appearance === "dark" ? "#000000" : "#ffffff";
+  context.fillRect(0, 0, 1, 1);
+  context.fillStyle = color;
+  context.fillRect(0, 0, 1, 1);
+  const rgb = context.getImageData(0, 0, 1, 1).data.subarray(0, 3);
+  return `#${Array.from(rgb, (channel) => channel.toString(16).padStart(2, "0")).join("")}`;
+}
 
 if (clientPlatform === "darwin") {
   // Native buttons ignore Chromium zoom; reserve native points even after reload.
@@ -223,6 +242,8 @@ contextBridge.exposeInMainWorld("desktopBridge", {
   resolveSshPasswordPrompt: (requestId, password) =>
     ipcRenderer.invoke(IpcChannels.RESOLVE_SSH_PASSWORD_PROMPT_CHANNEL, { requestId, password }),
   getServerExposureState: () => ipcRenderer.invoke(IpcChannels.GET_SERVER_EXPOSURE_STATE_CHANNEL),
+  manageMobileAccess: (input) =>
+    ipcRenderer.invoke(IpcChannels.MANAGE_MOBILE_ACCESS_CHANNEL, input),
   setServerExposureMode: (mode) =>
     ipcRenderer.invoke(IpcChannels.SET_SERVER_EXPOSURE_MODE_CHANNEL, mode),
   setTailscaleServeEnabled: (input) =>
@@ -240,6 +261,18 @@ contextBridge.exposeInMainWorld("desktopBridge", {
     ipcRenderer.invoke(IpcChannels.PICK_PROJECT_FAVICON_CHANNEL, initialPath),
   pickThemeFiles: () => ipcRenderer.invoke(IpcChannels.PICK_THEME_FILES_CHANNEL, undefined),
   setTheme: (theme) => ipcRenderer.invoke(IpcChannels.SET_THEME_CHANNEL, theme),
+  ...(clientPlatform === "win32"
+    ? {
+        setWindowControlsAppearance: (appearance: DesktopWindowAppearance, color?: string) => {
+          const backgroundColor =
+            typeof color === "string" ? resolveWindowControlsColor(color, appearance) : null;
+          return ipcRenderer.invoke(
+            IpcChannels.SET_WINDOW_CONTROLS_APPEARANCE_CHANNEL,
+            backgroundColor ? { backgroundColor } : appearance,
+          );
+        },
+      }
+    : {}),
   showContextMenu: (items, position, source) =>
     ipcRenderer.invoke(IpcChannels.CONTEXT_MENU_CHANNEL, {
       items,
@@ -267,6 +300,16 @@ contextBridge.exposeInMainWorld("desktopBridge", {
       focusGuest,
     ),
   clearChatSiteData: () => ipcRenderer.invoke(IpcChannels.CLEAR_CHAT_SITE_DATA_CHANNEL),
+  onChatPopupChanged: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, open: boolean) => listener(open);
+    ipcRenderer.on(IpcChannels.CHAT_POPUP_CHANGED_CHANNEL, wrapped);
+    return () => {
+      ipcRenderer.removeListener(IpcChannels.CHAT_POPUP_CHANGED_CHANNEL, wrapped);
+    };
+  },
+  testChatBrowserProxy: (input) =>
+    ipcRenderer.invoke(IpcChannels.TEST_CHAT_BROWSER_PROXY_CHANNEL, input),
+  detectChatBrowserProxy: () => ipcRenderer.invoke(IpcChannels.DETECT_CHAT_BROWSER_PROXY_CHANNEL),
   zoomChatTab: (guestWebContentsId, direction) =>
     ipcRenderer.send(IpcChannels.CHAT_ZOOM_CHANNEL, guestWebContentsId, direction),
   onChatZoomChanged: (listener) => {

@@ -87,7 +87,7 @@ export function DetectedLocalAgents({
     const existing = settings.providerInstances[instanceId];
     if (existing && existing.driver !== driver) return;
     setBusy(true);
-    try {
+    const registerAgent = async () => {
       const launch =
         tool.kind === "claude-cli"
           ? { binaryPath: tool.launchPath }
@@ -110,9 +110,10 @@ export function DetectedLocalAgents({
       if (result._tag === "Failure")
         toastManager.add({ type: "error", title: gt("Could not update provider instance") });
       else await refreshProviders({ environmentId, input: { instanceId } });
-    } finally {
+    };
+    return registerAgent().finally(() => {
       setBusy(false);
-    }
+    });
   }
   return (
     <SettingsSection

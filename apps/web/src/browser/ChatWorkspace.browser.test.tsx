@@ -1,18 +1,30 @@
 import { expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
+import { DEFAULT_CLIENT_SETTINGS } from "@coop-code/contracts/settings";
 import { act, fakeTimers, render, stubGlobal } from "../../test/render";
 import "../index.css";
 import { DualWorkspace, ModeSwitch } from "./ChatWorkspace";
+import { closeAllChatTabs } from "./chatStorage";
 import { registerCommands } from "../shortcuts/dispatcher";
+import {
+  __resetClientSettingsPersistenceForTests,
+  __setClientSettingsForTests,
+  getClientSettings,
+} from "../hooks/useSettings";
 
 it("keeps the selected guest and restores an expired background page", async () => {
   const setChatWorkspace = vi.fn();
   const zoomChatTab = vi.fn();
   const zoomListeners = new Set<(guestId: number, level: number) => void>();
+  const popupListeners = new Set<(open: boolean) => void>();
   using _desktop = stubGlobal("desktopBridge", {
     getClientPlatform: () => "win32",
     setChatWorkspace,
     zoomChatTab,
+    onChatPopupChanged: (listener: (open: boolean) => void) => {
+      popupListeners.add(listener);
+      return () => popupListeners.delete(listener);
+    },
     onChatZoomChanged: (listener: (guestId: number, level: number) => void) => {
       zoomListeners.add(listener);
       return () => zoomListeners.delete(listener);
@@ -100,10 +112,20 @@ it("keeps the selected guest and restores an expired background page", async () 
   expect(setChatWorkspace).toHaveBeenLastCalledWith(true, 102, true);
   await screen.getByRole("button", { name: "Code", exact: true }).click();
   expect(setChatWorkspace).toHaveBeenLastCalledWith(false, null);
-  await act(() => vi.advanceTimersByTime(5 * 60_000));
-  expect(guests()).toEqual([second]);
+  await act(() => vi.advanceTimersByTime(60_000));
   await screen.getByRole("button", { name: "Chat", exact: true }).click();
   expect(setChatWorkspace).toHaveBeenLastCalledWith(true, 102, true);
+  expect(guests()).toContain(second);
+  await act(() => popupListeners.forEach((listener) => listener(true)));
+  await screen.getByRole("button", { name: "Code", exact: true }).click();
+  await act(() => vi.advanceTimersByTime(5 * 60_000));
+  expect(guests()).toContain(second);
+  await act(() => popupListeners.forEach((listener) => listener(false)));
+  await act(() => vi.advanceTimersByTime(5 * 60_000));
+  expect(guests()).toHaveLength(0);
+  await screen.getByRole("button", { name: "Chat", exact: true }).click();
+  expect(guests()).toHaveLength(1);
+  expect(guests()[0]?.getAttribute("src")).toBe("https://second.invalid/");
   await screen.getByRole("button", { name: "First", exact: true }).click();
   expect(setChatWorkspace).toHaveBeenLastCalledWith(true, null, true);
   const restored = guests()[0]!;
@@ -133,7 +155,21 @@ it("keeps the selected guest and restores an expired background page", async () 
 });
 
 it("opens AWS Quick inside the desktop window with existing site preferences", async () => {
-  using _desktop = stubGlobal("desktopBridge", { getClientPlatform: () => "win32" });
+  const bookmark = {
+    id: "custom-00000000-0000-0000-0000-000000000001",
+    name: "Saved research",
+    url: "https://saved.test/",
+  } as const;
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, webChat: { customSites: [bookmark] } });
+  using _settings = { [Symbol.dispose]: __resetClientSettingsPersistenceForTests };
+  const persist = vi.fn(async () => {
+    expect(JSON.parse(localStorage.getItem("coop.chat.sites.v3")!)).toContainEqual(bookmark);
+  });
+  using _desktop = stubGlobal("desktopBridge", {
+    getClientPlatform: () => "win32",
+    setChatWorkspace: vi.fn(),
+    setClientSettings: persist,
+  });
   const keys = [
     "coop.chat.sites.v1",
     "coop.chat.sites.v2",
@@ -167,6 +203,15 @@ it("opens AWS Quick inside the desktop window with existing site preferences", a
   await screen.getByRole("button", { name: "Chat", exact: true }).click();
   const rail = screen.getByRole("complementary");
   await expect.element(rail.getByRole("button", { name: "My site", exact: true })).toBeVisible();
+  await expect
+    .element(rail.getByRole("button", { name: bookmark.name, exact: true }))
+    .toBeVisible();
+  await vi.waitFor(() =>
+    expect(persist).toHaveBeenCalledExactlyOnceWith({
+      ...DEFAULT_CLIENT_SETTINGS,
+      webChat: { customSites: [] },
+    }),
+  );
   expect(JSON.parse(localStorage.getItem("coop.chat.sites.v3")!)).toContainEqual({
     id: "custom",
     name: "My site",
@@ -181,6 +226,50 @@ it("opens AWS Quick inside the desktop window with existing site preferences", a
     "https://profile.aws.amazon.com/#/discovery/quicksight?autologin=true",
   );
   expect(guest()?.getAttribute("partition")).toBe("persist:coop-chat-browser");
+});
+
+it("preserves the source bookmarks when local storage is full", async () => {
+  const bookmark = {
+    id: "custom-00000000-0000-0000-0000-000000000002",
+    name: "Offline",
+    url: "https://offline.test/",
+  } as const;
+  __setClientSettingsForTests({ ...DEFAULT_CLIENT_SETTINGS, webChat: { customSites: [bookmark] } });
+  using _settings = { [Symbol.dispose]: __resetClientSettingsPersistenceForTests };
+  const persist = vi.fn();
+  using _desktop = stubGlobal("desktopBridge", {
+    getClientPlatform: () => "win32",
+    setChatWorkspace: vi.fn(),
+    setClientSettings: persist,
+  });
+  await using screen = await render(
+    <DualWorkspace>
+      <ModeSwitch />
+    </DualWorkspace>,
+    {
+      // Bookmark migration is triggered by mounting the Chat workspace.
+      router: false,
+    },
+  );
+  const write = Storage.prototype.setItem;
+  using _full = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
+    this: Storage,
+    key,
+    value,
+  ) {
+    if (key === "coop.chat.sites.v3") throw new DOMException("full", "QuotaExceededError");
+    write.call(this, key, value);
+  });
+  using warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await screen.getByRole("button", { name: "Chat", exact: true }).click();
+  await vi.waitFor(() =>
+    expect(warning).toHaveBeenCalledWith(
+      "Could not migrate device Chat bookmarks",
+      expect.any(Error),
+    ),
+  );
+  expect(persist).not.toHaveBeenCalled();
+  expect(getClientSettings().webChat.customSites).toEqual([bookmark]);
 });
 
 it("keeps a background guest sized and preserves a draft address during navigation", async () => {
@@ -269,10 +358,23 @@ it("keeps a background guest sized and preserves a draft address during navigati
   expect(container.hasAttribute("inert")).toBe(true);
   expect(getComputedStyle(container).display).toBe("flex");
   expect(retry.getBoundingClientRect().width).toBeGreaterThan(0);
+  using _timers = fakeTimers();
+  await act(() => {
+    Object.assign(retry, { getURL: () => "https://first.invalid/pending" });
+    retry.dispatchEvent(new Event("did-stop-loading"));
+  });
+  await act(closeAllChatTabs);
+  expect(document.querySelectorAll("webview")).toHaveLength(0);
+  using writes = vi.spyOn(Storage.prototype, "setItem");
+  await act(() => vi.advanceTimersByTime(5 * 60_000));
+  expect(writes.mock.calls.filter(([storageKey]) => storageKey === key)).toEqual([]);
 });
 
 it("handles Chat tab shortcuts without dispatching Code commands when the body has focus", async () => {
-  using _desktop = stubGlobal("desktopBridge", { getClientPlatform: () => "win32" });
+  using _desktop = stubGlobal("desktopBridge", {
+    getClientPlatform: () => "win32",
+    setChatWorkspace: vi.fn(),
+  });
   const observe = vi.fn();
   const capture = vi.fn();
   const disposeObserve = registerCommands({}, { observe });
@@ -308,6 +410,12 @@ it("handles Chat tab shortcuts without dispatching Code commands when the body h
   });
   expect(observe).not.toHaveBeenCalled();
   expect(capture).not.toHaveBeenCalled();
+  await act(() => {
+    document.body.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "w", ctrlKey: true, metaKey: true, bubbles: true }),
+    );
+  });
+  expect(document.querySelector("webview")).not.toBeNull();
   await userEvent.keyboard("{Control>}w{/Control}");
   await expect.element(screen.getByRole("heading", { name: "Open an AI site" })).toBeVisible();
 });

@@ -65,6 +65,7 @@ test(
     });
 
     await coop.open(thread);
+    await screen.getByRole("button", "Toggle thread details panel").tap();
     const actions = screen.getByRole("button", "Choose project action", { exact: true });
     await actions.tap();
     await screen.getByRole("menuitem", /Shared build/).tap();

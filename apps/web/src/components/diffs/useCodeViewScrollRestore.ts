@@ -47,15 +47,17 @@ export function createCodeViewScrollRestore() {
     attach(next: ScrollRestoreHandle | null) {
       handle = next;
       const instance = next?.getInstance();
-      if (instance && instance !== viewer) {
+      if (instance !== viewer) {
         viewer = instance;
-        pending = scopeKey === null ? null : (scrollTopByScopeKey.get(scopeKey) ?? null);
+        pending =
+          instance && scopeKey !== null ? (scrollTopByScopeKey.get(scopeKey) ?? null) : null;
       }
       flush();
     },
     onScroll(scrollTop: number, source: object) {
       if (source !== viewer || pending !== null || scopeKey === null) return;
-      scrollTopByScopeKey.set(scopeKey, scrollTop);
+      if (scrollTop > 0) scrollTopByScopeKey.set(scopeKey, scrollTop);
+      else scrollTopByScopeKey.delete(scopeKey);
     },
     /** Something else positions the viewer, such as a file reveal or collapsing every file. */
     discard() {

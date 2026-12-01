@@ -127,6 +127,7 @@ let listeners: Array<() => void> = [];
 let lastSnapshot: ThemeSnapshot | null = null;
 let snapshotStale = true;
 let lastDesktopTheme: "light" | "dark" | "system" | null = null;
+let lastWindowControlsAppearance: { appearance: ThemeAppearance; color: string } | null = null;
 let lastAppliedTheme: Omit<ThemeSnapshot, "resolvedTheme"> | null = null;
 let themeStorageReadFailure: ThemeStorageError | null = null;
 
@@ -279,14 +280,34 @@ function resolveBrowserChromeSurface(): HTMLElement {
 export function syncBrowserChromeTheme() {
   if (typeof document === "undefined" || typeof getComputedStyle === "undefined") return;
   const rootStyles = getComputedStyle(document.documentElement);
-  const themeChromeColor = document.documentElement.dataset.themeId
-    ? normalizeThemeColor(rootStyles.getPropertyValue("--app-chrome-background"))
-    : null;
+  const chromeColor = normalizeThemeColor(rootStyles.getPropertyValue("--app-chrome-background"));
+  const themeChromeColor = document.documentElement.dataset.themeId ? chromeColor : null;
   const surfaceColor = normalizeThemeColor(
     getComputedStyle(resolveBrowserChromeSurface()).backgroundColor,
   );
   const fallbackColor = normalizeThemeColor(getComputedStyle(document.body).backgroundColor);
   const backgroundColor = themeChromeColor ?? surfaceColor ?? fallbackColor;
+  const windowControlsColor = chromeColor ?? backgroundColor;
+  const appearance = document.documentElement.classList.contains("dark") ? "dark" : "light";
+  const bridge = window.desktopBridge;
+  if (
+    bridge?.setWindowControlsAppearance &&
+    windowControlsColor &&
+    (lastWindowControlsAppearance?.appearance !== appearance ||
+      lastWindowControlsAppearance.color !== windowControlsColor)
+  ) {
+    const update = { appearance, color: windowControlsColor } as const;
+    lastWindowControlsAppearance = update;
+    void bridge
+      .setWindowControlsAppearance(appearance, windowControlsColor)
+      .catch((cause: unknown) => {
+        if (lastWindowControlsAppearance === update) lastWindowControlsAppearance = null;
+        console.error(
+          "Could not update the window controls appearance.",
+          safeErrorLogAttributes(cause),
+        );
+      });
+  }
   if (!backgroundColor) return;
 
   document.documentElement.style.backgroundColor = backgroundColor;

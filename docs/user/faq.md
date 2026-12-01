@@ -11,3 +11,10 @@ Build the local checkout using the [installation instructions](../../README.md).
 ## Where do I choose a provider?
 
 Open Settings → Providers. See [provider setup](install.md#providers) and [permission modes](permission-modes.md).
+
+## Where can I clear caches?
+
+Open **Settings → Cache** to check each connected environment's cache locations and sizes. Use
+**Open folder** to view a cache in the environment's file manager, or copy its path when opening it
+is unavailable. Clear individual caches to remove their saved files. Clearing model prices removes
+the offline copy until the next successful price download.

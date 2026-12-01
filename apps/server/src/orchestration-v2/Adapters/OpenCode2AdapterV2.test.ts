@@ -31,6 +31,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Path from "effect/Path";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -5591,6 +5592,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           "data",
         );
       }
+      const path = yield* Path.Path;
       const prompts: Array<unknown> = [];
       const steerId = "msg_recorded_steer_image";
       const { runtime, thread } = yield* resumed(
@@ -5641,14 +5643,14 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       assert.equal((yield* Fiber.join(terminal))?.status, "completed");
       assert.equal(prompts.length, 2);
       for (const [index, attachment] of [screenshot, chart].entries()) {
-        const path = resolveAttachmentPath({ attachmentsDir, attachment })!;
+        const attachmentPath = resolveAttachmentPath({ attachmentsDir, attachment })!;
         assert.deepInclude(prompts[index], {
           text: [
             index === 0 ? "What is in this image?" : "And this one?",
-            `[Attached image "${attachment.name}" is saved at: ${path}]`,
-            `[Attached image "missing.png" is saved at: ${attachmentsDir}/${missing.id}.png]`,
-            `[Attached image "diagram.svg" is saved at: ${attachmentsDir}/${unsupported.id}.svg]`,
-            `[Attached file "requirements.pdf" is saved at: ${attachmentsDir}/${document.id}.pdf]`,
+            `[Attached image "${attachment.name}" is saved at: ${attachmentPath}]`,
+            `[Attached image "missing.png" is saved at: ${path.join(attachmentsDir, `${missing.id}.png`)}]`,
+            `[Attached image "diagram.svg" is saved at: ${path.join(attachmentsDir, `${unsupported.id}.svg`)}]`,
+            `[Attached file "requirements.pdf" is saved at: ${path.join(attachmentsDir, `${document.id}.pdf`)}]`,
           ].join("\n\n"),
         });
         if (external) {
@@ -5657,7 +5659,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           assert.deepInclude(prompts[index], {
             files: [
               {
-                uri: NodeURL.pathToFileURL(path).href,
+                uri: NodeURL.pathToFileURL(attachmentPath).href,
                 name: attachment.name,
               },
             ],

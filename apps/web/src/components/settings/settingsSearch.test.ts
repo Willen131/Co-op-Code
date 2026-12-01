@@ -82,6 +82,14 @@ describe("searchSettings", () => {
     expect(searchSettings("1password").map((item) => item.to)).not.toContain("/settings/secrets");
   });
 
+  it("lists API delegation in the web client", () => {
+    expect(SETTINGS_CATEGORIES.flatMap((group) => group.paths)).toContain(
+      "/settings/api-delegation",
+    );
+    expect(searchSettings("api_delegate")[0]?.to).toBe("/settings/api-delegation");
+    expect(searchSettings("web_chat_ask")).toEqual([]);
+  });
+
   it("finds the Scheduled tasks page", () => {
     expect(searchSettings("scheduled tasks")[0]).toMatchObject({
       id: "scheduled-tasks",
@@ -372,5 +380,6 @@ describe("movedSettingsPath", () => {
     expect(movedSettingsPath("/settings/projects", "project-defaults")).toBeNull();
     expect(movedSettingsPath("/settings/connections", "remote-environments")).toBeNull();
     expect(movedSettingsPath("/settings/appearance", "theme")).toBeNull();
+    expect(movedSettingsPath("/settings/chat-browser", "chat-ai-sites")).toBeNull();
   });
 });

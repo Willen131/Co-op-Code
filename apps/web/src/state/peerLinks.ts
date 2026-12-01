@@ -5,7 +5,7 @@ import {
   offersLinkedEnvironments,
 } from "@coop-code/client-runtime/link-request";
 import { createPeerLinkEnvironmentAtoms } from "@coop-code/client-runtime/state/peerLinks";
-import { AuthAccessReadScope, type EnvironmentId } from "@coop-code/contracts";
+import type { EnvironmentId } from "@coop-code/contracts";
 import { Atom } from "effect/reactivity";
 import { useEffect, useEffectEvent } from "react";
 
@@ -14,7 +14,6 @@ import { useEnvironmentIdentities, useEnvironments } from "./environments";
 import { environmentPresentations } from "./presentation";
 import { relayEnvironmentDiscovery } from "./relay";
 import { useEnvironmentQuery } from "./query";
-import { useEnvironmentsWithScope } from "./session";
 import { useAtomCommand } from "./use-atom-command";
 
 export const peerLinkEnvironment = createPeerLinkEnvironmentAtoms(connectionAtomRuntime);
@@ -49,17 +48,6 @@ export function useLinkedEnvironments(
     links: offered ? (links.data?.links ?? []) : [],
     environments: identities,
   });
-}
-
-export function usePeerLinkHosts() {
-  const { environments } = useEnvironments();
-  const supported = environments.filter(
-    (environment) =>
-      environment.connection.phase === "connected" &&
-      offersLinkedEnvironments(environment.serverConfig),
-  );
-  const readable = useEnvironmentsWithScope(supported, AuthAccessReadScope);
-  return supported.filter((environment) => readable.has(environment.environmentId));
 }
 
 /**

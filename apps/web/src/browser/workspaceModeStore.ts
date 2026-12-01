@@ -23,6 +23,5 @@ export function useChatWorkspaceVisited(): boolean {
 }
 
 export function resetWorkspaceMode(): void {
-  setChatWorkspaceActive(false);
   useWorkspaceMode.setState(useWorkspaceMode.getInitialState());
 }

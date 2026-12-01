@@ -39,6 +39,8 @@ import * as SessionStore from "./SessionStore.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
 import { requestUrl } from "../requestUrl.ts";
+import * as MobileAccess from "../mobileAccess/MobileAccess.ts";
+import { isMobileTransport } from "../mobileAccess/request.ts";
 
 const CREDENTIAL_RESPONSE_HEADERS = {
   "cache-control": "no-store",
@@ -319,14 +321,27 @@ export const layer = HttpApiBuilder.group(
               sessions.cookieName,
               sessions.legacyCookieName,
             );
-            const result = yield* serverAuth.createBrowserSession(
+            const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
+            const isMobile = Option.isSome(mobile) && isMobileTransport(request.headers);
+            const exchange = serverAuth.createBrowserSession(
               args.payload.credential,
               deriveAuthClientMetadata({ request }),
               previousCredential &&
                 EnvironmentAuth.isBrowserCookieCredential(previousCredential.source)
                 ? previousCredential.token
                 : undefined,
+              isMobile,
             );
+            const result = yield* isMobile && Option.isSome(mobile)
+              ? mobile.value.withPairing(
+                  Effect.gen(function* () {
+                    if (!(yield* mobile.value.mapping)) {
+                      return yield* new EnvironmentAuth.ServerAuthInvalidCredentialError({});
+                    }
+                    return yield* exchange;
+                  }),
+                )
+              : exchange;
             const cookieName = result.cookieName ?? sessions.cookieName;
             const selectedCookie = yield* Effect.fromResult(
               Cookies.set(Cookies.empty, cookieName, result.sessionToken, {

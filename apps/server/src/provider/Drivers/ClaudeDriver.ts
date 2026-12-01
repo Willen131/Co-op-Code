@@ -1,8 +1,13 @@
-import { ClaudeSettings, ProviderDriverKind } from "@coop-code/contracts";
+import {
+  ClaudeSettings,
+  ProviderDriverKind,
+  type ServerProviderUsageLimits,
+} from "@coop-code/contracts";
 import * as Cache from "effect/Cache";
 import type * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -35,6 +40,7 @@ import {
   type ClaudeCapabilitiesProbe,
 } from "../ClaudeProvider.ts";
 import { makeManagedServerProvider } from "@coop-code/provider-core/server/managedProvider";
+import { makeUsageLimits } from "@coop-code/provider-core/server/usageLimits";
 import * as ModelCatalog from "@coop-code/provider-core/server/ModelCatalog";
 import { resolveClaudeModelCatalog } from "../ClaudeModelCatalog.ts";
 import {
@@ -84,7 +90,11 @@ export type ClaudeDriverEnv =
   | ProviderEventLoggers.ProviderEventLoggers
   | ServerConfig.ServerConfig;
 
-export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.Path> = {
+export const ClaudeDriver: ProviderDriver<
+  ClaudeSettings,
+  ClaudeDriverEnv,
+  Path.Path | FileSystem.FileSystem
+> = {
   driverKind: DRIVER_KIND,
   metadata: {
     displayName: "Claude Code CLI",
@@ -162,6 +172,9 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
     // Retain reports until the registry subscribes; end its listener on teardown.
     const workspaceRescans = yield* Queue.unbounded<string, Cause.Done>();
     yield* Effect.addFinalizer(() => Queue.end(workspaceRescans));
+    const observedUsage = yield* Ref.make<
+      { consentKey: string; limits: ServerProviderUsageLimits } | undefined
+    >(undefined);
     const orchestrationAdapter = yield* createClaudeAdapterV2(
       {
         instanceId,
@@ -173,7 +186,21 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       },
       {
         scopedLimitNames,
-        onUsageLimits: (update) => snapshot.applyUsageLimits(update),
+        onUsageLimits: Effect.fnUntraced(function* (update, consentKey) {
+          const checkedAt = DateTime.formatIso(yield* DateTime.now);
+          yield* Ref.update(observedUsage, (entry) => {
+            const windows = new Map(
+              entry?.consentKey === consentKey
+                ? entry.limits.windows.map((window) => [window.id, window] as const)
+                : [],
+            );
+            for (const window of update.windows) windows.set(window.id, window);
+            return {
+              consentKey,
+              limits: makeUsageLimits({ checkedAt, windows: windows.values() }),
+            };
+          });
+        }),
         onSessionInit: (cwd) => Queue.offer(workspaceRescans, cwd).pipe(Effect.asVoid),
         modelCatalog,
         routeModelCatalog: modelRoutes.route,
@@ -316,6 +343,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       accentColor,
       enabled,
       snapshot,
+      observedSubscriptionUsage: {
+        read: Ref.get(observedUsage).pipe(Effect.map((entry) => entry?.limits)),
+        clear: Ref.set(observedUsage, undefined),
+      },
       invalidateCaches: Cache.invalidateAll(capabilitiesProbeCache),
       workspaceRescans: Stream.fromQueue(workspaceRescans),
       snapshotForCwd: (cwd: string) =>

@@ -1,5 +1,6 @@
 import { it } from "@effect/vitest";
 import {
+  type ApiDelegationSettings,
   type ManagedPolicySummary,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -18,7 +19,11 @@ import * as TextGenerators from "./TextGenerators.ts";
 
 const ID = ProviderInstanceId.make("router");
 
-const layer = (generator: Partial<TextGeneratorConfig>, policy?: ManagedPolicySummary) =>
+const layer = (
+  generator: Partial<TextGeneratorConfig>,
+  policy?: ManagedPolicySummary,
+  apiDelegation?: ApiDelegationSettings,
+) =>
   Layer.effect(TextGenerators.TextGenerators, TextGenerators.make).pipe(
     Layer.provideMerge(
       ServerSettings.layerTest(
@@ -26,6 +31,7 @@ const layer = (generator: Partial<TextGeneratorConfig>, policy?: ManagedPolicySu
           textGenerators: {
             [ID]: { kind: "openaiCompatible", baseUrl: "https://api.test/v1", ...generator },
           },
+          ...(apiDelegation ? { apiDelegation } : {}),
         },
         policy,
       ),
@@ -41,6 +47,78 @@ const request = {
   outputSchema: Schema.Struct({ title: Schema.String }),
   modelSelection: { instanceId: ID, model: "some/model" },
 } as const;
+
+it.effect("delegates once to the configured API and uses public search only for research", () =>
+  Effect.gen(function* () {
+    const delegation = { enabled: true, target: request.modelSelection, rule: "" };
+    const generators = yield* TextGenerators.TextGenerators.pipe(
+      Effect.provide(layer({ apiKey: "test-key" }, undefined, delegation)),
+    );
+    const upstream = vi.fn<typeof fetch>(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname === "en.wikipedia.org") {
+        expect(url.searchParams.get("q")).toBe("SQLite WAL");
+        expect(new Headers(init?.headers).get("authorization")).toBeNull();
+        return Response.json({
+          pages: [{ key: "SQLite", title: "SQLite", excerpt: "<span>Concurrent</span> reads" }],
+        });
+      }
+      expect(url.href).toBe("https://api.test/v1/chat/completions");
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer test-key");
+      const body = JSON.parse(String(init?.body));
+      expect(body.model).toBe(request.modelSelection.model);
+      expect(body.messages[0].content).toContain("Compare the public excerpts.");
+      return Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "## Findings" } }],
+      });
+    });
+    const delegate = (purpose: "research" | "analysis") =>
+      generators
+        .delegate({
+          purpose,
+          prompt: "Compare the public excerpts.",
+          searchQuery: "SQLite WAL",
+        })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
+    expect(yield* delegate("analysis")).toEqual({
+      status: "ok",
+      answerMarkdown: "## Findings",
+      sources: [],
+    });
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(yield* delegate("research")).toEqual({
+      status: "ok",
+      answerMarkdown: "## Findings",
+      sources: [{ title: "SQLite", url: "https://en.wikipedia.org/wiki/SQLite" }],
+    });
+    expect(upstream).toHaveBeenCalledTimes(3);
+    const requestBody = String(upstream.mock.calls[2]?.[1]?.body);
+    expect(requestBody).toContain("Concurrent reads");
+    expect(requestBody).not.toContain("<span>");
+  }),
+);
+
+it.effect("makes no API calls while disabled or when a prompt contains a credential", () =>
+  Effect.gen(function* () {
+    const upstream = vi.fn<typeof fetch>();
+    const defaults = yield* TextGenerators.TextGenerators.pipe(Effect.provide(layer({})));
+    const prompt = { purpose: "analysis", prompt: "A public excerpt." } as const;
+    expect(
+      yield* defaults.delegate(prompt).pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+    ).toMatchObject({ status: "unavailable" });
+    const enabled = yield* TextGenerators.TextGenerators.pipe(
+      Effect.provide(
+        layer({}, undefined, { enabled: true, target: request.modelSelection, rule: "" }),
+      ),
+    );
+    expect(
+      yield* enabled
+        .delegate({ ...prompt, prompt: "API_KEY=secret123" })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream)),
+    ).toMatchObject({ status: "blocked_secret" });
+    expect(upstream).not.toHaveBeenCalled();
+  }),
+);
 
 it.effect.each([
   {
@@ -99,6 +177,60 @@ it.effect("a turned-off text generator fails instead of calling its API", () =>
     );
     expect(failure.detail).toBe("OpenRouter is off. Turn it on in Settings → Providers.");
     expect(upstream).not.toHaveBeenCalled();
+  }),
+);
+
+it.effect.each([
+  {
+    name: "DeepSeek",
+    kind: "openaiCompatible",
+    baseUrl: "https://api.deepseek.com",
+    modelPath: "/models",
+    messagePath: "/chat/completions",
+    displayNameField: "name",
+    reply: { choices: [{ finish_reason: "stop", message: { content: "OK" } }] },
+  },
+  {
+    name: "MiniMax",
+    kind: "anthropic",
+    baseUrl: "https://api.minimax.io/anthropic/v1",
+    modelPath: "/anthropic/v1/models",
+    messagePath: "/anthropic/v1/messages",
+    displayNameField: "display_name",
+    reply: { stop_reason: "end_turn", content: [{ type: "text", text: "OK" }] },
+  },
+] as const)("$name lists live model IDs using its own endpoint and credentials", (api) =>
+  Effect.gen(function* () {
+    const upstream = vi.fn<typeof fetch>(async (url, init) => {
+      const target = new URL(String(url));
+      expect(target.origin).toBe(new URL(api.baseUrl).origin);
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fake-test-key");
+      expect(new Headers(init?.headers).has("x-api-key")).toBe(false);
+      if (init?.method === "GET") {
+        expect(target.pathname).toBe(api.modelPath);
+        return Response.json({
+          data: [
+            { id: "vendor-model-b", [api.displayNameField]: null },
+            { id: "vendor-model-a", [api.displayNameField]: "Vendor Model A" },
+            { id: "vendor-model-b", [api.displayNameField]: null },
+          ],
+        });
+      }
+      expect(target.pathname).toBe(api.messagePath);
+      expect(JSON.parse(String(init?.body)).model).toBe("vendor-model-a");
+      return Response.json(api.reply);
+    });
+    const generators = yield* TextGenerators.TextGenerators.pipe(
+      Effect.provide(layer({ kind: api.kind, baseUrl: api.baseUrl, apiKey: "fake-test-key" })),
+    );
+    const mockFetch = Effect.provideService(FetchHttpClient.Fetch, upstream);
+    expect((yield* generators.listModels({ id: ID }).pipe(mockFetch)).models).toEqual([
+      { id: "vendor-model-a", name: "Vendor Model A" },
+      { id: "vendor-model-b", name: "vendor-model-b" },
+    ]);
+    expect(upstream).toHaveBeenCalledTimes(1);
+    yield* generators.listModels({ id: ID, test: true, model: "vendor-model-a" }).pipe(mockFetch);
+    expect(upstream).toHaveBeenCalledTimes(3);
   }),
 );
 

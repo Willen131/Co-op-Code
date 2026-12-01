@@ -39,6 +39,7 @@ test(
     const thread = await coop.thread({ project, title: "Merge", messages: ["merge"] });
 
     await coop.open(thread);
+    await screen.getByRole("button", "Toggle thread details panel").tap();
     await screen.getByRole("button", "Git action options").tap();
     await screen.getByRole("menuitem", "Commit").tap();
     await screen.getByPlaceholder("Leave empty to auto-generate").fill("Finish merge");

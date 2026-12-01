@@ -1,7 +1,7 @@
 /// <reference lib="dom" />
 import { expect } from "e2e";
 
-import { test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, test, WEB } from "./coop.ts";
 
 const MATCH = "quartzneedle";
 const columns = Array.from({ length: 16 }, (_, index) => `DiagnosticsColumn${index + 1}`);
@@ -19,7 +19,7 @@ test(
     const project = await coop.project("wide-table");
     const thread = await coop.thread({ project, title: "Diagnostics table", messages: [TABLE] });
     await coop.open(thread);
-    await screen.getByText("first fixture turn complete", { exact: false }).waitFor({
+    await screen.getByText(LOCAL_REPLAY_REPLY, { exact: true }).waitFor({
       timeout: 120_000,
     });
 

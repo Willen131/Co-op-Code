@@ -1422,8 +1422,7 @@ describe("DesktopBrowserHost", () => {
       tabs[1]!.emit("Page.loadEventFired", { timestamp: 1 });
       const [detached, next] = yield* Queue.takeN(events, 2);
 
-      const { type, threadId, tabId } = detached!;
-      expect({ type, threadId, tabId }).toEqual({ type: "detached", ...key });
+      expect(detached).toEqual({ type: "detached", ...key });
       expect(send).toHaveBeenCalledWith("Target.setAutoAttach", {
         autoAttach: false,
         waitForDebuggerOnStart: false,

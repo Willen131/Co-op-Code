@@ -62,7 +62,7 @@ const COMPOSER_PULL_REQUEST_RESULT_LIMIT = 12;
 const EMPTY_PULL_REQUEST_LIST_TARGETS: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>> =
   [];
 
-/** Builds the @, /, $ and # suggestion lists, running the searches each trigger needs. */
+/** Builds composer suggestions, running the searches each trigger needs. */
 export function useComposerMenuItems({
   composerTrigger,
   environmentId,
@@ -210,6 +210,13 @@ export function useComposerMenuItems({
 
   const items = ((): ComposerCommandItem[] => {
     if (!composerTrigger) return [];
+    if (composerTrigger.kind === "delegate-model") {
+      return matchComposerModelItems({
+        ...modelMentions,
+        query: composerTrigger.query,
+        delegation: true,
+      });
+    }
     if (composerTrigger.kind === "path") {
       return [
         ...matchComposerThreadItems(
@@ -424,6 +431,9 @@ export function useComposerMenuItems({
         pullRequestTriggerNumber !== debouncedPullRequestNumber ||
         exactPullRequestLookup.isPending));
   const emptyState = (() => {
+    if (composerTriggerKind === "delegate-model") {
+      return gt("No matching models in enabled providers.");
+    }
     if (composerTriggerKind === "skill") {
       return gt("No skills found. Try / to browse provider commands.");
     }

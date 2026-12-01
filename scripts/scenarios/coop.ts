@@ -29,6 +29,8 @@ import { Socket } from "effect/socket";
 import { APP_DIR, COOP_CODE_HOME } from "../e2e.config.ts";
 import { run, ScenarioError } from "./shell.ts";
 
+export const LOCAL_REPLAY_REPLY = "Local demo response.";
+
 export interface CoopState {
   /** Creates a git repository holding `files` and adds it as a project. Returns its path. */
   readonly project: (
@@ -37,8 +39,7 @@ export interface CoopState {
   ) => Promise<string>;
   /**
    * Starts a thread in a project and plays one replayed turn per message before returning.
-   * `model` is a dev replay recording: showcase, todo-list, approval, question, multi-turn,
-   * command-output.
+   * Uses the local replay agent’s showcase model unless the scenario specifies another model.
    */
   readonly thread: (input: {
     readonly project: string;
@@ -94,6 +95,7 @@ export function makeState(home: string, env: NodeJS.ProcessEnv = {}) {
   const cli = Effect.fn("scenario.cli")(function* (
     args: ReadonlyArray<string>,
     allowExit: ReadonlyArray<number> = [0],
+    stdin?: string,
   ) {
     const hostEnvironment = yield* HostProcess.Environment;
     return yield* run(
@@ -103,6 +105,7 @@ export function makeState(home: string, env: NodeJS.ProcessEnv = {}) {
         cwd: APP_DIR,
         env: { PATH: hostEnvironment.PATH, HOME: hostEnvironment.HOME, ...env },
         allowExit,
+        ...(stdin === undefined ? {} : { stdin }),
       },
     );
   });
@@ -195,13 +198,16 @@ export function makeState(home: string, env: NodeJS.ProcessEnv = {}) {
     readonly model?: string;
   }) {
     // Exit code 2 means the turn waits for an answer, which a scenario may want to start from.
-    const turn = (args: ReadonlyArray<string>) =>
-      cli(["thread", ...args, "--wait", "--json"], [0, 2]);
+    const turn = (args: ReadonlyArray<string>, message: string) =>
+      cli(["thread", ...args, "--wait", "--json"], [0, 2], message);
     const [first = "Start", ...rest] = input.messages;
-    const replay = ["--provider", "devReplay", "--model", input.model ?? "multi-turn"];
-    const started = yield* turn(["start", input.project, first, "--title", input.title, ...replay]);
+    const replay = ["--provider", "devReplay", "--model", input.model ?? "showcase"];
+    const started = yield* turn(
+      ["start", input.project, "-", "--title", input.title, ...replay],
+      first,
+    );
     const { threadId } = yield* decodeLaunched(started.stdout);
-    for (const message of rest) yield* turn(["send", threadId, message]);
+    for (const message of rest) yield* turn(["send", threadId, "-"], message);
     return { threadId } satisfies CoopThread;
   });
 
@@ -275,20 +281,26 @@ export const rpcClient = Effect.fn("scenario.rpcClient")(function* (home: string
 export const test = base.extend<{ coop: Coop }>({
   coop: async ({ app, browser }, use) => {
     const { state, cleanup } = makeState(COOP_CODE_HOME);
-    await use({
-      ...state,
-      open: async (target = "/") => {
-        await app.open(await runPromise(readPairingPath));
-        // The pairing page signs in and then leaves itself. Going anywhere before it has done
-        // so cancels the sign-in, and the next page is the pairing page again.
-        await expect(browser).not.toHaveURL(/\/pair(?:[?#]|$)/, { timeout: 60_000 });
-        if (typeof target !== "string") {
-          const environment = await runPromise(environmentId(app.baseUrl ?? ""));
-          await app.open(`/${environment}/${target.threadId}`);
-        } else if (target !== "/") await app.open(target);
-      },
-    });
-    await runPromise(cleanup);
+    let signedIn = false;
+    try {
+      await use({
+        ...state,
+        open: async (target = "/") => {
+          if (!signedIn) {
+            await app.open(await runPromise(readPairingPath));
+            await expect(browser).not.toHaveURL(/\/pair(?:[?#]|$)/, { timeout: 60_000 });
+            signedIn = true;
+            if (target === "/") return;
+          }
+          if (typeof target !== "string") {
+            const environment = await runPromise(environmentId(app.baseUrl ?? ""));
+            await app.open(`/${environment}/${target.threadId}`);
+          } else await app.open(target);
+        },
+      });
+    } finally {
+      await runPromise(cleanup);
+    }
   },
 });
 

@@ -24,11 +24,15 @@ describe("useLiveRefresh", () => {
     const refresh = vi.fn();
     // The first enable reads the clock.
     using _timers = fakeTimers({ now: 1_000_000 });
+    using visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     const probe = (enabled: boolean) => (
       <Probe refresh={refresh} viewKey="show" enabled={enabled} refreshOnShow intervalMs={null} />
     );
     // A bare hook probe; nothing here navigates.
     await using screen = await render(probe(true), { router: false });
+    expect(refresh).not.toHaveBeenCalled();
+    visibility.mockReturnValue("visible");
+    await act(() => document.dispatchEvent(new Event("visibilitychange")));
     expect(refresh).toHaveBeenCalledTimes(1);
 
     await screen.rerender(probe(false));
@@ -47,6 +51,8 @@ describe("useLiveRefresh", () => {
     const untimed = vi.fn();
     // The interaction clock starts when the first view mounts.
     using _timers = fakeTimers({ now: 1_000_000 });
+    using schedule = vi.spyOn(window, "setInterval");
+    using cancel = vi.spyOn(window, "clearInterval");
     await using _screen = await render(
       <>
         <Probe refresh={periodic} viewKey="periodic" intervalMs={60_000} />
@@ -61,5 +67,15 @@ describe("useLiveRefresh", () => {
 
     expect(periodic).toHaveBeenCalledTimes(5);
     expect(untimed).not.toHaveBeenCalled();
+    const interval = schedule.mock.results.find(
+      (_result, i) => schedule.mock.calls[i]?.[1] === 60_000,
+    )!.value;
+    await act(() => vi.advanceTimersByTime(10 * 60_000));
+    expect(cancel).toHaveBeenCalledWith(interval);
+    expect(periodic).toHaveBeenCalledTimes(5);
+    await act(() => document.dispatchEvent(new Event("pointerdown")));
+    expect(periodic).toHaveBeenCalledTimes(6);
+    await act(() => vi.advanceTimersByTime(60_000));
+    expect(periodic).toHaveBeenCalledTimes(7);
   });
 });

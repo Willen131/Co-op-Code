@@ -980,12 +980,14 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       { name: "skips without demand", demand: false },
       { name: "respects a disabled interval", intervalOff: true },
       { name: "skips disabled instances", enabled: false },
+      { name: "stays offline with a stored key", offline: true },
       { name: "skips unsupported usage", unsupported: true },
     ].map((scenario) => ({
       enabled: true,
       demand: true,
       intervalOff: false,
       unsupported: false,
+      offline: false,
       ...scenario,
     })),
   )("Go usage recovery $name without restarting a ready catalog", (scenario) =>
@@ -1094,6 +1096,34 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         Effect.provideService(HttpClient.HttpClient, server),
         Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
       );
+      if (!scenario.enabled || scenario.offline) {
+        yield* TestClock.adjust("5 seconds");
+        const initial = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(initial.enabled, scenario.enabled);
+        assert.isUndefined(initial.usageLimits);
+        if (scenario.enabled) {
+          assert.strictEqual(initial.status, "ready", initial.message);
+          assert.strictEqual(initial.version, "2.0.18");
+          assert.strictEqual(initial.auth.status, "authenticated");
+          assert.deepStrictEqual(
+            initial.models.map((model) => model.slug),
+            ["opencode/big-pickle"],
+          );
+          assert.isAbove(modelReads, 0);
+          assert.isAbove(serverStarts, 0);
+        } else {
+          assert.strictEqual(modelReads, 0);
+          assert.strictEqual(serverStarts, 0);
+        }
+        const catalogReads = modelReads;
+        const starts = serverStarts;
+        yield* TestClock.adjust("20 minutes");
+        assert.isUndefined((yield* instance.snapshot.getSnapshot).usageLimits);
+        assert.strictEqual(usageReads, 0);
+        assert.strictEqual(modelReads, catalogReads);
+        assert.strictEqual(serverStarts, starts);
+        return;
+      }
       const initial = scenario.enabled
         ? yield* instance.snapshot.streamChanges.pipe(
             Stream.filter((snapshot) => snapshot.usageLimits !== undefined),

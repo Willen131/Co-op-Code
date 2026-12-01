@@ -76,6 +76,20 @@ const decodeEffectRequest = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationEffectRequestV2),
 );
 
+const assertThreadPurged = Effect.fn("ProjectDeletionTest.assertThreadPurged")(function* (
+  threadId: ThreadId,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  assert.deepEqual(
+    yield* sql`SELECT thread_id FROM orchestration_v2_deleted_thread_ids WHERE thread_id = ${threadId}`,
+    [{ thread_id: threadId }],
+  );
+  assert.deepEqual(
+    yield* sql`SELECT thread_id FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`,
+    [],
+  );
+});
+
 const seedProject = Effect.fn("ProjectDeletionTest.seedProject")(function* (projectId: ProjectId) {
   const sql = yield* SqlClient.SqlClient;
   yield* sql`
@@ -170,7 +184,7 @@ it.effect("retries a partial project deletion without repeating child events or 
       const failedThreadId = attempts[1] ?? assert.fail("The second child was not attempted");
       assert.notEqual(firstThreadId, failedThreadId);
       assert.isTrue(Option.isSome(yield* service.getById(projectId)));
-      assert.isNotNull((yield* projections.getThreadProjection(firstThreadId)).thread.deletedAt);
+      yield* assertThreadPurged(firstThreadId);
       assert.isNull((yield* projections.getThreadProjection(failedThreadId)).thread.deletedAt);
 
       const readDeletions = sql<{
@@ -198,9 +212,7 @@ it.effect("retries a partial project deletion without repeating child events or 
       `;
       const partialEvents = yield* readDeletions;
       const partialCleanup = yield* readCleanup;
-      assert.lengthOf(partialEvents, 1);
-      assert.equal(partialEvents[0]?.stream_id, firstThreadId);
-      assert.equal(partialEvents[0]?.event_type, "thread.deleted");
+      assert.deepEqual(partialEvents, []);
       assert.deepEqual(
         partialCleanup.map((effect) => [effect.thread_id, effect.effect_type]),
         [
@@ -215,19 +227,17 @@ it.effect("retries a partial project deletion without repeating child events or 
       assert.isTrue(Option.isNone(yield* service.getById(projectId)));
       assert.deepEqual(attempts, [firstThreadId, failedThreadId, failedThreadId]);
       for (const threadId of threadIds) {
-        assert.isNotNull((yield* projections.getThreadProjection(threadId)).thread.deletedAt);
+        yield* assertThreadPurged(threadId);
       }
       const finalEvents = yield* readDeletions;
       assert.deepEqual(
-        finalEvents.map((event) => [event.stream_id, event.event_type]),
-        [
-          [firstThreadId, "thread.deleted"],
-          [failedThreadId, "thread.deleted"],
-          [projectId, "project.deleted"],
-        ],
+        finalEvents.map(({ stream_id, event_type, command_id }) => [
+          stream_id,
+          event_type,
+          command_id,
+        ]),
+        [[projectId, "project.deleted", commandId]],
       );
-      assert.deepEqual(finalEvents[0], partialEvents[0]);
-      assert.equal(finalEvents[2]?.command_id, commandId);
       const finalCleanup = yield* readCleanup;
       assert.lengthOf(finalCleanup, 6);
       assert.deepEqual(
@@ -333,23 +343,16 @@ it.effect(
         const deletedProject = yield* service.delete({ commandId, projectId, force: true });
         assert.isNotNull(deletedProject.deletedAt);
         assert.isTrue(Option.isNone(yield* service.getById(projectId)));
-        const projection = yield* projections.getThreadProjection(threadId);
-        assert.isNotNull(projection.thread.deletedAt);
-        assert.lengthOf(projection.messages, 4);
+        yield* assertThreadPurged(threadId);
+        assert.deepEqual(
+          yield* sql`SELECT message_id FROM orchestration_v2_projection_messages WHERE thread_id = ${threadId}`,
+          [],
+        );
         assert.equal(yield* importer.pendingThreadCount, 0);
-        const rows = yield* sql<{
-          readonly v2_deleted_at: string | null;
-          readonly project_deleted_at: string | null;
-        }>`
-        SELECT v2.deleted_at AS v2_deleted_at,
-          project.deleted_at AS project_deleted_at
-        FROM orchestration_v2_projection_threads AS v2
-        JOIN projection_projects AS project ON project.project_id = v2.project_id
-        WHERE v2.thread_id = ${threadId}
-      `;
-        assert.lengthOf(rows, 1);
-        assert.isNotNull(rows[0]?.v2_deleted_at);
-        assert.isNotNull(rows[0]?.project_deleted_at);
+        const rows = yield* sql`
+          SELECT project_id FROM projection_projects WHERE project_id = ${projectId} AND deleted_at IS NOT NULL
+        `;
+        assert.deepEqual(rows, [{ project_id: projectId }]);
         const legacyEvents = yield* sql`
           SELECT sequence FROM orchestration_events
           WHERE application_event_version = 1 AND stream_id = ${threadId}
@@ -490,7 +493,8 @@ it.effect("deletes a project without force once its imported threads were delete
       const legacy = yield* sql<{ readonly deleted_at: string | null }>`
         SELECT deleted_at FROM projection_threads WHERE thread_id = ${threadId}
       `;
-      assert.deepEqual(legacy, [{ deleted_at: null }]);
+      assert.deepEqual(legacy, []);
+      yield* assertThreadPurged(threadId);
 
       const deleted = yield* service.delete({
         commandId: CommandId.make("command:emptied:project-delete"),

@@ -36,6 +36,7 @@ type BootResult = {
   backgroundColor: string;
   bootVariables: Record<string, string>;
   metaContent: string | null;
+  windowControlsAppearance: ReturnType<typeof vi.fn>;
 };
 
 function runBootScript(options: {
@@ -74,7 +75,11 @@ function runBootScript(options: {
     documentElement,
     querySelectorAll: (selector: string) => (selector === 'meta[name="theme-color"]' ? [meta] : []),
   };
+  const windowControlsAppearance = vi.fn(
+    (_appearance: "light" | "dark", _backgroundColor: string) => Promise.resolve(),
+  );
   const fakeWindow = {
+    desktopBridge: { setWindowControlsAppearance: windowControlsAppearance },
     localStorage: {
       getItem: (key: string): string | null => {
         if (options.storageThrows) throw new Error("storage blocked");
@@ -98,6 +103,7 @@ function runBootScript(options: {
     backgroundColor: documentElement.style.backgroundColor,
     bootVariables,
     metaContent: meta.content,
+    windowControlsAppearance,
   };
 }
 
@@ -254,6 +260,10 @@ describe("index.html boot script", () => {
   it.each(parityCases)("matches the runtime appearance: $name", ({ storage, prefersDark }) => {
     const boot = runBootScript({ storage, prefersDark });
     expect(boot.isDark).toBe(runtimeResolvedAppearance(storage, prefersDark) === "dark");
+    expect(boot.windowControlsAppearance).toHaveBeenCalledExactlyOnceWith(
+      boot.isDark ? "dark" : "light",
+      boot.backgroundColor,
+    );
   });
 
   it("accepts exponent-form OKLCH before the runtime mounts", () => {
@@ -270,7 +280,7 @@ describe("index.html boot script", () => {
           {
             id: "scientific",
             label: "Scientific",
-            appearance: "light",
+            appearance: "dark",
             colors,
           },
         ]),
@@ -283,6 +293,7 @@ describe("index.html boot script", () => {
     expect(boot.bootVariables["--boot-accent"]).toBe(colors.accent);
     expect(boot.backgroundColor).toBe(colors.chrome);
     expect(boot.metaContent).toBe(colors.chrome);
+    expect(boot.windowControlsAppearance).toHaveBeenCalledExactlyOnceWith("dark", colors.chrome);
   });
 
   it("paints a published theme from its stored copy before the server connects", () => {

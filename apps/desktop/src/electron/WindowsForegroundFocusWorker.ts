@@ -35,7 +35,11 @@ async function findTarget(
   return children.find((candidate) => matchesTarget(candidate, target));
 }
 
-const cachedElements = new Map<number, Element>();
+// Prepare and reveal normally target the same window in succession.
+let prepared: { windowId: number; element: Element } | undefined;
+function forget(windowId: number) {
+  if (prepared?.windowId === windowId) prepared = undefined;
+}
 
 async function prepareTarget(
   App: (typeof import("@crowecawcaw/xa11y"))["App"],
@@ -43,10 +47,10 @@ async function prepareTarget(
 ): Promise<boolean> {
   const element = await findTarget(App, target);
   if (!element) {
-    cachedElements.delete(target.windowId);
+    forget(target.windowId);
     return false;
   }
-  cachedElements.set(target.windowId, element);
+  prepared = { windowId: target.windowId, element };
   return true;
 }
 
@@ -54,17 +58,17 @@ async function focusTarget(
   App: (typeof import("@crowecawcaw/xa11y"))["App"],
   target: WindowsForegroundFocusTarget,
 ): Promise<boolean> {
-  let element = cachedElements.get(target.windowId);
+  let element = prepared?.windowId === target.windowId ? prepared.element : undefined;
   if (!element) {
     element = await findTarget(App, target);
     if (!element) return false;
-    cachedElements.set(target.windowId, element);
+    prepared = { windowId: target.windowId, element };
   }
   try {
     await element.focus();
     return true;
   } catch {
-    cachedElements.delete(target.windowId);
+    forget(target.windowId);
     return false;
   }
 }
@@ -74,7 +78,11 @@ async function start() {
   const parentPort = NodeWorkerThreads.parentPort;
   if (!parentPort) return;
   let work = Promise.resolve();
-  parentPort.on("message", (message: FocusRequest) => {
+  parentPort.on("message", (message: FocusRequest | { type: "forget"; windowId: number }) => {
+    if (message.type === "forget") {
+      work = work.then(() => forget(message.windowId));
+      return;
+    }
     if (message.type !== "prepare" && message.type !== "focus") return;
     work = work.then(async () => {
       const focused = await (

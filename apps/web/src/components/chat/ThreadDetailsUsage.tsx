@@ -152,24 +152,25 @@ export function ContextSkillManager({
   }, [bridge, environmentId, cwd, providerInstanceId, skills]);
 
   async function change(skill: SkillRowItem, action: "enable" | "disable" | "trash") {
-    if (task.current || !bridge?.manageSkills || !environmentId || !cwd) return;
+    const manageSkills = bridge?.manageSkills;
+    if (task.current || !manageSkills || !environmentId || !cwd) return;
     task.current = true;
     setBusy(true);
     setError("");
     setNotice("");
-    try {
+    const updateSkill = async () => {
       const requestBase = {
         environmentId,
         cwd,
         provider: providerInstanceId ?? null,
       };
-      const changed = await bridge.manageSkills({ ...requestBase, action, skill });
+      const changed = await manageSkills({ ...requestBase, action, skill });
       if (!changed) return;
       const candidates = (rows || []).filter((row) => row.path !== skill.path);
       if (action !== "trash") {
         candidates.push({ ...skill, enabled: action === "enable" });
       }
-      const nextRows = await bridge.manageSkills({
+      const nextRows = await manageSkills({
         ...requestBase,
         action: "list",
         skills: candidates,
@@ -186,16 +187,19 @@ export function ContextSkillManager({
           ? msg("Skills updated. Start a new thread to reload them.")
           : msg("Skill files updated. Start a new thread to reload them."),
       );
-    } catch (failure: unknown) {
-      setError(
-        failure instanceof Error && failure.message
-          ? failure.message
-          : gt("Could not update the skill."),
-      );
-    } finally {
-      task.current = false;
-      setBusy(false);
-    }
+    };
+    return updateSkill()
+      .catch((failure: unknown) => {
+        setError(
+          failure instanceof Error && failure.message
+            ? failure.message
+            : gt("Could not update the skill."),
+        );
+      })
+      .finally(() => {
+        task.current = false;
+        setBusy(false);
+      });
   }
 
   const term = query.trim().toLowerCase();

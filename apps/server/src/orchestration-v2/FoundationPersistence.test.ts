@@ -217,6 +217,10 @@ it.effect("discovers on the reader worker and deletes on the writer", () =>
     yield* Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* seedCompaction();
+      yield* sql`INSERT INTO auth_sessions(session_id, subject, scopes, method, issued_at, expires_at)
+        VALUES ('expired', 'browser', '[]', 'browser-session-cookie', '1960-01-01', '1960-01-01')`;
+      yield* sql`INSERT INTO auth_pairing_links(id, credential, method, scopes, subject, created_at, expires_at)
+        VALUES ('expired', 'code', 'one-time-token', '[]', 'browser', '1960-01-01', '1960-01-01')`;
       // Establish the reader before recording statements.
       yield* sql`SELECT 1`.pipe(NodeSqliteClient.readOnly);
       workerStatements.length = 0;
@@ -233,6 +237,10 @@ it.effect("discovers on the reader worker and deletes on the writer", () =>
       assert(workerStatements.some(({ readOnly, sql }) => readOnly && /\bSELECT\b/.test(sql)));
       assert(writer.some(({ sql }) => sql.includes("DELETE FROM orchestration_events")));
       assert(writer.some(({ sql }) => sql.includes("DELETE FROM orchestration_command_receipts")));
+      for (const table of ["auth_sessions", "auth_pairing_links"]) {
+        assert(workerStatements.some((s) => s.readOnly && s.sql.includes(table)));
+        assert(writer.some((s) => s.sql.startsWith("DELETE FROM") && s.sql.includes(table)));
+      }
     }).pipe(
       Effect.provide(
         ProjectionMaintenance.layer.pipe(

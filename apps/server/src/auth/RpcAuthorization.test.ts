@@ -574,8 +574,8 @@ it.effect("denies manual cleanup before the handler without settings permission"
           tag,
         ): tag is Exclude<
           keyof typeof RPC_REQUIRED_SCOPES,
-          typeof WS_METHODS.serverRunStorageCleanup
-        > => tag !== WS_METHODS.serverRunStorageCleanup,
+          typeof WS_METHODS.serverRunStorageCleanup | typeof WS_METHODS.serverClearCache
+        > => tag !== WS_METHODS.serverRunStorageCleanup && tag !== WS_METHODS.serverClearCache,
       ),
     );
     let handled = false;
@@ -596,6 +596,12 @@ it.effect("denies manual cleanup before the handler without settings permission"
               };
             }),
           ),
+          group.toLayerHandler(WS_METHODS.serverClearCache, ({ id }) =>
+            Effect.sync(() => {
+              handled = true;
+              return { id, directory: "/cache", bytes: 0 };
+            }),
+          ),
           RpcAuthorization.layer([AuthOrchestrationReadScope]),
         ),
       ),
@@ -603,6 +609,9 @@ it.effect("denies manual cleanup before the handler without settings permission"
     expect(yield* client[WS_METHODS.serverRunStorageCleanup]({}).pipe(Effect.flip)).toMatchObject({
       requiredPermission: AuthSettingsWriteScope,
     });
+    expect(
+      yield* client[WS_METHODS.serverClearCache]({ id: "modelPrices" }).pipe(Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
     expect(handled).toBe(false);
   }),
 );

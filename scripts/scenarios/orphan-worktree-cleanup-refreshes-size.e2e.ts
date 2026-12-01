@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalJsonInEffect:off - the scenario seeds an 8 MB file and rewrites settings.json as the repro wrote it.
 import * as NodeCrypto from "node:crypto";
+import * as NodePath from "node:path";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -17,13 +18,17 @@ test(
   "Cleanup updates the displayed size of a kept worktree",
   WEB,
   async ({ coop, app, browser, screen }) => {
-    const project = await coop.project("cleanup-size", { "README.md": "Example project" });
+    const project = await coop.project("cleanup-size", {
+      "README.md": "Example project",
+      // Small resident NTFS files can report zero allocated blocks after the bundle is removed.
+      "retained.bin": NodeCrypto.randomBytes(16 * 1024),
+    });
     const settingsPath = `${COOP_CODE_HOME}/userdata/settings.json`;
     const original = await runPromise(
       Effect.flatMap(FileSystem.FileSystem, (fs) => fs.readFileString(settingsPath)),
     );
-    const worktree = `${COOP_CODE_HOME}/worktrees/cleanup-size-orphan`;
-    const build = `${worktree}/build`;
+    const worktree = NodePath.join(COOP_CODE_HOME, "worktrees", "cleanup-size-orphan");
+    const build = NodePath.join(worktree, "build");
     const git = (...args: ReadonlyArray<string>) => runPromise(run("git", args, { cwd: project }));
     await git("worktree", "add", "--detach", worktree, "HEAD");
     try {

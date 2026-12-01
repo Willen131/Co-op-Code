@@ -28,6 +28,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as EnvironmentAuth from "./EnvironmentAuth.ts";
+import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as McpOAuth from "./McpOAuth.ts";
 import * as McpOAuthHttp from "./mcpOAuthHttp.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
@@ -46,10 +47,19 @@ const layerEnvironmentAuth = EnvironmentAuth.layer.pipe(
   Layer.provideMerge(ServerEnvironment.layerIdentity),
   Layer.provide(layerConfig),
 );
-const makeLayerRoutes = (capture: (auth: EnvironmentAuth.EnvironmentAuth["Service"]) => void) =>
+type RouteAuth = {
+  auth: EnvironmentAuth.EnvironmentAuth["Service"];
+  grants: PairingGrantStore.PairingGrantStore["Service"];
+};
+const makeLayerRoutes = (capture: (fixture: RouteAuth) => void) =>
   Layer.mergeAll(
     Layer.effectDiscard(
-      EnvironmentAuth.EnvironmentAuth.pipe(Effect.tap((auth) => Effect.sync(() => capture(auth)))),
+      Effect.gen(function* () {
+        capture({
+          auth: yield* EnvironmentAuth.EnvironmentAuth,
+          grants: yield* PairingGrantStore.PairingGrantStore,
+        });
+      }),
     ),
     HttpApiBuilder.layer(AuthTestApi).pipe(
       Layer.provide(AuthHttp.layer),
@@ -92,13 +102,11 @@ const form = (body: Record<string, string>) => ({
 
 type Handler = (request: Request) => Effect.Effect<Response>;
 
-const withRoutes = <A, E>(
-  use: (handler: Handler, auth: EnvironmentAuth.EnvironmentAuth["Service"]) => Effect.Effect<A, E>,
-) =>
+const withRoutes = <A, E>(use: (handler: Handler, fixture: RouteAuth) => Effect.Effect<A, E>) =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
     const context = Context.make(SecureRandom.SecureRandom, random);
-    let routerAuth: EnvironmentAuth.EnvironmentAuth["Service"] | undefined;
+    let routerAuth: RouteAuth | undefined;
     const layerRoutes = makeLayerRoutes((auth) => {
       routerAuth = auth;
     });
@@ -310,10 +318,10 @@ it.effect("registers loopback and https clients and never redirects for an unver
 );
 
 it.live("signs in with a pairing code and issues a token only /mcp accepts", () =>
-  withRoutes((handler, auth) =>
+  withRoutes((handler, { auth, grants }) =>
     Effect.gen(function* () {
       const clientId = yield* registeredClientId(handler);
-      const pairing = yield* auth.issuePairingCredential();
+      const pairing = yield* grants.issueOneTimeToken();
       const params = authorizeParams(clientId);
 
       const wrongCode = yield* decide(handler, params, {
@@ -385,7 +393,7 @@ it.live("signs in with a pairing code and issues a token only /mcp accepts", () 
 );
 
 it.live("signs in a hosted agent with an https callback that asked for a client secret", () =>
-  withRoutes((handler, auth) =>
+  withRoutes((handler, { auth, grants }) =>
     Effect.gen(function* () {
       const callbackUrl = "https://bot.example/oauth/callback";
       const registered = yield* handler(
@@ -412,7 +420,7 @@ it.live("signs in a hosted agent with an https callback that asked for a client 
       );
       expect(details).toMatchObject({ clientName: "Hosted bot", redirectHost: "bot.example" });
 
-      const pairing = yield* auth.issuePairingCredential();
+      const pairing = yield* grants.issueOneTimeToken();
       const approved = yield* decide(handler, params, {
         _tag: "pairing-code",
         access: "approval-required",
@@ -447,7 +455,7 @@ it.live("signs in a hosted agent with an https callback that asked for a client 
 );
 
 it.live("signs in Gemini, which registers six user-bound redirect URIs for one client", () =>
-  withRoutes((handler, auth) =>
+  withRoutes((handler, { grants }) =>
     Effect.gen(function* () {
       const redirectUris = Array.from(
         { length: 6 },
@@ -471,7 +479,7 @@ it.live("signs in Gemini, which registers six user-bound redirect URIs for one c
 
       const callbackUrl = redirectUris[5]!;
       const params = authorizeParams(client.client_id, callbackUrl);
-      const pairing = yield* auth.issuePairingCredential();
+      const pairing = yield* grants.issueOneTimeToken();
       const approved = yield* decide(handler, params, {
         _tag: "pairing-code",
         access: "approval-required",
@@ -484,10 +492,10 @@ it.live("signs in Gemini, which registers six user-bound redirect URIs for one c
 );
 
 it.live("rejects a wrong PKCE verifier and spends the code", () =>
-  withRoutes((handler, auth) =>
+  withRoutes((handler, { grants }) =>
     Effect.gen(function* () {
       const clientId = yield* registeredClientId(handler);
-      const pairing = yield* auth.issuePairingCredential();
+      const pairing = yield* grants.issueOneTimeToken();
       const params = authorizeParams(clientId);
       const approved = yield* decide(handler, params, {
         _tag: "pairing-code",
@@ -519,7 +527,7 @@ it.live("rejects a wrong PKCE verifier and spends the code", () =>
 it.live(
   "denies and refuses codes bound to another client's key or without the scopes it grants",
   () =>
-    withRoutes((handler, auth) =>
+    withRoutes((handler, { auth, grants }) =>
       Effect.gen(function* () {
         const clientId = yield* registeredClientId(handler);
         const params = authorizeParams(clientId);
@@ -532,7 +540,7 @@ it.live(
         const approveWith = (code: string) =>
           decide(handler, params, { _tag: "pairing-code", access: "auto", code });
 
-        const bound = yield* auth.createPairingLink({
+        const bound = yield* grants.issueOneTimeToken({
           proofKeyThumbprint: "device-key-thumbprint",
         });
         expect((yield* approveWith(bound.credential)).status).toBe(400);
@@ -549,11 +557,11 @@ it.live(
           );
         expect(stillValid).toBe(true);
 
-        const readOnly = yield* auth.issuePairingCredential({ scopes: ["orchestration:read"] });
+        const readOnly = yield* grants.issueOneTimeToken({ scopes: ["orchestration:read"] });
         const readOnlyResponse = yield* approveWith(readOnly.credential);
         expect(readOnlyResponse.status).toBe(400);
         expect(readOnlyResponse.message).toContain("cannot grant this access");
-        const operator = yield* auth.issuePairingCredential({
+        const operator = yield* grants.issueOneTimeToken({
           scopes: ["orchestration:read", "orchestration:operate"],
         });
         const operatorFull = yield* decide(handler, params, {
@@ -594,11 +602,11 @@ it.live(
 );
 
 it.live("a code minted with an access level's scopes approves that access", () =>
-  withRoutes((handler, auth) =>
+  withRoutes((handler, { grants }) =>
     Effect.gen(function* () {
       const params = authorizeParams(yield* registeredClientId(handler));
       for (const access of AuthMcpClientAccess.literals) {
-        const code = yield* auth.issuePairingCredential({ scopes: [...mcpClientScopes(access)] });
+        const code = yield* grants.issueOneTimeToken({ scopes: [...mcpClientScopes(access)] });
         const approval = yield* decide(handler, params, {
           _tag: "pairing-code",
           access,
@@ -611,12 +619,17 @@ it.live("a code minted with an access level's scopes approves that access", () =
 );
 
 it.live("an app approval code approves only an app sign-in, at its own level", () =>
-  withRoutes((handler, auth) =>
+  withRoutes((handler, { auth, grants }) =>
     Effect.gen(function* () {
       const clientId = yield* registeredClientId(handler);
       const params = authorizeParams(clientId);
-      const issued = yield* auth.issuePairingCredential({ access: "approval-required" });
-      expect(issued.access).toBe("approval-required");
+      const issued = yield* grants.issueOneTimeToken({
+        mcpApproval: "approval-required",
+        scopes: mcpClientScopes("approval-required"),
+      });
+      expect((yield* grants.listActive()).find((grant) => grant.id === issued.id)?.subject).toBe(
+        "mcp-approval:approval-required",
+      );
       const code = issued.credential;
       expect(code).toMatch(/^SUPERVISED-[2-9A-HJ-NP-Z]{12}$/);
 
@@ -724,13 +737,13 @@ it.effect("keeps agent MCP approval on the local server", () =>
 );
 
 it.live("one-click approves only access the browser session holds the scopes for", () =>
-  withRoutes((handler, auth) =>
+  withRoutes((handler, { auth, grants }) =>
     Effect.gen(function* () {
       const clientId = yield* registeredClientId(handler);
       const params = authorizeParams(clientId);
       const browserCookie = (scopes: NonNullable<AuthCreatePairingCredentialInput["scopes"]>) =>
         Effect.gen(function* () {
-          const pairing = yield* auth.issuePairingCredential({ scopes });
+          const pairing = yield* grants.issueOneTimeToken({ scopes });
           const response = yield* handler(
             at("/api/auth/browser-session", {
               method: "POST",
@@ -808,7 +821,7 @@ it.live("one-click approves only access the browser session holds the scopes for
       // The hosted app may load and decide with two credentials minted for the same browser key.
       const key = makeDpopKey();
       const dpopSession = (thumbprint: string) =>
-        auth.issuePairingCredential({ scopes: [...AuthStandardClientScopes] }).pipe(
+        grants.issueOneTimeToken({ scopes: [...AuthStandardClientScopes] }).pipe(
           Effect.flatMap((pairing) =>
             auth.exchangeBootstrapCredentialForAccessToken(
               pairing.credential,

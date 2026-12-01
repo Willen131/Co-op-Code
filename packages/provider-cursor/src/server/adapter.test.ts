@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A loopback fake of Cursor's backend drives the real SDK.
 import * as NodeHttp from "node:http";
+import * as NodeFSP from "node:fs/promises";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -48,7 +49,7 @@ import {
 } from "./adapter.ts";
 import * as CursorAgentSdk from "./CursorAgentSdk.ts";
 import * as CursorSdk from "./CursorSdk.ts";
-import { loadCursorSdk } from "./sdk.ts";
+import { loadCursorSdk, loadCursorSqlite } from "./sdk.ts";
 import { cursorWorkspaceMcpServers } from "./workspaceMcpServers.ts";
 
 // The SDK reads CURSOR_BACKEND_URL once when it loads, before any test body runs.
@@ -2343,7 +2344,7 @@ describe("CursorAdapterV2", () => {
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-attribution-" });
+      const home = yield* cursorTestHome("cursor-attribution-");
       yield* fileSystem.makeDirectory(path.join(home, ".cursor"));
       yield* fileSystem.writeFileString(
         path.join(home, ".cursor", "cli-config.json"),
@@ -2358,29 +2359,18 @@ describe("CursorAdapterV2", () => {
         USERPROFILE: home,
         CURSOR_CONFIG_DIR: path.join(home, ".cursor"),
       });
-      const agent = yield* Effect.acquireRelease(
-        Effect.promise(() =>
-          Agent.create(
-            makeCursorAgentOptions({
-              apiKey: "synthetic-cursor-api-key",
-              modelSelection: {
-                instanceId: ProviderInstanceId.make("cursor"),
-                model: "composer-2",
-              },
-              runtimePolicy: {
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                cwd: home,
-              },
-              threadId: ThreadId.make("cursor-attribution-thread"),
-              mcpSession: undefined,
-              platform: "linux",
-            }),
-          ),
-        ),
-        (agent) => Effect.sync(() => agent.close()),
+      const options = yield* cursorTestOptions(home);
+      const agent = yield* Effect.acquireDisposable(
+        Effect.promise(() => Agent.create(options("composer-2", "cursor-attribution-thread"))),
       );
-      yield* Effect.promise(() => agent.send("Commit hello.txt."));
+      yield* Effect.acquireRelease(
+        Effect.promise(() => agent.send("Commit hello.txt.")),
+        (run) =>
+          Effect.promise(async () => {
+            await run.cancel();
+            await run.wait();
+          }),
+      );
 
       assert.deepEqual(yield* Deferred.await(backend.requestContext), {
         commitAttributionMessage: undefined,
@@ -2391,15 +2381,15 @@ describe("CursorAdapterV2", () => {
 
   it.live("opens a model added to the account after its workspace already ran an agent", () =>
     Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const home = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-new-model-" });
+      const home = yield* cursorTestHome("cursor-new-model-");
       const backend = yield* fakeCursorBackend;
       yield* scopedProcessEnv({
         HOME: home,
         USERPROFILE: home,
         CURSOR_CONFIG_DIR: path.join(home, ".cursor"),
       });
+      const options = yield* cursorTestOptions(home);
       const runner = yield* CursorAgentSdk.makeCursorAgentSdkRunner(() => undefined).pipe(
         Effect.provide(CursorSdk.layer),
       );
@@ -2407,22 +2397,11 @@ describe("CursorAdapterV2", () => {
         Effect.acquireRelease(
           runner.open({
             operation: "create",
-            options: makeCursorAgentOptions({
-              apiKey: "synthetic-cursor-api-key",
-              modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model },
-              runtimePolicy: {
-                runtimeMode: "full-access",
-                interactionMode: "default",
-                cwd: home,
-              },
-              threadId: ThreadId.make(`cursor-new-model-${model}`),
-              mcpSession: undefined,
-              platform: "linux",
-            }),
+            options: options(model, `cursor-new-model-${model}`),
             threadId: ThreadId.make(`cursor-new-model-${model}`),
             providerSessionId: ProviderSessionId.make(`cursor-new-model-${model}`),
           }),
-          (session) => Effect.ignore(session.close),
+          (session) => Effect.orDie(session.close),
         );
 
       yield* open("composer-2");
@@ -3290,6 +3269,33 @@ const runCursorTaskTurn = Effect.fnUntraced(function* (
     .childThreadId;
   assert.isDefined(childThreadId);
   return { events, childThreadId };
+});
+
+// Windows may retain the SDK shell cwd and SQLite sidecars briefly after disposal.
+const cursorTestHome = Effect.fn("CursorAdapter.test.home")(function* (prefix: string) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* Effect.acquireRelease(fs.makeTempDirectory({ prefix }), (directory) =>
+    Effect.promise(() => NodeFSP.rm(directory, { recursive: true, maxRetries: 5 })),
+  );
+});
+
+// The SDK caches its default SQLite handle beyond agent.close().
+const cursorTestOptions = Effect.fn("CursorAdapter.test.options")(function* (cwd: string) {
+  const store = yield* Effect.acquireRelease(
+    Effect.promise(() => loadCursorSqlite().SqliteLocalAgentStore.open({ workspaceRef: cwd })),
+    (store) => Effect.promise(() => store.dispose()),
+  );
+  return (model: string, threadId: string) => {
+    const options = makeCursorAgentOptions({
+      apiKey: "synthetic-cursor-api-key",
+      modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model },
+      runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd },
+      threadId: ThreadId.make(threadId),
+      mcpSession: undefined,
+      platform: "linux",
+    });
+    return { ...options, local: { ...options.local, store } };
+  };
 });
 
 const scopedProcessEnv = (values: Record<string, string>) =>

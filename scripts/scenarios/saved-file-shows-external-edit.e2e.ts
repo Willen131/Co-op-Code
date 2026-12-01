@@ -4,10 +4,7 @@ import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
-import { runPromise, test, WEB } from "./coop.ts";
-
-const chmod = (path: string, mode: number) =>
-  runPromise(Effect.flatMap(FileSystem.FileSystem, (fs) => fs.chmod(path, mode)));
+import { LOCAL_REPLAY_REPLY, runPromise, test, WEB } from "./coop.ts";
 
 test(
   "A saved file shows a later external edit after its post-save read failed",
@@ -16,15 +13,31 @@ test(
     // Logs each file RPC's outcome in order, so the test can wait for the read after the save.
     await browser.addInitScript(() => {
       const log: Array<string> = [];
+      let failConfirmation = false;
       const tags = new Map<string, string>();
       const watched = new WeakSet<WebSocket>();
       Object.assign(window, { fileRpcLog: log });
       const send = WebSocket.prototype.send;
       WebSocket.prototype.send = function (data) {
         if (typeof data === "string") {
-          for (const message of [JSON.parse(data)].flat()) {
-            if (message?._tag === "Request") tags.set(String(message.id), message.tag);
+          const frame = JSON.parse(data);
+          let changed = false;
+          for (const message of [frame].flat()) {
+            if (message?._tag !== "Request") continue;
+            tags.set(String(message.id), message.tag);
+            if (
+              message.tag === "projects.writeFile" &&
+              message.payload.contents === "saved draft"
+            ) {
+              failConfirmation = true;
+            } else if (failConfirmation && message.tag === "projects.readFile") {
+              // The real file service returns its normal missing-file error for this one read.
+              message.payload.relativePath = "missing-confirmation.txt";
+              failConfirmation = false;
+              changed = true;
+            }
           }
+          if (changed) data = JSON.stringify(frame);
         }
         if (!watched.has(this)) {
           watched.add(this);
@@ -39,14 +52,11 @@ test(
         return send.call(this, data);
       };
     });
-    const loggedAfter = (after: string, entry: string) =>
-      browser.evaluate(
-        ({ after, entry }) => {
-          const log = (window as unknown as { fileRpcLog: Array<string> }).fileRpcLog;
-          const start = log.lastIndexOf(after);
-          return start >= 0 && log.indexOf(entry, start + 1) > start;
-        },
-        { after, entry },
+    const outcomes = () =>
+      browser.evaluate(() =>
+        (window as unknown as { fileRpcLog: string[] }).fileRpcLog
+          .filter((entry) => /^projects\.(?:writeFile|readFile):/.test(entry))
+          .join(" "),
       );
     // The file tree and editor render in shadow roots that locators do not reach.
     const openTreeRow = (path: string) =>
@@ -73,28 +83,21 @@ test(
     const notes = `${project}/notes.txt`;
     const thread = await coop.thread({ project, title: "Notes", messages: ["first"] });
     await coop.open(thread);
-    await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
+    await expect(screen.getByText(LOCAL_REPLAY_REPLY, { exact: true })).toBeVisible();
     await screen.getByRole("button", "Toggle right panel").tap();
     await screen.getByText("Files").tap();
     await expect.poll(() => openTreeRow("notes.txt")).toBe(true);
     await expect.poll(editorText).toContain("before save");
 
-    // Requires a non-root server and in-place writes: autosave succeeds, confirmation read fails.
-    await chmod(notes, 0o200);
     await browser.keyboard.press("ControlOrMeta+a");
     await browser.keyboard.type("saved draft");
-    await expect
-      .poll(() => loggedAfter("projects.writeFile:Success", "projects.readFile:Failure"))
-      .toBe(true);
+    await expect.poll(outcomes).toContain("projects.writeFile:Success projects.readFile:Failure");
 
-    await chmod(notes, 0o644);
     await runPromise(
       Effect.flatMap(FileSystem.FileSystem, (fs) => fs.writeFileString(notes, "external update")),
     );
     await screen.getByRole("button", "Refresh workspace files").tap();
-    await expect
-      .poll(() => loggedAfter("projects.readFile:Failure", "projects.readFile:Success"))
-      .toBe(true);
+    await expect.poll(outcomes).toContain("projects.readFile:Failure projects.readFile:Success");
     await app.screenshot("after-external-edit");
     await expect.poll(editorText).toContain("external update");
   },

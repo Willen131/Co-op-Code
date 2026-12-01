@@ -1,4 +1,8 @@
 import { rankComposerModelMentions } from "@coop-code/client-runtime/composer-model-mentions";
+import {
+  rankModelPickerSearch,
+  type ModelPickerSearchableModel,
+} from "@coop-code/client-runtime/model-search";
 import type { ProviderInstanceId } from "@coop-code/contracts";
 
 import { isProviderInstancePickerReady, type ProviderInstanceEntry } from "../../providerInstances";
@@ -6,29 +10,42 @@ import type { ComposerCommandItem } from "./ComposerCommandMenu";
 import { getDisplayModelName, type ModelEsque } from "./providerIconUtils";
 
 type ComposerModelItem = Extract<ComposerCommandItem, { type: "model" }>;
+const DELEGATION_MODEL_RESULT_LIMIT = 24;
 
 export function matchComposerModelItems(input: {
   readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
   readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
   readonly query: string;
+  readonly delegation?: boolean;
 }): ComposerModelItem[] {
   const candidates: Array<{ entry: ProviderInstanceEntry; option: ModelEsque }> = [];
   for (const entry of input.instanceEntries) {
     if (!isProviderInstancePickerReady(entry)) continue;
     for (const option of input.modelOptionsByInstance.get(entry.instanceId) ?? []) {
-      // The picker hides legacy models by default; skip them so they don't fill the result cap.
-      if (option.isLegacy || option.isUnavailable) continue;
+      if (option.isUnavailable || (option.isLegacy && (!input.delegation || !input.query))) {
+        continue;
+      }
       candidates.push({ entry, option });
     }
   }
 
-  return rankComposerModelMentions(candidates, input.query, ({ entry, option }) => ({
+  const searchable = ({
+    entry,
+    option,
+  }: (typeof candidates)[number]): ModelPickerSearchableModel => ({
     name: option.name,
     ...(option.shortName ? { shortName: option.shortName } : {}),
     ...(option.subProvider ? { subProvider: option.subProvider } : {}),
     driverKind: entry.driverKind,
     providerDisplayName: entry.displayName,
-  })).map(({ entry, option }) => ({
+  });
+  const matches = input.delegation
+    ? rankModelPickerSearch(candidates, input.query, (candidate) => ({
+        ...searchable(candidate),
+        shortName: [candidate.option.shortName, candidate.option.slug].filter(Boolean).join(" "),
+      })).slice(0, DELEGATION_MODEL_RESULT_LIMIT)
+    : rankComposerModelMentions(candidates, input.query, searchable);
+  return matches.map(({ entry, option }) => ({
     id: `model:${entry.instanceId}:${option.slug}`,
     type: "model",
     instanceId: entry.instanceId,
@@ -38,6 +55,9 @@ export function matchComposerModelItems(input: {
     acpRegistryAgentId: entry.acpRegistryAgentId,
     acpRegistryIconUrl: entry.acpRegistryIconUrl,
     label: getDisplayModelName(option),
-    description: option.subProvider ?? entry.displayName,
+    description:
+      input.delegation && option.subProvider
+        ? `${entry.displayName} · ${option.subProvider}`
+        : (option.subProvider ?? entry.displayName),
   }));
 }

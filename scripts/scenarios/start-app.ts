@@ -1,9 +1,12 @@
 #!/usr/bin/env node
 // The app command of e2e.config.ts: starts the dev stack of the checkout it runs in on a fresh
 // Co-op Code home. e2e stops it with a signal, which ends the scope and the processes it started.
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Windows directory junctions need an explicit link type.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { mergePathEntries } from "@coop-code/shared/shell";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as NetService from "@coop-code/shared/Net";
 import * as Console from "effect/Console";
@@ -56,37 +59,75 @@ export const prepareHome = Effect.fn("startApp.prepareHome")(function* (home: st
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   yield* fs.remove(home, { recursive: true, force: true });
-  yield* fs.makeDirectory(path.join(home, "userdata"), { recursive: true });
-  yield* fs.makeDirectory(path.join(home, "bin"));
-  for (const command of ["hostnamectl", "scutil"]) {
-    const shim = path.join(home, "bin", command);
-    yield* fs.writeFileString(shim, HOST_LABEL_SHIM);
-    yield* fs.chmod(shim, 0o755);
-  }
-  // Editor discovery is cached, so the recording shim must exist before the server starts.
-  const editor = path.join(home, "bin", "cursor");
-  yield* fs.writeFileString(
-    editor,
-    `#!/bin/sh\nprintf '%s\\n' "$@" > "$(dirname "$0")/../editor-args.txt"\n`,
+  const windows = yield* HostProcess.isWindows;
+  const state = path.join(home, windows ? "scenario-state" : "userdata");
+  yield* fs.makeDirectory(state, { recursive: true });
+  if (windows)
+    yield* Effect.promise(() => NodeFSP.symlink(state, path.join(home, "userdata"), "junction"));
+  const browserDir = path.resolve(home, "../scenario-preview-runtime/tools/chrome-headless-shell");
+  yield* fs.makeDirectory(browserDir, { recursive: true });
+  yield* fs.makeDirectory(path.join(home, "tools"));
+  yield* Effect.promise(() =>
+    NodeFSP.symlink(
+      browserDir,
+      path.join(home, "tools/chrome-headless-shell"),
+      windows ? "junction" : "dir",
+    ),
   );
-  yield* fs.chmod(editor, 0o755);
-  const noModel = path.join(home, "bin/no-model");
-  yield* fs.writeFileString(noModel, "#!/bin/sh\necho 'scenarios run no model' >&2\nexit 1\n");
-  yield* fs.chmod(noModel, 0o755);
+  yield* fs.makeDirectory(path.join(home, "bin"));
+  const bin = path.join(home, "bin");
+  const noModel = path.join(bin, windows ? "no-model.cmd" : "no-model");
+  if (windows) {
+    yield* fs.writeFileString(
+      noModel,
+      "@echo off\r\necho scenarios run no model 1>&2\r\nexit /b 1\r\n",
+    );
+    yield* fs.writeFileString(
+      path.join(bin, "cursor.cmd"),
+      '@echo off\r\nnode "%~dp0record-editor.cjs" %*\r\n',
+    );
+    yield* fs.writeFileString(
+      path.join(bin, "record-editor.cjs"),
+      `require("node:fs").writeFileSync(require("node:path").join(__dirname, "../editor-args.txt"), process.argv.slice(2).join("\\n") + "\\n");\n`,
+    );
+  } else {
+    for (const command of ["hostnamectl", "scutil"]) {
+      const shim = path.join(home, "bin", command);
+      yield* fs.writeFileString(shim, HOST_LABEL_SHIM);
+      yield* fs.chmod(shim, 0o755);
+    }
+    // Editor discovery is cached, so the recording shim must exist before the server starts.
+    const editor = path.join(home, "bin", "cursor");
+    yield* fs.writeFileString(
+      editor,
+      `#!/bin/sh\nprintf '%s\\n' "$@" > "$(dirname "$0")/../editor-args.txt"\n`,
+    );
+    yield* fs.chmod(editor, 0o755);
+    yield* fs.writeFileString(noModel, "#!/bin/sh\necho 'scenarios run no model' >&2\nexit 1\n");
+    yield* fs.chmod(noModel, 0o755);
+  }
   yield* fs.writeFileString(
     path.join(home, "userdata/settings.json"),
     yield* encodeSettings({
       defaultModelSelection: REPLAY,
-      providerInstances: Object.fromEntries(
-        REAL_PROVIDERS.map((driver) => [
-          driver,
-          {
+      providerInstances: {
+        ...Object.fromEntries(
+          REAL_PROVIDERS.map((driver) => [
             driver,
-            enabled: false,
-            ...(driver === "codex" ? { config: { binaryPath: noModel } } : {}),
-          },
-        ]),
-      ),
+            {
+              driver,
+              enabled: false,
+              ...(driver === "codex" ? { config: { binaryPath: noModel } } : {}),
+            },
+          ]),
+        ),
+        // CLI validation precedes the ACP session that publishes the replay agent’s model.
+        [REPLAY.instanceId]: {
+          driver: "acpRegistry",
+          enabled: true,
+          config: { source: "local", customModels: [REPLAY.model] },
+        },
+      },
     }),
   );
 });
@@ -132,10 +173,15 @@ const startApp = Effect.fn("startApp")(function* (input: {
   const node = yield* HostProcess.ExecutablePath;
   const checkout = yield* HostProcess.WorkingDirectory;
   const hostEnvironment = yield* HostProcess.Environment;
+  const platform = yield* HostProcess.Platform;
   yield* prepareHome(input.home);
   const env = {
     ...hostEnvironment,
-    PATH: `${path.join(input.home, "bin")}:${hostEnvironment.PATH ?? ""}`,
+    PATH: mergePathEntries(
+      path.join(input.home, "bin"),
+      hostEnvironment.PATH ?? hostEnvironment.Path,
+      platform,
+    ),
     COOP_CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
   };
   const devRunner = (mode: string, args: ReadonlyArray<string>) => [
@@ -153,27 +199,40 @@ const startApp = Effect.fn("startApp")(function* (input: {
   const origin = `http://${host}:${webPort}`;
   const serverPort = String(yield* net.reserveLoopbackPort());
   const token = yield* (yield* SecureRandom.SecureRandom).uuidV4();
+  const credential = `${token}${token}`.replaceAll("-", "");
+  // Readiness can precede the startup announcement. The dev server accepts this reusable local grant.
+  yield* fs.writeFileString(path.join(input.home, "pairing-path"), `/pair#token=${credential}`, {
+    mode: 0o600,
+  });
   const ports = ["--port", serverPort, "--dev-url", origin];
   const webEnv = { ...env, COOP_CODE_PORT_OFFSET: String(Number(webPort) - BASE_WEB_PORT) };
+  const ptyFixture = yield* path.fromFileUrl(new URL("./pty-startup-fixture.cjs", import.meta.url));
   const server = yield* start({
     cwd: checkout,
     command: node,
-    args: devRunner("dev:server", ports),
+    args: [
+      "--require",
+      ptyFixture,
+      "apps/server/src/bin.ts",
+      "serve",
+      "--base-dir",
+      input.home,
+      "--host",
+      host,
+      ...ports,
+    ],
     env: {
       ...webEnv,
+      COOP_CODE_NO_BROWSER: "1",
+      COOP_CODE_TELEMETRY_ENABLED: "false",
       COOP_CODE_DEV_ALLOWED_ORIGINS: origin,
       // Makes the startup pairing link reusable, so every test can sign in with it.
-      COOP_CODE_DEV_AUTH_TOKEN: `${token}${token}`.replaceAll("-", ""),
+      COOP_CODE_DEV_AUTH_TOKEN: credential,
     },
-    onLine: (line) => {
-      const url = /pairingUrl:\s*(\S+)/.exec(line)?.[1];
-      if (url === undefined) return Console.log(line);
-      // The link is a credential: it goes to a file the tests read, never to the log.
-      const { pathname, search, hash } = new URL(url);
-      return fs
-        .writeFileString(path.join(input.home, "pairing-path"), `${pathname}${search}${hash}`)
-        .pipe(Effect.ignore);
-    },
+    onLine: (line) =>
+      line.includes(credential) || /pairingUrl:|Pairing URL:|^Token:/i.test(line)
+        ? Effect.void
+        : Console.log(line),
   });
   const web = yield* start({
     cwd: checkout,

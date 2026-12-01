@@ -30,7 +30,7 @@ import { formatEnvironmentQueryError } from "./state/query";
 import { serverEnvironment } from "./state/server";
 
 export interface TextGeneratorPreset {
-  readonly id: "openai" | "openrouter" | "anthropic" | "custom";
+  readonly id: string;
   readonly label: string;
   readonly kind: TextGeneratorKind;
   /** Empty for a custom server, whose URL the user enters. */
@@ -52,6 +52,85 @@ export const TEXT_GENERATOR_PRESETS: ReadonlyArray<TextGeneratorPreset> = [
     baseUrl: "https://api.anthropic.com/v1",
   },
   {
+    id: "deepseek",
+    label: "DeepSeek",
+    kind: "openaiCompatible",
+    baseUrl: "https://api.deepseek.com",
+  },
+  {
+    id: "gemini",
+    label: msg("Google Gemini"),
+    kind: "openaiCompatible",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
+  },
+  { id: "xai", label: msg("xAI (Grok)"), kind: "openaiCompatible", baseUrl: "https://api.x.ai/v1" },
+  {
+    id: "qwen-cn",
+    label: msg("Qwen (China)"),
+    kind: "openaiCompatible",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+  },
+  {
+    id: "qwen-global",
+    label: msg("Qwen (International)"),
+    kind: "openaiCompatible",
+    baseUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+  },
+  {
+    id: "kimi-cn",
+    label: msg("Kimi API (China)"),
+    kind: "openaiCompatible",
+    baseUrl: "https://api.moonshot.cn/v1",
+  },
+  {
+    id: "kimi-global",
+    label: msg("Kimi API (Global)"),
+    kind: "openaiCompatible",
+    baseUrl: "https://api.moonshot.ai/v1",
+  },
+  {
+    id: "glm-cn",
+    label: msg("Zhipu GLM API"),
+    kind: "openaiCompatible",
+    baseUrl: "https://open.bigmodel.cn/api/paas/v4",
+  },
+  {
+    id: "zai",
+    label: msg("Z.ai GLM API"),
+    kind: "openaiCompatible",
+    baseUrl: "https://api.z.ai/api/paas/v4",
+  },
+  {
+    id: "minimax-cn",
+    label: msg("MiniMax API (China)"),
+    kind: "anthropic",
+    baseUrl: "https://api.minimaxi.com/anthropic/v1",
+  },
+  {
+    id: "minimax-global",
+    label: msg("MiniMax API (Global)"),
+    kind: "anthropic",
+    baseUrl: "https://api.minimax.io/anthropic/v1",
+  },
+  {
+    id: "mistral",
+    label: msg("Mistral AI"),
+    kind: "openaiCompatible",
+    baseUrl: "https://api.mistral.ai/v1",
+  },
+  {
+    id: "groq",
+    label: msg("Groq"),
+    kind: "openaiCompatible",
+    baseUrl: "https://api.groq.com/openai/v1",
+  },
+  {
+    id: "siliconflow",
+    label: "SiliconFlow",
+    kind: "openaiCompatible",
+    baseUrl: "https://api.siliconflow.cn/v1",
+  },
+  {
     id: "custom",
     label: msg("Custom (OpenAI-compatible)"),
     kind: "openaiCompatible",
@@ -59,14 +138,19 @@ export const TEXT_GENERATOR_PRESETS: ReadonlyArray<TextGeneratorPreset> = [
   },
 ];
 
+export function textGeneratorPreset(config: Pick<TextGeneratorConfig, "kind" | "baseUrl">) {
+  const baseUrl = config.baseUrl.replace(/\/+$/u, "");
+  return TEXT_GENERATOR_PRESETS.find(
+    (preset) => preset.baseUrl !== "" && preset.baseUrl === baseUrl && preset.kind === config.kind,
+  );
+}
+
 export function textGeneratorDisplayName(
   config: TextGeneratorConfig,
   resolve: MessageResolver = m,
 ): string {
   if (config.label) return config.label;
-  const preset = TEXT_GENERATOR_PRESETS.find(
-    (candidate) => candidate.baseUrl === config.baseUrl && candidate.kind === config.kind,
-  );
+  const preset = textGeneratorPreset(config);
   if (preset) return resolve(preset.label);
   try {
     return new URL(config.baseUrl).host;
@@ -80,6 +164,12 @@ export function textGeneratorDisplayName(
  * kind in picker entries only, so generators of one service share an icon and get instance badges.
  */
 export function textGeneratorBrand(config: Pick<TextGeneratorConfig, "kind" | "baseUrl">) {
+  const preset = textGeneratorPreset(config);
+  if (preset) {
+    return ProviderDriverKind.make(
+      preset.id === "xai" ? "grok" : preset.id.replace(/-(?:cn|global)$/u, ""),
+    );
+  }
   if (config.kind === "anthropic") return ProviderDriverKind.make("anthropic");
   let url: URL | null = null;
   try {
@@ -173,10 +263,9 @@ export async function refreshTextGeneratorModels(
     { environmentId, input: { id, refresh: true } },
     { reportFailure: false },
   );
+  if (result._tag !== "Success") return { error: formatEnvironmentQueryError(result.cause) };
   rereadTextGeneratorModels(environmentId, id);
-  return result._tag === "Success"
-    ? { count: result.value.models.length }
-    : { error: formatEnvironmentQueryError(result.cause) };
+  return { count: result.value.models.length };
 }
 
 /** Lists the models unsaved settings reach, to check them before saving. */

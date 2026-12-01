@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
@@ -18,18 +19,29 @@ import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Windows fixture teardown needs fs.rm's bounded retries for ENOTEMPTY.
+import * as NodeFSP from "node:fs/promises";
 import * as CodexInstallation from "./CodexInstallation.ts";
 
+const windows = HostProcess.Platform.defaultValue() === "win32";
+const executableSuffix = windows ? ".exe" : "";
 const archive = Buffer.from(
-  "H4sIAAAAAAAC/+3W0W6DIBQGYB/FcD0sKNSkD7J7aom6tmAQtzXL3n3QZM3qdWVt+n8XoCckJp78wLY3q8bu9Ge2HBbUUp7nYD4H8s9zrNdSsCxnWQLT6JULn8ye09K9h/u2/c0/jSM9xqGzo0+bf3Gdf15WQiD/Kdy61/CA+z8dlO9Wrv2387+c5Z9VZY38p7BY0+Gh8t/sVauLt9Ga9Pnnop7ln1e4/6fxRQ7qZCf/qt3YW0M2OX/JyfvljbCCy3XBSaiGH9VqH4tKuaZbC6qG4aDpTrmP3sQV2nh3Gmxvzqsud0vyjaABAAAAAAAAAAAAAAAk8gOq19rvACgAAA==",
+  windows
+    ? "H4sIAAAAAAAC/+3Xz2rDIADHcR9leK6pJqaBPsjuxkqSbdWg9h+j717TUSi59LJ6ye9zUJFAIPINSTvYtXY7cy7M2ZD34ElT1/c5mc9J/bRO+4JXJScfnGRwCFH5dHuyTPezJ7BU7aN/No1sPw29C/E/Xwev+5ez/itRSvSfw3TWqGC5/tofVezXvnvTN8Dr/stZ/0LwBv3n4Ds0gP5Hpb9VZ4qv4Gz+/oVs5v1XEt//WfzSH3Vxh/hpfBicpVuxosfHmvJC1JtC0BVND6kzMW0p5XW/kWzU7DTYnTsFtg9HnS4xNvrL6AY7XdY+/1fSK0IDAAAAAAAAAAAAAADI5AYpP3rBACgAAA=="
+    : "H4sIAAAAAAAC/+3W0W6DIBQGYB/FcD0sKNSkD7J7aom6tmAQtzXL3n3QZM3qdWVt+n8XoCckJp78wLY3q8bu9Ge2HBbUUp7nYD4H8s9zrNdSsCxnWQLT6JULn8ye09K9h/u2/c0/jSM9xqGzo0+bf3Gdf15WQiD/Kdy61/CA+z8dlO9Wrv2387+c5Z9VZY38p7BY0+Gh8t/sVauLt9Ga9Pnnop7ln1e4/6fxRQ7qZCf/qt3YW0M2OX/JyfvljbCCy3XBSaiGH9VqH4tKuaZbC6qG4aDpTrmP3sQV2nh3Gmxvzqsud0vyjaABAAAAAAAAAAAAAAAk8gOq19rvACgAAA==",
   "base64",
 );
 const asset = {
   version: "0.156.1",
-  target: "aarch64-apple-darwin",
+  target: windows ? "aarch64-pc-windows-msvc" : "aarch64-apple-darwin",
   url: "https://github.com/openai/codex/releases/download/test/package.tar.gz",
   archiveBytes: archive.length,
 };
+const makeInstallDirectory = (fs: FileSystem.FileSystem) =>
+  Effect.acquireRelease(fs.makeTempDirectory({ prefix: "coop-codex-install-test-" }), (directory) =>
+    Effect.promise(() => NodeFSP.rm(directory, { recursive: true, maxRetries: 3 })),
+  );
+
 const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   input: {
     options?: Partial<CodexInstallation.CodexInstallationOptions>;
@@ -46,10 +58,10 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
   } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
-  const baseDir =
-    input.baseDir ?? (yield* fs.makeTempDirectoryScoped({ prefix: "coop-codex-install-test-" }));
+  const baseDir = input.baseDir ?? (yield* makeInstallDirectory(fs));
+  const platform = input.platform ?? (windows ? "win32" : "darwin");
   const localDirectory = `${baseDir}/local`;
-  const localBinaryPath = `${localDirectory}/codex${input.platform === "win32" ? ".exe" : ""}`;
+  const localBinaryPath = `${localDirectory}/codex${platform === "win32" ? ".exe" : ""}`;
   const probeLog = `${baseDir}/local-probes.txt`;
   if (input.local) {
     yield* fs.makeDirectory(localDirectory, { recursive: true });
@@ -99,11 +111,11 @@ const makeHarness = Effect.fn("test.makeCodexInstallation")(function* (
       refreshOnDemand: Effect.succeed(ModelManifest.BUNDLED_MODEL_MANIFEST),
       refreshInBackground: Effect.void,
     }),
-    Effect.provideService(HostProcess.Platform, input.platform ?? "darwin"),
+    Effect.provideService(HostProcess.Platform, platform),
     Effect.provideService(HostProcess.Architecture, "arm64"),
     Effect.provideService(HostProcess.Environment, {
       PATH: input.local ? localDirectory : "",
-      SystemRoot: "C:\\Windows",
+      SystemRoot: HostProcess.Environment.defaultValue().SystemRoot ?? "C:\\Windows",
     }),
     Effect.provideService(FileSystem.FileSystem, lockingFs),
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -322,13 +334,20 @@ it.effect(
       yield* installation.start;
       expect((yield* terminalState(installation)).phase).toBe("succeeded");
       const executable = yield* installation.resolve();
-      expect(executable.executablePath).toBe(`${baseDir}/tools/codex/0.156.1/bin/codex`);
-      expect(
-        yield* fs.readFileString(`${executable.managedVersionDirectory}/bin/codex-code-mode-host`),
-      ).toBe("host");
-      expect(yield* fs.readFileString(`${executable.managedVersionDirectory}/codex-path/rg`)).toBe(
-        "rg",
+      const path = yield* Path.Path;
+      expect(executable.executablePath).toBe(
+        path.join(baseDir, "tools", "codex", "0.156.1", "bin", `codex${executableSuffix}`),
       );
+      expect(
+        yield* fs.readFileString(
+          `${executable.managedVersionDirectory}/bin/codex-code-mode-host${executableSuffix}`,
+        ),
+      ).toBe("host");
+      expect(
+        yield* fs.readFileString(
+          `${executable.managedVersionDirectory}/codex-path/rg${executableSuffix}`,
+        ),
+      ).toBe("rg");
       const restarted = yield* makeHarness({ baseDir });
       expect((yield* restarted.installation.resolve()).version).toBe("0.156.1");
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
@@ -447,7 +466,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "coop-codex-install-test-" });
+      const directory = yield* makeInstallDirectory(fs);
       const baseDir = `${directory}/not-a-directory`;
       yield* fs.writeFileString(baseDir, "existing file");
       const h = yield* makeHarness({ baseDir });
@@ -466,7 +485,7 @@ it.effect.each(["cached update", "reverify"] as const)(
   (operation) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-codex-verify-test-" });
+      const baseDir = yield* makeInstallDirectory(fs);
       const managed = `${baseDir}/tools/codex`;
       const installedVersion = operation === "cached update" ? "0.156.0" : asset.version;
       const target = "aarch64-pc-windows-msvc";
@@ -597,7 +616,9 @@ it.effect("keeps an activated runtime when a later update fails verification", (
 
 const upstreamVersion = "0.163.0";
 const upstreamArchive = Buffer.from(
-  "H4sIAAAAAAACA+3WzY7CIBQF4D5Kw1oqtNQmPoh7rKStP9BQdMaYefcBE43T9RQ1nm8B7Q1Jk94cYN3peW026juZDvOqsrzO3nj2yofnUK9KwZKUJREcByet/2TymabuPby29S3/NIz0EIbWDC5u/sXf/PO8EAL5j+G/ew1vuP/TXrp2bpunnf/5KP+syCvkP4bJmg5vlf96JxuVbQej4+efi2qUf17g/h/Hhezl2RzdStmhM5osUz5Lyen+RljGF0XGiK/6H9UoF4pS2rpdCCr7fq/oRtqvTocVSjt77k2nr6vud0vyg6ABAAAAAAAAAAAAAABE8gvVbjvaACgAAA==",
+  windows
+    ? "H4sIAAAAAAAC/+3Xz2rDIADHcR9leK6pJqaBPsjuxkqSbdWg9h+j717TUSi59LJ6ye9zUJFAIPINSTvYtXY7cy7M2ZD34ElT1/c5mc9J/bRO+4JXJScfnGRwCFH5dHuyTPezJ7BU7aN/No1sPw29C/E/Xwev+5ez/itRSvSfw3TWqGC5/tofVezXvnvTN8Dr/stZ/0LwBv3n4Ds0gP5Hpb9VZ4qv4Gz+/oVs5v1XEt//WfzSH3Vxh/hpfBicpVuxosfHmvJCbKqC0xVND6kzMW0p5XW/kWzU7DTYnTsFtg9HnS4xNvrL6AY7XdY+/1fSK0IDAAAAAAAAAAAAAADI5AZu1918ACgAAA=="
+    : "H4sIAAAAAAACA+3WzY7CIBQF4D5Kw1oqtNQmPoh7rKStP9BQdMaYefcBE43T9RQ1nm8B7Q1Jk94cYN3peW026juZDvOqsrzO3nj2yofnUK9KwZKUJREcByet/2TymabuPby29S3/NIz0EIbWDC5u/sXf/PO8EAL5j+G/ew1vuP/TXrp2bpunnf/5KP+syCvkP4bJmg5vlf96JxuVbQej4+efi2qUf17g/h/Hhezl2RzdStmhM5osUz5Lyen+RljGF0XGiK/6H9UoF4pS2rpdCCr7fq/oRtqvTocVSjt77k2nr6vud0vyg6ABAAAAAAAAAAAAAABE8gvVbjvaACgAAA==",
   "base64",
 );
 const upstreamReleaseUrl = `https://github.com/openai/codex/releases/download/rust-v${upstreamVersion}`;
@@ -606,9 +627,9 @@ const upstreamResponses = (checksum: string) => ({
     Response.json({ version: upstreamVersion }),
   [`${upstreamReleaseUrl}/codex-package_SHA256SUMS`]: () =>
     new Response(
-      `${"0".repeat(64)}  codex-package-x86_64-apple-darwin.tar.gz\n${checksum}  codex-package-aarch64-apple-darwin.tar.gz\n`,
+      `${"0".repeat(64)}  codex-package-x86_64-apple-darwin.tar.gz\n${checksum}  codex-package-${asset.target}.tar.gz\n`,
     ),
-  [`${upstreamReleaseUrl}/codex-package-aarch64-apple-darwin.tar.gz`]: () =>
+  [`${upstreamReleaseUrl}/codex-package-${asset.target}.tar.gz`]: () =>
     new Response(upstreamArchive),
 });
 

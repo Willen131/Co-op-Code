@@ -1,4 +1,5 @@
 import { EasDeviceHostConfigs, SimlockDeviceHostConfigs, SshDeviceHostConfigs } from "./device.ts";
+import { ExpertProfile } from "./apiDelegation.ts";
 import {
   AuthOrchestrationOperateScope,
   AuthAccessWriteScope,
@@ -23,7 +24,13 @@ import {
   TrimmedString,
 } from "./baseSchemas.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
+import {
+  DEFAULT_USAGE_MONITOR_SETTINGS,
+  UsageMonitorSettings,
+  UsageMonitorSettingsPatch,
+} from "./usageMonitor.ts";
 import { UsageModelFilter } from "./usage.ts";
+import { DEFAULT_WEB_CHAT_SETTINGS, WebChatSettings } from "./webChat.ts";
 import { SecretProviderId, SecretProviderSlug } from "./secretReference.ts";
 import { containsSecretReference, SettingsSecretValue } from "./settingsSecretValue.ts";
 import { EnvironmentMachineKind, ThreadEnvMode, WorktreeSubmodules } from "./environment.ts";
@@ -402,7 +409,19 @@ export const VoiceTranscriptionDestination = Schema.Union([
 ]);
 export type VoiceTranscriptionDestination = typeof VoiceTranscriptionDestination.Type;
 
+export const ChatBrowserProxy = Schema.String.check(
+  Schema.makeFilter((address) => {
+    if (address === "") return true;
+    const match = /^(?:127\.0\.0\.1|localhost|\[::1\]):([1-9]\d{0,4})$/u.exec(address);
+    return match !== null && Number(match[1]) <= 65_535;
+  }),
+);
+
 export const ClientSettingsSchema = Schema.Struct({
+  chatBrowserProxy: ChatBrowserProxy.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  webChat: WebChatSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_WEB_CHAT_SETTINGS)),
+  ),
   notificationMode: NotificationMode.pipe(
     Schema.withDecodingDefault(Effect.succeed("off" as const)),
   ),
@@ -976,6 +995,87 @@ export const TextGeneratorConfig = Schema.Struct({
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 });
 export type TextGeneratorConfig = typeof TextGeneratorConfig.Type;
+
+export const MAX_API_DELEGATION_RULE_CHARS = 2000;
+export const MAX_API_DELEGATION_TARGETS = 13;
+const apiDelegationRule = TrimmedString.check(Schema.isMaxLength(MAX_API_DELEGATION_RULE_CHARS));
+const expertProfiles = Schema.Array(ExpertProfile).check(
+  Schema.isMaxLength(MAX_API_DELEGATION_TARGETS),
+  Schema.makeFilter(
+    (profiles) => new Set(profiles.map(({ name }) => name.toLowerCase())).size === profiles.length,
+  ),
+);
+export const ApiDelegationSettings = Schema.Struct({
+  enabled: Schema.Boolean,
+  target: Schema.NullOr(
+    Schema.Struct({
+      instanceId: ProviderInstanceId,
+      model: TrimmedNonEmptyString.check(Schema.isMaxLength(256)),
+    }),
+  ),
+  rule: apiDelegationRule.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+  specialists: Schema.optionalKey(expertProfiles),
+  defaultSpecialist: Schema.optionalKey(Schema.NullOr(ExpertProfile.fields.name)),
+});
+export type ApiDelegationSettings = typeof ApiDelegationSettings.Type;
+const apiDelegationPatch = Schema.Struct({
+  enabled: Schema.optionalKey(ApiDelegationSettings.fields.enabled),
+  target: Schema.optionalKey(ApiDelegationSettings.fields.target),
+  rule: Schema.optionalKey(apiDelegationRule),
+  specialists: Schema.optionalKey(expertProfiles),
+  defaultSpecialist: ApiDelegationSettings.fields.defaultSpecialist,
+});
+const defaultApiDelegation = {
+  enabled: false,
+  target: null,
+  rule: "",
+} satisfies ApiDelegationSettings;
+
+export function defaultApiDelegationProfile(
+  settings: ApiDelegationSettings,
+): ExpertProfile | undefined {
+  if (settings.defaultSpecialist !== undefined) {
+    const name = settings.defaultSpecialist?.toLowerCase();
+    return settings.specialists?.find((profile) => profile.name.toLowerCase() === name);
+  }
+  return settings.target ? { name: "Default", ...settings.target } : undefined;
+}
+
+export function apiDelegationTargets(settings: ApiDelegationSettings) {
+  const profiles = settings.specialists ?? [];
+  const selected = defaultApiDelegationProfile(settings);
+  if (settings.defaultSpecialist !== undefined || !selected) {
+    return { profiles, defaultName: selected?.name ?? null };
+  }
+
+  // Reusing a matching legacy default must not grant it workspace access.
+  const matching = profiles.find(
+    (profile) =>
+      profile.instanceId === selected.instanceId &&
+      profile.model === selected.model &&
+      !profile.allowWorkspaceContext &&
+      !profile.allowWorkspaceWrites,
+  );
+  if (matching) return { profiles, defaultName: matching.name };
+  const used = new Set(profiles.map(({ name }) => name.toLowerCase()));
+  let name = selected.name;
+  for (let suffix = 2; used.has(name.toLowerCase()); suffix++) {
+    name = selected.name + " " + suffix;
+  }
+  return { profiles: [{ ...selected, name }, ...profiles], defaultName: name };
+}
+
+export const ApiDelegationInput = Schema.Struct({
+  purpose: Schema.Literals(["research", "analysis"]),
+  prompt: TrimmedNonEmptyString.check(Schema.isMaxLength(12_000)),
+  searchQuery: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(500))),
+  officialUrls: Schema.optionalKey(
+    Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(2048))).check(
+      Schema.isMaxLength(5),
+    ),
+  ),
+});
+export type ApiDelegationInput = typeof ApiDelegationInput.Type;
 
 export const TextGeneratorModel = Schema.Struct({
   id: TrimmedNonEmptyString,
@@ -1604,8 +1704,15 @@ export const ServerSettings = Schema.Struct({
   textGenerators: Schema.Record(ProviderInstanceId, TextGeneratorConfig).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
   ),
+  apiDelegation: ApiDelegationSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(defaultApiDelegation)),
+  ),
   secretProviders: Schema.Record(SecretProviderId, SecretProviderConfig).pipe(
     Schema.withDecodingDefault(Effect.succeed({})),
+  ),
+
+  usageMonitoring: UsageMonitorSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_USAGE_MONITOR_SETTINGS)),
   ),
 
   usageHistoryRetentionDays: UsageHistoryRetentionDays.pipe(
@@ -1998,10 +2105,12 @@ export const ServerSettingsPatch = Schema.Struct({
   textGenerators: Schema.optionalKey(
     Schema.Record(ProviderInstanceId, Schema.NullOr(TextGeneratorConfig)),
   ),
+  apiDelegation: Schema.optionalKey(apiDelegationPatch),
   secretProviders: Schema.optionalKey(
     Schema.Record(SecretProviderId, Schema.NullOr(SecretProviderConfigWrite)),
   ),
 
+  usageMonitoring: Schema.optionalKey(UsageMonitorSettingsPatch),
   usageHistoryRetentionDays: Schema.optionalKey(UsageHistoryRetentionDays),
 
   usagePriceOverrides: Schema.optionalKey(
@@ -2033,6 +2142,8 @@ export function requiredScopesForServerSettingsPatch(
       key === "providers" ||
       key === "providerInstances" ||
       key === "usageLimitSources" ||
+      key === "usageMonitoring" ||
+      key === "apiDelegation" ||
       key === "textGenerators" ||
       key === "secretProviders"
     ) {
@@ -2068,6 +2179,8 @@ export function requiredScopesForProjectMutation(
 }
 
 export const ClientSettingsPatch = Schema.Struct({
+  chatBrowserProxy: Schema.optionalKey(ChatBrowserProxy),
+  webChat: Schema.optionalKey(WebChatSettings),
   notificationMode: Schema.optionalKey(NotificationMode),
   inAppNotificationsEnabled: Schema.optionalKey(Schema.Boolean),
   diffColorScheme: Schema.optionalKey(DiffColorScheme),

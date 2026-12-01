@@ -1714,9 +1714,9 @@ export function useComposerSend(input: ComposerSendInput) {
       const currentDraft = store.getDraftSession(draftId);
       const contentAtSend = store.getComposerDraft(draftId);
       sendInFlightRef.current = true;
-      try {
+      const prepareScratch = async () => {
         const scratch = await openScratchProject(environmentId);
-        if (!scratch) return;
+        if (!scratch) return false;
         const projectRef = scopeProjectRef(environmentId, scratch.id);
         const project = await waitForProject(projectRef);
         if (
@@ -1724,7 +1724,7 @@ export function useComposerSend(input: ComposerSendInput) {
           useComposerDraftStore.getState().getDraftSession(draftId) !== currentDraft ||
           composerDraftContentChanged(contentAtSend, store.getComposerDraft(draftId))
         )
-          return;
+          return false;
         const grouping = selectProjectGroupingSettings(getClientSettings());
         flushSync(() =>
           store.setLogicalProjectDraftThreadId(
@@ -1734,19 +1734,24 @@ export function useComposerSend(input: ComposerSendInput) {
             { envMode: "local", branch: null, worktreePath: null, startFromOrigin: false },
           ),
         );
-      } catch (error) {
-        toastManager.add(
-          stackedThreadToast({
-            type: "error",
-            title: m(msg("Could not start without a project")),
-            description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
-          }),
-        );
-        return;
-      } finally {
-        sendInFlightRef.current = false;
-      }
-      return onSendLatest(...args);
+        return true;
+      };
+      const prepared = await prepareScratch()
+        .catch((error: unknown) => {
+          toastManager.add(
+            stackedThreadToast({
+              type: "error",
+              title: m(msg("Could not start without a project")),
+              description: thrownErrorMessage(error, m) ?? m(msg("An error occurred.")),
+            }),
+          );
+          return false;
+        })
+        .finally(() => {
+          sendInFlightRef.current = false;
+        });
+      if (prepared) return onSendLatest(...args);
+      return;
     }
     const refresh =
       args[3] || sendInFlightRef.current || readPendingEnvironmentChange() !== null

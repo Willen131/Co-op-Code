@@ -2,12 +2,17 @@ import {
   type AuthEnvironmentScope,
   AuthStandardClientScopes,
   ExecutionEnvironmentDescriptor,
+  EnvironmentHttpApi,
   ORCHESTRATION_PROTOCOL_VERSION,
   PortSchema,
 } from "@coop-code/contracts";
 import { resolveWorktreeCoopHome } from "@coop-code/shared/devHome";
 import * as HostProcess from "@coop-code/shared/HostProcess";
-import { formatHostForUrl, isWildcardHost } from "@coop-code/shared/hostClassification";
+import {
+  formatHostForUrl,
+  isLocalLoopbackHost,
+  isWildcardHost,
+} from "@coop-code/shared/hostClassification";
 import { DEFAULT_SIGNAL_EXPORT } from "@coop-code/shared/observability";
 import { buildPairingAppLink } from "@coop-code/shared/remote";
 import * as OtelEnvironment from "@coop-code/shared/otelEnvironment";
@@ -50,7 +55,7 @@ import { authScopesFlag } from "./authScopes.ts";
 import { baseDirFlag, DurationFromString } from "./config.ts";
 import { hostShellWord, resolveHostCliCommand } from "./invocation.ts";
 
-const WELL_KNOWN_ENVIRONMENT_PATH = "/.well-known/coop-code/environment";
+const WELL_KNOWN_ENVIRONMENT_PATH = EnvironmentHttpApi.groups.metadata.endpoints.descriptor.path;
 const PAIR_PROBE_TIMEOUT = Duration.millis(2_500);
 // Tailscale's first HTTPS request may take seconds to provision a certificate.
 const TAILSCALE_PROBE_ATTEMPTS = 5;
@@ -477,6 +482,7 @@ const resolveTailscalePairingBase = Effect.fn("pair.resolveTailscalePairingBase"
 );
 
 const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
+  readonly localBrowser: boolean;
   readonly config: ServerConfig.ServerConfig["Service"];
   readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
   readonly ttl: Option.Option<Duration.Duration>;
@@ -486,7 +492,9 @@ const mintPairingLink = Effect.fn("pair.mintPairingLink")(function* (input: {
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
     return yield* environmentAuth.createPairingLink({
       scopes: input.scopes,
-      subject: "one-time-token",
+      subject: input.localBrowser
+        ? EnvironmentAuth.LOCAL_BROWSER_PAIRING_SUBJECT
+        : "one-time-token",
       label: Option.getOrElse(input.label, () => "coop-code pair"),
       ...(Option.isSome(input.ttl) ? { ttl: input.ttl.value } : {}),
     });
@@ -596,6 +604,7 @@ export const pairCommand = Command.make("pair", {
 
       const config = yield* makePairServerConfig({ target, logLevel });
       const issued = yield* mintPairingLink({
+        localBrowser: !flags.tailscale && isLocalLoopbackHost(new URL(pairingBaseUrl).hostname),
         config,
         scopes: flags.scopes,
         ttl: flags.ttl,

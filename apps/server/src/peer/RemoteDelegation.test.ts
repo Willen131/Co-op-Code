@@ -8,6 +8,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  OrchestratorMcpFailure,
   type OrchestrationV2Run,
   type OrchestratorMcpThreadReadInput,
   ProjectId,
@@ -31,6 +32,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import { memoize } from "effect/Function";
+import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -67,6 +70,7 @@ import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
+import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
@@ -621,6 +625,13 @@ const boxToolkitLayer = (thread: BoxThread) => {
   );
 };
 
+const decodePeerFailure = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({ code: OrchestratorMcpFailure.fields.code, message: Schema.String }),
+  ),
+);
+const decodePeerSuccess = memoize(Schema.decodeUnknownEffect);
+
 const mcpClient = McpSchema.McpServerClient.of({
   clientId: 1,
   protocolVersion: "2025-06-18",
@@ -775,7 +786,7 @@ const makeLaptop = (
 const parentThreadId = ThreadId.make("thread:laptop-parent");
 const parentRunId = RunId.make("run:laptop-parent");
 const parentRootNode = NodeId.make("node:laptop-parent:root");
-const parentScope: McpInvocationContext.McpInvocationScope = {
+const parentScope: McpInvocationContext.McpThreadInvocationScope = {
   environmentId: laptop.environmentId,
   requestNamespace: "provider-session:laptop-parent",
   thread: {
@@ -893,6 +904,89 @@ const seedParent = (
         },
       ],
     });
+  });
+
+/** Restores a parent's recorded delegation. Its peer tools answer in-process under the recorded session. */
+const restoreDelegation = (thread: BoxThread) =>
+  Effect.gen(function* () {
+    const childId = ThreadId.make("thread:box");
+    const origin = { sessionId: "stored-box-session", label: laptop.label };
+    yield* Ref.set(thread.launched, childId);
+    yield* Ref.set(thread.linkOrigin, origin);
+    const peerContext = yield* boxToolkitLayer(thread).pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.fresh,
+      Layer.build,
+    );
+    const server = Context.get(peerContext, McpServer.McpServer);
+    const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+    const refusals: Array<{ tool: string; code: string; mode: string }> = [];
+    const localPeer = PeerMcpClient.PeerMcpClient.of({
+      call: (input) =>
+        Effect.gen(function* () {
+          expect(input.environmentId).toBe(box.environmentId);
+          const result = yield* server
+            .callTool({ name: input.tool, arguments: input.arguments })
+            .pipe(
+              Effect.provideService(McpSchema.McpServerClient, mcpClient),
+              Effect.provideService(McpInvocationContext.McpInvocationContext, {
+                environmentId: box.environmentId,
+                capabilities: new Set(["orchestration"] as const),
+                issuedAt: 1,
+                requestNamespace: origin.sessionId,
+                thread: undefined,
+                client: {
+                  ...origin,
+                  access: "full-access",
+                  linked: true,
+                  narrowedTo: input.limits,
+                },
+              }),
+              Effect.orDie,
+            );
+          if (result.isError) {
+            const content = result.content[0];
+            if (content?.type !== "text") return yield* Effect.die("Missing peer error");
+            const failure = decodePeerFailure(content.text);
+            refusals.push({ tool: input.tool, code: failure.code, mode: input.limits.runtimeMode });
+            return yield* new OrchestratorMcpFailure(failure);
+          }
+          return yield* decodePeerSuccess(input.success)(result.structuredContent).pipe(
+            Effect.orDie,
+          );
+        }),
+    });
+    const offers = yield* SubscriptionRef.make<
+      ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+    >([]);
+    const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+    const a = yield* makeLaptop(
+      database,
+      offers,
+      Context.add(linking, PeerMcpClient.PeerMcpClient, localPeer),
+    );
+    yield* seedParent(a);
+    yield* a.orchestrator.dispatch({
+      type: "delegated_task.remote.request",
+      commandId: CommandId.make("command:stored-delegation"),
+      parentThreadId,
+      parentRunId,
+      parentNodeId: parentRootNode,
+      task: "Run the full suite on the box.",
+      driver: ProviderDriverKind.make("remote"),
+      modelSelection,
+      remoteChild: {
+        environmentId: box.environmentId,
+        threadId: childId,
+        label: box.label,
+        runId: boxRunId,
+      },
+      completionWake: "always",
+    });
+    const [task] = yield* a.projections.getOpenRemoteDelegatedTasks;
+    yield* a.remote.start();
+    expect(task).toBeDefined();
+    return { a, taskId: task!.taskId, refusals };
   });
 
 const delegateToBox = (laptopEnv: Effect.Success<ReturnType<typeof makeLaptop>>) =>
@@ -1218,15 +1312,7 @@ it.effect(
     Effect.scoped(
       Effect.gen(function* () {
         const thread = yield* makeBoxThread;
-        const b = yield* serveBox(thread);
-        const offers = yield* SubscriptionRef.make<
-          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-        >([]);
-        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-        const a = yield* makeLaptop(database, offers);
-        yield* linkTo(a.links, b, "full-access");
-        yield* seedParent(a);
-        const delegated = yield* delegateToBox(a);
+        const { a, taskId } = yield* restoreDelegation(thread);
 
         yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
         const refused = yield* a.call("delegate_task", {
@@ -1250,7 +1336,7 @@ it.effect(
         yield* Ref.set(thread.reply, "All 412 tests pass on the box.");
         yield* Ref.set(thread.status, "completed");
         yield* Deferred.succeed(thread.finished, undefined);
-        expect(yield* taskResult(a, delegated.taskId)).toMatchObject({
+        expect(yield* taskResult(a, taskId)).toMatchObject({
           status: "completed",
           result: "All 412 tests pass on the box.",
         });
@@ -1337,22 +1423,23 @@ it.effect("refuses worktree isolation for a task there before launching anything
   Effect.scoped(
     Effect.gen(function* () {
       const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
+      yield* serveBox(thread);
       const offers = yield* SubscriptionRef.make<
         ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
       >([]);
       const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
       const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "auto");
       yield* seedParent(a);
 
-      const result = yield* a.call("delegate_task", {
-        task: "Run the suite on the box.",
-        target: { environmentId: box.environmentId },
-        isolation: "worktree",
-      });
-      expect(result.isError).toBe(true);
-      expect(JSON.stringify(result.content)).toContain("isolation");
+      const result = yield* a.remote
+        .delegate(parentScope, {
+          task: "Run the suite on the box.",
+          target: { environmentId: box.environmentId },
+          isolation: "worktree",
+        })
+        .pipe(Effect.flip);
+      expect(result.code).toBe("invalid_request");
+      expect(result.message).toContain("isolation");
       expect(yield* Ref.get(thread.launched)).toBeNull();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
@@ -2002,15 +2089,7 @@ it.effect("a stop the box refuses because the parent was lowered ends instead of
   Effect.scoped(
     Effect.gen(function* () {
       const thread = yield* makeBoxThread;
-      const b = yield* serveBox(thread);
-      const offers = yield* SubscriptionRef.make<
-        ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
-      >([]);
-      const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
-      const a = yield* makeLaptop(database, offers);
-      yield* linkTo(a.links, b, "full-access");
-      yield* seedParent(a);
-      const delegated = yield* delegateToBox(a);
+      const { a, taskId, refusals } = yield* restoreDelegation(thread);
 
       // The parent is lowered below the full-access thread there, then stopped.
       yield* a.orchestrator.dispatch({
@@ -2036,12 +2115,19 @@ it.effect("a stop the box refuses because the parent was lowered ends instead of
           Stream.filter(
             (stored) =>
               stored.event.type === "subagent.updated" &&
-              stored.event.payload.id === delegated.taskId &&
+              stored.event.payload.id === taskId &&
               stored.event.payload.remoteChild?.stoppedThere === true,
           ),
           Stream.runHead,
         );
       expect(Option.isSome(settled)).toBe(true);
+      expect(refusals.filter((failure) => failure.tool === "coop_thread_interrupt")).toEqual([
+        {
+          tool: "coop_thread_interrupt",
+          code: "runtime_mode_escalation_denied",
+          mode: "approval-required",
+        },
+      ]);
       expect(yield* Ref.get(thread.stops)).toEqual([]);
       expect(yield* a.projections.getOpenRemoteDelegatedTasks).toEqual([]);
     }),

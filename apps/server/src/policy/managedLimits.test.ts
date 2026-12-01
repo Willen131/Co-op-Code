@@ -69,7 +69,7 @@ it.effect("binds only the loopback address it approved when remote clients are n
       privateNetworkOnly: true,
     }).pipe(Effect.flip);
     assert.include(service.message, "set COOP_CODE_HOST=127.0.0.1 in its service.env");
-    assert.equal(yield* bind("localhost", { document: undefined }), "localhost");
+    assert.equal(yield* bind("localhost", { document: undefined }), "127.0.0.1");
     assert.equal(yield* bind(undefined, { document: undefined }), "127.0.0.1");
   }),
 );
@@ -125,7 +125,7 @@ it.effect("tells clients Connect is off when the policy leaves out remote client
       clients: ["desktop", "local-browser"],
       connect: false,
     });
-    assert.isTrue(ManagedLimits.allowsConnect(policy({ clients: ["remote"] })));
+    assert.isFalse(ManagedLimits.allowsConnect(policy({ clients: ["remote"] })));
     assert.isFalse(ManagedLimits.allowsConnect(policy({ connect: false })));
   }),
 );
@@ -343,7 +343,7 @@ it.effect(
       assert.include(owned.message, 'stop the "tailscale serve" command that runs it');
       assert.include(
         owned.message,
-        '"tailscale serve --service=svc:coop-code --https=443 --set-path=/coop off"',
+        '"tailscale serve --service=svc:coop --https=443 --set-path=/coop off"',
       );
       // An answer that cannot be read might hide a mapping, so the server does not start.
       const dialFailure = (reason: string) =>

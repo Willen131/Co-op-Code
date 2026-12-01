@@ -498,7 +498,6 @@ async function startOnlineDatabaseBackup(
     return undefined;
   };
   let snapshot: InstanceType<typeof NodeSqlite.DatabaseSync> | undefined;
-  // SQLite keeps -wal beside the resolved file, not beside a symlink to it.
   let dbPath = pending.dbPath;
   const release = () => {
     try {
@@ -509,8 +508,9 @@ async function startOnlineDatabaseBackup(
   try {
     await discardStaging();
     await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
-    dbPath = await NodeFSP.realpath(pending.dbPath);
     snapshot = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
+    // Use SQLite's filename for the WAL. Its Windows VFS keeps file symlinks in this path.
+    dbPath = snapshot.location() ?? dbPath;
     const mode = String(snapshot.prepare("PRAGMA journal_mode").get()?.journal_mode);
     if (mode.toLowerCase() !== "wal") throw new Error(`journal_mode is ${mode}, not wal.`);
     snapshot.exec("BEGIN");
@@ -621,10 +621,11 @@ async function restoreDatabaseBackup(
 
   await markDatabaseRestorePending(backupDir);
   const directories = new Set([NodePath.dirname(pending.dbPath)]);
-  // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
-  const mainTarget = await restoreTarget(pending.dbPath);
+  const sidecarBase =
+    // oxlint-disable-next-line coop/no-global-process-runtime -- The standalone launcher uses SQLite's platform-specific sidecar path.
+    process.platform === "win32" ? pending.dbPath : await restoreTarget(pending.dbPath);
   for (const suffix of DB_FILE_SUFFIXES) {
-    const livePath = suffix === "" ? pending.dbPath : `${mainTarget}${suffix}`;
+    const livePath = suffix === "" ? pending.dbPath : `${sidecarBase}${suffix}`;
     if (livePath !== `${pending.dbPath}${suffix}`) {
       await NodeFSP.rm(`${pending.dbPath}${suffix}`, { force: true });
     }
@@ -1541,7 +1542,8 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
   const windows = process.platform === "win32";
   let logTimer: NodeJS.Timeout | undefined;
   // A failed stderr write (ENOSPC on a redirected log) is emitted asynchronously; without a listener it is fatal.
-  process.stderr.on("error", () => undefined);
+  const ignoreStreamError = () => undefined;
+  process.stderr.on("error", ignoreStreamError);
   try {
     // What the service manager started the launcher with. It locates the unit; service.env
     // changes only what the server gets.
@@ -1582,7 +1584,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     const watchConsole = windows && process.stdin.isTTY === true;
     const onConsoleLost = () => void launcher.stop("SIGTERM");
     if (watchConsole) {
-      process.stdin.on("error", () => undefined);
+      process.stdin.on("error", ignoreStreamError);
       process.stdin.once("close", onConsoleLost);
       process.stdin.resume();
     }
@@ -1591,6 +1593,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     } finally {
       if (watchConsole) {
         process.stdin.off("close", onConsoleLost);
+        process.stdin.off("error", ignoreStreamError);
         process.stdin.destroy();
       }
     }
@@ -1613,6 +1616,7 @@ export async function main(options: LauncherOptions = {}): Promise<void> {
     throw cause;
   } finally {
     clearInterval(logTimer);
+    process.stderr.off("error", ignoreStreamError);
     if (output !== undefined) NodeFS.closeSync(output);
   }
 }

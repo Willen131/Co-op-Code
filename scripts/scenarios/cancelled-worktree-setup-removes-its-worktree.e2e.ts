@@ -20,9 +20,12 @@ test(
     const git = (...args: ReadonlyArray<string>) =>
       runPromise(run("git", args, { cwd: project })).then(({ stdout }) => stdout);
     const connected = Promise.withResolvers<void>();
+    const disconnected = Promise.withResolvers<NodeJS.ErrnoException | undefined>();
     const sockets = new Set<NodeNet.Socket>();
     const server = NodeNet.createServer((socket) => {
       sockets.add(socket);
+      socket.once("error", disconnected.resolve);
+      socket.once("close", () => disconnected.resolve(undefined));
       connected.resolve();
     });
     using _gateServer = {
@@ -80,6 +83,8 @@ test(
     await coop.open(started);
     await expect(screen.getByText("50%")).toBeVisible();
     await screen.getByRole("button", "Cancel").tap();
+    const socketError = await disconnected.promise;
+    if (socketError && socketError.code !== "ECONNRESET") throw socketError;
     await app.screenshot("after-cancel");
 
     // The project's own checkout is the only one left once the cancel has cleaned up.

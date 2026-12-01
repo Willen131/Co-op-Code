@@ -94,6 +94,7 @@ import {
   EmptyTitle,
 } from "../ui/empty";
 import { ScrollArea } from "../ui/scroll-area";
+import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { stackedThreadToast, toastManager } from "../ui/toast";
@@ -1159,6 +1160,19 @@ export function EnvironmentProviderSettings({
       ) : null}
 
       <SettingsSection title={gt("Advanced")}>
+        <SettingsRow
+          title={gt("Check for provider updates")}
+          serverScoped
+          settingKeys={["enableProviderUpdateChecks"]}
+          control={
+            <Switch
+              aria-label={gt("Check for provider updates")}
+              checked={settings.enableProviderUpdateChecks}
+              disabled={!canWriteSettings}
+              onCheckedChange={(enabled) => updateSettings({ enableProviderUpdateChecks: enabled })}
+            />
+          }
+        />
         <SettingsRow
           id={searchableSetting("provider-health-check-interval").id}
           title={

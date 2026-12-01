@@ -20,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -36,10 +37,16 @@ import { mergeProviderInstanceEnvironment } from "@coop-code/provider-core/serve
 import type {
   ProviderUsageInstance,
   TranscriptUsageFormat,
+  UsageProvider,
   UsageRecord,
 } from "@coop-code/provider-core/server/usage";
 import { canonicalModelFilter, resolveModelAliases, UsageAggregator } from "./usageAggregation.ts";
-import { createOverrideRateTable, parseRateTable, type RateTable } from "./usagePricing.ts";
+import {
+  createOverrideRateTable,
+  parseRateTable,
+  USAGE_RATES_CACHE_FILE,
+  type RateTable,
+} from "./usagePricing.ts";
 import {
   DESKTOP_HOST_SCOPE_ENV,
   listTranscriptFiles,
@@ -61,6 +68,15 @@ import {
 // mtime slack includes writes just before local midnight on the window's first day.
 const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
 const MAX_HOURLY_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+const RATE_REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const RATE_REQUEST_TIMEOUT = "10 seconds";
+const LITELLM_RATE_REQUEST = HttpClientRequest.get(
+  "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+);
+const LITELLM_FALLBACK_REQUEST = HttpClientRequest.get(
+  "https://api.github.com/repos/BerriAI/litellm/contents/model_prices_and_context_window.json?ref=main",
+).pipe(HttpClientRequest.setHeader("accept", "application/vnd.github.raw+json"));
 
 const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
 
@@ -93,11 +109,14 @@ interface TranscriptSource {
   readonly fileName?: string;
 }
 
-const RatesCacheFile = Schema.Struct({
-  fetchedAtMs: Schema.Number,
-  document: Schema.Unknown,
-});
-const decodeRatesCache = Schema.decodeUnknownEffect(Schema.fromJsonString(RatesCacheFile));
+const RatesCacheJson = Schema.fromJsonString(
+  Schema.Struct({
+    fetchedAtMs: Schema.Number,
+    document: Schema.Unknown,
+  }),
+);
+const decodeRatesCache = Schema.decodeUnknownEffect(RatesCacheJson);
+const encodeRatesCache = Schema.encodeEffect(RatesCacheJson);
 
 const ScanCacheJson = Schema.fromJsonString(Schema.Unknown);
 const decodeScanCacheFile = Schema.decodeUnknownEffect(ScanCacheJson);
@@ -143,14 +162,16 @@ const decodeCachedSources = Schema.decodeUnknownOption(
 export class UsageService extends Context.Service<
   UsageService,
   {
-    readonly readSummary: (input: UsageSummaryInput) => Effect.Effect<UsageSummary, UsageReadError>;
+    readonly readSummary: UsageProvider<UsageSummaryInput, UsageSummary, UsageReadError>["read"];
     readonly refreshRates: Effect.Effect<UsagePricing>;
   }
 >()("@coop-code/server/usage/UsageService") {}
 
 export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const httpClient = yield* HttpClient.HttpClient;
   const path = yield* Path.Path;
+  const serviceScope = yield* Effect.scope;
   const config = yield* ServerConfig.ServerConfig;
   const settingsService = yield* ServerSettings.ServerSettingsService;
   const hostEnvironment = yield* HostProcess.Environment;
@@ -196,7 +217,7 @@ export const make = Effect.gen(function* () {
     return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
   };
 
-  const ratesCachePath = path.join(config.stateDir, "usage-model-rates.json");
+  const ratesCachePath = path.join(config.stateDir, USAGE_RATES_CACHE_FILE);
   const scanCachePath = path.join(config.stateDir, SCAN_CACHE_FILE_NAME);
   const writeCacheFile = (filePath: string, contents: string | Iterable<string>) =>
     writeFileStringAtomically({ filePath, contents }).pipe(
@@ -237,35 +258,87 @@ export const make = Effect.gen(function* () {
   let rates: RateTable = new Map();
   let ratesFetchedAtMs: number | null = null;
   let ratesStatus: UsagePricing["status"] = "unavailable";
+  let refreshAfterMs = -Infinity;
+  let pendingRefresh: Fiber.Fiber<void> | undefined;
 
   const pricing = (): UsagePricing => ({
     status: ratesStatus,
-    source: "Local rate cache",
+    source: "LiteLLM",
     fetchedAt:
       ratesFetchedAtMs === null ? null : DateTime.formatIso(DateTime.makeUnsafe(ratesFetchedAtMs)),
     knownModels: rates.size,
   });
 
   const loadSavedRates = yield* Effect.cached(
-    fileSystem.readFileString(ratesCachePath).pipe(
-      Effect.flatMap((raw) => decodeRatesCache(raw)),
-      Effect.map((saved) => {
-        const parsed = parseRateTable(saved.document);
-        if (parsed.size === 0) return;
-        rates = parsed;
-        ratesFetchedAtMs = saved.fetchedAtMs;
-        ratesStatus = "cached";
+    Effect.gen(function* () {
+      const saved = yield* fileSystem
+        .readFileString(ratesCachePath)
+        .pipe(Effect.flatMap(decodeRatesCache));
+      const parsed = parseRateTable(saved.document);
+      if (parsed.size === 0) return;
+      const now = yield* Clock.currentTimeMillis;
+      rates = parsed;
+      ratesFetchedAtMs = saved.fetchedAtMs;
+      ratesStatus = "cached";
+      refreshAfterMs = Math.min(saved.fetchedAtMs, now) + RATE_REFRESH_INTERVAL_MS;
+    }).pipe(Effect.ignore),
+  );
+
+  const fetchRates = (request: HttpClientRequest.HttpClientRequest) =>
+    httpClient.execute(request).pipe(
+      Effect.flatMap(HttpClientResponse.filterStatusOk),
+      Effect.flatMap((response) => response.json),
+      Effect.map((document) => {
+        const parsed = parseRateTable(document);
+        return parsed.size > 0 ? { document, parsed } : null;
       }),
-      Effect.ignoreCause,
-    ),
-  );
+      Effect.timeout(RATE_REQUEST_TIMEOUT),
+      Effect.orElseSucceed(() => null),
+    );
 
-  const refreshRates = loadSavedRates.pipe(
-    Effect.map(pricing),
-    Effect.withSpan("UsageService.refreshRates"),
-  );
+  const updateRates = Effect.gen(function* () {
+    const loaded =
+      (yield* fetchRates(LITELLM_RATE_REQUEST)) ?? (yield* fetchRates(LITELLM_FALLBACK_REQUEST));
+    if (loaded === null) {
+      ratesStatus = rates.size > 0 ? "cached" : "unavailable";
+      return;
+    }
+    const fetchedAtMs = yield* Clock.currentTimeMillis;
+    yield* encodeRatesCache({ fetchedAtMs, document: loaded.document }).pipe(
+      Effect.flatMap((contents) => writeCacheFile(ratesCachePath, contents)),
+      Effect.catch((error) => Effect.logWarning("failed to save the usage model rates", { error })),
+    );
+    rates = loaded.parsed;
+    ratesFetchedAtMs = fetchedAtMs;
+    ratesStatus = "fresh";
+  });
 
-  const readSettings = settingsService.getSettings.pipe(
+  const refresh = Effect.fn("UsageService.refreshRates")(function* (force: boolean) {
+    yield* loadSavedRates;
+    const now = yield* Clock.currentTimeMillis;
+    const running = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (pendingRefresh !== undefined) return pendingRefresh;
+        if (!force && now < refreshAfterMs) return undefined;
+        refreshAfterMs = now + RATE_REFRESH_INTERVAL_MS;
+        pendingRefresh = yield* updateRates.pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              pendingRefresh = undefined;
+            }),
+          ),
+          Effect.forkIn(serviceScope, { startImmediately: false, uninterruptible: false }),
+        );
+        return pendingRefresh;
+      }),
+    );
+    if (running !== undefined) yield* Fiber.join(running);
+    return pricing();
+  });
+  const refreshRates = refresh(true);
+  const refreshIfDue = refresh(false);
+
+  const readSettings = settingsService.getNonSecretSettings.pipe(
     Effect.catchCause(
       (cause) =>
         new UsageReadError({
@@ -812,7 +885,7 @@ export const make = Effect.gen(function* () {
         );
       const [, scanned] = yield* Effect.all(
         [
-          fromMemory ? loadSavedRates : provisional ? loadSavedRates : Effect.void,
+          provisional ? (fromMemory ? loadSavedRates : refreshIfDue) : Effect.void,
           collectDirs(
             resolved,
             windowStartMs,
@@ -827,7 +900,7 @@ export const make = Effect.gen(function* () {
       return { scannedDirs: scanned, fromMemory };
     });
     const [{ scannedDirs, fromMemory }] = yield* Effect.all(
-      [collect, provisional ? Effect.void : loadSavedRates],
+      [collect, provisional ? Effect.void : refreshIfDue],
       { concurrency: 2 },
     );
 
@@ -1156,6 +1229,12 @@ export const make = Effect.gen(function* () {
     );
     return yield* Deferred.await(deferred);
   });
+
+  yield* Effect.gen(function* () {
+    yield* refreshIfDue;
+    const now = yield* Clock.currentTimeMillis;
+    yield* Effect.sleep(Math.max(0, refreshAfterMs - now));
+  }).pipe(Effect.forever, Effect.forkScoped({ uninterruptible: false }));
 
   return { readSummary, refreshRates, awaitPersisted } as const;
 });

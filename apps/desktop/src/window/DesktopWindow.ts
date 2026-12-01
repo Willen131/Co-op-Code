@@ -14,6 +14,7 @@ import { getDomain } from "tldts";
 
 import {
   type DesktopSnapShotEvent,
+  type DesktopWindowControlsAppearance,
   DEFAULT_CLIENT_SETTINGS,
   CHAT_BROWSER_PARTITION,
   resolveChatShortcut,
@@ -31,6 +32,7 @@ import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import {
+  CHAT_POPUP_CHANGED_CHANNEL,
   CHAT_ZOOM_CHANGED_CHANNEL,
   CHAT_ZOOM_CHANNEL,
   MENU_ACTION_CHANNEL,
@@ -95,9 +97,7 @@ function syncMacosWindowButtons(window: Electron.BrowserWindow): void {
   });
 }
 
-const TITLEBAR_COLOR = "#01000000"; // #00000000 does not work correctly on Linux
-const TITLEBAR_LIGHT_SYMBOL_COLOR = "#1f2937";
-const TITLEBAR_DARK_SYMBOL_COLOR = "#f8fafc";
+const TITLEBAR_TRANSPARENT_COLOR = "#01000000"; // #00000000 does not work correctly on Linux
 const MAIN_WINDOW_BOUNDS_PERSIST_DEBOUNCE_MS = 500;
 const DEVELOPMENT_LOAD_RETRY_DELAYS_MS = [100, 250, 500, 1_000, 2_000] as const;
 const RENDERER_RECOVERY_RELOAD_DELAY_MS = 500;
@@ -155,6 +155,9 @@ export class DesktopWindow extends Context.Service<
     readonly zoomMain: (direction: MainWindowZoomDirection) => Effect.Effect<void>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
+    readonly setWindowControlsAppearance: (
+      appearance: DesktopWindowControlsAppearance,
+    ) => Effect.Effect<void>;
   }
 >()("@coop-code/desktop/window/DesktopWindow") {}
 
@@ -345,12 +348,29 @@ function getWindowTitleBarOptions(
 
   return {
     titleBarStyle: "hidden",
-    titleBarOverlay: {
-      color: TITLEBAR_COLOR,
-      height: TITLEBAR_HEIGHT,
-      symbolColor: shouldUseDarkColors ? TITLEBAR_DARK_SYMBOL_COLOR : TITLEBAR_LIGHT_SYMBOL_COLOR,
-    },
+    titleBarOverlay: getTitleBarOverlay(shouldUseDarkColors, platform),
   };
+}
+
+function getTitleBarOverlay(shouldUseDarkColors: boolean, platform: NodeJS.Platform) {
+  const palette = shouldUseDarkColors
+    ? { background: "#262624", symbol: "#f8fafc" }
+    : { background: "#faf9f5", symbol: "#1f2937" };
+  return {
+    color: platform === "win32" ? palette.background : TITLEBAR_TRANSPARENT_COLOR,
+    height: TITLEBAR_HEIGHT,
+    symbolColor: palette.symbol,
+  };
+}
+
+function getWindowControlsSymbolColor(background: string): string {
+  const linearChannel = (start: number) => {
+    const value = Number.parseInt(background.slice(start, start + 2), 16) / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  };
+  const luminance =
+    0.2126 * linearChannel(1) + 0.7152 * linearChannel(3) + 0.0722 * linearChannel(5);
+  return luminance < 0.179 ? "#ffffff" : "#000000";
 }
 
 function syncWindowAppearance(
@@ -358,18 +378,30 @@ function syncWindowAppearance(
   hasTitleBarOverlay: boolean,
   shouldUseDarkColors: boolean,
   platform: NodeJS.Platform,
-): Effect.Effect<void> {
-  return Effect.sync(() => {
-    if (window.isDestroyed()) {
-      return;
+  windowControlsAppearance: DesktopWindowControlsAppearance | undefined,
+): void {
+  if (window.isDestroyed()) return;
+  if (typeof windowControlsAppearance === "object") {
+    const { backgroundColor } = windowControlsAppearance;
+    window.setBackgroundColor(backgroundColor);
+    if (hasTitleBarOverlay) {
+      window.setTitleBarOverlay({
+        color: backgroundColor,
+        height: TITLEBAR_HEIGHT,
+        symbolColor: getWindowControlsSymbolColor(backgroundColor),
+      });
     }
+    return;
+  }
 
-    window.setBackgroundColor(getInitialWindowBackgroundColor(shouldUseDarkColors));
-    const { titleBarOverlay } = getWindowTitleBarOptions(shouldUseDarkColors, platform);
-    if (hasTitleBarOverlay && typeof titleBarOverlay === "object") {
-      window.setTitleBarOverlay(titleBarOverlay);
-    }
-  });
+  const darkControls =
+    windowControlsAppearance === undefined
+      ? shouldUseDarkColors
+      : windowControlsAppearance === "dark";
+  window.setBackgroundColor(getInitialWindowBackgroundColor(darkControls));
+  if (hasTitleBarOverlay && platform !== "darwin") {
+    window.setTitleBarOverlay(getTitleBarOverlay(darkControls, platform));
+  }
 }
 
 type RevealSubscription = (listener: () => void) => void;
@@ -413,6 +445,10 @@ export const make = Effect.gen(function* () {
   const runFork = Effect.runForkWith(context);
   const runPromise = Effect.runPromiseWith(context);
   const mainWindowMutex = yield* Semaphore.make(1);
+  const windowControlsAppearances = new WeakMap<
+    Electron.BrowserWindow,
+    DesktopWindowControlsAppearance
+  >();
   const pendingMainReveals = new WeakMap<Electron.BrowserWindow, Effect.Effect<void>>();
   const revealMain = Effect.fn("desktop.window.revealMain")((window: Electron.BrowserWindow) =>
     Effect.suspend(() => pendingMainReveals.get(window) ?? electronWindow.reveal(window)),
@@ -444,16 +480,20 @@ export const make = Effect.gen(function* () {
       active: boolean;
       guest: Electron.WebContents | null;
       attachedGuests: Map<number, Electron.WebContents>;
+      popups: Set<Electron.BrowserWindow>;
     }
   >();
   const menuContents = Effect.fn("desktop.window.menuContents")(function* (
     window: Electron.BrowserWindow,
   ) {
     const workspace = chatWorkspaces.get(window);
-    if (!workspace?.active) return window.webContents;
-    // An OAuth popup is a separate native window, never the selected Chat tab.
     const focusedWindow = yield* electronWindow.focusedMainOrFirst;
-    if (Option.isSome(focusedWindow) && focusedWindow.value !== window) return window.webContents;
+    if (Option.isSome(focusedWindow) && focusedWindow.value !== window) {
+      if (!workspace?.popups.has(focusedWindow.value)) return window.webContents;
+      const popup = focusedWindow.value.webContents;
+      return popup.isDestroyed() ? null : popup;
+    }
+    if (!workspace?.active) return window.webContents;
     // Chat Home has no guest, so reload and zoom have no target there.
     const guest = workspace.guest;
     return guest && !guest.isDestroyed() ? guest : null;
@@ -754,6 +794,7 @@ export const make = Effect.gen(function* () {
       active: false,
       guest: null as Electron.WebContents | null,
       attachedGuests: attachedChatGuests,
+      popups: new Set<Electron.BrowserWindow>(),
     };
     chatWorkspaces.set(window, chatWorkspace);
     window.webContents.on("did-start-navigation", (details) => {
@@ -897,8 +938,18 @@ export const make = Effect.gen(function* () {
         };
       });
       guest.on("did-create-window", (popup) => {
+        chatWorkspace.popups.add(popup);
+        if (chatWorkspace.popups.size === 1 && !window.isDestroyed()) {
+          window.webContents.send(CHAT_POPUP_CHANGED_CHANNEL, true);
+        }
         popups.add(popup);
-        popup.once("closed", () => popups.delete(popup));
+        popup.once("closed", () => {
+          popups.delete(popup);
+          chatWorkspace.popups.delete(popup);
+          if (chatWorkspace.popups.size === 0 && !window.isDestroyed()) {
+            window.webContents.send(CHAT_POPUP_CHANGED_CHANNEL, false);
+          }
+        });
         secureChatContents(popup.webContents);
       });
     };
@@ -923,6 +974,7 @@ export const make = Effect.gen(function* () {
           webviewTag: false,
           webSecurity: true,
           allowRunningInsecureContent: false,
+          disableHtmlFullscreenWindowResize: true,
         });
         return;
       }
@@ -1084,8 +1136,9 @@ export const make = Effect.gen(function* () {
             window.isDestroyed() ||
             input.type !== "keyDown" ||
             input.alt ||
-            input.shift ||
-            !(environment.platform === "darwin" ? input.meta : input.control)
+            (environment.platform === "darwin"
+              ? !input.meta || input.control
+              : !input.control || input.meta)
           )
             return;
           const action = resolveChatShortcut(input.key, input.shift);
@@ -1579,7 +1632,9 @@ export const make = Effect.gen(function* () {
       }
       const contents = yield* menuContents(window.value);
       if (contents === window.value.webContents) yield* zoomWindow(window.value, direction);
-      else if (contents) zoomChatGuest(window.value, contents, direction);
+      else if (contents && contents === chatWorkspaces.get(window.value)?.guest)
+        zoomChatGuest(window.value, contents, direction);
+      else if (contents) updateZoom(contents, direction);
     }),
     runMainContentsCommand: Effect.fn("desktop.window.runMainContentsCommand")(function* (command) {
       yield* Effect.annotateCurrentSpan({ command });
@@ -1595,9 +1650,38 @@ export const make = Effect.gen(function* () {
     syncAppearance: Effect.gen(function* () {
       const shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
       yield* electronWindow.syncAllAppearance((window, { titleBarOverlay }) =>
-        syncWindowAppearance(window, titleBarOverlay, shouldUseDarkColors, environment.platform),
+        Effect.sync(() =>
+          syncWindowAppearance(
+            window,
+            titleBarOverlay,
+            shouldUseDarkColors,
+            environment.platform,
+            windowControlsAppearances.get(window),
+          ),
+        ),
       );
     }).pipe(Effect.withSpan("desktop.window.syncAppearance")),
+    setWindowControlsAppearance: Effect.fn("desktop.window.setWindowControlsAppearance")(
+      function* (appearance) {
+        if (environment.platform !== "win32") return;
+        const main = yield* electronWindow.main;
+        if (Option.isNone(main)) return;
+        yield* Effect.sync(() => {
+          const window = main.value;
+          if (window.isDestroyed()) return;
+          const previous = windowControlsAppearances.get(window);
+          if (
+            previous === appearance ||
+            (typeof previous === "object" &&
+              typeof appearance === "object" &&
+              previous.backgroundColor === appearance.backgroundColor)
+          )
+            return;
+          syncWindowAppearance(window, true, false, "win32", appearance);
+          windowControlsAppearances.set(window, appearance);
+        });
+      },
+    ),
   });
 });
 

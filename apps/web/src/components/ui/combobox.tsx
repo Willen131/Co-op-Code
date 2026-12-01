@@ -229,6 +229,16 @@ function ComboboxEmpty({ className, ...props }: ComboboxPrimitive.Empty.Props) {
   );
 }
 
+function ComboboxGroupLabel(props: ComboboxPrimitive.GroupLabel.Props) {
+  return (
+    <ComboboxPrimitive.GroupLabel
+      className="px-2 py-1.5 font-medium text-muted-foreground text-xs"
+      data-slot="combobox-group-label"
+      {...props}
+    />
+  );
+}
+
 function ComboboxList({ className, ...props }: ComboboxPrimitive.List.Props) {
   return (
     <ScrollArea scrollbarGutter scrollFade>
@@ -270,6 +280,7 @@ function ComboboxStatus({ className, ...props }: ComboboxPrimitive.Status.Props)
 }
 
 const useComboboxFilter = ComboboxPrimitive.useFilter;
+const { Group: ComboboxGroup, Collection: ComboboxCollection } = ComboboxPrimitive;
 
 export {
   Combobox,
@@ -279,6 +290,9 @@ export {
   ComboboxPopup,
   ComboboxItem,
   ComboboxEmpty,
+  ComboboxGroupLabel,
+  ComboboxGroup,
+  ComboboxCollection,
   ComboboxList,
   ComboboxListVirtualized,
   ComboboxClear,

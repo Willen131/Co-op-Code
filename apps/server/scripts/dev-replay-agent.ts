@@ -2,6 +2,7 @@
 // @effect-diagnostics nodeBuiltinImport:off globalTimers:off
 /** Local ACP demo for exercising streaming without a provider account. */
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeReadline from "node:readline";
 
 interface LogicalFrame {
@@ -139,27 +140,29 @@ function permissionRejectedToolCallId(request: LogicalFrame, answer: unknown): s
   return rejected ? params.toolCall?.toolCallId : undefined;
 }
 
-function runAgent(): void {
-  const loadTurns = (): ReadonlyArray<ReplayTurn> => [
-    {
-      frames: [
-        {
-          frame: {
-            kind: "notification",
-            method: "session/update",
-            params: {
-              update: {
-                sessionUpdate: "agent_message_chunk",
-                content: { type: "text", text: "Local demo response." },
-              },
+const demoTurns: ReadonlyArray<ReplayTurn> = [
+  {
+    frames: [
+      {
+        frame: {
+          kind: "notification",
+          method: "session/update",
+          params: {
+            sessionId: "<session>",
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Local demo response." },
             },
           },
         },
-      ],
-      stopReason: "end_turn",
-    },
-  ];
+      },
+    ],
+    stopReason: "end_turn",
+  },
+];
 
+function runAgent(turns: ReadonlyArray<ReplayTurn>): void {
+  if (turns.length === 0) throw new Error("Replay transcript has no prompts");
   const sessions = new Map<
     string,
     { cwd: string; model: string; promptCount: number; cancel: (() => void) | undefined }
@@ -296,22 +299,19 @@ function runAgent(): void {
         const sessionId = String(params.sessionId);
         const session = sessions.get(sessionId);
         if (session === undefined) throw new Error(`Unknown session ${sessionId}`);
-        const turns = loadTurns();
-        const turn = turns[session.promptCount % Math.max(turns.length, 1)];
+        const turn = turns[session.promptCount % turns.length]!;
         session.promptCount += 1;
         const controller = new AbortController();
         session.cancel = () => controller.abort();
         let ended: "cancelled" | undefined;
         try {
-          if (turn !== undefined) ended = await playTurn(sessionId, turn, controller.signal);
+          ended = await playTurn(sessionId, turn, controller.signal);
         } finally {
           session.cancel = undefined;
         }
         return {
           stopReason:
-            controller.signal.aborted || ended === "cancelled"
-              ? "cancelled"
-              : (turn?.stopReason ?? "end_turn"),
+            controller.signal.aborted || ended === "cancelled" ? "cancelled" : turn.stopReason,
         };
       }
       case "session/close":
@@ -357,4 +357,12 @@ function runAgent(): void {
   });
 }
 
-if (import.meta.main) runAgent();
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  if (args.length === 0) runAgent(demoTurns);
+  else if (args.length === 2 && args[0] === "--transcript") {
+    runAgent(parseReplayTurns(NodeFS.readFileSync(args[1]!, "utf8")));
+  } else {
+    throw new Error("Usage: dev-replay-agent.ts [--transcript path]");
+  }
+}

@@ -1,7 +1,9 @@
 import { normalizePreviewUrl } from "@coop-code/shared/preview";
+import { WEB_CHAT_SITES, type WebChatProvider } from "@coop-code/contracts";
 import * as Schema from "effect/Schema";
 import { useEffect, useState } from "react";
 import {
+  dispatchLocalStorageChange,
   getLocalStorageItem,
   readLocalStorageValue,
   removeLocalStorageItem,
@@ -9,6 +11,7 @@ import {
   useLocalStorage,
   writeLocalStorageValue,
 } from "../hooks/useLocalStorage";
+import { persistClientSettingsUpdate, useClientSettings } from "../hooks/useSettings";
 
 export function normalizeChatSiteUrl(value: string): string | null {
   try {
@@ -26,12 +29,8 @@ const ChatSiteSchema = Schema.Struct({
 });
 export type ChatSite = typeof ChatSiteSchema.Type;
 
-const presets: readonly ChatSite[] = [
-  { id: "chatgpt", name: "ChatGPT", url: "https://chatgpt.com/" },
-  { id: "gemini", name: "Gemini", url: "https://gemini.google.com/" },
-  { id: "claude", name: "Claude", url: "https://claude.ai/" },
-  { id: "deepseek", name: "DeepSeek", url: "https://chat.deepseek.com/" },
-];
+const presetOrder: ReadonlyArray<WebChatProvider> = ["chatgpt", "gemini", "claude", "deepseek"];
+const presets: readonly ChatSite[] = presetOrder.map((id) => ({ id, ...WEB_CHAT_SITES[id] }));
 const workspaceSite: ChatSite = {
   id: "aws-quick",
   name: "AWS Quick",
@@ -50,6 +49,28 @@ function missingSites(sites: readonly ChatSite[], candidates: readonly ChatSite[
   return candidates.filter(
     ({ id, url }) => !sites.some((site) => site.id === id || site.url === url),
   );
+}
+
+let bookmarkMigration: Promise<void> | undefined;
+
+function migrateDeviceBookmarks(fallback: readonly ChatSite[]) {
+  bookmarkMigration ??= persistClientSettingsUpdate((settings) => {
+    const stored = getLocalStorageItem(SITE_STORAGE_KEY, siteList);
+    const current = stored ?? fallback;
+    const additions = missingSites(current, settings.webChat.customSites);
+    if (stored === null || additions.length > 0) {
+      setLocalStorageItem(SITE_STORAGE_KEY, [...current, ...additions], siteList);
+      dispatchLocalStorageChange(SITE_STORAGE_KEY);
+    }
+    return { ...settings, webChat: { ...settings.webChat, customSites: [] } };
+  })
+    .then(
+      () => undefined,
+      (error) => console.warn("Could not migrate device Chat bookmarks", error),
+    )
+    .finally(() => {
+      bookmarkMigration = undefined;
+    });
 }
 
 function readLegacySites(): readonly ChatSite[] | null {
@@ -76,6 +97,9 @@ export function useChatSites() {
     migratedSites ?? defaultSites,
     siteList,
   );
+  const legacyBookmarks = useClientSettings((settings) => settings.webChat.customSites);
+  const deviceBookmarks =
+    window.desktopBridge && legacyBookmarks.length > 0 ? legacyBookmarks : null;
 
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Save migrated bookmarks before retiring their old keys.
   useEffect(() => {
@@ -90,9 +114,13 @@ export function useChatSites() {
       console.warn("Could not migrate Chat sites", error);
     }
   }, [migratedSites]);
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Move hydrated device bookmarks only after their local copy can be saved.
+  useEffect(() => {
+    if (deviceBookmarks) migrateDeviceBookmarks(migratedSites ?? defaultSites);
+  }, [deviceBookmarks, migratedSites]);
 
   return {
-    sites,
+    sites: deviceBookmarks ? [...sites, ...missingSites(sites, deviceBookmarks)] : sites,
     saveSite: (site: ChatSite) =>
       setSites((current) =>
         current.some(({ id }) => id === site.id)

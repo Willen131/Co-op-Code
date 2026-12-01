@@ -45,6 +45,8 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as PreviewManager from "../preview/Manager.ts";
+import * as ExpertTurnBroker from "../textGeneration/ExpertTurnBroker.ts";
+import * as TextGenerators from "../textGeneration/TextGenerators.ts";
 
 import * as DeviceService from "../device/DeviceService.ts";
 import * as GitManager from "../git/GitManager.ts";
@@ -192,6 +194,126 @@ const callTool = (name: string, args: Record<string, unknown>) =>
   });
 
 const callSnapshot = (args: Record<string, unknown>) => callTool("preview_snapshot", args);
+
+it.effect("returns API results to the calling agent with continuation guidance", () =>
+  Effect.gen(function* () {
+    const result = yield* callTool("api_delegate", {
+      purpose: "analysis",
+      prompt: "Public excerpt",
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerApiDelegation.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(Layer.mock(ExpertTurnBroker.ExpertTurnBroker)({})),
+          Layer.provide(
+            Layer.mock(TextGenerators.TextGenerators)({
+              delegate: () =>
+                Effect.succeed({ status: "ok", answerMarkdown: "Findings", sources: [] }),
+            }),
+          ),
+        ),
+      ),
+    );
+    expect(result.structuredContent).toMatchObject({
+      status: "ok",
+      answerMarkdown: "Findings",
+      nextStep: expect.stringContaining("This call has no retained session ID"),
+    });
+  }),
+);
+
+it.effect.each([
+  {},
+  {
+    routing: {
+      specialist: "Documentation",
+      session_mode: "retained",
+      delegate_session_id: "retained-fixture",
+    },
+  },
+])("passes the expert envelope and parent identity through the registered MCP tool (%j)", (route) =>
+  Effect.gen(function* () {
+    const input = {
+      ...route,
+      task: {
+        purpose: "research" as const,
+        objective: "Verify the release date.",
+        official_urls: ["https://www.python.org/downloads/"],
+      },
+      governance: { access: "read_only" },
+    };
+    const result = yield* callTool("api_delegate", input).pipe(
+      Effect.provide(
+        McpHttpServer.layerApiDelegation.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(Layer.mock(TextGenerators.TextGenerators)({})),
+          Layer.provide(
+            Layer.succeed(ExpertTurnBroker.ExpertTurnBroker, {
+              run: (envelope, caller) =>
+                Effect.sync(() => {
+                  expect(envelope).toEqual({ routing: {}, ...input });
+                  expect(caller.thread?.threadId).toBe(threadId);
+                  return {
+                    status: "needs_clarification" as const,
+                    delegate_run_id: "run-fixture",
+                    delegate_session_id: "retained-fixture",
+                    specialist_used: { profile: "Documentation", model: "expert-test" },
+                    summary: "The release date still needs official evidence.",
+                    claims: [],
+                    artifacts: [],
+                    sources: [],
+                    open_questions: ["Which release?"],
+                    usage: {
+                      input_tokens: null,
+                      output_tokens: null,
+                      cached_tokens: null,
+                      tool_rounds: 0,
+                      latency_ms: 0,
+                    },
+                  };
+                }),
+            }),
+          ),
+        ),
+      ),
+    );
+    expect(result.isError).not.toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      status: "needs_clarification",
+      delegate_session_id: "retained-fixture",
+      specialist_used: { profile: "Documentation", model: "expert-test" },
+    });
+  }),
+);
+
+it.effect("explains why a compatibility result cannot be resumed without a session ID", () =>
+  Effect.gen(function* () {
+    const result = yield* callTool("api_delegate", {
+      routing: { session_mode: "retained" },
+      purpose: "research",
+      prompt: "Verify the missing date.",
+      officialUrls: ["https://www.python.org/downloads/"],
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerApiDelegation.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+          Layer.provide(Layer.mock(ExpertTurnBroker.ExpertTurnBroker)({})),
+          Layer.provide(Layer.mock(TextGenerators.TextGenerators)({})),
+        ),
+      ),
+    );
+    expect(result.isError).toBe(true);
+    const failure = result.content[0];
+    if (failure?.type !== "text") throw new Error("Missing the MCP error response");
+    expect(JSON.parse(failure.text)).toMatchObject({
+      code: "invalid_request",
+      message: expect.stringContaining("routing.delegate_session_id"),
+    });
+  }),
+);
 
 it.effect.each([
   { input: {}, open: false, message: "No device is open in this thread. Call device_open first." },
@@ -1752,11 +1874,11 @@ it.effect("hides tools for links and refuses another environment while the beta 
       expect((yield* ranIn(environmentId)).structuredContent).toEqual({ ranIn: "here" });
 
       yield* settings.updateSettings({ linkedEnvironmentsEnabled: true });
-      expect(yield* listed()).toEqual(["links", "where"]);
-      // On, the call goes on to the forwarding, which this server lacks.
+      expect(yield* listed()).toEqual(["where"]);
+      expect((yield* ranIn(environmentId)).structuredContent).toEqual({ ranIn: "here" });
       expect(yield* ranIn(elsewhere)).toMatchObject({
         isError: true,
-        content: [{ text: expect.stringContaining("cannot reach linked environments") }],
+        content: [{ text: expect.stringContaining("Linked environments is off on this machine") }],
       });
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),

@@ -1434,6 +1434,19 @@ export function createServerEnvironmentAtoms<R, E>(
       tag: WS_METHODS.serverRunStorageCleanup,
       concurrency: { mode: "singleFlight", key: ({ environmentId }) => environmentId },
     }),
+    cacheStorage: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:cache-storage",
+      tag: WS_METHODS.serverListCaches,
+      idleTtlMs: 0,
+    }),
+    clearCacheStorage: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:clear-cache-storage",
+      tag: WS_METHODS.serverClearCache,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => `${environmentId}:${input.id}`,
+      },
+    }),
     deleteThreadWithScratchFolder: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:server:delete-thread-with-scratch-folder",
       tag: WS_METHODS.serverDeleteThreadWithScratchFolder,
@@ -1578,6 +1591,27 @@ export function createServerEnvironmentAtoms<R, E>(
     // long enough that switching windows or re-rendering does not rescan. With
     // nothing to show yet, the server's last scan answers first, then a plain
     // read, then a read that waits for slow sources.
+    usageMonitor: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:server:usage-monitor",
+      tag: WS_METHODS.serverUsageMonitor,
+      idleTtlMs: 0,
+    }),
+    refreshUsageMonitor: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:refresh-usage-monitor",
+      tag: WS_METHODS.serverRefreshUsageMonitor,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => environmentId + ":" + input.tier,
+      },
+    }),
+    setUsageMonitorCredential: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:set-usage-monitor-credential",
+      tag: WS_METHODS.serverSetUsageMonitorCredential,
+    }),
+    clearUsageMonitor: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:clear-usage-monitor",
+      tag: WS_METHODS.serverClearUsageMonitor,
+    }),
     usageSummary: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:usage-summary",
       tag: WS_METHODS.serverGetUsageSummary,

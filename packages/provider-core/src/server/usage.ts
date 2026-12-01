@@ -11,6 +11,10 @@ import type * as Schema from "effect/Schema";
 
 export type UsageSpeed = "standard" | "fast" | "ultrafast";
 
+export interface UsageProvider<Input, Output, E = never, R = never> {
+  readonly read: (input: Input) => Effect.Effect<Output, E, R>;
+}
+
 export interface UsageRecord {
   readonly provider: UsageProviderKind;
   readonly timestampMs: number;

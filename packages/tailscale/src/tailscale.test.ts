@@ -14,11 +14,14 @@ import * as HostProcess from "@coop-code/shared/HostProcess";
 
 import {
   ensureTailscaleServe,
+  disableTailscaleServe,
+  parseMobileServeRoute,
   parseTailscaleExitNode,
   parseTailscaleServeRootHolders,
   parseTailscaleServeRoutesTo,
   parseTailscaleSshEnabled,
   parseTailscaleStatus,
+  parseTailscaleMobileStatus,
   probeTailscaleHttpsEndpoint,
   readTailscaleSshEnabled,
   readTailscaleStatus,
@@ -102,6 +105,75 @@ function layerMockSpawner(
 }
 
 describe("tailscale", () => {
+  it.effect(
+    "requires the logged-in user's MagicDNS hostname and HTTPS capability for a phone",
+    () =>
+      Effect.gen(function* () {
+        const node = {
+          BackendState: "Running",
+          CurrentTailnet: { MagicDNSEnabled: true },
+          Self: { DNSName: "laptop.example.ts.net.", UserID: 42, CapMap: { https: [] } },
+          User: { 42: { LoginName: "test@example.com" } },
+        };
+        assert.deepEqual(yield* parseTailscaleMobileStatus(JSON.stringify(node)), {
+          running: true,
+          origin: "https://laptop.example.ts.net",
+          httpsReady: true,
+          login: "test@example.com",
+        });
+        const offline = yield* parseTailscaleMobileStatus(
+          JSON.stringify({
+            ...node,
+            BackendState: "NeedsLogin",
+            CurrentTailnet: { MagicDNSEnabled: false },
+            Self: { ...node.Self, CapMap: {} },
+            User: {},
+          }),
+        );
+        assert.deepEqual(offline, { running: false, origin: null, httpsReady: false, login: null });
+      }),
+  );
+
+  it("rejects public and foreign routes and matches only the exact owned loopback target", () => {
+    const origin = "https://laptop.example.ts.net";
+    const address = "laptop.example.ts.net:443";
+    const serve = {
+      TCP: { 443: { HTTPS: true } },
+      Web: { [address]: { Handlers: { "/": { Proxy: "http://127.0.0.1:3773" } } } },
+    };
+    assert.equal(parseMobileServeRoute(JSON.stringify(serve), origin, 3773), "ours");
+    assert.equal(parseMobileServeRoute(JSON.stringify(serve), origin, 3774), "other");
+    assert.equal(parseMobileServeRoute("null", origin, 3773), "none");
+    assert.equal(
+      parseMobileServeRoute(
+        JSON.stringify({
+          ...serve,
+          AllowFunnel: { [address]: true },
+        }),
+        origin,
+        3773,
+      ),
+      "public",
+    );
+  });
+
+  it.effect("uses only private HTTPS Serve commands to install and remove the root route", () =>
+    Effect.gen(function* () {
+      const calls: Array<ReadonlyArray<string>> = [];
+      const layer = layerMockSpawner((command, args) => {
+        assert.equal(command, "tailscale");
+        calls.push(args);
+        return { stdout: args[0] === "status" ? tailscaleStatusJson : "" };
+      });
+      yield* ensureTailscaleServe({ localPort: 3773 }).pipe(Effect.provide(layer));
+      yield* disableTailscaleServe().pipe(Effect.provide(layer));
+      assert.deepEqual(calls, [
+        ["status", "--json"],
+        ["serve", "--bg", "--https=443", "http://127.0.0.1:3773"],
+        ["serve", "--https=443", "--set-path=/", "off"],
+      ]);
+    }),
+  );
   it.effect("does not treat a non-Coop response on the HTTPS probe path as reachable", () =>
     Effect.gen(function* () {
       for (const [body, status] of [

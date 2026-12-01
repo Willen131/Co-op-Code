@@ -2,7 +2,7 @@ import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
-import { runPromise, test, WEB } from "./coop.ts";
+import { LOCAL_REPLAY_REPLY, runPromise, test, WEB } from "./coop.ts";
 
 test(
   "Expanding visible diffs keeps a hidden test file folded",
@@ -22,7 +22,7 @@ test(
     const thread = await coop.thread({ project, title: "Diff folds", messages: ["first"] });
 
     await coop.open(thread);
-    await screen.getByText("first fixture turn complete", { exact: false }).waitFor();
+    await screen.getByText(LOCAL_REPLAY_REPLY, { exact: true }).waitFor();
     await screen.getByRole("button", "Toggle right panel").tap();
     await screen.getByText("Diff").tap();
 

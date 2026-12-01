@@ -1,3 +1,4 @@
+import * as NodePath from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@coop-code/shared/HostProcess";
@@ -260,11 +261,29 @@ it.layer(NodeServices.layer)("manual server installation ownership", (it) => {
       );
       expect(yield* resolve).toBeNull();
       yield* fs.symlink(entry, globalBin);
-      expect(yield* resolve).toEqual({ kind: "npm-global", prefix });
+      expect(yield* resolve).toEqual({
+        kind: "npm-global",
+        prefix: prefix.replaceAll(path.sep, "/"),
+      });
       yield* fs.remove(globalBin);
       yield* fs.writeFileString(globalBin, "an unrelated coop-code command");
       expect(yield* resolve).toBeNull();
       expect(yield* resolve.pipe(Effect.provideService(HostProcess.Platform, "win32"))).toBeNull();
+      const windowsPrefix = path.join(root, "AppData/Roaming/npm");
+      const windowsEntry = path.join(windowsPrefix, "node_modules/coop-code/dist/bin.mjs");
+      yield* fs.makeDirectory(path.dirname(windowsEntry), { recursive: true });
+      yield* fs.writeFileString(windowsEntry, "");
+      yield* fs.writeFileString(
+        path.join(windowsPrefix, "coop-code.cmd"),
+        '@echo off\r\nnode "%~dp0node_modules\\coop-code\\dist\\bin.mjs" %*',
+      );
+      expect(
+        yield* resolveServerInstallation.pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(HostProcess.Arguments, ["node.exe", windowsEntry]),
+          Effect.provideService(HostProcess.IsExecutable, false),
+        ),
+      ).toBeNull();
     }),
   );
 
@@ -292,7 +311,7 @@ it.layer(NodeServices.layer)("manual server installation ownership", (it) => {
       );
       for (const [version, expected] of [
         ["0.0.1", null],
-        [packageJson.version, { kind: "npm-global", prefix }],
+        [packageJson.version, { kind: "npm-global", prefix: prefix.replaceAll(path.sep, "/") }],
       ] as const) {
         yield* fs.writeFileString(
           path.join(packageRoot, "package.json"),
@@ -322,37 +341,63 @@ it.layer(NodeServices.layer)("manual server installation ownership", (it) => {
       yield* fs.makeDirectory(path.join(root, "shadow-dir/coop-code"), { recursive: true });
       yield* fs.makeDirectory(path.join(root, "shadow-file"));
       yield* fs.writeFileString(path.join(root, "shadow-file/coop-code"), "");
+      // This ownership rule is POSIX-only. Map its paths and executable bits onto real Windows files and symlinks.
+      const windows = path.sep !== "/";
+      const guest = (file: string) =>
+        windows ? `/fixture/${path.relative(root, file).replaceAll(path.sep, "/")}` : file;
+      const native = (file: string) => path.join(root, file.slice("/fixture".length));
+      const executables = new Set([executable, copy, launcher]);
+      const linuxFs = windows
+        ? {
+            ...fs,
+            realPath: (file: string) => fs.realPath(native(file)).pipe(Effect.map(guest)),
+            readLink: (file: string) => fs.readLink(native(file)).pipe(Effect.map(guest)),
+            readFileString: (file: string) => fs.readFileString(native(file)),
+            stat: (file: string) =>
+              Effect.gen(function* () {
+                const info = yield* fs.stat(native(file));
+                const target = yield* fs.realPath(native(file));
+                return executables.has(target) ? { ...info, mode: info.mode | 0o111 } : info;
+              }),
+          }
+        : fs;
       const resolve = (invokedAs: string, PATH = "shadow-dir:shadow-file:bin") =>
         resolveServerInstallation.pipe(
-          Effect.provideService(HostProcess.ExecutablePath, executable),
+          Effect.provideService(HostProcess.ExecutablePath, guest(executable)),
           Effect.provideService(HostProcess.IsExecutable, true),
           Effect.provideService(HostProcess.InvokedAs, invokedAs),
-          Effect.provideService(HostProcess.WorkingDirectory, root),
+          Effect.provideService(HostProcess.WorkingDirectory, guest(root)),
           Effect.provideService(HostProcess.Environment, { PATH }),
-          Effect.provideService(HostProcess.HomeDirectory, root),
+          Effect.provideService(HostProcess.HomeDirectory, guest(root)),
           Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(FileSystem.FileSystem, linuxFs),
+          Effect.provide(NodePath.layerPosix),
         );
-      const baseDir = path.join(root, ".coop-code");
+      const baseDir = guest(path.join(root, ".coop-code"));
 
       expect(yield* resolve("coop-code")).toEqual({
         kind: "coop-code-launcher",
-        launcher,
+        launcher: guest(launcher),
         baseDir,
       });
-      expect(yield* resolve(launcher)).toEqual({ kind: "coop-code-launcher", launcher, baseDir });
-      expect(yield* resolve(executable)).toBeNull();
-      expect(yield* resolve(copy)).toBeNull();
+      expect(yield* resolve(guest(launcher))).toEqual({
+        kind: "coop-code-launcher",
+        launcher: guest(launcher),
+        baseDir,
+      });
+      expect(yield* resolve(guest(executable))).toBeNull();
+      expect(yield* resolve(guest(copy))).toBeNull();
 
       // The script launcher execs the runtime by absolute path, so argv0 names the runtime.
       yield* fs.remove(launcher);
       yield* fs.writeFileString(
         launcher,
-        posixLauncherScript(path.join(root, ".coop-code/runtime/versions/1.0.0/coop-code")),
+        posixLauncherScript(guest(path.join(root, ".coop-code/runtime/versions/1.0.0/coop-code"))),
         { mode: 0o755 },
       );
-      expect(yield* resolve(executable, path.join(root, "bin"))).toEqual({
+      expect(yield* resolve(guest(executable), guest(path.join(root, "bin")))).toEqual({
         kind: "coop-code-launcher",
-        launcher,
+        launcher: guest(launcher),
         baseDir,
       });
     }),

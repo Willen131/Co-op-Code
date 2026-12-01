@@ -40,7 +40,7 @@ adds one fixture for what e2e cannot know about Co-op Code:
 
 - `coop.project(title, files)` creates a git repository and adds it as a project.
 - `coop.thread({ project, title, messages })` starts a thread and plays one replayed turn per
-  message before returning, so the thread has real history. `model` picks the recording. It
+  message before returning, so the thread has real history. `model` selects the replay model. It
   returns the thread, which `coop.open` takes.
 - `coop.open(path)` opens the app, already signed in, at a path. `coop.open(thread)` opens it on a
   thread.
@@ -48,9 +48,9 @@ adds one fixture for what e2e cannot know about Co-op Code:
 State is created through the server's own CLI and HTTP API, so it is real events and works on a
 base commit whose database schema differs. Projects go through the API (`/api/projects/mutate`),
 since each CLI call starts a process that takes about 0.7 s; a base older than that endpoint
-cannot run a scenario. New threads default to the replay agent's `showcase` recording: type a
-message and send it. To play something else, add a recording to the
-[replay agent](development.md#replay-provider).
+cannot run a scenario. New threads use the local replay agent's `showcase` model. Scenarios can
+wait for its reply with `LOCAL_REPLAY_REPLY` from `coop.ts`. See the
+[replay provider](development.md#replay-provider).
 
 Write one test per file: a proof runs the file and needs exactly one test in it.
 

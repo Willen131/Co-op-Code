@@ -17,6 +17,7 @@ import {
 } from "@coop-code/contracts";
 import { msg } from "gt-i18n";
 
+/** @public */
 export const AUTH_SCOPE_OPTIONS: ReadonlyArray<{
   readonly scope: AuthGrantScope;
   readonly title: string;

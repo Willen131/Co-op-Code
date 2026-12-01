@@ -1,5 +1,11 @@
 import type { ScopedThreadRef } from "@coop-code/contracts";
-import { type ComponentProps, useLayoutEffect } from "react";
+import {
+  type ComponentProps,
+  createContext,
+  type ReactNode,
+  useContext,
+  useLayoutEffect,
+} from "react";
 import { useIncrementalTimelineEntries } from "../../hooks/useIncrementalTimelineEntries";
 import type { TimelineEntriesInput, TimelineEntry } from "../../session-logic";
 import { useTimelineVisibleTurnItems } from "../../state/entities";
@@ -10,6 +16,15 @@ import {
   timelineHasEphemeralPreviewUrls,
 } from "../ChatView.logic";
 import { MessagesTimeline } from "./MessagesTimeline";
+
+const FooterContext = createContext<ReactNode>(null);
+
+function TimelineFooter() {
+  return useContext(FooterContext);
+}
+
+// Changes to controls in the footer need not render the message list.
+const footerContent = <TimelineFooter />;
 
 /**
  * The timeline with the streamed text. ChatView reads the thread through its quiet
@@ -24,6 +39,7 @@ export function ThreadTimeline({
   activeThreadKey,
   syncing,
   detailLoading,
+  footer,
   ...timelineProps
 }: Omit<ComponentProps<typeof MessagesTimeline>, "timelineEntries"> & {
   /** Null until the thread's detail may load; see resolveThreadDetailRef. */
@@ -55,6 +71,13 @@ export function ThreadTimeline({
     rememberReadyThreadTimeline({ threadKey: activeThreadKey, entries });
   }, [activeThreadKey, detailLoading, entries]);
   return (
-    <MessagesTimeline {...timelineProps} syncing={syncing} timelineEntries={displayedEntries} />
+    <FooterContext value={footer}>
+      <MessagesTimeline
+        {...timelineProps}
+        syncing={syncing}
+        timelineEntries={displayedEntries}
+        footer={footer == null ? null : footerContent}
+      />
+    </FooterContext>
   );
 }

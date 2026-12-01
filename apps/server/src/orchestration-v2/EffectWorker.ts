@@ -625,7 +625,7 @@ export const layerExecutor: Layer.Layer<
           case "terminal.cleanup":
             return Effect.partition(
               [
-                resourceCleanup.cleanupTerminals(effect.threadId),
+                resourceCleanup.cleanupTerminals(effect.threadId, effect.request.deletedThread),
                 resourceCleanup.cleanupDevices(effect.threadId),
               ],
               (cleanup) => cleanup,

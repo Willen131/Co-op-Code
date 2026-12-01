@@ -1,12 +1,15 @@
 import { isChatWorkspaceActive } from "../../browser/workspaceModeStore";
 import { useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
 import {
+  BarChart3Icon,
   BotIcon,
+  DatabaseIcon,
   GitBranchIcon,
   GlobeIcon,
   InfoIcon,
   SearchIcon,
   Settings2Icon,
+  SmartphoneIcon,
   WrenchIcon,
   XIcon,
 } from "lucide-react";
@@ -43,8 +46,12 @@ const CATEGORY_ICONS: Partial<Record<SettingsPath, ComponentType<{ className?: s
   "/settings/general": Settings2Icon,
   "/settings/providers": BotIcon,
   "/settings/chat-browser": GlobeIcon,
+  "/settings/api-delegation": SearchIcon,
+  "/settings/mobile-access": SmartphoneIcon,
+  "/settings/usage-monitor": BarChart3Icon,
   "/settings/projects": GitBranchIcon,
   "/settings/keybindings": WrenchIcon,
+  "/settings/cache": DatabaseIcon,
   "/settings/about": InfoIcon,
 };
 

@@ -1,15 +1,17 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off - observes the children the launcher spawns with Node built-ins.
-import type * as NodeChildProcess from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - the free-space probe is a plain Promise callback.
 import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - models the service manager reading disk through the launcher's Promise callback.
 import * as NodeFSP from "node:fs/promises";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeUtil from "node:util";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, expect, it } from "@effect/vitest";
 import { SERVER_EXIT_CODE_STATE_DIR_OWNED } from "@coop-code/contracts";
 import * as HostProcess from "@coop-code/shared/HostProcess";
+import { symlinksSupported } from "@coop-code/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -51,6 +53,8 @@ const spawnHook = vi.hoisted(() => ({
   current: undefined as ((child: NodeChildProcess.ChildProcess) => void) | undefined,
 }));
 
+const useDirectoryJunction = HostProcess.Platform.defaultValue() === "win32" && !symlinksSupported;
+
 const failRm = vi.hoisted(() => ({ path: undefined as string | undefined }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
@@ -65,13 +69,22 @@ vi.mock("node:fs/promises", async (importOriginal) => {
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof NodeChildProcess>();
   const spawn = (...args: Parameters<typeof actual.spawn>) => {
-    const child = actual.spawn(...args);
+    const [command, argv, options] = args;
+    const child = command.endsWith("\\coop-code.exe")
+      ? actual.spawn(process.execPath, [`${command}.js`, ...argv], options)
+      : actual.spawn(...args);
     spawnedChildren.push(child);
     spawnHook.current?.(child);
     return child;
   };
   return { ...actual, spawn: spawn as typeof actual.spawn };
 });
+
+const makeLauncherTempDirectory = (fs: FileSystem.FileSystem, options: { prefix: string }) =>
+  Effect.acquireRelease(fs.makeTempDirectory(options), (root) =>
+    // Windows can briefly report ENOTEMPTY after deleting the last child.
+    Effect.promise(() => NodeFSP.rm(root, { recursive: true, maxRetries: 5 })),
+  );
 
 const writeSparseFile = (filePath: string, size: number) =>
   Effect.gen(function* () {
@@ -142,12 +155,15 @@ it("rejects contradictory service state", () => {
   );
 });
 
-const unitPlan = (root: string, version: string) => ({
-  program: [`${root}/runtime/versions/${version}/coop-code`, "__service-launcher"],
-  baseDir: root,
-  logPath: `${root}/logs/boot-service.log`,
-  unitPath: `${root}/unit/coop.service`,
-});
+const unitPlan = (root: string, version: string) => {
+  const baseDir = root.replaceAll("\\", "/");
+  return {
+    program: [`${baseDir}/runtime/versions/${version}/coop-code`, "__service-launcher"],
+    baseDir,
+    logPath: `${baseDir}/logs/boot-service.log`,
+    unitPath: `${baseDir}/unit/coop.service`,
+  };
+};
 
 const writeFakeRuntime = (
   fs: FileSystem.FileSystem,
@@ -156,15 +172,29 @@ const writeFakeRuntime = (
   childSource: string,
 ) =>
   Effect.gen(function* () {
-    const entryPath = path.join(versionDir, "coop-code");
     yield* fs.makeDirectory(versionDir, { recursive: true });
-    yield* fs.writeFileString(entryPath, `#!${process.execPath}\n${childSource}`);
-    yield* fs.chmod(entryPath, 0o755);
+    // Let Node detect each fixture's module format even when TEMP is inside a type=module checkout.
+    yield* fs.writeFileString(path.join(versionDir, "package.json"), "{}");
+    if (HostProcess.Platform.defaultValue() === "win32") {
+      const entry = path.join(versionDir, "coop-code.exe");
+      yield* fs.writeFileString(entry, "");
+      // The Windows launcher stops children over IPC; forward that to the fixture's shutdown code.
+      yield* fs.writeFileString(
+        `${entry}.js`,
+        `${childSource}
+process.on("message", (message) => {
+  if (message.type === "stop" && !process.emit("SIGTERM")) process.exit(0);
+});`,
+      );
+    } else {
+      const entry = path.join(versionDir, "coop-code");
+      yield* fs.writeFileString(entry, `#!${process.execPath}\n${childSource}`);
+      yield* fs.chmod(entry, 0o755);
+    }
     yield* fs.writeFileString(
       path.join(versionDir, ".install-complete"),
       `${path.basename(versionDir)}\n`,
     );
-    return entryPath;
   });
 
 const runLauncher = async (root: string) => {
@@ -217,7 +247,7 @@ it.layer(NodeServices.layer)("service state persistence", (it) => {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-disk-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-disk-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "statev2.sqlite");
       let backupPath = path.join(root, "runtime", "db-backup", "disk-update");
@@ -415,7 +445,7 @@ setInterval(() => {}, 1_000);
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-env-" });
+        const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-env-" });
         const inherited = Object.freeze({
           PATH: "inherited-path",
           COOP_CODE_HOME: root,
@@ -440,9 +470,9 @@ setInterval(() => {}, 1_000);
             "COOP_CODE_HOME=/bad",
             "coop_code_home=/bad",
             "COOP_CODE_BOOT_SERVICE_UNIT=bad",
-            "coop_boot_service_unit=bad",
+            "coop_code_boot_service_unit=bad",
             "COOP_CODE_SERVICE_LAUNCHER_CONTEXT=bad",
-            "coop_service_launcher_context=bad",
+            "coop_code_service_launcher_context=bad",
           ].join("\n"),
         );
         assert.deepEqual(yield* Effect.promise(() => readServiceEnvironment(root, inherited)), {
@@ -459,7 +489,7 @@ setInterval(() => {}, 1_000);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-task-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-launcher-task-" });
       const unitPath = path.join(root, "coop-task.xml");
       const unit = renderBootServiceTask(unitPlan(root, "1.1.0"), {
         userId: "PC\\theo",
@@ -488,7 +518,7 @@ setInterval(() => {}, 1_000);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-unit-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-launcher-unit-" });
       const home = path.join(root, "home");
       const unitPath = path.join(home, "Library", "LaunchAgents", "coop.plist");
       const render = (version: string) =>
@@ -532,7 +562,7 @@ setInterval(() => {}, 1_000);
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-xdg-" });
+        const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-launcher-xdg-" });
         const home = path.join(root, "home");
         const managerUnitDir = path.join(home, ".config", "systemd", "user");
         const unitPath = path.join(managerUnitDir, "coop.service");
@@ -540,23 +570,28 @@ setInterval(() => {}, 1_000);
           renderBootServiceUnit({ ...unitPlan(root, version), unitPath });
         yield* fs.makeDirectory(managerUnitDir, { recursive: true });
         yield* fs.writeFileString(unitPath, render("1.0.0"));
-        // Fake manager: busctl reports the unit search path, systemctl reloads.
-        const bin = path.join(root, "bin");
-        yield* fs.makeDirectory(bin, { recursive: true });
-        const unitPathJson = JSON.stringify({
-          type: "as",
-          data: [`${managerUnitDir}.control`, managerUnitDir, "/usr/lib/systemd/user"],
+        // The manager reports absolute slash-separated paths, including on the Windows fixture.
+        const reportedDir =
+          HostProcess.Platform.defaultValue() === "win32"
+            ? `//?/${managerUnitDir.replaceAll("\\", "/")}`
+            : managerUnitDir;
+        using execFile = vi.spyOn(NodeChildProcess, "execFile");
+        Object.defineProperty(execFile, NodeUtil.promisify.custom, {
+          configurable: true,
+          value: async (command: string, args: string[]) => {
+            assert.equal(command, "busctl");
+            assert.equal(args.at(-1), "UnitPath");
+            return { stdout: JSON.stringify({ data: [`${reportedDir}.control`, reportedDir] }) };
+          },
         });
-        yield* fs.writeFileString(
-          path.join(bin, "busctl"),
-          `#!/bin/sh\nprintf '%s\\n' '${unitPathJson}'\n`,
-        );
-        yield* fs.writeFileString(
-          path.join(bin, "systemctl"),
-          `#!/bin/sh\necho reload >> '${path.join(root, "reloads")}'\n`,
-        );
-        yield* fs.chmod(path.join(bin, "busctl"), 0o755);
-        yield* fs.chmod(path.join(bin, "systemctl"), 0o755);
+        const spawn = NodeChildProcess.spawn;
+        let reloads = 0;
+        using _manager = vi.spyOn(NodeChildProcess, "spawn").mockImplementation((...args) => {
+          if (args[0] !== "systemctl") return spawn(...args);
+          assert.deepEqual(args[1], ["--user", "daemon-reload"]);
+          reloads++;
+          return spawn(process.execPath, ["-e", ""], args[2]);
+        });
         yield* writeFakeRuntime(
           fs,
           path,
@@ -575,7 +610,6 @@ setInterval(() => {}, 1_000);
             },
           }),
         );
-        vi.stubEnv("PATH", bin);
         vi.stubEnv("HOME", home);
         // environment.d changes what services inherit, not where the manager reads units.
         vi.stubEnv("XDG_CONFIG_HOME", path.join(home, "service-config"));
@@ -586,7 +620,7 @@ setInterval(() => {}, 1_000);
         );
 
         assert.equal(yield* fs.readFileString(unitPath), render("1.1.0"));
-        assert.equal(yield* fs.readFileString(path.join(root, "reloads")), "reload\n");
+        assert.equal(reloads, 1);
       }),
   );
 
@@ -594,7 +628,7 @@ setInterval(() => {}, 1_000);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-log-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-launcher-log-" });
       const home = path.join(root, "home");
       const unitPath = path.join(home, "Library", "LaunchAgents", "coop.plist");
       const plan = unitPlan(root, "1.0.0");
@@ -635,7 +669,9 @@ setInterval(() => {}, 1_000);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-migrate-" });
+      const root = yield* makeLauncherTempDirectory(fs, {
+        prefix: "coop-service-launcher-migrate-",
+      });
       const statePath = path.join(root, "runtime", "service-state.json");
       const activeVersion = "0.0.43-nightly.20260919.1962+build.1";
       const versionDir = path.join(root, "runtime", "versions", activeVersion);
@@ -654,10 +690,12 @@ process.exit(0);
       const restartPending = path.join(root, "runtime", ".restart-pending");
       yield* fs.writeFileString(restartPending, `${activeVersion}\n`);
 
+      const listeners = process.stderr.listenerCount("error");
       yield* Effect.promise(() =>
         expect(runLauncher(root)).rejects.toThrow("Active child exited unexpectedly (0)."),
       );
 
+      assert.equal(process.stderr.listenerCount("error"), listeners);
       assert.isTrue(yield* fs.exists(path.join(versionDir, "started")));
       assert.isFalse(yield* fs.exists(restartPending));
       assert.equal(yield* fs.readFileString(statePath), legacyContents);
@@ -668,7 +706,9 @@ process.exit(0);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-space-" });
+      const parent = yield* makeLauncherTempDirectory(fs, {
+        prefix: "coop-service-launcher-space-",
+      });
       const root = path.join(parent, "Coop data ");
       const versionDir = path.join(root, "runtime", "versions", "1.0.0");
       yield* writeFakeRuntime(
@@ -698,7 +738,9 @@ process.exit(0);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-reject-" });
+      const root = yield* makeLauncherTempDirectory(fs, {
+        prefix: "coop-service-launcher-reject-",
+      });
       const statePath = path.join(root, "runtime", "service-state.json");
       yield* writeFakeRuntime(
         fs,
@@ -740,7 +782,9 @@ process.exit(0);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-layout-" });
+      const root = yield* makeLauncherTempDirectory(fs, {
+        prefix: "coop-service-launcher-layout-",
+      });
       const statePath = path.join(root, "runtime", "service-state.json");
       const contents = '{ "protocol": 2, "activeVersion": "1.0.0" }';
       yield* fs.makeDirectory(path.dirname(statePath), { recursive: true });
@@ -761,7 +805,9 @@ process.exit(0);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-restart-" });
+      const root = yield* makeLauncherTempDirectory(fs, {
+        prefix: "coop-service-launcher-restart-",
+      });
       const statePath = path.join(root, "runtime", "service-state.json");
       const restartPending = path.join(root, "runtime", SERVICE_RESTART_PENDING_FILE);
       yield* writeFakeRuntime(
@@ -806,7 +852,7 @@ process.exit(0);
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({
+        const root = yield* makeLauncherTempDirectory(fs, {
           prefix: "coop-service-launcher-repoint-",
         });
         const statePath = path.join(root, "runtime", "service-state.json");
@@ -904,7 +950,7 @@ process.exit(0);
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-reclaim-" });
+        const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-reclaim-" });
         const statePath = path.join(root, "runtime", "service-state.json");
         const ownerPath = path.join(root, "userdata", "server-owner.sqlite");
         yield* fs.makeDirectory(path.dirname(ownerPath), { recursive: true });
@@ -926,7 +972,9 @@ process.exit(0);
             activeVersion: "1.0.0",
           }),
         );
-        using otherOwner = new NodeSqlite.DatabaseSync(ownerPath);
+        const otherOwner = yield* Effect.acquireDisposable(
+          Effect.sync(() => new NodeSqlite.DatabaseSync(ownerPath)),
+        );
         otherOwner.exec("BEGIN EXCLUSIVE;");
         const refused = Promise.withResolvers<void>();
         const owned = Promise.withResolvers<void>();
@@ -958,12 +1006,13 @@ process.exit(0);
         const running = launcher.run().finally(() => {
           completed = true;
         });
-        yield* Effect.promise(() => refused.promise);
+        yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+        yield* Effect.promise(() => Promise.race([refused.promise, running]));
         assert.isFalse(completed);
         // An idle launcher must not make an SSH launch wait for a server it is not starting.
         assert.isFalse(yield* Effect.promise(() => serviceLauncherIsServing(root)));
         otherOwner.close();
-        yield* Effect.promise(() => owned.promise);
+        yield* Effect.promise(() => Promise.race([owned.promise, running]));
         assert.isTrue(yield* Effect.promise(() => serviceLauncherIsServing(root)));
         yield* Effect.promise(() => launcher.stop("SIGTERM"));
         yield* Effect.promise(() => running);
@@ -977,7 +1026,9 @@ process.exit(0);
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-reclaim-update-" });
+        const root = yield* makeLauncherTempDirectory(fs, {
+          prefix: "coop-service-reclaim-update-",
+        });
         const statePath = path.join(root, "runtime", "service-state.json");
         const ownerPath = path.join(root, "userdata", "server-owner.sqlite");
         const databasePath = path.join(root, "userdata", "state.sqlite");
@@ -1017,7 +1068,9 @@ process.exit(0);
             },
           }),
         );
-        using otherOwner = new NodeSqlite.DatabaseSync(ownerPath);
+        const otherOwner = yield* Effect.acquireDisposable(
+          Effect.sync(() => new NodeSqlite.DatabaseSync(ownerPath)),
+        );
         otherOwner.exec("BEGIN EXCLUSIVE;");
         const refused = Promise.withResolvers<void>();
         const active = Promise.withResolvers<void>();
@@ -1046,7 +1099,8 @@ process.exit(0);
           { stateDirOwnerPollMs: 10 },
         );
         const running = launcher.run();
-        yield* Effect.promise(() => refused.promise);
+        yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+        yield* Effect.promise(() => Promise.race([refused.promise, running]));
         const idle = yield* Effect.promise(() => readServiceState(statePath));
         assert.strictEqual(idle.activeVersion, "1.0.0");
         assert.strictEqual(idle.update?.status, "pending");
@@ -1054,7 +1108,7 @@ process.exit(0);
 
         yield* fs.writeFileString(databasePath, "written by the other owner");
         otherOwner.close();
-        yield* Effect.promise(() => active.promise);
+        yield* Effect.promise(() => Promise.race([active.promise, running]));
         yield* Effect.promise(() => launcher.stop("SIGTERM"));
         yield* Effect.promise(() => running);
 
@@ -1070,7 +1124,7 @@ process.exit(0);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-stale-backup-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-stale-backup-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const ownerPath = path.join(root, "userdata", "server-owner.sqlite");
       const databasePath = path.join(root, "userdata", "state.sqlite");
@@ -1116,7 +1170,8 @@ process.exit(0);
       );
       const launcher = new Launcher(root, yield* Effect.promise(() => readServiceState(statePath)));
       const running = launcher.run();
-      yield* Effect.promise(() => refused.promise);
+      yield* Effect.addFinalizer(() => Effect.promise(() => launcher.stop("SIGTERM")));
+      yield* Effect.promise(() => Promise.race([refused.promise, running]));
       yield* Effect.promise(() => launcher.stop("SIGTERM"));
       yield* Effect.promise(() => running);
 
@@ -1132,7 +1187,7 @@ process.exit(0);
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-owned-" });
+        const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-owned-" });
         const stateDir = path.join(root, "userdata");
         const recordPath = path.join(stateDir, "server-runtime.json");
         yield* fs.makeDirectory(stateDir, { recursive: true });
@@ -1167,7 +1222,12 @@ process.exit(0);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service 100% & <test>-" });
+      const root = yield* makeLauncherTempDirectory(fs, {
+        prefix:
+          HostProcess.Platform.defaultValue() === "win32"
+            ? "coop-service 100% & test-"
+            : "coop-service 100% & <test>-",
+      });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       const activatedPath = path.join(root, "activated");
@@ -1321,7 +1381,9 @@ if (context.update?.status === "pending") {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-rollback-" });
+      const root = yield* makeLauncherTempDirectory(fs, {
+        prefix: "coop-service-launcher-rollback-",
+      });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       const observationsPath = path.join(root, "environment-observations.jsonl");
@@ -1407,28 +1469,42 @@ if (context.update?.status === "pending") {
     }),
   );
 
-  it.effect.each(["file", "symlink", "dangling symlink"] as const)(
+  it.effect.each([
+    "file",
+    ...(useDirectoryJunction
+      ? (["file through a junction", "missing file through a junction"] as const)
+      : (["symlink", "dangling symlink"] as const)),
+  ] as const)(
     "restores the database when a migrating trial exits, with the database a %s",
     (kind) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-db-" });
+        const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-launcher-db-" });
         const statePath = path.join(root, "runtime", "service-state.json");
         const databasePath = path.join(root, "userdata", "state.sqlite");
+        const junction =
+          kind === "file through a junction" || kind === "missing file through a junction";
         const databaseFile =
-          kind === "file" ? databasePath : path.join(root, "data", "original.sqlite");
-        const linkTarget = kind === "dangling symlink" ? "../original.sqlite" : databaseFile;
+          kind === "file"
+            ? databasePath
+            : path.join(root, "data", junction ? "state.sqlite" : "original.sqlite");
+        const linkTarget =
+          kind === "dangling symlink" ? path.join("..", "original.sqlite") : databaseFile;
         const original = "database before migration";
         yield* fs.makeDirectory(path.dirname(databaseFile), { recursive: true });
-        if (kind === "dangling symlink") {
+        if (junction) {
+          yield* Effect.promise(() =>
+            NodeFSP.symlink(path.dirname(databaseFile), path.dirname(databasePath), "junction"),
+          );
+        } else if (kind === "dangling symlink") {
           yield* fs.makeDirectory(path.join(root, "data", "sub"));
           yield* fs.symlink(path.join(root, "data", "sub"), path.dirname(databasePath));
         } else {
           yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
         }
         yield* fs.writeFileString(databaseFile, original);
-        if (kind !== "file") yield* fs.symlink(linkTarget, databasePath);
+        if (kind !== "file" && !junction) yield* fs.symlink(linkTarget, databasePath);
         const encodedDatabasePath = JSON.stringify(databasePath);
         const childSource = `
 import { realpathSync, unlinkSync, writeFileSync } from "node:fs";
@@ -1437,7 +1513,7 @@ if (context.update?.status === "pending") {
   writeFileSync(context.update.dbPath, "database after migration");
   writeFileSync(context.update.dbPath + "-wal", "trial wal");
   writeFileSync(context.update.dbPath + "-shm", "trial shm");
-  ${kind === "dangling symlink" ? "unlinkSync(realpathSync(context.update.dbPath));" : ""}
+  ${kind === "dangling symlink" || kind === "missing file through a junction" ? "unlinkSync(realpathSync(context.update.dbPath));" : ""}
   process.exit(1);
 } else if (context.update === undefined) {
   process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: ${encodedDatabasePath} });
@@ -1476,7 +1552,9 @@ if (context.update?.status === "pending") {
         assert.equal(state.activeVersion, "1.0.0");
         assert.equal(state.update?.status, "rolled-back");
         assert.equal(yield* fs.readFileString(databaseFile), original);
-        if (kind !== "file") assert.equal(yield* fs.readLink(databasePath), linkTarget);
+        if (junction)
+          assert.equal(yield* fs.readLink(path.dirname(databasePath)), path.dirname(databaseFile));
+        else if (kind !== "file") assert.equal(yield* fs.readLink(databasePath), linkTarget);
         assert.isFalse(yield* fs.exists(path.join(root, "original.sqlite")));
         assert.isFalse(yield* fs.exists(`${databasePath}-wal`));
         assert.isFalse(yield* fs.exists(`${databasePath}-shm`));
@@ -1492,13 +1570,23 @@ if (context.update?.status === "pending") {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
-        const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-online-" });
+        const root = yield* makeLauncherTempDirectory(fs, {
+          prefix: "coop-service-launcher-online-",
+        });
         const statePath = path.join(root, "runtime", "service-state.json");
         const databasePath = path.join(root, "userdata", "state.sqlite");
         const observationsPath = path.join(root, "observations.json");
-        yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
-        // SQLite keeps -wal beside the symlink's target, so the backup must restore it there.
-        yield* fs.symlink("actual.sqlite", databasePath);
+        if (useDirectoryJunction) {
+          const data = path.join(root, "data");
+          yield* fs.makeDirectory(data);
+          yield* Effect.promise(() =>
+            NodeFSP.symlink(data, path.dirname(databasePath), "junction"),
+          );
+        } else {
+          yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
+          // SQLite keeps -wal beside the symlink's target, so the backup must restore it there.
+          yield* fs.symlink("actual.sqlite", databasePath);
+        }
         const seed = new NodeSqlite.DatabaseSync(databasePath);
         seed.exec(`
         PRAGMA journal_mode = ${journalMode};
@@ -1609,7 +1697,7 @@ if (context.update?.status === "pending") {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-space-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-launcher-space-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       const replyPath = path.join(root, "rejection.txt");
@@ -1706,7 +1794,7 @@ if (context.update?.status === "pending") {
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-control-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-control-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       const reportPath = path.join(root, "stopped-with-marker");
@@ -1775,7 +1863,7 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.dat
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-startup-stop-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-startup-stop-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       // Recovery would roll this back: the target runtime is missing.
       const pending = {
@@ -1807,7 +1895,7 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.dat
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-backup-stop-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-backup-stop-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const childSource = "setInterval(() => {}, 1000);\n";
       for (const version of ["1.0.0", "1.1.0"]) {
@@ -1857,7 +1945,7 @@ process.send({ type: "request-update", targetVersion: "1.1.0", dbPath: paths.dat
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-exit-" });
+      const root = yield* makeLauncherTempDirectory(fs, { prefix: "coop-service-launcher-exit-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
       yield* fs.makeDirectory(path.dirname(databasePath), { recursive: true });
@@ -1917,7 +2005,9 @@ setInterval(() => {}, 1_000);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-orphan-" });
+      const root = yield* makeLauncherTempDirectory(fs, {
+        prefix: "coop-service-launcher-orphan-",
+      });
       const databasePath = path.join(root, "state.sqlite");
       yield* writeSparseFile(databasePath, 10 * 1024 ** 3);
       const backupRoot = path.join(root, "runtime", "db-backup");
@@ -1946,7 +2036,9 @@ setInterval(() => {}, 1_000);
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-service-launcher-blocker-" });
+      const root = yield* makeLauncherTempDirectory(fs, {
+        prefix: "coop-service-launcher-blocker-",
+      });
       const databasePath = path.join(root, "state.sqlite");
       yield* writeSparseFile(databasePath, 10 * 1024 ** 3);
       const check = (free: number, cloneable: boolean) =>

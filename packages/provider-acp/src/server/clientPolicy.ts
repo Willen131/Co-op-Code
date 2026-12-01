@@ -38,8 +38,7 @@ function acpPathIsWithinRoot(path: string, root: string): boolean {
 }
 
 // Canonicalize existing ancestors for symlink-aware checks of new paths; fail closed on errors.
-function acpCanonicalPathForContainment(path: string): string | undefined {
-  // realpath must resolve symlinks before ..; lexical normalization can hide traversal.
+function canonicalizeExistingAncestor(path: string): string | undefined {
   let candidate = path;
   const missingSuffix: Array<string> = [];
 
@@ -66,6 +65,33 @@ function acpCanonicalPathForContainment(path: string): string | undefined {
     missingSuffix.unshift(NodePath.basename(candidate));
     candidate = parent;
   }
+}
+
+function acpCanonicalPathForContainment(path: string): string | undefined {
+  const canonical = canonicalizeExistingAncestor(path);
+  if (
+    canonical === undefined ||
+    NodePath.sep !== "\\" ||
+    !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(path)
+  ) {
+    return canonical;
+  }
+  // Windows may collapse parent segments before resolving links. Require both interpretations to agree.
+  const root = NodePath.parse(path).root;
+  let current = root;
+  for (const component of path.slice(root.length).split(/[\\/]+/)) {
+    if (component === "..") {
+      const directory = canonicalizeExistingAncestor(current);
+      if (directory === undefined) return undefined;
+      current = NodePath.dirname(directory);
+    } else {
+      current = NodePath.join(current, component);
+    }
+  }
+  const physical = canonicalizeExistingAncestor(current);
+  return physical !== undefined && NodePath.relative(canonical, physical) === ""
+    ? physical
+    : undefined;
 }
 
 interface AcpPolicyOperation {

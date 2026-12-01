@@ -80,6 +80,7 @@ function makeWindowsRevealWindow() {
     isVisible: vi.fn(() => true),
     show: vi.fn(),
     moveTop: vi.fn(),
+    once: vi.fn(),
     focus: vi.fn(),
     getTitle: vi.fn(() => "Co-op Code (Dev)"),
     getBounds: vi.fn(() => ({ x: 100, y: 50, width: 1_200, height: 800 })),
@@ -104,6 +105,7 @@ describe("ElectronWindow", () => {
     startWindowsForegroundFocusThreadMock.mockReset().mockReturnValue({
       prepare: windowsForegroundPrepareMock,
       focus: windowsForegroundFocusMock,
+      forget: vi.fn(),
       close: windowsForegroundCloseMock,
     });
     windowsForegroundFocusMock.mockReset().mockResolvedValue(false);

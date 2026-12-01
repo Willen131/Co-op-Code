@@ -123,7 +123,7 @@ export class DesktopBrowserHost extends Context.Service<
   }
 >()("@coop-code/desktop/preview/DesktopBrowserHost") {}
 
-export const make = Effect.gen(function* () {
+function* makeHost() {
   const outbox = yield* PubSub.unbounded<DesktopBrowserEventType>();
   const pointers = yield* PubSub.sliding<{
     readonly key: DesktopBrowserTabKey;
@@ -145,7 +145,6 @@ export const make = Effect.gen(function* () {
   const drawnTabs = new Set<string>();
   const drawWaiters = new Map<string, Set<() => void>>();
   const emit = (event: DesktopBrowserEventType) => runFork(PubSub.publish(outbox, event));
-
   const nextScreenshot = (tab: AttachedTab) => {
     tab.screenshotTurn = null;
     tab.waitingScreenshots.shift()?.start();
@@ -687,17 +686,20 @@ export const make = Effect.gen(function* () {
     );
   });
 
+  // Subscribes before announcing, so no attach falls between the two.
+  const browserEvents = Stream.unwrap(
+    Effect.gen(function* () {
+      const subscription = yield* PubSub.subscribe(outbox);
+      yield* announceAll;
+      return Stream.fromSubscription(subscription);
+    }),
+  );
   return DesktopBrowserHost.of({
     pointers: Stream.fromPubSub(pointers),
     painting: Stream.fromPubSub(painting),
-    // Subscribes before announcing, so no attach falls between the two.
-    events: Stream.unwrap(
-      Effect.gen(function* () {
-        const subscription = yield* PubSub.subscribe(outbox);
-        yield* announceAll;
-        return Stream.fromSubscription(subscription);
-      }),
-    ).pipe(Stream.map((event) => lineEncoder.encode(`${encodeEvent(event)}\n`))),
+    events: browserEvents.pipe(
+      Stream.map((event) => lineEncoder.encode(`${encodeEvent(event)}\n`)),
+    ),
     handleCommandLine,
     attach,
     detach,
@@ -708,6 +710,7 @@ export const make = Effect.gen(function* () {
     humanStartedDownload,
     agentLedPage,
   });
-});
+}
 
+export const make = Effect.gen(() => makeHost());
 export const layer = Layer.effect(DesktopBrowserHost, make);

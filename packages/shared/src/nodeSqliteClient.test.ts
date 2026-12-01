@@ -640,6 +640,9 @@ const withFileClient = <A, E>(
     const path = yield* Path.Path;
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "coop-sqlite-reader-off-" });
     const filename = path.join(directory, "state.sqlite");
+    const target = path.join(directory, "writer.sqlite");
+    yield* fs.writeFileString(target, "");
+    yield* fs.symlink(target, filename);
     return yield* Effect.gen(function* () {
       return yield* setup(yield* SqlClient.SqlClient, filename);
     }).pipe(Effect.provide(SqliteClient.layer({ filename, readerWorker: true })));

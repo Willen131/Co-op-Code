@@ -31,7 +31,10 @@ function mount(
 describe("createCodeViewScrollRestore", () => {
   it("puts a remounted viewer back at its scope's position, not another scope's", () => {
     const first = viewer(10_000);
-    mount("thread-a", first).onScroll(4000, first.instance);
+    const restore = mount("thread-a", first);
+    restore.onScroll(4000, first.instance);
+    restore.attach(null);
+    restore.onScroll(0, first.instance);
     const other = viewer(10_000);
     mount("thread-b", other).onScroll(1200, other.instance);
 
@@ -73,6 +76,7 @@ describe("createCodeViewScrollRestore", () => {
     const restore = mount("thread-d", first);
     restore.onScroll(4000, first.instance);
     restore.discard();
+    restore.onScroll(0, first.instance);
 
     const again = viewer(10_000);
     mount("thread-d", again);

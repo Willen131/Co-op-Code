@@ -16,8 +16,8 @@ import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
 const normalizePathSeparators = (value: string) => value.replaceAll("\\", "/");
 const normalizeResolvedPath = (value: string) => normalizePathSeparators(value);
 
-// Windows forbids CR and LF in file names.
-const lineBreakSuffixes = HostProcess.Platform.defaultValue() === "win32" ? [] : ["\r", "\n"];
+const windows = HostProcess.Platform.defaultValue() === "win32";
+const lineBreakSuffixes = windows ? [] : ["\r", "\n"];
 const bareLayouts = [
   "bare clone",
   "dot-bare",
@@ -199,7 +199,11 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
   );
 
-  it.effect.each(["repo", "repo ", ...lineBreakSuffixes.map((suffix) => `repo${suffix}`)])(
+  it.effect.each([
+    "repo",
+    windows ? "repo with space" : "repo ",
+    ...lineBreakSuffixes.map((suffix) => `repo${suffix}`),
+  ])(
     "returns the git top-level root path when resolving from a nested workspace in %j",
     (rootName) =>
       Effect.gen(function* () {

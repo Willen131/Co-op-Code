@@ -108,7 +108,7 @@ export function subscribeToThemePreview(listener: () => void): () => void {
 }
 
 function setThemePreviewAppearance(appearance: ThemeAppearance | null): void {
-  if (themePreviewAppearance === appearance) return;
+  if (appearance === null && themePreviewAppearance === null) return;
   themePreviewAppearance = appearance;
   for (const listener of themePreviewListeners) listener();
 }

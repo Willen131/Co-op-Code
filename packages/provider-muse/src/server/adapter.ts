@@ -51,6 +51,7 @@ import {
   MuseDelta,
   MuseItemEvent,
   MuseSessionResult,
+  MuseSubscriptionUsage,
   MuseTokenUsageEvent,
   MuseTodoList,
   MuseRetryScheduled,
@@ -62,7 +63,11 @@ import {
   museApprovalOptions,
   type MuseItem,
 } from "./protocol.ts";
-import { isMuseUsageLimitFailure, museUsageLimitResetAt } from "./usageLimits.ts";
+import {
+  isMuseUsageLimitFailure,
+  museUsageLimitResetAt,
+  museUsageToLimits,
+} from "./usageLimits.ts";
 import {
   createMuseSdkHostEffect,
   MuseSdkError,
@@ -282,6 +287,7 @@ const INFORMATIONAL_NOTIFICATIONS = new Set([
 const TOOLS_WITH_NATIVE_ROWS = new Set(["write_todos", "request_user_input", "workflow"]);
 // Reminder children and other runtime items can start while the model is still retrying.
 const MODEL_OUTPUT_KINDS = new Set(["agentMessage", "reasoning", "toolCall"]);
+const decodeSubscriptionUsage = Schema.decodeUnknownOption(MuseSubscriptionUsage);
 const responseAnswerSchema = Schema.Union([Schema.String, Schema.Array(Schema.String)]);
 
 export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
@@ -293,6 +299,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
   const agentScope = yield* AgentScope;
 
+  let subscriptionUsage: MuseSubscriptionUsage | undefined;
   const protocolError = (detail: string, payload?: unknown) =>
     new ProviderAdapter.ProviderAdapterProtocolError({
       driver: MUSE_PROVIDER,
@@ -1069,10 +1076,14 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             message: detail ?? "Muse turn failed.",
             ...(usageLimited
               ? {
-                  resetAt: museUsageLimitResetAt(undefined, DateTime.toEpochMillis(completedAt), {
-                    quota,
-                    message: detail,
-                  }),
+                  resetAt: museUsageLimitResetAt(
+                    subscriptionUsage,
+                    DateTime.toEpochMillis(completedAt),
+                    {
+                      quota,
+                      message: detail,
+                    },
+                  ),
                 }
               : {}),
           });
@@ -1375,8 +1386,19 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         }
       });
       const handleNotification = Effect.fnUntraced(function* (method: string, data: unknown) {
+        if (method === "usage/changed") {
+          const decoded = decodeSubscriptionUsage(data);
+          if (
+            decoded._tag === "Some" &&
+            (!subscriptionUsage || decoded.value.observedAtMs >= subscriptionUsage.observedAtMs)
+          ) {
+            subscriptionUsage = decoded.value;
+            if (options.onUsageLimits)
+              yield* options.onUsageLimits(museUsageToLimits(subscriptionUsage));
+          }
+          return;
+        }
         const params = yield* decode(recordSchema, data);
-        if (method === "usage/changed") return;
         if (params.sessionId !== nativeSessionId) return;
         if (method === "view/gap")
           return yield* protocolError("Muse delivery gap requires session recovery");

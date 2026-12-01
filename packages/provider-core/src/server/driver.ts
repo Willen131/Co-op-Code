@@ -9,6 +9,7 @@ import type {
   ResolvedProviderInstanceEnvironment,
   ProviderInstanceId,
   ServerProvider,
+  ServerProviderUsageLimits,
   ServerProviderWorkspaceSnapshot,
 } from "@coop-code/contracts";
 import type * as Effect from "effect/Effect";
@@ -58,6 +59,11 @@ export interface ProviderInstance {
   readonly invalidateCaches?: Effect.Effect<void>;
   /** Moves a long-lived service onto a newly updated binary before its version is read back. */
   readonly afterUpdate?: Effect.Effect<void, ProviderDriverError>;
+  readonly readSubscriptionUsage?: Effect.Effect<ServerProviderUsageLimits, ProviderDriverError>;
+  readonly observedSubscriptionUsage?: {
+    readonly read: Effect.Effect<ServerProviderUsageLimits | undefined>;
+    readonly clear: Effect.Effect<void>;
+  };
   readonly consumeResetCredit?: (
     creditId: string | undefined,
   ) => Effect.Effect<ProviderConsumeResetCreditOutcome, ProviderDriverError>;

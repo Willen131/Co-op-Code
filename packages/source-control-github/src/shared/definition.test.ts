@@ -7,11 +7,11 @@ const parse = (url: string) => definition.parseChangeRequestUrl(new URL(url));
 
 describe("GitHub change request URLs", () => {
   it("reads a pull request on any host, lower-casing host and repository", () => {
-    expect(parse("https://github.com/CoopCode/CoopCode/pull/123/files?w=1#diff")).toEqual({
+    expect(parse("https://github.com/CoopCode/Coop/pull/123/files?w=1#diff")).toEqual({
       host: "github.com",
       repository: "coopcode/coop",
       number: 123,
-      repositoryUrl: "https://github.com/CoopCode/CoopCode",
+      repositoryUrl: "https://github.com/CoopCode/Coop",
     });
     expect(parse("https://GHE.Example.com:8443/acme/web/pull/42/")).toEqual({
       host: "ghe.example.com",
@@ -91,7 +91,7 @@ describe("GitHub change request URLs", () => {
     expect(candidate("https://code.github.example.com/acme/web/issues/42")).toBe(
       "https://code.github.example.com/acme/web/pull/42",
     );
-    expect(candidate("upstream issue #not-a-number")).toBeNull();
+    expect(candidate("https://github.com/example/coop/issues/not-a-number")).toBeNull();
     expect(candidate("https://code.example.test/acme/web/issues/42")).toBeNull();
   });
 });

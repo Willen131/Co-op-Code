@@ -2293,6 +2293,7 @@ describe("ChangedFilesCard", () => {
 });
 
 it("keeps concurrent approvals actionable outside collapsed work and restores settled rows", async () => {
+  await page.viewport(390, 844);
   setup();
   const fixture = makeStreamingTimelineFixture();
   const source = fixture.visibleTurnItems[4]!;
@@ -2380,6 +2381,13 @@ it("keeps concurrent approvals actionable outside collapsed work and restores se
     ).toBe("text");
   });
   await expect.element(screen.getByText("Safari", { exact: true })).toBeVisible();
+  const approvalCard = screen.getByRole("group", { name: "Command approval" }).element();
+  expect(approvalCard.scrollWidth).toBeLessThanOrEqual(approvalCard.clientWidth);
+  for (const name of ["Decline", "Allow Safari once"]) {
+    expect(
+      screen.getByRole("button", { name }).element().getBoundingClientRect().height,
+    ).toBeGreaterThanOrEqual(44);
+  }
   await click(screen.button("Why am I being asked this?"));
   await expect.element(page.getByText(/an ask rule in the agent's own settings/)).toBeVisible();
   await click(screen.button("Why am I being asked this?"));

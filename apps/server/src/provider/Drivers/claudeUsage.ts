@@ -1,8 +1,9 @@
 import type { ClaudeSettings } from "@coop-code/contracts";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
+import * as FileSystem from "effect/FileSystem";
 
-import { expandHomePath } from "@coop-code/provider-core/server/pathExpansion";
+import { localUsageHomes } from "@coop-code/provider-core/server/pathExpansion";
 import {
   parseTimestampMs,
   tokenCount,
@@ -132,7 +133,10 @@ export const claudeUsageFormat: TranscriptUsageFormat<void> = {
   parseProjected: (projected) => parseClaudeRecord(projected),
 };
 
-export const claudeUsageReader: ProviderUsageReader<ClaudeSettings, Path.Path> = {
+export const claudeUsageReader: ProviderUsageReader<
+  ClaudeSettings,
+  Path.Path | FileSystem.FileSystem
+> = {
   kind: "transcripts",
   provider: "claude",
   format: claudeUsageFormat,
@@ -140,10 +144,20 @@ export const claudeUsageReader: ProviderUsageReader<ClaudeSettings, Path.Path> =
     if (config === undefined) return [];
     const path = yield* Path.Path;
     const homeDirectory = yield* HostProcess.HomeDirectory;
-    const configured = config.homePath.trim();
-    const home = configured
-      ? expandHomePath(configured, homeDirectory)
-      : environment.CLAUDE_CONFIG_DIR?.trim() || path.join(homeDirectory, ".claude");
-    return [{ dir: path.resolve(home, "projects") }];
+    const fs = yield* FileSystem.FileSystem;
+    const roots = localUsageHomes({
+      tool: "claude",
+      explicit: config.homePath.trim() || environment.CLAUDE_CONFIG_DIR,
+      home: homeDirectory,
+      environment,
+      windows: path.sep === "\\",
+    });
+    const dirs: Array<{ dir: string }> = [];
+    for (const [index, root] of roots.entries()) {
+      const dir = path.join(root, "projects");
+      if (index === 0 || (yield* fs.exists(dir).pipe(Effect.orElseSucceed(() => false))))
+        dirs.push({ dir });
+    }
+    return dirs;
   }),
 };

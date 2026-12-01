@@ -3,6 +3,7 @@ import { CodexSettings, ProviderDriverKind } from "@coop-code/contracts";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Signature from "effect/crypto/Signature";
+import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -33,6 +34,7 @@ import {
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
+import { codexRateLimitsToLimits } from "../codexUsageLimits.ts";
 import { makeManagedServerProvider } from "@coop-code/provider-core/server/managedProvider";
 import * as ModelCatalog from "@coop-code/provider-core/server/ModelCatalog";
 import { applyCodexModelCatalog } from "../codexModelCatalog.ts";
@@ -150,7 +152,7 @@ export type CodexDriverEnv =
 export const CodexDriver: ProviderDriver<
   CodexSettings,
   CodexDriverEnv,
-  Path.Path | CodexUsageHistory.CodexUsageHistory
+  Path.Path | FileSystem.FileSystem | CodexUsageHistory.CodexUsageHistory
 > = {
   driverKind: DRIVER_KIND,
   metadata: {
@@ -350,6 +352,37 @@ export const CodexDriver: ProviderDriver<
             ),
           );
 
+    const readSubscriptionUsage = Effect.gen(function* () {
+      const { client } = yield* withCodexAppServerClient({
+        binaryPath: effectiveConfig.binaryPath,
+        homePath: effectiveConfig.homePath,
+        launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
+        cwd: process.cwd(),
+        environment: processEnv,
+      });
+      const response = yield* client.request("account/rateLimits/read", {
+        excludeResetCreditDetails: true,
+      });
+      return codexRateLimitsToLimits({
+        snapshot: response.rateLimits,
+        rateLimitsByLimitId: response.rateLimitsByLimitId,
+        checkedAt: DateTime.formatIso(yield* DateTime.now),
+      });
+    }).pipe(
+      Effect.scoped,
+      Effect.timeout("20 seconds"),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      Effect.withTracerEnabled(false),
+      Effect.mapError(
+        () =>
+          new ProviderDriverError({
+            driver: DRIVER_KIND,
+            instanceId,
+            detail: "Codex could not read subscription limits.",
+          }),
+      ),
+    );
+
     // Redemption spends account credit; serialize by the auth.json directory, keep one idempotency key
     // until the outcome, and bound the wait so a hung app-server cannot hold the account lock.
     // Auth overlays use effectiveHomePath; the continuation key would conflate them with shared homes.
@@ -423,6 +456,7 @@ export const CodexDriver: ProviderDriver<
       snapshot,
       snapshotForCwd,
       consumeResetCredit,
+      readSubscriptionUsage,
       orchestrationAdapter,
       textGeneration,
     } satisfies ProviderInstance;

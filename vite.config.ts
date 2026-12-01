@@ -152,6 +152,7 @@ export default defineConfig({
                   ...TEST_EXCLUDE,
                   ...TEST_CONFIG_PACKAGES.map((dir) => `${dir}/**`),
                   "native/kde-snap-shot/**",
+                  ".github/scripts/test-delta.test.cjs", // Runs with node --test in CI and the full offline gate.
                 ],
               },
             },

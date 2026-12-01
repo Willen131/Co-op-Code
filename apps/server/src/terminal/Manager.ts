@@ -1,6 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Crypto digest is effectful; a sync hash keeps historyPath a plain function.
 import * as NodeCrypto from "node:crypto";
 
+import { ClosedTerminals } from "./ClosedTerminals.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import {
   DEFAULT_TERMINAL_ID,
@@ -232,7 +233,10 @@ export class TerminalManager extends Context.Service<
     readonly clear: (input: TerminalClearInput) => Effect.Effect<void, TerminalError>;
 
     /** Omit terminalId to close all sessions for the thread. */
-    readonly close: (input: TerminalCloseInput) => Effect.Effect<void, TerminalError>;
+    readonly close: (
+      input: TerminalCloseInput,
+      deletedThread?: boolean,
+    ) => Effect.Effect<void, TerminalError>;
 
     readonly closeOnSettle: (input: { readonly threadId: string }) => Effect.Effect<void>;
 
@@ -1930,8 +1934,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     sessions: new Map(),
     killFibers: new Map(),
   });
-  // Keep close markers in memory so unknown IDs recover after a server restart.
-  const closedSessionKeys = new Set<string>();
+  const closedTerminals = new ClosedTerminals();
+  yield* Effect.addFinalizer(() => Effect.sync(() => closedTerminals.dispose()));
   const threadLocks = yield* KeyedLock.make<string>();
   const terminalEventListeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
   const workerScope = yield* Scope.make("sequential");
@@ -2561,7 +2565,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         for (const session of inactiveSessions.slice(0, toEvict)) {
           const key = toSessionKey(session.threadId, session.terminalId);
           sessions.delete(key);
-          closedSessionKeys.add(key);
+          closedTerminals.add(session.threadId, session.terminalId);
         }
 
         return [undefined, { ...state, sessions }] as const;
@@ -3011,7 +3015,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     yield* flushPersist(threadId, terminalId);
 
     const removed = yield* modifyManagerState((state) => {
-      closedSessionKeys.add(key);
+      closedTerminals.add(threadId, terminalId);
       if (!state.sessions.has(key)) {
         return [false, state] as const;
       }
@@ -3306,7 +3310,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       yield* modifyManagerState((state) => {
         const sessions = new Map(state.sessions);
         sessions.set(sessionKey, createdSession);
-        closedSessionKeys.delete(sessionKey);
+        closedTerminals.reopen(input.threadId, terminalId);
         return [undefined, { ...state, sessions }] as const;
       });
 
@@ -3407,7 +3411,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     const existing = yield* getSession(input.threadId, terminalId);
 
     if (Option.isNone(existing)) {
-      if (input.resume && closedSessionKeys.has(toSessionKey(input.threadId, terminalId))) {
+      if (input.resume && closedTerminals.has(input.threadId, terminalId)) {
         return null;
       }
       if (!input.cwd) {
@@ -3851,7 +3855,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }),
     );
 
-  const close: TerminalManager["Service"]["close"] = (input) =>
+  const close: TerminalManager["Service"]["close"] = (input, deletedThread) =>
     withThreadLock(
       input.threadId,
       Effect.gen(function* () {
@@ -3869,6 +3873,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
         if (input.deleteHistory) {
           yield* deleteAllHistoryForThread(input.threadId);
+          if (deletedThread) closedTerminals.markThreadDeleted(input.threadId);
         }
       }),
     );

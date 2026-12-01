@@ -44,6 +44,7 @@
         "src/bin.ts!",
         "src/claude-history-worker.ts!",
         "scripts/probe-claude-fork-local-rollback-replay.ts",
+        "scripts/prepare-scenario-browser.ts",
         "scripts/update-test-shard-weights.ts",
         "scripts/verify-background-live.ts",
         "src/provider/testFixtures/*.mjs",

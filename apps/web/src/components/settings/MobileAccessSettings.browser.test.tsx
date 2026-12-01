@@ -1,0 +1,80 @@
+import {
+  AuthSessionId,
+  type MobileAccessCommand,
+  type MobileAccessState,
+} from "@coop-code/contracts";
+import { QrCode } from "@coop-code/shared/qrCode";
+import { expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
+import "~/index.css";
+import { act, fakeTimers, render, stubGlobal } from "../../../test/render";
+import { MobileAccessSettingsPage } from "./MobileAccessSettings";
+
+it("fits the phone viewport and lets the desktop owner pair and revoke a device", async () => {
+  await page.viewport(390, 844);
+  const disabled: MobileAccessState = {
+    enabled: false,
+    status: "unchecked",
+    autoClose: true,
+    mapped: false,
+    devices: [],
+    origin: null,
+  };
+  const enabled: MobileAccessState = {
+    ...disabled,
+    enabled: true,
+    status: "available",
+    mapped: true,
+    origin: "https://a-long-workstation-name.example.ts.net",
+    devices: [
+      {
+        sessionId: AuthSessionId.make("phone"),
+        name: "Safari · iOS with a long browser name for the viewport",
+        issuedAt: 0,
+        lastActiveAt: 0,
+        connected: true,
+      },
+    ],
+  };
+  const commands: MobileAccessCommand["action"][] = [];
+  using _bridge = stubGlobal("desktopBridge", {
+    manageMobileAccess: async (input: MobileAccessCommand): Promise<MobileAccessState> => {
+      commands.push(input.action);
+      switch (input.action) {
+        case "enable":
+          return enabled;
+        case "pair":
+          return {
+            ...enabled,
+            pairing: {
+              url: enabled.origin + "/pair#token=fixture-only",
+              expiresAt: 4_102_444_800_000,
+            },
+          };
+        case "revoke":
+          return { ...enabled, devices: [] };
+        default:
+          return disabled;
+      }
+    },
+  });
+  await using _screen = await render(<MobileAccessSettingsPage />, {
+    router: "/settings/mobile-access",
+  });
+  const toggle = page.getByRole("switch", { name: "Enable Tailscale mobile access" });
+  await expect.element(toggle).not.toBeDisabled();
+  expect(commands).toEqual(["status"]);
+  await toggle.click();
+  using _timers = fakeTimers();
+  using encode = vi.spyOn(QrCode, "encodeText");
+  await page.getByRole("button", { name: "Generate pairing QR code" }).click();
+  await expect.element(page.getByRole("img", { name: "Phone pairing QR code" })).toBeVisible();
+  await act(() => vi.advanceTimersByTime(2_000));
+  expect(encode).toHaveBeenCalledTimes(1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+    document.documentElement.clientWidth,
+  );
+  await page.getByRole("button", { name: "Revoke", exact: true }).click();
+  await expect.element(page.getByText("No paired phones.")).toBeVisible();
+  expect(commands).toEqual(["status", "enable", "pair", "revoke"]);
+});

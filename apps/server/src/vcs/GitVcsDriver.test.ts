@@ -209,20 +209,24 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
       // The socket is a barrier, not a race against the speed of compression.
       const connected = Promise.withResolvers<NodeNet.Socket>();
       const sockets = new Set<NodeNet.Socket>();
+      const socketErrors: NodeJS.ErrnoException[] = [];
       let released = false;
       const server = yield* Effect.acquireRelease(
         Effect.sync(() =>
           NodeNet.createServer((socket) => {
             sockets.add(socket);
+            socket.on("error", (error) => socketErrors.push(error));
+            socket.once("close", () => sockets.delete(socket));
             connected.resolve(socket);
             // Git can run the filter again while refreshing the staged entry.
             if (released) socket.end();
           }),
         ),
         (server) =>
-          Effect.sync(() => {
+          Effect.promise(async () => {
             for (const socket of sockets) socket.destroy();
-            server.close();
+            await new Promise<void>((resolve) => server.close(() => resolve()));
+            for (const error of socketErrors) assert.equal(error.code, "ECONNRESET", error.message);
           }),
       );
       yield* Effect.promise(
@@ -270,12 +274,13 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
           ),
         ),
       );
-      const packs = (yield* fs.readDirectory(path.join(objectDirectory, "pack"))).filter(
-        (name) => name.startsWith("tmp_pack_") && name !== "tmp_pack_other_operation",
+      // Git's batch fsync puts the open pack in another temporary directory inside ours.
+      const packs = (yield* fs.readDirectory(objectDirectory, { recursive: true })).filter(
+        (entry) => path.basename(entry).startsWith("tmp_pack_"),
       );
       assert.strictEqual(packs.length, 1);
       assert.isAbove(
-        Number((yield* fs.stat(path.join(objectDirectory, "pack", packs[0]!))).size),
+        Number((yield* fs.stat(path.join(objectDirectory, packs[0]!))).size),
         1024 * 1024,
       );
       // An overlapping capture publishes the same large blob while the first
@@ -319,7 +324,7 @@ it.effect.each(["interrupt", "timeout", "success"] as const)(
         sharedPackBytes,
       );
       assert.strictEqual((yield* git(["rev-parse", concurrentRef])).stdout, concurrentOid);
-      assert.isFalse(yield* fs.exists(path.join(objectDirectory, "pack", packs[0]!)));
+      assert.isFalse(yield* fs.exists(path.join(objectDirectory, packs[0]!)));
       assert.isFalse(yield* fs.exists(objectDirectory));
       assert.strictEqual(yield* fs.readFileString(sharedPack), "owned by another Git operation");
       if (stop !== "success")

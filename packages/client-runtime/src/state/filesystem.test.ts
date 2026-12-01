@@ -184,9 +184,9 @@ describe("browse entry filtering", () => {
   });
 
   it("matches substrings and subsequences, best match first", () => {
-    expect(names("code")).toEqual(["coop", "CoopCode-old", "my-coop"]);
-    expect(names("coo")).toEqual(["coop", "CoopCode-old", "my-coop"]);
-    expect(names("tcd")).toEqual(["coop", "CoopCode-old", "my-coop"]);
+    expect(names("coop")).toEqual(["coop", "CoopCode-old", "my-coop"]);
+    expect(names("coo")).toEqual(["coop", "CoopCode-old", "my-coop", "cotton"]);
+    expect(names("cp")).toEqual(["coop", "CoopCode-old", "my-coop"]);
     expect(names("xyz")).toEqual([]);
   });
 

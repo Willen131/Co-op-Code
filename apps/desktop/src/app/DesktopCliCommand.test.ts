@@ -1,8 +1,13 @@
+// @effect-diagnostics nodeBuiltinImport:off -- The simulated Linux home uses real files and symlinks on the test drive.
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodePathLayer from "@effect/platform-node/NodePath";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Sink from "effect/Sink";
@@ -93,7 +98,29 @@ const fakePowerShell = (initial: string, inherited: Record<string, string> = {})
   return { registry, spawner };
 };
 
-it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
+// Windows accepts /dir on the current drive, but readlink returns a drive-qualified path.
+const linuxFiles = Layer.effect(
+  FileSystem.FileSystem,
+  Effect.map(FileSystem.FileSystem, (fs) => {
+    const drive = NodePath.parse(NodePath.resolve(".")).root;
+    const posixPath = (file: string) =>
+      file.startsWith(drive) ? `/${file.slice(drive.length).replaceAll("\\", "/")}` : file;
+    const temp = NodeOS.tmpdir();
+    const directory = NodePath.parse(temp).root === drive ? temp : NodePath.resolve(".");
+    return FileSystem.FileSystem.of({
+      ...fs,
+      makeTempDirectoryScoped: (options) =>
+        fs.makeTempDirectoryScoped({ directory, ...options }).pipe(Effect.map(posixPath)),
+      readLink: (link) => fs.readLink(link).pipe(Effect.map(posixPath)),
+    });
+  }),
+);
+const linuxServices =
+  HostProcess.Platform.defaultValue() === "win32"
+    ? Layer.merge(linuxFiles, NodePathLayer.layerPosix).pipe(Layer.provideMerge(NodeServices.layer))
+    : NodeServices.layer;
+
+it.layer(linuxServices)("DesktopCliCommand", (it) => {
   it.effect("links the launcher onto PATH and removes only that link", () =>
     Effect.gen(function* () {
       const env: NodeJS.ProcessEnv = { PATH: "", SHELL: "/bin/zsh" };
@@ -379,7 +406,9 @@ it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
         expect(yield* fs.exists(launcher)).toBe(true);
       }),
   );
+});
 
+it.layer(NodeServices.layer)("DesktopCliCommand", (it) => {
   it.effect("leaves the Windows PATH alone when it cannot be read", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

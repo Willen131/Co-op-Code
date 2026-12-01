@@ -38,6 +38,7 @@ const decodeRequest = Schema.decodeSync(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
 );
 const encoder = new TextEncoder();
+const isStatusProbe = (cwd: string | undefined) => /[\\/]pi-status-probe$/u.test(cwd ?? "");
 const personalSkill = {
   name: "skill:personal",
   source: "skill",
@@ -75,7 +76,7 @@ const makePiSpawner = Effect.fnUntraced(function* (
               ? {
                   commands: [
                     personalSkill,
-                    ...(cwd?.endsWith("/pi-status-probe")
+                    ...(isStatusProbe(cwd)
                       ? []
                       : [
                           {
@@ -172,10 +173,7 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
       // Discovery processes are stopped as soon as they answer, so neither may start Pi's
       // network refresh at launch.
       assert.isFalse(launches.some((launch) => launch.options.cwd === "/machine"));
-      for (const isLaunch of [
-        (cwd: string | undefined) => cwd?.endsWith("/pi-status-probe") === true,
-        (cwd: string | undefined) => cwd === "/first",
-      ]) {
+      for (const isLaunch of [isStatusProbe, (cwd: string | undefined) => cwd === "/first"]) {
         const discovery = launches.find(
           (launch) => isLaunch(launch.options.cwd) && launch.args.includes("--mode"),
         );
