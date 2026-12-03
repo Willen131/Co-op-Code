@@ -1,10 +1,18 @@
 import type { ExpertToolName, TextGeneratorKind } from "@coop-code/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientRequest } from "effect/http";
 
 import { expertError, type ExpertDelegationError } from "./expertErrors.ts";
+import {
+  ExpertOutputCaps,
+  expertOutputCacheKey,
+  lowerExpertOutputLimit,
+} from "./expertOutputLimits.ts";
+import { containsExpertCredential, containsExpertValueCredential } from "./promptSecrets.ts";
 import type { ExpertImage } from "./ExpertContext.ts";
 import {
   anthropicRequest,
@@ -40,7 +48,11 @@ export type ExpertMessage =
   | ExpertAssistantTurn
   | {
       readonly role: "tools";
-      readonly results: ReadonlyArray<{ readonly id: string; readonly content: string }>;
+      readonly results: ReadonlyArray<{
+        readonly id: string;
+        readonly tool?: string;
+        readonly content: string;
+      }>;
     };
 
 const stringField = { type: "string" };
@@ -179,11 +191,15 @@ const integer = (v: unknown) =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 const items = (v: unknown): ReadonlyArray<unknown> => (Array.isArray(v) ? v : []);
 
-function accumulator(kind: TextGeneratorKind) {
+const decodeDraft = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+function accumulator(kind: TextGeneratorKind, apiKey: string) {
   let text = "";
   let finish = "";
   let model = "";
   let ended = false;
+  let frames = 0;
+  const events = new Set<string>();
   let privateReasoning = "";
   const privateBlocks = new Map<number, RecordValue>();
   let usage: ExpertTokenUsage = { input: null, output: null, cached: null };
@@ -215,7 +231,7 @@ function accumulator(kind: TextGeneratorKind) {
   };
 
   const add = (index: number, id: string, name: string, args: string) => {
-    if (index < 0 || index >= 8) throw new Error("Too many tool calls");
+    if (index < 0 || index >= 8) throw new Error("tool_index_limit");
     const current = calls.get(index) ?? { id: "", name: "", arguments: "" };
     calls.set(index, {
       id: current.id + id,
@@ -224,19 +240,31 @@ function accumulator(kind: TextGeneratorKind) {
     });
   };
 
+  function recordFinish(reason: unknown) {
+    const stop = string(reason);
+    if (!stop) return;
+    if (finish && stop !== finish) throw new Error("conflicting_finish");
+    finish = stop;
+  }
+
   function frame(raw: string) {
     if (!raw.trim()) return;
+    frames++;
     if (raw.trim() === "[DONE]") {
+      events.add("done");
       ended = true;
       return;
     }
     const payload = record(JSON.parse(raw));
-    if (payload.error || payload.type === "error") throw new Error("Upstream stream error");
+    if (payload.error || payload.type === "error") throw new Error("provider_error_event");
     if (kind === "openaiCompatible") {
       model = string(payload.model) || model;
       use(payload.usage);
       const choice = record(items(payload.choices)[0]);
       const message = record(choice.delta ?? choice.message);
+      if (payload.usage) events.add("usage");
+      if (choice.delta || choice.message) events.add("message");
+      if (message.tool_calls) events.add("tools");
       privateReasoning += string(message.reasoning_content);
       text += string(message.content);
       for (const [n, entry] of items(message.tool_calls).entries()) {
@@ -244,7 +272,11 @@ function accumulator(kind: TextGeneratorKind) {
         const fn = record(tool.function);
         add(integer(tool.index) ?? n, string(tool.id), string(fn.name), string(fn.arguments));
       }
-      finish = string(choice.finish_reason) || finish;
+      const stop =
+        string(choice.finish_reason) ||
+        string(message.finish_reason) ||
+        string(payload.finish_reason);
+      recordFinish(stop);
       if (choice.message && finish) ended = true;
       return;
     }
@@ -265,6 +297,17 @@ function accumulator(kind: TextGeneratorKind) {
         );
       }
     };
+    if (
+      [
+        "message_start",
+        "content_block_start",
+        "content_block_delta",
+        "message_delta",
+        "message_stop",
+        "message",
+      ].includes(string(payload.type))
+    )
+      events.add(string(payload.type));
     switch (payload.type) {
       case "message_start": {
         const message = record(payload.message);
@@ -290,7 +333,7 @@ function accumulator(kind: TextGeneratorKind) {
         }
         break;
       case "message_delta":
-        finish = string(delta.stop_reason);
+        recordFinish(delta.stop_reason);
         use(payload.usage);
         break;
       case "message_stop":
@@ -299,13 +342,35 @@ function accumulator(kind: TextGeneratorKind) {
       case "message":
         model = string(payload.model);
         use(payload.usage);
-        finish = string(payload.stop_reason);
+        recordFinish(payload.stop_reason);
         ended = true;
         for (const [n, v] of items(payload.content).entries()) addBlock(record(v), n);
         break;
     }
   }
 
+  const knownFinish = [
+    "stop",
+    "end_turn",
+    "stop_sequence",
+    "tool_calls",
+    "tool_use",
+    "length",
+    "max_tokens",
+    "content_filter",
+    "sensitive",
+    "network_error",
+    "insufficient_system_resource",
+    "aborted",
+    "refusal",
+    "pause_turn",
+  ];
+  const failure = (reason: string, retryable = false) =>
+    expertError(
+      "upstream",
+      `Expert response: ${reason}; finish=${knownFinish.includes(finish) ? finish : finish ? "other" : "missing"}; events=${[...events].join(",") || "none"}; frames=${frames}; content_chars=${text.length}; reasoning_chars=${privateReasoning.length}; calls=${calls.size}; output_tokens=${usage.output ?? "unknown"}.`,
+      retryable,
+    );
   const result = () => {
     const tools = [...calls.entries()]
       .sort(([a], [b]) => a - b)
@@ -315,16 +380,37 @@ function accumulator(kind: TextGeneratorKind) {
       }));
     const toolFinish = finish === "tool_calls" || finish === "tool_use";
     if (
-      (!ended && kind === "anthropic") ||
-      (toolFinish
-        ? tools.length === 0
-        : tools.length > 0 || !["stop", "end_turn", "stop_sequence"].includes(finish)) ||
-      (!toolFinish && !text.trim()) ||
+      (finish === "length" || finish === "max_tokens") &&
+      !tools.length &&
+      (kind !== "anthropic" || ended)
+    ) {
+      const decoded = decodeDraft(text);
+      if (
+        containsExpertCredential(text, apiKey) ||
+        (Option.isSome(decoded) && containsExpertValueCredential(decoded.value, apiKey))
+      )
+        return expertError(
+          "blocked_secret",
+          "The truncated draft contains credential-like content.",
+        );
+      const error = failure("provider_stop");
+      truncatedTurns.set(error, { draft: text.trim().slice(0, 12_000), usage });
+      return error;
+    }
+    if (!finish) return failure("missing_finish", true);
+    if (!toolFinish && !["stop", "end_turn", "stop_sequence"].includes(finish))
+      return failure(
+        knownFinish.includes(finish) ? "provider_stop" : "unknown_finish",
+        ["insufficient_system_resource", "network_error"].includes(finish),
+      );
+    if (!ended && kind === "anthropic") return failure("missing_message_stop", true);
+    if (
+      toolFinish !== tools.length > 0 ||
       new Set(tools.map(({ id }) => id)).size !== tools.length ||
       tools.some(({ id, name }) => !id || !name || id.length > 128 || name.length > 64)
-    ) {
-      return null;
-    }
+    )
+      return failure("invalid_tool_sequence");
+    if (!toolFinish && !text.trim()) return failure("empty_response", true);
     return {
       role: "assistant" as const,
       text,
@@ -335,15 +421,29 @@ function accumulator(kind: TextGeneratorKind) {
       ...(privateBlocks.size ? { privateBlocks: [...privateBlocks.values()] } : {}),
     };
   };
-  return { frame, result, text: () => text };
+  return {
+    frame,
+    result,
+    failure,
+  };
 }
 
-const upstream = () =>
-  expertError("upstream", "The selected expert API did not return a complete turn.");
-const decodePreview = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.String));
-const effortTokens = { low: 1000, medium: 2400, high: 4200 } as const;
+const maxSseBodyBytes = 4 * 1024 * 1024;
+const maxJsonBodyChars = 300_000;
+// Keep partial text off serializable errors, logs and spans.
+const truncatedTurns = new WeakMap<
+  ExpertDelegationError,
+  { draft: string; usage: ExpertTokenUsage }
+>();
+export const truncatedExpertTurn = (error: ExpertDelegationError) => truncatedTurns.get(error);
 
-export const requestExpertTurn = Effect.fn("ExpertModel.turn")(function* <E, R>(
+export const glmFlashModel = "glm-5.3-flash";
+
+const effortTokens = { low: 3200, medium: 6000, high: 8192 } as const;
+
+const outputCaps = new ExpertOutputCaps();
+
+export const requestExpertTurn = Effect.fn("ExpertModel.turn")(function* (
   connection: TextGeneratorConnection,
   kind: TextGeneratorKind,
   input: {
@@ -352,13 +452,21 @@ export const requestExpertTurn = Effect.fn("ExpertModel.turn")(function* <E, R>(
     readonly messages: ReadonlyArray<ExpertMessage>;
     readonly tools: ReadonlyArray<ExpertToolName>;
     readonly effort: keyof typeof effortTokens;
-    readonly preview: (text: string) => Effect.Effect<void, E, R>;
+    readonly lengthRecovery?: boolean;
+    readonly claimRetry?: () => boolean;
+    readonly onActivity?: () => void;
   },
-): Effect.fn.Return<ExpertAssistantTurn, ExpertDelegationError | E, HttpClient.HttpClient | R> {
-  const max = effortTokens[input.effort];
-  const host = new URL(connection.baseUrl).hostname;
+): Effect.fn.Return<ExpertAssistantTurn, ExpertDelegationError, HttpClient.HttpClient> {
+  const base = new URL(connection.baseUrl);
+  const host = base.hostname;
+  const key = expertOutputCacheKey(kind, base, input.model);
+  const requested = effortTokens[input.effort];
+  const initialCap = Math.min(
+    requested,
+    outputCaps.get(key, yield* Clock.currentTimeMillis) ?? requested,
+  );
   const tools = input.tools.map((name) => ({ name, ...toolDefs[name] }));
-  const request =
+  const request = (max: number) =>
     kind === "anthropic"
       ? anthropicRequest(
           HttpClientRequest.post(endpoint(connection, "/messages")),
@@ -397,7 +505,9 @@ export const requestExpertTurn = Effect.fn("ExpertModel.turn")(function* <E, R>(
                         reasoning_effort: input.effort === "high" ? "max" : "high",
                       }),
                 }
-              : {}),
+              : input.lengthRecovery && input.model === glmFlashModel && input.effort === "low"
+                ? { reasoning_effort: input.effort, response_format: { type: "json_object" } }
+                : {}),
             messages: [
               { role: "system", content: input.system },
               ...openAiMessages(input.messages),
@@ -413,39 +523,88 @@ export const requestExpertTurn = Effect.fn("ExpertModel.turn")(function* <E, R>(
           }),
         );
   const http = yield* HttpClient.HttpClient;
-  const response = yield* http.execute(request).pipe(Effect.mapError(upstream));
+  const state = accumulator(kind, connection.apiKey);
+  const send = (cap: number) =>
+    http
+      .execute(request(cap))
+      .pipe(
+        Effect.mapError((error) =>
+          state.failure(
+            error.reason._tag === "TransportError" ? "transport_error" : "request_error",
+            error.reason._tag === "TransportError",
+          ),
+        ),
+      );
+  let response = yield* send(initialCap);
+  let reducedCap: number | undefined;
+  if (response.status === 400 || response.status === 422) {
+    let bytes = 0;
+    const body = yield* response.stream.pipe(
+      Stream.takeWhile((chunk) => (bytes += chunk.byteLength) <= 16_384),
+      Stream.decodeText(),
+      Stream.mkString,
+      Effect.option,
+    );
+    const cap =
+      bytes <= 16_384 && Option.isSome(body)
+        ? lowerExpertOutputLimit(body.value, initialCap)
+        : undefined;
+    if (cap !== undefined && (input.claimRetry?.() ?? true)) {
+      yield* Effect.logDebug("Reduced expert output budget").pipe(
+        Effect.annotateLogs({ requested_tokens: initialCap, reduced_tokens: cap }),
+      );
+      response = yield* send(cap);
+      reducedCap = cap;
+    }
+  }
   if (response.status < 200 || response.status >= 300) {
     return yield* expertError(
       "upstream",
       `The selected expert API returned HTTP ${response.status}.`,
+      response.status === 429 || (response.status >= 500 && response.status <= 599),
     );
   }
-  const state = accumulator(kind);
-  const apply = (raw: string) => Effect.try({ try: () => state.frame(raw), catch: upstream });
-  if (response.headers["content-type"]?.includes("text/event-stream")) {
+  const apply = (raw: string) =>
+    Effect.try({
+      try: () => state.frame(raw),
+      catch: (cause) =>
+        state.failure(
+          cause instanceof Error &&
+            ["tool_index_limit", "provider_error_event", "conflicting_finish"].includes(
+              cause.message,
+            )
+            ? cause.message
+            : "invalid_json_frame",
+        ),
+    });
+  const streaming = response.headers["content-type"]?.toLowerCase().includes("text/event-stream");
+  let receivedBytes = 0;
+  const body = response.stream.pipe(
+    Stream.mapError(() => state.failure("stream_interrupted", true)),
+    Stream.tap((chunk) => {
+      receivedBytes += chunk.byteLength;
+      return streaming && receivedBytes > maxSseBodyBytes
+        ? Effect.fail(
+            state.failure(
+              `response_size_limit; received_bytes=${receivedBytes}; limit_bytes=${maxSseBodyBytes}`,
+            ),
+          )
+        : Effect.void;
+    }),
+    Stream.decodeText(),
+  );
+  if (streaming) {
     let data = "";
-    let received = 0;
-    let shown = false;
     const flush = Effect.fnUntraced(function* () {
       if (data === "") return;
       yield* apply(data);
+      input.onActivity?.();
       data = "";
-      if (shown) return;
-      const match = /"summary"\s*:\s*("(?:[^"\\]|\\.)*")/u.exec(state.text());
-      if (match?.[1]) {
-        shown = true;
-        const preview = yield* decodePreview(match[1]).pipe(Effect.mapError(upstream));
-        yield* input.preview(preview);
-      }
     });
-    yield* response.stream.pipe(
-      Stream.decodeText(),
+    yield* body.pipe(
       Stream.splitLines,
-      Stream.mapError(upstream),
       Stream.runForEach(
         Effect.fnUntraced(function* (line) {
-          received += line.length;
-          if (received > 300_000) return yield* upstream();
           if (!line) yield* flush();
           else if (line.startsWith("data:")) data += (data ? "\n" : "") + line.slice(5).trimStart();
         }),
@@ -454,17 +613,24 @@ export const requestExpertTurn = Effect.fn("ExpertModel.turn")(function* <E, R>(
     yield* flush();
   } else {
     let text = "";
-    yield* response.stream.pipe(
-      Stream.decodeText(),
-      Stream.mapError(upstream),
+    yield* body.pipe(
       Stream.runForEach((part) => {
+        if (part.length) input.onActivity?.();
         text += part;
-        return text.length <= 300_000 ? Effect.void : Effect.fail(upstream());
+        return text.length <= maxJsonBodyChars
+          ? Effect.void
+          : Effect.fail(
+              state.failure(
+                `response_size_limit; received_bytes=${receivedBytes}; received_chars=${text.length}; limit_chars=${maxJsonBodyChars}`,
+              ),
+            );
       }),
     );
     yield* apply(text);
   }
   const value = state.result();
-  if (value === null) return yield* upstream();
+  if (!("role" in value)) return yield* value;
+  if (reducedCap !== undefined)
+    outputCaps.remember(key, reducedCap, yield* Clock.currentTimeMillis);
   return value;
 });

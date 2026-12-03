@@ -1,5 +1,7 @@
 # Security
 
+To report a vulnerability privately, follow the [security reporting guide](.github/SECURITY.md).
+
 The rest of this file is for agents and maintainers auditing Co-op Code or triaging
 a report. It says who is trusted with what, which boundaries a real finding
 crosses, and what is intended. The reasoning behind each boundary lives in

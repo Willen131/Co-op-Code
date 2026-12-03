@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import {
   createInboxReturnTracker,
   isThreadWorking,
+  inboxAttention,
   sortInboxThreadsByReturn,
   sortWorkingThreadsBySend,
 } from "./threadInbox.ts";
@@ -214,6 +215,8 @@ describe("createInboxReturnTracker", () => {
     expect(tracker.returnedAt(a)).toBe(12_000);
     expect(tracker.returnedAt(b)).toBeUndefined();
     vi.advanceTimersByTime(500);
+    const question = { ...a, hasPendingUserInput: true };
+    expect(sortInboxThreadsByReturn([b, question], tracker.returnedAt)).toEqual([question, b]);
     expect(sortInboxThreadsByReturn([a, b], tracker.returnedAt).map((entry) => entry.id)).toEqual([
       "b",
       "a",
@@ -235,6 +238,42 @@ describe("createInboxReturnTracker", () => {
     expect(notify).not.toHaveBeenCalled();
     expect(tracker.returnedAt(thread("a", false))).toBeUndefined();
   });
+});
+
+it("returns a reviewable PR to the inbox and drops its priority as work resumes or checks fail", () => {
+  const snapshot = {
+    state: "open",
+    isDraft: false,
+    title: "Review",
+    headBranch: "topic",
+    baseBranch: "main",
+    syncedAt: "2026-06-01T00:00:00Z",
+    updatedAt: null,
+    checksState: "passing",
+    reviewDecision: "review-required",
+  } as const;
+  const pr = {
+    source: "agent",
+    number: 8,
+    repository: "acme/app",
+    host: "github.com",
+    linkedAt: snapshot.syncedAt,
+    url: "https://github.com/acme/app/pull/8",
+    snapshot,
+    stack: null,
+  } as const;
+  const waiting = { ...thread("a", false), pullRequests: [pr] };
+  expect(inboxAttention(waiting)).toEqual({ kind: "review", pr });
+  expect(inboxAttention({ ...waiting, runtime: thread("a", true).runtime })).toBeNull();
+  expect(
+    inboxAttention({
+      ...waiting,
+      pullRequests: [{ ...pr, snapshot: { ...snapshot, checksState: "failing" } }],
+    }),
+  ).toBeNull();
+  expect(
+    inboxAttention({ ...waiting, pullRequests: [{ ...pr, source: "stack-dismissed" }] }),
+  ).toBeNull();
 });
 
 describe("sortWorkingThreadsBySend", () => {

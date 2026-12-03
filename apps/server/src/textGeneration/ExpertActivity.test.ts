@@ -24,8 +24,17 @@ import * as ExpertActivity from "./ExpertActivity.ts";
 
 it.effect("authenticates an active expert turn against the current MCP credential namespace", () =>
   Effect.gen(function* () {
+    let current = projection;
+    let currentShell = shell;
+    const records = Layer.mock(ThreadManagement.ThreadManagementService)({
+      getThreadEventSequence: () => Effect.succeed(0),
+      getThreadShell: () => Effect.sync(() => currentShell),
+      getThreadRecords: () => Effect.sync(() => current),
+    });
     const sessions = yield* McpProviderSessions.McpProviderSessions;
-    const expertActivity = yield* ExpertActivity.ExpertActivity;
+    const expertActivity = yield* ExpertActivity.ExpertActivity.pipe(
+      Effect.provide(ExpertActivity.layer.pipe(Layer.provide(records))),
+    );
     const environmentId = EnvironmentId.make("expert-activity-test");
     const providerSessionId = "mcp-credential";
     const caller: McpThreadInvocationScope = {
@@ -47,17 +56,30 @@ it.effect("authenticates an active expert turn against the current MCP credentia
     });
     const opened = yield* expertActivity.open(caller, "active");
     assert.equal(opened.threadId, threadId);
+    assert.equal(yield* opened.collectionState, "active");
+    const original = projection.runs[0]!;
+    current = { ...projection, runs: [{ ...original, status: "cancelled" }] };
+    assert.equal(yield* opened.collectionState, "cancelled");
+    current = { ...projection, runs: [{ ...original, status: "completed" }] };
+    assert.equal(yield* opened.collectionState, "unavailable");
+    current = { ...projection, runs: [{ ...original, id: RunId.make("next"), ordinal: 2 }] };
+    assert.equal(yield* opened.collectionState, "unavailable");
+    current = projection;
+    currentShell = { ...shell, latestRunId: RunId.make("next") };
+    assert.equal(yield* opened.collectionState, "unavailable");
+    currentShell = shell;
     yield* sessions.clear(threadId);
+    assert.equal(yield* opened.collectionState, "unavailable");
     const revoked = yield* expertActivity.open(caller, "revoked").pipe(Effect.flip);
     assert.equal(revoked.code, "cancelled");
   }).pipe(Effect.provide(expertActivityLayer)),
 );
 
 const threadId = ThreadId.make("expert-activity-thread");
-const shell = liveThreadShell(threadId);
-const providerThreadId = ProviderThreadId.make("runtime-provider-thread");
 const runId = RunId.make("expert-activity-run");
-const projection = {
+const shell = liveThreadShell(threadId, { activeRunId: runId });
+const providerThreadId = ProviderThreadId.make("runtime-provider-thread");
+const projection: OrchestrationV2ThreadProjection = {
   ...idleThreadProjection(shell),
   runs: [
     {
@@ -97,18 +119,9 @@ const projection = {
       updatedAt: shell.updatedAt,
     },
   ],
-} satisfies OrchestrationV2ThreadProjection;
-const expertActivityLayer = ExpertActivity.layer.pipe(
-  Layer.provideMerge(
-    Layer.mergeAll(
-      NodeCrypto.layer,
-      McpProviderSessions.layer,
-      Layer.mock(ThreadManagement.ThreadManagementService)({
-        getThreadEventSequence: () => Effect.succeed(0),
-        getThreadShell: () => Effect.succeed(shell),
-        getThreadRecords: () => Effect.succeed(projection),
-      }),
-      Layer.mock(Orchestrator.OrchestratorV2)({ streamStoredEventsFrom: () => Stream.never }),
-    ),
-  ),
+};
+const expertActivityLayer = Layer.mergeAll(
+  NodeCrypto.layer,
+  McpProviderSessions.layer,
+  Layer.mock(Orchestrator.OrchestratorV2)({ streamStoredEventsFrom: () => Stream.never }),
 );

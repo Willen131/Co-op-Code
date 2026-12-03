@@ -18,6 +18,7 @@ export const ExpertProfile = Schema.Struct({
   maxContextChars: Schema.optionalKey(
     PositiveInt.check(Schema.isBetween({ minimum: 2000, maximum: 64_000 })),
   ),
+  reviewBeforeSend: Schema.optionalKey(Schema.Boolean),
   allowWorkspaceContext: Schema.optionalKey(Schema.Boolean),
   allowWorkspaceWrites: Schema.optionalKey(Schema.Boolean),
 });
@@ -61,7 +62,13 @@ export const ExpertDelegationEnvelope = Schema.Struct({
     delegate_session_id: Schema.optionalKey(short),
   }),
   task: Schema.Struct({
-    purpose: Schema.Literals(["research", "analysis"]),
+    purpose: Schema.optionalKey(Schema.Literals(["research", "analysis"])),
+    display_title: Schema.optionalKey(
+      TrimmedNonEmptyString.check(Schema.isMaxLength(64)).annotate({
+        description:
+          "Short public heading naming this question. Omit paths, code, URLs and credentials.",
+      }),
+    ),
     objective: TrimmedNonEmptyString.check(Schema.isMaxLength(12_000)),
     constraints: Schema.optionalKey(Schema.Array(short).check(Schema.isMaxLength(12))),
     output_contract: Schema.optionalKey(TrimmedNonEmptyString.check(Schema.isMaxLength(2000))),
@@ -73,6 +80,9 @@ export const ExpertDelegationEnvelope = Schema.Struct({
     Schema.Struct({
       access: Schema.optionalKey(Schema.Literals(["read_only", "workspace_write"])),
       allowed_tools: Schema.optionalKey(Schema.Array(ExpertToolName).check(Schema.isMaxLength(5))),
+      max_context_chars: Schema.optionalKey(
+        PositiveInt.check(Schema.isBetween({ minimum: 2000, maximum: 64_000 })),
+      ),
       max_tool_rounds: Schema.optionalKey(NonNegativeInt.check(Schema.isLessThanOrEqualTo(8))),
       timeout_ms: Schema.optionalKey(
         PositiveInt.check(Schema.isBetween({ minimum: 1000, maximum: 600_000 })),
@@ -133,6 +143,7 @@ export const ExpertDelegationResult = Schema.Struct({
     tool_rounds: NonNegativeInt,
     latency_ms: NonNegativeInt,
   }),
+  next_action_hint: Schema.optionalKey(Schema.String),
   error: Schema.optionalKey(
     Schema.Struct({
       code: ExpertDelegationErrorCode,
@@ -142,8 +153,61 @@ export const ExpertDelegationResult = Schema.Struct({
 });
 export type ExpertDelegationResult = typeof ExpertDelegationResult.Type;
 
+export const ExpertRunQuery = Schema.Struct({
+  delegate_run_id: short,
+  after_revision: Schema.optionalKey(NonNegativeInt),
+  wait_ms: Schema.optionalKey(NonNegativeInt.check(Schema.isLessThanOrEqualTo(60_000))),
+});
+export type ExpertRunQuery = typeof ExpertRunQuery.Type;
+
+export const ExpertRunSnapshot = Schema.Struct({
+  revision: NonNegativeInt,
+  delegate_run_id: short,
+  stage: Schema.Literals([
+    "preparing",
+    "reading_sources",
+    "awaiting_model",
+    "running_tool",
+    "awaiting_approval",
+    "finalizing",
+    "finished",
+  ]),
+  tool: Schema.NullOr(ExpertToolName),
+  last_activity_at_ms: NonNegativeInt,
+  context_limit_chars: Schema.NullOr(NonNegativeInt),
+  remaining_tool_chars: Schema.NullOr(NonNegativeInt),
+  tool_rounds: NonNegativeInt,
+  result: Schema.NullOr(ExpertDelegationResult),
+});
+export type ExpertRunSnapshot = typeof ExpertRunSnapshot.Type;
+
+export const ExpertRunUnchanged = Schema.Struct({
+  delegate_run_id: short,
+  stage: Schema.Literal("unchanged"),
+  revision: NonNegativeInt,
+  last_activity_at_ms: NonNegativeInt,
+});
+export type ExpertRunUnchanged = typeof ExpertRunUnchanged.Type;
+
+export const ExpertActivityPurpose = Schema.Literals([
+  "research",
+  "compare_sources",
+  "analysis",
+  "review_changes",
+  "analyze_files",
+]);
+export type ExpertActivityPurpose = typeof ExpertActivityPurpose.Type;
+
+export const ExpertActivityTitle = TrimmedNonEmptyString.check(
+  Schema.isMaxLength(64),
+  Schema.isPattern(/^[\p{L}\p{N}](?:[\p{L}\p{M}\p{N} -]|(?<=\d)\.(?=\d))*$/u),
+);
+export const ExpertActivityModel = TrimmedNonEmptyString.check(
+  Schema.isPattern(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/u),
+);
+
 export const ApiDelegationProgress = Schema.Struct({
-  kind: Schema.Literals(["reasoning_delta", "tool_activity", "content_delta"]),
+  kind: Schema.Literals(["reasoning_delta", "tool_activity", "content_delta", "context_preview"]),
   text: Schema.String,
   elapsedMs: Schema.optionalKey(NonNegativeInt),
 });

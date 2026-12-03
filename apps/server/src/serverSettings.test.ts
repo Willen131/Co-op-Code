@@ -1,6 +1,6 @@
 import { deriveProviderInstanceConfigMap } from "./provider/ProviderInstanceRegistryHydration.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeServices from "@effect/platform-node/NodeServices";
+import { testNodeServices } from "@coop-code/shared/testing/nodeServices";
 import {
   DEFAULT_SERVER_SETTINGS,
   globalIdleCompaction,
@@ -142,7 +142,7 @@ function strictSecretReferencePaths(
   return [];
 }
 
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings", (it) => {
+it.layer(Layer.mergeAll(testNodeServices, NodeCrypto.layer))("server settings", (it) => {
   it.effect("serializes concurrent model preference edits without cancelling duplicate adds", () =>
     Effect.gen(function* () {
       const service = yield* ServerSettingsModule.ServerSettingsService;
@@ -2478,7 +2478,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
   );
 });
 
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
+it.layer(Layer.mergeAll(testNodeServices, NodeCrypto.layer))(
   "server settings under a managed policy",
   (it) => {
     const policy: ManagedPolicyDocument = {
@@ -2759,7 +2759,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   },
 );
 
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
+it.layer(Layer.mergeAll(testNodeServices, NodeCrypto.layer))(
   "server settings under a provider policy",
   (it) => {
     const claude = ProviderDriverKind.make("claudeAgent");
@@ -2981,7 +2981,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   },
 );
 
-it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
+it.layer(Layer.mergeAll(testNodeServices, NodeCrypto.layer))(
   "server settings under a runtime mode ceiling",
   (it) => {
     const claude = ProviderDriverKind.make("claudeAgent");
@@ -3236,7 +3236,7 @@ it.live("reloads a symlinked settings file after its target directory is replace
     Effect.scoped,
     // @effect-diagnostics-next-line multipleEffectProvide:off -- the settings layer reads the Node services provided below.
     Effect.provide(layerServerSettings()),
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Effect.provide(Layer.mergeAll(testNodeServices, NodeCrypto.layer)),
   ),
 );
 
@@ -3275,7 +3275,7 @@ it.effect("starts with symlinked settings when the settings directory watch fail
       const settings = yield* service.getSettings;
       assert.equal(settings.responseStreamingMode, "paragraph");
     }).pipe(Effect.provide(settingsLayer));
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(Effect.provide(Layer.mergeAll(testNodeServices, NodeCrypto.layer))),
 );
 
 it.effect("publishes edits made before the restored settings watch is registered", () =>
@@ -3354,7 +3354,7 @@ it.effect("publishes edits made before the restored settings watch is registered
       const published = yield* changes.pipe(Stream.runHead);
       assert.equal(Option.getOrThrow(published).responseStreamingMode, "paragraph");
     }).pipe(Effect.provide(settingsLayer));
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(Effect.provide(Layer.mergeAll(testNodeServices, NodeCrypto.layer))),
 );
 
 it.effect("persists usage monitoring options and defaults legacy settings to manual and off", () =>
@@ -3444,7 +3444,7 @@ it.effect("persists usage monitoring options and defaults legacy settings to man
   }).pipe(
     Effect.provide(
       layerServerSettings().pipe(
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provideMerge(Layer.mergeAll(testNodeServices, NodeCrypto.layer)),
       ),
     ),
   ),

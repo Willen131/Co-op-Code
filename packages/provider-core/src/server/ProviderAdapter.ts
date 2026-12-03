@@ -173,6 +173,7 @@ export const ProviderAdapterV2Event = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("plan.updated"),
+    observedAt: Schema.optional(Schema.DateTimeUtc),
     driver: ProviderDriverKind,
     plan: OrchestrationV2PlanArtifact,
   }),

@@ -56,7 +56,7 @@ import {
 } from "../../modelSelection";
 import { useTextGenerationTargets } from "../../textGenerators";
 import { ensureLocalApi, readLocalApi } from "../../localApi";
-import { isMacPlatform } from "../../lib/utils";
+import { isMacPlatform, isWindowsPlatform } from "../../lib/utils";
 import { useEnvironmentProviders, usePrimaryEnvironmentId } from "../../state/environments";
 import { EMPTY_SERVER_PROVIDERS } from "../../state/server";
 import { Button } from "../ui/button";
@@ -294,6 +294,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     ...(settings.confirmThreadDelete !== DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete
       ? [gt("Delete confirmation")]
       : []),
+    ...(settings.closeToTray !== DEFAULT_UNIFIED_SETTINGS.closeToTray
+      ? [gt("Close to system tray")]
+      : []),
     ...(settings.confirmQuit !== DEFAULT_UNIFIED_SETTINGS.confirmQuit ? [gt("Quit shortcut")] : []),
     ...(isTextGenerationModelDirty ? [gt("Text generation model")] : []),
     ...(settings.threadTitleInstructions !== DEFAULT_UNIFIED_SETTINGS.threadTitleInstructions
@@ -407,6 +410,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       confirmTerminalClose: DEFAULT_UNIFIED_SETTINGS.confirmTerminalClose,
       confirmThreadDelete: DEFAULT_UNIFIED_SETTINGS.confirmThreadDelete,
       confirmThreadUnpin: DEFAULT_UNIFIED_SETTINGS.confirmThreadUnpin,
+      closeToTray: DEFAULT_UNIFIED_SETTINGS.closeToTray,
       confirmQuit: DEFAULT_UNIFIED_SETTINGS.confirmQuit,
       textGenerationModelSelection: DEFAULT_UNIFIED_SETTINGS.textGenerationModelSelection,
       threadTitleInstructions: DEFAULT_UNIFIED_SETTINGS.threadTitleInstructions,
@@ -880,6 +884,18 @@ export function GeneralSettingsPanel() {
             />
           }
         />
+        {isElectron && isWindowsPlatform(navigator.platform) && (
+          <SettingsRow
+            {...setting("close-to-tray")}
+            control={
+              <Switch
+                checked={settings.closeToTray}
+                onCheckedChange={(checked) => updateSettings({ closeToTray: Boolean(checked) })}
+                aria-label={gt("Close to system tray")}
+              />
+            }
+          />
+        )}
         {isElectron ? (
           <SettingsRow
             {...setting("quit-confirmation")}

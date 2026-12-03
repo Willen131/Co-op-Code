@@ -979,6 +979,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["ask before delete stop process shell console history"],
   },
   {
+    id: "close-to-tray",
+    title: msg("Close to system tray"),
+    to: "/settings/general",
+    searchTerms: ["windows minimize close background tray exit"],
+    desktopOnly: true,
+    windowsOnly: true,
+  },
+  {
     id: "quit-confirmation",
     title: msg("Quit shortcut"),
     to: "/settings/general",

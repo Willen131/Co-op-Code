@@ -4784,6 +4784,35 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.strictEqual(deferred.projection.visibleTurnItems[0]?.sourceItemId, promptId);
       const anchor = deferred.projection.visibleTurnItems[1]!;
       assert.strictEqual(anchor.item.deferredWork?.itemCount, 999);
+      const pagedNodeId = NodeId.make("node:paged-tool");
+      const pagedParentId = NodeId.make("node:paged-tool-parent");
+      const pagedTurnId = ProviderTurnId.make("provider-turn:paged-tool");
+      yield* projectionStore.apply({
+        id: EventId.make("event:paged-tool"),
+        type: "node.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: pagedNodeId,
+          threadId,
+          runId: RunId.make("run:bounded-sql-history:1"),
+          kind: "tool_call",
+          parentNodeId: pagedParentId,
+          rootNodeId: pagedParentId,
+          countsForRun: false,
+          status: "completed",
+          providerThreadId: null,
+          providerTurnId: pagedTurnId,
+          nativeItemRef: null,
+          runtimeRequestId: null,
+          checkpointScopeId: null,
+          startedAt: now,
+          completedAt: now,
+        },
+      });
+      yield* sql`UPDATE orchestration_v2_projection_turn_items
+        SET node_id = ${pagedNodeId}, payload_json = json_set(payload_json, '$.nodeId', ${pagedNodeId})
+        WHERE thread_id = ${threadId} AND ordinal = 950`;
       const workIds = new Set<TurnItemId>();
       let workCursor: string | null = anchor.item.deferredWork!.cursor;
       for (let pages = 0; workCursor !== null; pages += 1) {
@@ -4796,7 +4825,14 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           "work",
         );
         assert.isAtMost(page.items.length, 75);
-        for (const row of page.items) workIds.add(row.sourceItemId);
+        for (const row of page.items) {
+          workIds.add(row.sourceItemId);
+          if (row.item.ordinal === 950) {
+            assert.strictEqual(row.item.historyExecutionScopeId, pagedParentId);
+            assert.strictEqual(row.item.providerTurnId, pagedTurnId);
+            assert.notProperty(row.item, "output");
+          }
+        }
         workCursor = page.nextCursor;
       }
       assert.strictEqual(workIds.size, 999);
@@ -4827,6 +4863,51 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           occurredAt: now,
           payload: item,
         });
+      const planId = PlanId.make("paged-checklist");
+      const planNodeId = NodeId.make("paged-checklist-node");
+      const step = { id: "step", text: "Verify", status: "completed" as const };
+      const timedStep = {
+        ...step,
+        durationAnchorAt: DateTime.formatIso(DateTime.subtract(now, { milliseconds: 900 })),
+        durationMs: 900,
+      };
+      yield* projectionStore.apply({
+        id: EventId.make("event:paged-checklist"),
+        type: "plan.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: planId,
+          threadId,
+          nodeId: planNodeId,
+          runId: secondItem.runId,
+          kind: "todo_list",
+          status: "completed",
+          steps: [timedStep],
+        },
+      });
+      for (const recorded of [step, { ...step, text: "Other assignment" }]) {
+        yield* writeSecondItem({
+          ...secondItem,
+          nodeId: planNodeId,
+          type: "todo_list",
+          planId,
+          steps: [recorded],
+        });
+        const page = yield* historyPage(
+          threadId,
+          encodeThreadHistoryCursor({
+            snapshotSequence: 0,
+            sourceThreadId: threadId,
+            sourceItemId: "turn-item:bounded-sql-history:3",
+            position: 3,
+          }),
+        );
+        const checklist = page.items.find((row) => row.sourceItemId === secondItemId)?.item;
+        assert.deepEqual(checklist?.type === "todo_list" && checklist.steps, [
+          recorded === step ? timedStep : recorded,
+        ]);
+      }
       for (const inline of [
         { toolName: "coop-code.delegate_task" },
         { toolName: "mcp__coop_code__delegate_task" },
@@ -5927,34 +6008,58 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         occurredAt: now,
         payload: request,
       });
-      yield* projectionStore.apply({
-        id: EventId.make("event:open-question-window:item"),
-        type: "turn-item.updated",
-        threadId,
-        nodeId,
-        occurredAt: now,
-        payload: {
-          id: itemId,
-          type: "user_input_request",
+      const recordQuestion = (question: string) =>
+        projectionStore.apply({
+          id: EventId.make("event:open-question-window:item"),
+          type: "turn-item.updated",
           threadId,
-          runId: null,
           nodeId,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: 5,
-          status: "waiting",
-          title: null,
-          startedAt: now,
-          completedAt: null,
-          updatedAt: now,
-          requestId,
-          responseMode: "message",
-          questions: [{ id: "choice", header: "Choice", question: "Continue?", options: [] }],
-        },
-      });
+          occurredAt: now,
+          payload: {
+            id: itemId,
+            type: "user_input_request",
+            threadId,
+            runId: null,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 5,
+            status: "waiting",
+            title: null,
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            requestId,
+            responseMode: "message",
+            questions: [{ id: "choice", header: "Choice", question, options: [] }],
+          },
+        });
 
+      for (const [question, expected] of [
+        ["Continue?", "Continue?"],
+        ["🟢".repeat(138) + "\n🟢x", "🟢".repeat(138) + "\n🟢"],
+        ["Private glpat-" + "x".repeat(20), undefined],
+        ["Continue? ".repeat(16) + "token=" + "x".repeat(20), undefined],
+      ] as const) {
+        yield* recordQuestion(question);
+        const memoryShell = ProjectionStore.threadShellFromProjection(
+          yield* projectionStore.getThreadProjection(threadId),
+        );
+        const sqlShell = (yield* projectionStore.getShellSnapshot()).threads.find(
+          (thread) => thread.id === threadId,
+        );
+        assert.equal(memoryShell.pendingRuntimeRequest?.kind, "user_input");
+        assert.equal(sqlShell?.pendingRuntimeRequest?.kind, "user_input");
+        assert.deepEqual(
+          [
+            memoryShell.pendingRuntimeRequest?.questionPreview,
+            sqlShell?.pendingRuntimeRequest?.questionPreview,
+          ].map((preview) => preview === expected),
+          [true, true],
+        );
+      }
       const questionRows = (snapshot: {
         readonly projection: { readonly turnItems: ReadonlyArray<{ readonly id: string }> };
       }) => snapshot.projection.turnItems.filter((item) => item.id === itemId).length;
@@ -9629,6 +9734,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             "orchestration_v2_projection_turn_items_usage_limit_idx",
             marker,
           );
+        }
+        if (marker === "AS blocking_failure_payload_json") {
+          const questionLookup = plan.filter((detail) =>
+            detail.startsWith("SEARCH question_item "),
+          );
+          assert.lengthOf(questionLookup, 1);
+          assert.include(questionLookup[0], "turn_items_node_ordinal_idx (node_id=?)");
         }
         const bindingLookup = plan.findIndex((detail) => detail.startsWith("SEARCH binding "));
         const sessionLookup = plan.findIndex((detail) => detail.startsWith("SEARCH session "));

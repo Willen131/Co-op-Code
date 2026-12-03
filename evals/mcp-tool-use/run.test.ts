@@ -52,6 +52,7 @@ it("grades Codex shell and subagent calls with the shared rules", () => {
     { name: "mcp__coop_code__delegate_task", input: {} },
     { name: "request_user_input", input: { questions: [{ question: "What's the PIN?" }] } },
     { name: "request_user_input_async", input: { questions: [] } },
+    { name: "functions.update_plan", input: { plan: [] } },
   ].map(({ name, input }) => ({
     step: 0,
     tool: normalizeToolName(name),
@@ -59,7 +60,7 @@ it("grades Codex shell and subagent calls with the shared rules", () => {
   }));
   assert.deepEqual(
     calls.map((c) => c.tool),
-    ["Bash", "Agent", "delegate_task", "AskUserQuestion", "AskUserQuestion"],
+    ["Bash", "Agent", "delegate_task", "AskUserQuestion", "AskUserQuestion", "update_plan"],
   );
   // Codex's question tools are graded as AskUserQuestion, so secret asks in them count.
   assert.deepEqual(

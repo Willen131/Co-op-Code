@@ -1935,6 +1935,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           });
           yield* emitProviderEvent({
             type: "plan.updated",
+            observedAt: now,
             driver: OPENCODE_PROVIDER,
             plan: {
               id: planId,

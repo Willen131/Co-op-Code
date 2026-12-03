@@ -8562,7 +8562,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     }),
                   ]),
               emitProviderEvent({ type: "node.updated", driver: CLAUDE_PROVIDER, node }),
-              emitProviderEvent({ type: "plan.updated", driver: CLAUDE_PROVIDER, plan }),
+              emitProviderEvent({
+                type: "plan.updated",
+                observedAt: turnItem.updatedAt,
+                driver: CLAUDE_PROVIDER,
+                plan,
+              }),
               emitProviderEvent({ type: "turn_item.updated", driver: CLAUDE_PROVIDER, turnItem }),
             ],
             { concurrency: 1 },

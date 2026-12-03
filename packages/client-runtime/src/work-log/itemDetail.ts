@@ -128,6 +128,7 @@ function formatToolValue(
 }
 
 export function toolCallLines(input: {
+  readonly toolName?: string | null | undefined;
   readonly command?: string | undefined;
   readonly args?: unknown;
 }): {
@@ -139,7 +140,7 @@ export function toolCallLines(input: {
     const command = input.command.trim();
     return { command: command || null, args: null, argsText: null };
   }
-  const args = input.args;
+  const args = input.toolName === "expert_api_activity" ? undefined : input.args;
   if (isRecord(args) && !isSummarizedValue(args)) {
     const entries = Object.entries(args).flatMap(
       ([key, value]): Array<readonly [string, string]> => {
@@ -275,7 +276,12 @@ export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
     case "web_search":
       return (item.results?.length ?? 0) > 0 || (item.patterns?.length ?? 0) > 0;
     case "dynamic_tool":
-      return item.outputOmitted === true || toolCallHasLines(toolCallLines({ args: item.input }));
+      return (
+        item.outputOmitted === true ||
+        (item.toolName === "expert_api_activity"
+          ? Boolean(turnItemOutputText(item))
+          : toolCallHasLines(toolCallLines({ args: item.input })))
+      );
     case "approval_request":
       return Boolean(item.prompt?.trim());
     case "user_input_request":

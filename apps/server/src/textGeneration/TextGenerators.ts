@@ -1,6 +1,7 @@
 import {
   defaultApiDelegationProfile,
   type ApiDelegationInput,
+  type ExpertProfile,
   type ListTextGeneratorModelsInput,
   type ListTextGeneratorModelsResult,
   type ProviderInstanceId,
@@ -23,7 +24,8 @@ import * as SecretResolverLayer from "../secrets/SecretResolver.ts";
 import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
-import { containsDelegationSecret } from "./promptSecrets.ts";
+import { expertContextScope } from "./expertActivityLabel.ts";
+import { containsExpertCredential, containsExpertValueCredential } from "./promptSecrets.ts";
 import { searchPublicPages } from "./publicSearch.ts";
 import { requestExpertTurn } from "./expertModelTurns.ts";
 import { expertError, type ExpertDelegationError } from "./expertErrors.ts";
@@ -35,18 +37,27 @@ import {
   TextGeneratorRequestError,
 } from "./textGeneratorDrivers.ts";
 
+type PreviewDelegation = (
+  target: ExpertProfile,
+  scope: string,
+  apiKey: TextGeneratorConfig["apiKey"],
+) => Effect.Effect<boolean>;
+
 /** Text generators configured in settings: model APIs that generate text but cannot run agents. */
 export class TextGenerators extends Context.Service<
   TextGenerators,
   {
-    readonly delegate: (input: ApiDelegationInput) => Effect.Effect<ApiDelegationResult>;
+    readonly delegate: (
+      input: ApiDelegationInput,
+      preview?: PreviewDelegation,
+    ) => Effect.Effect<ApiDelegationResult>;
+    readonly resolveExpertConfig: (
+      config: TextGeneratorConfig,
+    ) => Effect.Effect<TextGeneratorConfig, ExpertDelegationError>;
     readonly expertTurn: (
       config: TextGeneratorConfig,
-      input: Parameters<typeof requestExpertTurn<never, never>>[2],
-    ) => Effect.Effect<
-      Effect.Success<ReturnType<typeof requestExpertTurn<never, never>>>,
-      ExpertDelegationError
-    >;
+      input: Parameters<typeof requestExpertTurn>[2],
+    ) => Effect.Effect<Effect.Success<ReturnType<typeof requestExpertTurn>>, ExpertDelegationError>;
     /** The runner for a text generator id, or undefined when the id names no text generator. */
     readonly runner: (
       id: ProviderInstanceId,
@@ -109,16 +120,10 @@ export const make = Effect.gen(function* () {
     return { baseUrl: config.baseUrl, apiKey, label } satisfies TextGeneratorConnection;
   });
 
-  const delegate = Effect.fn("TextGenerators.delegate")(function* (input: ApiDelegationInput) {
-    if (
-      containsDelegationSecret(input.prompt) ||
-      containsDelegationSecret(input.searchQuery ?? "")
-    ) {
-      return {
-        status: "blocked_secret",
-        error: "Remove credentials and use only public information before retrying.",
-      } as const;
-    }
+  const delegate = Effect.fn("TextGenerators.delegate")(function* (
+    input: ApiDelegationInput,
+    preview?: PreviewDelegation,
+  ) {
     const settings = yield* settingsService.getSettings.pipe(Effect.orElseSucceed(() => undefined));
     const delegation = settings?.apiDelegation;
     const target = delegation && defaultApiDelegationProfile(delegation);
@@ -130,6 +135,22 @@ export const make = Effect.gen(function* () {
         error: "Enable API delegation and select an enabled text generator and model in Settings.",
       } as const;
     }
+
+    const connection = yield* connect(config).pipe(Effect.option);
+    if (connection._tag === "None")
+      return {
+        status: "unavailable",
+        error: "The expert credentials could not be loaded.",
+      } as const;
+    const apiKey = connection.value.apiKey;
+    if (
+      containsExpertValueCredential(input, apiKey) ||
+      containsExpertCredential(target.model, apiKey)
+    )
+      return {
+        status: "blocked_secret",
+        error: "Remove credentials from the delegation request.",
+      } as const;
 
     const query = input.searchQuery ?? input.prompt.slice(0, 500);
     const official =
@@ -156,24 +177,41 @@ export const make = Effect.gen(function* () {
       input.prompt,
       ...sources.map(({ title, url, excerpt }) => `${title}\n${url}\n${excerpt}`),
     ].join("\n\n");
-    return yield* connect(config).pipe(
-      Effect.flatMap((connection) =>
-        TEXT_GENERATOR_DRIVERS[config.kind].generate(connection, target.model, prompt),
-      ),
-      Effect.provideService(HttpClient.HttpClient, http),
-      Effect.match({
-        onFailure: (): ApiDelegationResult => ({
-          status: "unavailable",
-          error:
-            "The selected model API did not return a usable answer. Check its configuration and connection.",
+    if (containsExpertCredential(prompt, apiKey))
+      return {
+        status: "blocked_secret",
+        error: "Remove credentials from the selected context.",
+      } as const;
+    if (
+      preview
+        ? !(yield* preview(
+            target,
+            expertContextScope(prompt.length, { sources: sources.length }),
+            apiKey,
+          ))
+        : target.reviewBeforeSend
+    )
+      return { status: "unavailable", error: "The expert context was not approved." } as const;
+    return yield* TEXT_GENERATOR_DRIVERS[config.kind]
+      .generate(connection.value, target.model, prompt)
+      .pipe(
+        Effect.provideService(HttpClient.HttpClient, http),
+        Effect.match({
+          onFailure: (): ApiDelegationResult => ({
+            status: "unavailable",
+            error:
+              "The selected model API did not return a usable answer. Check its configuration and connection.",
+          }),
+          onSuccess: (answerMarkdown): ApiDelegationResult =>
+            containsExpertCredential(answerMarkdown, apiKey)
+              ? { status: "blocked_secret", error: "The expert returned credential-like content." }
+              : {
+                  status: "ok",
+                  answerMarkdown,
+                  sources: sources.map(({ title, url }) => ({ title, url })),
+                },
         }),
-        onSuccess: (answerMarkdown): ApiDelegationResult => ({
-          status: "ok",
-          answerMarkdown,
-          sources: sources.map(({ title, url }) => ({ title, url })),
-        }),
-      }),
-    );
+      );
   });
 
   const expertTurn: TextGenerators["Service"]["expertTurn"] = Effect.fn(
@@ -293,7 +331,21 @@ export const make = Effect.gen(function* () {
     Effect.mapError((error) => new TextGeneratorError({ detail: error.detail })),
   );
 
-  return TextGenerators.of({ delegate, expertTurn, runner, listModels });
+  return TextGenerators.of({
+    delegate,
+    expertTurn,
+    runner,
+    listModels,
+    resolveExpertConfig: Effect.fn("TextGenerators.resolveExpertConfig")(
+      (config: TextGeneratorConfig) =>
+        requireSettingsSecret(secrets, config.apiKey).pipe(
+          Effect.map((apiKey) => ({ ...config, apiKey })),
+          Effect.mapError(() =>
+            expertError("configuration", "The expert credentials could not be loaded."),
+          ),
+        ),
+    ),
+  });
 });
 
 export const layer = Layer.effect(TextGenerators, make).pipe(

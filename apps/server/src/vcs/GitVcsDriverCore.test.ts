@@ -5518,7 +5518,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const cwd = yield* makeTmpDir();
         const remote = yield* makeTmpDir("git-vcs-driver-remote-");
         const updater = yield* makeTmpDir("git-vcs-driver-updater-");
-        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        yield* initRepoWithCommit(cwd);
+        const initialBranch = yield* git(cwd, ["symbolic-ref", "--short", "HEAD"]);
         yield* git(remote, ["init", "--bare"]);
         yield* git(cwd, ["remote", "add", "origin", remote]);
         yield* git(cwd, ["push", "-u", "origin", initialBranch]);
@@ -5586,15 +5587,31 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.notEqual(yield* snapshot, fetched);
 
         const head = yield* git(cwd, ["rev-parse", "HEAD"]);
-        yield* driver.execute({
-          operation: "GitVcsDriver.test.git",
-          cwd,
-          args: ["update-ref", "--stdin"],
-          stdin: Array.from(
-            { length: 16_000 },
-            (_, index) => `create refs/heads/snapshot-${String(index).padStart(5, "0")} ${head}\n`,
-          ).join(""),
-        });
+        const refs = Array.from(
+          { length: 16_000 },
+          (_, index) => `refs/heads/snapshot-${String(index).padStart(5, "0")}`,
+        );
+        const refFormat = gitHasReftable
+          ? yield* git(cwd, ["rev-parse", "--show-ref-format"])
+          : "files";
+        if (refFormat === "files") {
+          const fs = yield* FileSystem.FileSystem;
+          const packedPath = NodePath.join(cwd, ".git", "packed-refs");
+          const existing = (yield* fs.exists(packedPath))
+            ? yield* fs.readFileString(packedPath)
+            : "";
+          // A headerless packed-refs lets Git sort the combined records without creating 16,000 loose files.
+          yield* fs.writeFileString(
+            packedPath,
+            existing.replace(/^#[^\n]*\n/u, "") + refs.map((ref) => `${head} ${ref}\n`).join(""),
+          );
+        } else {
+          yield* gitWithStdin(
+            cwd,
+            ["update-ref", "--stdin"],
+            refs.map((ref) => `create ${ref} ${head}\n`).join(""),
+          );
+        }
         yield* git(cwd, ["pack-refs", "--all"]);
         const large = yield* snapshot;
         assert.isNotNull(large);

@@ -1,3 +1,4 @@
+import { privateExpertTurnItem, safeExpertScope } from "../textGeneration/expertActivityLabel.ts";
 import type {
   OrchestrationV2ThreadLinkMetadata,
   GuestShareId,
@@ -10893,6 +10894,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const payload = command.payload;
     const mayClose =
       payload.kind !== "file_approval" &&
+      payload.kind !== "context_approval" &&
       payload.status !== "running" &&
       existing?.type === "dynamic_tool" &&
       existing.runId === command.runId;
@@ -10928,10 +10930,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: command.nodeId,
         providerInstanceId: run.providerInstanceId,
         occurredAt: now,
-        payload: item,
+        payload: privateExpertTurnItem(item),
       });
-    if (payload.kind === "file_approval") {
-      if (projection.thread.interactionMode === "plan" || existing !== null) {
+    if (payload.kind === "file_approval" || payload.kind === "context_approval") {
+      const edit = payload.kind === "file_approval";
+      const requestKind = edit ? "file-change" : "permission";
+      if ((edit && projection.thread.interactionMode === "plan") || existing !== null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -10950,7 +10954,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nodeId: command.nodeId,
           providerTurnId: base.providerTurnId,
           nativeRequestRef: null,
-          kind: "file-change",
+          kind: requestKind,
           status: "pending",
           responseCapability: { type: "local_approval" },
           createdAt: now,
@@ -10962,11 +10966,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         type: "approval_request",
         status: "waiting",
         completedAt: null,
-        title: "Expert file edit",
+        title: edit ? "Expert file edit" : "Expert context preview",
         requestId: payload.requestId,
-        requestKind: "file-change",
-        prompt: payload.path,
-        reason: payload.preview,
+        requestKind,
+        prompt: edit ? payload.path : safeExpertScope(payload.preview),
+        reason: edit ? payload.preview : "One-time expert context approval",
         options: [
           { decision: "accept", label: "Allow once" },
           { decision: "decline", label: "Decline" },
@@ -10978,8 +10982,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* recordItem({
       ...base,
       type: "dynamic_tool",
-      toolName: "expert_api_activity",
+      toolName:
+        payload.kind === "context_preview" ? "expert_context_preview" : "expert_api_activity",
       title: payload.title,
+      ...(payload.expertTitle && { expertTitle: payload.expertTitle }),
+      ...(payload.expertPurpose && { expertPurpose: payload.expertPurpose }),
+      ...(payload.expertModel && { expertModel: payload.expertModel }),
       status: payload.status,
       completedAt: payload.status === "running" ? null : now,
       input: payload.kind,

@@ -205,10 +205,10 @@ it.effect("returns API results to the calling agent with continuation guidance",
         McpHttpServer.layerApiDelegation.pipe(
           Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
           Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
-          Layer.provide(Layer.mock(ExpertTurnBroker.ExpertTurnBroker)({})),
+          Layer.provide(Layer.mock(TextGenerators.TextGenerators)({})),
           Layer.provide(
-            Layer.mock(TextGenerators.TextGenerators)({
-              delegate: () =>
+            Layer.mock(ExpertTurnBroker.ExpertTurnBroker)({
+              runLegacy: () =>
                 Effect.succeed({ status: "ok", answerMarkdown: "Findings", sources: [] }),
             }),
           ),
@@ -237,7 +237,7 @@ it.effect.each([
     const input = {
       ...route,
       task: {
-        purpose: "research" as const,
+        ...(!("routing" in route) && { purpose: "research" as const }),
         objective: "Verify the release date.",
         official_urls: ["https://www.python.org/downloads/"],
       },
@@ -250,7 +250,7 @@ it.effect.each([
           Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
           Layer.provide(Layer.mock(TextGenerators.TextGenerators)({})),
           Layer.provide(
-            Layer.succeed(ExpertTurnBroker.ExpertTurnBroker, {
+            Layer.mock(ExpertTurnBroker.ExpertTurnBroker)({
               run: (envelope, caller) =>
                 Effect.sync(() => {
                   expect(envelope).toEqual({ routing: {}, ...input });
@@ -260,6 +260,7 @@ it.effect.each([
                     delegate_run_id: "run-fixture",
                     delegate_session_id: "retained-fixture",
                     specialist_used: { profile: "Documentation", model: "expert-test" },
+                    next_action_hint: "Ask about the release date.",
                     summary: "The release date still needs official evidence.",
                     claims: [],
                     artifacts: [],
@@ -281,10 +282,81 @@ it.effect.each([
     );
     expect(result.isError).not.toBe(true);
     expect(result.structuredContent).toMatchObject({
+      next_action_hint: "Ask about the release date.",
       status: "needs_clarification",
       delegate_session_id: "retained-fixture",
       specialist_used: { profile: "Documentation", model: "expert-test" },
     });
+  }),
+);
+
+it.effect("starts and inspects a background delegation through api_delegate", () =>
+  Effect.gen(function* () {
+    const snapshot = {
+      revision: 0,
+      delegate_run_id: "background-fixture",
+      stage: "preparing" as const,
+      tool: null,
+      last_activity_at_ms: 1,
+      context_limit_chars: null,
+      remaining_tool_chars: null,
+      tool_rounds: 0,
+      result: null,
+    };
+    const service = McpHttpServer.layerApiDelegation.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
+      Layer.provide(Layer.mock(TextGenerators.TextGenerators)({})),
+      Layer.provide(
+        Layer.mock(ExpertTurnBroker.ExpertTurnBroker)({
+          start: (input) =>
+            Effect.sync(() => {
+              expect(input.governance?.max_context_chars).toBe(5000);
+              return snapshot;
+            }),
+          status: (query) =>
+            Effect.sync(() => {
+              if (query.after_revision === 1)
+                return {
+                  delegate_run_id: snapshot.delegate_run_id,
+                  revision: 1,
+                  stage: "unchanged" as const,
+                  last_activity_at_ms: 2,
+                };
+              expect(query).toEqual({ delegate_run_id: snapshot.delegate_run_id, wait_ms: 60_000 });
+              return { ...snapshot, revision: 1, stage: "awaiting_model" as const };
+            }),
+        }),
+      ),
+    );
+    const result = yield* callTool("api_delegate", {
+      background: true,
+      task: { purpose: "analysis", objective: "Review this excerpt." },
+      governance: { max_context_chars: 5000 },
+    }).pipe(Effect.provide(service));
+    expect(result.structuredContent).toEqual(snapshot);
+    const query = { delegate_run_id: snapshot.delegate_run_id, wait_ms: 60_000 };
+    const status = yield* callTool("api_delegate", { status_query: query }).pipe(
+      Effect.provide(service),
+    );
+    expect(status.structuredContent).toMatchObject({ stage: "awaiting_model" });
+    const quiet = yield* callTool("api_delegate", {
+      status_query: { ...query, after_revision: 1 },
+    }).pipe(Effect.provide(service));
+    expect(quiet.structuredContent).toEqual({
+      delegate_run_id: snapshot.delegate_run_id,
+      revision: 1,
+      stage: "unchanged",
+      last_activity_at_ms: 2,
+    });
+    const tooLong = yield* callTool("api_delegate", {
+      status_query: { ...query, wait_ms: 60_001 },
+    }).pipe(Effect.provide(service), Effect.flip);
+    expect(tooLong).toBeInstanceOf(McpSchema.InvalidParams);
+    const mixed = yield* callTool("api_delegate", { status_query: query, background: true }).pipe(
+      Effect.provide(service),
+    );
+    expect(mixed.isError).toBe(true);
   }),
 );
 

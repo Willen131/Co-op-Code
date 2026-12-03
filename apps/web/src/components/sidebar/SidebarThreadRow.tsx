@@ -1,5 +1,5 @@
 import { useAtomMount } from "@effect/atom-react";
-import { asLaunchingThread } from "@coop-code/client-runtime/state/thread-inbox";
+import { asLaunchingThread, inboxAttention } from "@coop-code/client-runtime/state/thread-inbox";
 import { ThreadHoverCard, ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { ThreadTerminalStatusButton } from "../ThreadStatusIndicators";
 import { discardComposerDraft } from "../../lib/discardComposerDraft";
@@ -303,6 +303,9 @@ function SidebarThreadTooltip({
           ) : null
         }
       >
+        {thread.hasPendingUserInput && thread.pendingQuestionPreview ? (
+          <p className="wrap-anywhere">{thread.pendingQuestionPreview}</p>
+        ) : null}
         {projectDisplayName ? (
           <div className="flex min-w-0 items-center gap-2">
             {project ? <ProjectFavicon project={project} className="size-3 shrink-0" /> : null}
@@ -778,6 +781,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     isActive: props.isActive,
     isSelected,
   });
+  const attention = inboxAttention(thread);
   const topStatus =
     status === "preparing" || status === "working"
       ? {
@@ -1059,9 +1063,57 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       </span>
     ) : null;
 
+  const attentionText =
+    attention?.kind === "question"
+      ? (thread.pendingQuestionPreview ?? gt("Awaiting Input"))
+      : attention?.kind === "plan"
+        ? gt("Plan Ready")
+        : attention?.kind === "workflow"
+          ? gt("Awaiting approval")
+          : attention?.kind === "review"
+            ? gt("Awaiting review")
+            : attention?.kind === "approval"
+              ? gt("Awaiting approval")
+              : attention?.kind === "guest"
+                ? gt("Guest Request")
+                : null;
+  const failedChecks =
+    !attention && status === "working"
+      ? thread.pullRequests.find(
+          (link) =>
+            link.source !== "stack-dismissed" &&
+            link.snapshot?.state === "open" &&
+            link.snapshot.checksState === "failing",
+        )
+      : undefined;
+  const attentionPr = attention && "pr" in attention ? attention.pr : failedChecks;
+  const reason = failedChecks
+    ? gt("Checks failing on #{number}", { number: failedChecks.number })
+    : attentionPr
+      ? `#${attentionPr.number} · ${attentionText}`
+      : attentionText;
+  const reasonLabel =
+    reason &&
+    (attentionPr ? (
+      <button
+        type="button"
+        className="min-w-0 truncate text-start text-xs text-primary hover:underline"
+        onClick={(event) => {
+          event.stopPropagation();
+          handlePrClick(event, attentionPr.url);
+        }}
+        onPointerDown={(event) => event.stopPropagation()}
+        onKeyDown={(event) => event.stopPropagation()}
+      >
+        {reason}
+      </button>
+    ) : (
+      <span className="min-w-0 truncate text-xs text-secondary-label">{reason}</span>
+    ));
+
   const accessibility = resolveSidebarRowAccessibility({
     title: thread.title,
-    statusLabel: topStatus?.label ?? null,
+    statusLabel: reason ?? topStatus?.label ?? null,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isActive,
   });
@@ -1262,6 +1314,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   const diff = latestRunDiff(thread);
   // Only the trailing icons would remain, so the row moves them to the title line instead.
   const metaLineEmpty =
+    !reason &&
     !checkoutThread.branch &&
     !showsScratchMachine &&
     prBadge === null &&
@@ -1270,7 +1323,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     runningTerminalIds.length === 0;
   const metaLine = metaLineEmpty ? null : (
     <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-secondary-label text-xs">
-      {checkoutThread.branch ? (
+      {reasonLabel ? (
+        <span className="flex min-w-0 flex-1">{reasonLabel}</span>
+      ) : checkoutThread.branch ? (
         <>
           <ThreadWorktreeIndicator thread={checkoutThread} />
           <span className="flex min-w-0 flex-1">
@@ -1379,6 +1434,9 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
               )}
               {draftIndicator}
               {title}
+              {!multiline && reasonLabel ? (
+                <span className="flex min-w-0 max-w-[45%]">{reasonLabel}</span>
+              ) : null}
               {multiline ? titleLineIcons : null}
               {pinIndicator}
               {multiline ? null : terminalStatusIcon}

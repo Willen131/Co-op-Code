@@ -2722,6 +2722,33 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
   if (platform === "win") {
     buildConfig.npmRebuild = false;
     buildConfig.nsis = {
+      oneClick: false,
+      allowToChangeInstallationDirectory: true,
+      perMachine: false,
+      allowElevation: true,
+      displayLanguageSelector: true,
+      unicode: true,
+      installerLanguages: [
+        "en_US",
+        "de_DE",
+        "es_ES",
+        "fr_FR",
+        "ja_JP",
+        "ko_KR",
+        "pt_BR",
+        "ru_RU",
+        "sv_SE",
+        "zh_CN",
+      ],
+      createDesktopShortcut: true,
+      createStartMenuShortcut: true,
+      shortcutName: "Co-op Code",
+      deleteAppDataOnUninstall: false,
+      installerIcon: "icon.ico",
+      uninstallerIcon: "icon.ico",
+      installerSidebar: path.join(repoRoot, "assets", "installer-sidebar.bmp"),
+      uninstallerSidebar: path.join(repoRoot, "assets", "installer-sidebar.bmp"),
+      installerHeader: path.join(repoRoot, "assets", "installer-header.bmp"),
       differentialPackage: true,
       include: "apps/desktop/resources/installer.nsh",
     };

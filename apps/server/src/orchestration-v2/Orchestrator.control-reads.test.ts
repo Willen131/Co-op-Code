@@ -2708,9 +2708,9 @@ it.effect("keeps a snooze when a live question is cancelled or an approval is an
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect(
-  "resolves an expert edit without completing its parent turn or calling the provider",
-  () =>
+it.effect.each(["file_approval", "context_approval"] as const)(
+  "resolves an expert %s without completing its parent turn or calling the provider",
+  (kind) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -2727,7 +2727,7 @@ it.effect(
         title: "Review a file",
         modelSelection,
         runtimeMode: "approval-required",
-        interactionMode: "default",
+        interactionMode: kind === "context_approval" ? "plan" : "default",
         branch: null,
         worktreePath: null,
         createdBy: "user",
@@ -2780,35 +2780,92 @@ it.effect(
         },
       });
       const progressId = TurnItemId.make("tool:expert-approval");
+      const labels =
+        kind === "file_approval"
+          ? {
+              expertTitle: "Check retry limits",
+              expertPurpose: "review_changes" as const,
+              expertModel: "expert-test",
+            }
+          : {};
       const record = { type: "expert_delegation.record" as const, threadId, runId, nodeId };
       yield* orchestrator.dispatch({
         ...record,
         commandId: CommandId.make("step:expert-approval"),
         turnItemId: progressId,
-        payload: { kind: "tool_activity", title: "Review", text: "write_file", status: "running" },
+        payload: {
+          ...labels,
+          kind: "tool_activity",
+          title: "Review",
+          text: "write_file",
+          status: "running",
+        },
       });
       assert.include(yield* projections.getTurnItem({ threadId, itemId: progressId }), {
         type: "dynamic_tool",
+        ...labels,
         toolName: "expert_api_activity",
         status: "running",
       });
-      const requestId = RuntimeRequestId.make("request:expert-approval");
+      yield* orchestrator.dispatch({
+        ...record,
+        commandId: CommandId.make("finish:expert-approval"),
+        turnItemId: progressId,
+        payload: {
+          ...labels,
+          kind: "content_delta",
+          title: "Review",
+          text: "Verified final summary.",
+          status: "completed",
+        },
+      });
+      assert.include(yield* projections.getTurnItem({ threadId, itemId: progressId }), {
+        toolName: "expert_api_activity",
+        output: "Verified final summary.",
+      });
+      yield* orchestrator.dispatch({
+        ...record,
+        commandId: CommandId.make("preview:expert-approval"),
+        turnItemId: TurnItemId.make("expert-context:test"),
+        payload: {
+          kind: "context_preview",
+          title: "Private source title",
+          text: "Private source plaintext",
+          status: "completed",
+        },
+      });
+      const requestId = RuntimeRequestId.make("expert-approval:test");
       const itemId = TurnItemId.make(requestId);
       yield* orchestrator.dispatch({
         ...record,
         commandId: CommandId.make("ask:expert-approval"),
         turnItemId: itemId,
-        payload: {
-          kind: "file_approval",
-          requestId,
-          path: "src/main.ts",
-          preview: "replace one line",
-        },
+        payload:
+          kind === "context_approval"
+            ? { kind, requestId, title: "Analysis", preview: "Question and initial context" }
+            : { kind, requestId, path: "src/main.ts", preview: "replace one line" },
       });
       assert.deepInclude(yield* projections.getRuntimeRequest(threadId, requestId), {
         status: "pending",
         responseCapability: { type: "local_approval" },
       });
+      const sql = yield* SqlClient.SqlClient;
+      const stored =
+        yield* sql`SELECT payload_json FROM orchestration_v2_events WHERE thread_id = ${threadId}
+        UNION ALL SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
+      assert.include(JSON.stringify(stored), "Verified final summary.");
+      for (const raw of [
+        "Question and initial context",
+        "Private source title",
+        "Private source plaintext",
+      ])
+        assert.notInclude(JSON.stringify(stored), raw);
+      if (kind === "file_approval") {
+        assert.include(yield* projections.getTurnItem({ threadId, itemId }), {
+          prompt: "src/main.ts",
+          reason: "replace one line",
+        });
+      }
       const commandId = CommandId.make("accept:expert-approval");
       const accepted = yield* orchestrator.dispatch({
         type: "runtime-request.respond",

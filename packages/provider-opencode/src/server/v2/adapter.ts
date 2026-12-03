@@ -1379,6 +1379,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       yield* emitNode(state, turn, nativeId, "todo_list", "completed", startedAt, now);
       yield* emit({
         type: "plan.updated",
+        observedAt: now,
         driver,
         plan: {
           id: turn.todoPlanId,

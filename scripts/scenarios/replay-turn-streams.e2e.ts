@@ -20,11 +20,14 @@ test(
     ).toBeVisible();
     await expect(stop).toBeVisible();
     await expect(screen.getByText("This turn is a replay.", { exact: false })).not.toBeVisible();
+    const waiting = screen.getByTestId("task-progress").getByText("Waiting for approval");
+    await expect(waiting).toBeVisible();
     await app.screenshot("streaming");
     await screen.getByRole("button", "Allow once", { exact: true }).tap();
 
     await expect(screen.getByText("This turn is a replay.", { exact: false })).toBeVisible();
     await expect(stop).toBeHidden();
+    await expect(waiting).toBeHidden();
     await expect(screen.getByText("Give me a short tour").first()).toBeVisible();
     await screen.getByRole("button", "Worked for", { exact: false }).tap();
     await screen.getByRole("button", "Ran 1 command and used 1 tool").tap();

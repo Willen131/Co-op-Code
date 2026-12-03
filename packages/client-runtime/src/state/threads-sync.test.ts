@@ -289,8 +289,8 @@ const makeHarness = Effect.fn("TestEnvironmentThreads.makeHarness")(function* (o
 
   return {
     threadState,
-    loadWork: (anchorId: string) =>
-      historyController.loadEarlier(TARGET.environmentId, THREAD_ID, undefined, anchorId),
+    loadWork: (anchorId: string, cursor?: string) =>
+      historyController.loadEarlier(TARGET.environmentId, THREAD_ID, undefined, anchorId, cursor),
     loadEarlier: (throughEntryId?: string) =>
       historyController.loadEarlier(TARGET.environmentId, THREAD_ID, throughEntryId),
     reconcilePendingWork: historyController.reconcilePendingWork(TARGET.environmentId, THREAD_ID),
@@ -1136,53 +1136,61 @@ describe("EnvironmentThreads", () => {
         expect(requests).toEqual(expected);
       }),
     );
-    it.effect("loads deferred work on demand and resumes a failed page", () =>
-      Effect.gen(function* () {
-        const anchor = {
-          ...command("anchor", "completed", 0, 1),
-          deferredWork: { cursor: "first", itemCount: 3, lastOrdinal: 3 },
-        };
-        const requests: string[] = [];
-        let failed = false;
-        const harness = yield* makeHarness({
-          cached: cachedItem(anchor),
-          cachedHistory: { historyCursor: "older", hasMoreHistory: true },
-          historyHttpClient: HttpClient.make((request, url) => {
-            expect(url.searchParams.get("view")).toBe("work");
-            const cursor = url.searchParams.get("cursor")!;
-            requests.push(cursor);
-            if (cursor === "second" && !failed) {
-              failed = true;
+    it.effect.each(["group", "page"] as const)(
+      "loads a deferred %s on demand and resumes a failed page",
+      (mode) =>
+        Effect.gen(function* () {
+          const anchor = {
+            ...command("anchor", "completed", 0, 1),
+            deferredWork: { cursor: "first", itemCount: 3, lastOrdinal: 3 },
+          };
+          const requests: string[] = [];
+          let failed = false;
+          const harness = yield* makeHarness({
+            cached: cachedItem(anchor),
+            cachedHistory: { historyCursor: "older", hasMoreHistory: true },
+            historyHttpClient: HttpClient.make((request, url) => {
+              expect(url.searchParams.get("view")).toBe("work");
+              const cursor = url.searchParams.get("cursor")!;
+              requests.push(cursor);
+              if (cursor === "second" && !failed) {
+                failed = true;
+                return Effect.succeed(
+                  HttpClientResponse.fromWeb(request, new Response("Unavailable", { status: 503 })),
+                );
+              }
               return Effect.succeed(
-                HttpClientResponse.fromWeb(request, new Response("Unavailable", { status: 503 })),
+                historyPage(
+                  request,
+                  [
+                    localRow(
+                      command(`work-${cursor}`, "completed", 0, cursor === "first" ? 3 : 2),
+                      0,
+                    ),
+                  ],
+                  cursor === "first" ? "second" : null,
+                ),
               );
-            }
-            return Effect.succeed(
-              historyPage(
-                request,
-                [
-                  localRow(
-                    command(`work-${cursor}`, "completed", 0, cursor === "first" ? 3 : 2),
-                    0,
-                  ),
-                ],
-                cursor === "first" ? "second" : null,
-              ),
-            );
-          }),
-        });
-        expect(requests).toEqual([]);
-        expect((yield* harness.loadWork(anchor.id))._tag).toBe("error");
-        const partial = Option.getOrThrow((yield* SubscriptionRef.get(harness.threadState)).data);
-        expect(partial.visibleTurnItems[0]?.item.deferredWork?.cursor).toBe("second");
-        expect(yield* harness.loadWork(anchor.id)).toEqual({ _tag: "loaded" });
-        const state = yield* SubscriptionRef.get(harness.threadState);
-        expect(
-          Option.getOrThrow(state.data).visibleTurnItems.map((row) => row.item.ordinal),
-        ).toEqual([1, 2, 3]);
-        expect(state.history.historyCursor).toBe("older");
-        expect(requests).toEqual(["first", "second", "second"]);
-      }),
+            }),
+          });
+          expect(requests).toEqual([]);
+          if (mode === "page") {
+            expect(yield* harness.loadWork(anchor.id, "first")).toEqual({ _tag: "loaded" });
+            expect(yield* harness.loadWork(anchor.id, "first")).toEqual({ _tag: "noop" });
+            expect(requests).toEqual(["first"]);
+          }
+          const cursor = mode === "page" ? "second" : undefined;
+          expect((yield* harness.loadWork(anchor.id, cursor))._tag).toBe("error");
+          const partial = Option.getOrThrow((yield* SubscriptionRef.get(harness.threadState)).data);
+          expect(partial.visibleTurnItems[0]?.item.deferredWork?.cursor).toBe("second");
+          expect(yield* harness.loadWork(anchor.id, cursor)).toEqual({ _tag: "loaded" });
+          const state = yield* SubscriptionRef.get(harness.threadState);
+          expect(
+            Option.getOrThrow(state.data).visibleTurnItems.map((row) => row.item.ordinal),
+          ).toEqual([1, 2, 3]);
+          expect(state.history.historyCursor).toBe("older");
+          expect(requests).toEqual(["first", "second", "second"]);
+        }),
     );
 
     it.effect.each(["deferred", "complete"] as const)(

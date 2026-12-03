@@ -112,6 +112,7 @@ function withPlanStepDurations(
           return {
             ...baseStep,
             ...(prior.durationMs === undefined ? {} : { durationMs: prior.durationMs }),
+            ...(prior.durationAnchorAt && { durationAnchorAt: prior.durationAnchorAt }),
           };
         }
         const durationAnchorAt =
@@ -125,6 +126,7 @@ function withPlanStepDurations(
         return {
           ...baseStep,
           ...(durationMs > 0 ? { durationMs } : {}),
+          ...(prior?.status === "running" && durationAnchorAt && { durationAnchorAt }),
         };
       }
       if (step.status === "running") {
@@ -606,7 +608,7 @@ export const layer: Layer.Layer<
                   ? withPlanStepDurations(
                       plan,
                       previous?.kind === "todo_list" ? previous : undefined,
-                      occurredAt,
+                      input.event.observedAt ?? occurredAt,
                     )
                   : plan;
               return [

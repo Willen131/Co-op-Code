@@ -3,6 +3,8 @@ import {
   RuntimeRequestId,
   TurnItemId,
   type ApiDelegationProgress,
+  type ExpertActivityPurpose,
+  type RunId,
   type ThreadId,
 } from "@coop-code/contracts";
 import * as McpProviderSessions from "@coop-code/provider-core/server/McpProviderSessions";
@@ -21,18 +23,28 @@ import { expertError, type ExpertDelegationError } from "./expertErrors.ts";
 
 type ActivityStatus = "running" | "completed" | "failed" | "cancelled";
 
+export interface ExpertActivityLabel {
+  readonly title: string;
+  readonly expertTitle?: string;
+  readonly expertPurpose?: ExpertActivityPurpose;
+  readonly expertModel?: string;
+}
+
 export interface ExpertParentTurn {
+  readonly runId: RunId;
   readonly threadId: ThreadId;
   readonly mayRequestEdits: boolean;
   readonly cancelled: Effect.Effect<void>;
+  readonly collectionState: Effect.Effect<"active" | "cancelled" | "unavailable">;
   readonly report: (
     event: ApiDelegationProgress,
-    title: string,
+    label: ExpertActivityLabel,
     status?: ActivityStatus,
   ) => Effect.Effect<void>;
   readonly approve: (
     path: string,
     preview: string,
+    kind?: "context_approval",
   ) => Effect.Effect<boolean, ExpertDelegationError>;
 }
 
@@ -111,6 +123,40 @@ const make = Effect.gen(function* () {
       return yield* inactive();
 
     const progressId = TurnItemId.make(`expert-delegation:${delegationId}`);
+    const collectionState = Effect.gen(function* () {
+      if (!(yield* isCurrentCaller)) return "unavailable" as const;
+      const current = yield* read;
+      const latest = ThreadManagement.latestRun(current);
+      if (
+        latest?.id !== run.id ||
+        latest.rootNodeId !== nodeId ||
+        latest.providerInstanceId !== owner.providerInstanceId ||
+        latest.providerThreadId !== run.providerThreadId ||
+        !current.providerThreads.some(
+          (thread) =>
+            thread.id === latest.providerThreadId &&
+            thread.providerInstanceId === owner.providerInstanceId &&
+            thread.providerSessionId !== null,
+        )
+      )
+        return "unavailable" as const;
+      const currentShell = yield* threads.getThreadShell(threadId);
+      if (
+        !currentShell ||
+        (currentShell.latestRunId !== null && currentShell.latestRunId !== run.id) ||
+        (currentShell.activeRunId !== null && currentShell.activeRunId !== run.id)
+      )
+        return "unavailable" as const;
+      if (ThreadManagement.isTerminalRunStatus(latest.status))
+        return latest.status === "cancelled" || latest.status === "interrupted"
+          ? ("cancelled" as const)
+          : ("unavailable" as const);
+      return currentShell.deletedAt !== null ||
+        currentShell.archivedAt !== null ||
+        currentShell.latestRunStopRequested
+        ? ("cancelled" as const)
+        : ("active" as const);
+    }).pipe(Effect.orElseSucceed(() => "unavailable" as const));
     let revision = 0;
     const base = { threadId, runId: run.id, nodeId };
     const cancelled = orchestrator.streamStoredEventsFrom({ threadId, afterSequence: cursor }).pipe(
@@ -134,7 +180,7 @@ const make = Effect.gen(function* () {
 
     const report = Effect.fn("ExpertActivity.report")(function* (
       event: ApiDelegationProgress,
-      title: string,
+      label: ExpertActivityLabel,
       status: ActivityStatus = "running",
     ) {
       const commandId = CommandId.make(`expert-progress:${delegationId}:${++revision}`);
@@ -143,13 +189,20 @@ const make = Effect.gen(function* () {
           ...base,
           commandId,
           type: "expert_delegation.record",
-          turnItemId: progressId,
-          payload: { ...event, title, status },
+          turnItemId:
+            event.kind === "context_preview"
+              ? TurnItemId.make(`expert-context:${delegationId}`)
+              : progressId,
+          payload: { ...event, ...label, status },
         })
         .pipe(Effect.ignore);
     });
 
-    const approve = Effect.fn("ExpertActivity.approve")(function* (path: string, preview: string) {
+    const approve = Effect.fn("ExpertActivity.approve")(function* (
+      path: string,
+      preview: string,
+      kind?: "context_approval",
+    ) {
       const id = yield* random.randomBytes(16).pipe(
         Effect.orDie,
         Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
@@ -175,7 +228,10 @@ const make = Effect.gen(function* () {
             type: "expert_delegation.record",
             commandId: CommandId.make(`${requestId}:open`),
             turnItemId,
-            payload: { kind: "file_approval", requestId, path, preview },
+            payload:
+              kind === "context_approval"
+                ? { kind, requestId, title: path, preview }
+                : { kind: "file_approval", requestId, path, preview },
           })
           .pipe(
             Effect.mapError(() =>
@@ -210,7 +266,7 @@ const make = Effect.gen(function* () {
         permission.deletedAt === null &&
         permission.archivedAt === null &&
         !permission.latestRunStopRequested &&
-        permission.interactionMode !== "plan" &&
+        (kind === "context_approval" || permission.interactionMode !== "plan") &&
         current.runs.some(
           (item) =>
             item.id === run.id &&
@@ -220,9 +276,11 @@ const make = Effect.gen(function* () {
       );
     });
     return {
+      runId: run.id,
       threadId,
       mayRequestEdits: shell.interactionMode !== "plan",
       cancelled,
+      collectionState,
       report,
       approve,
     };

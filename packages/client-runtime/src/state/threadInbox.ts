@@ -14,9 +14,35 @@ type WorkingThreadInput = Pick<
   | "runtime"
 >;
 
-export function isThreadWorking(thread: WorkingThreadInput): boolean {
-  if (thread.hasPendingApprovals || thread.hasPendingUserInput) return false;
-  if (thread.pendingSubagentRequest != null) return false;
+type AttentionInput = WorkingThreadInput &
+  Partial<Pick<EnvironmentThreadShell, "pullRequests" | "pendingGuestMessageCount">>;
+
+export function inboxAttention(thread: Partial<AttentionInput>) {
+  if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval")
+    return { kind: "approval" } as const;
+  if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input")
+    return { kind: "question" } as const;
+  if (thread.pendingGuestMessageCount) return { kind: "guest" } as const;
+  if (threadRuntimeIsActive(thread.runtime)) return null;
+  if (thread.interactionMode === "plan" && thread.hasActionableProposedPlan)
+    return { kind: "plan" } as const;
+  for (const pr of thread.pullRequests ?? []) {
+    if (pr.source === "stack-dismissed" || pr.snapshot?.state !== "open") continue;
+    if (pr.watch?.awaitingApproval?.length) return { kind: "workflow", pr } as const;
+    if (
+      !pr.snapshot.isDraft &&
+      pr.snapshot.checksState === "passing" &&
+      pr.snapshot.mergeability !== "conflicting" &&
+      !pr.snapshot.rebaseRequired &&
+      pr.snapshot.reviewDecision === "review-required"
+    )
+      return { kind: "review", pr } as const;
+  }
+  return null;
+}
+
+export function isThreadWorking(thread: AttentionInput): boolean {
+  if (inboxAttention(thread)) return false;
   if (!threadRuntimeIsActive(thread.runtime) && thread.runtime?.status !== "idle") return false;
   const run = thread.latestRun;
   const runSettled =
@@ -54,7 +80,7 @@ type InboxThreadInput = Pick<
   "id" | "environmentId" | "createdAt" | "unsettledAt" | "latestRun"
 >;
 
-export function sortInboxThreadsByReturn<T extends InboxThreadInput>(
+export function sortInboxThreadsByReturn<T extends InboxThreadInput & Partial<AttentionInput>>(
   threads: readonly T[],
   observedReturnAt?: (thread: T) => number | undefined,
 ): T[] {
@@ -70,7 +96,11 @@ export function sortInboxThreadsByReturn<T extends InboxThreadInput>(
       ),
     ]),
   );
-  return sortNewestFirst(threads, timestamps);
+  const ordered = sortNewestFirst(threads, timestamps);
+  const needsAction: T[] = [];
+  const others: T[] = [];
+  for (const thread of ordered) (inboxAttention(thread) ? needsAction : others).push(thread);
+  return [...needsAction, ...others];
 }
 
 type WorkingSortInput = Pick<
@@ -226,11 +256,7 @@ export function createInboxReturnTracker() {
               ])
             : null;
         const actionable =
-          thread.hasPendingApprovals ||
-          thread.hasPendingUserInput ||
-          thread.pendingSubagentRequest != null ||
-          (thread.pendingGuestMessageCount ?? 0) > 0 ||
-          (thread.interactionMode === "plan" && thread.hasActionableProposedPlan) ||
+          inboxAttention(thread) !== null ||
           thread.runtime?.lastError != null ||
           thread.latestRun?.status === "failed";
         const moved = previous !== undefined && previous.placement !== placement;

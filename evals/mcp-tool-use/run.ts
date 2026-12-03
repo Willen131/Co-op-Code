@@ -70,6 +70,7 @@ import {
 import { ThemeToolkit } from "../../apps/server/src/mcp/toolkits/theme/tools.ts";
 import { ThreadToolkit } from "../../apps/server/src/mcp/toolkits/thread/tools.ts";
 import { WorktreeToolkit } from "../../apps/server/src/mcp/toolkits/worktree/tools.ts";
+import { expertHandoff } from "../../apps/server/src/textGeneration/expertHandoff.ts";
 import { ApiDelegationToolkit } from "../../apps/server/src/mcp/toolkits/apiDelegation/tools.ts";
 import {
   apiDelegationInstructions,
@@ -446,6 +447,7 @@ const CODEX_NAMES: Readonly<Record<string, string>> = {
   apply_patch: "Edit",
   request_user_input: "AskUserQuestion",
   request_user_input_async: "AskUserQuestion",
+  update_plan: "update_plan",
   write_stdin: "write_stdin",
   web__run: "WebFetch",
 };
@@ -1013,6 +1015,7 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
 };
 
 /** A `{"$sequence": [...]}` mock answers its nth call with the nth result, then repeats the last. */
+const isExpertResult = Schema.is(Contracts.ExpertDelegationResult);
 const nextMock = (sample: Sample, name: string, mock: unknown) => {
   if (!isRecord(mock) || !Array.isArray(mock.$sequence) || mock.$sequence.length === 0) return mock;
   const n = sample.mockCalls.get(name) ?? 0;
@@ -2063,7 +2066,9 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   const mock =
     name === "api_delegate" && isRecord(reply) && reply.status === "ok"
       ? { ...reply, nextStep: continueWithDelegationResult }
-      : reply;
+      : name === "api_delegate" && isExpertResult(reply)
+        ? expertHandoff(reply)
+        : reply;
   if (isCoopName(call.name) && PREVIEW_TOOLS.has(name)) {
     if (testCase.setup.world?.browserAgentAccess === false)
       return failed(

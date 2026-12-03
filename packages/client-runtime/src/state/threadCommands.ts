@@ -73,6 +73,8 @@ export type LoadEarlierThreadHistoryInput = {
   readonly threadId: ThreadId;
   readonly throughEntryId?: string;
   readonly workAnchorId?: string;
+  /** Load only this page of an expanded work group, if its cursor is still current. */
+  readonly workPageCursor?: string;
 };
 
 export function createThreadEnvironmentAtoms<R, E>(
@@ -100,6 +102,7 @@ export function createThreadEnvironmentAtoms<R, E>(
       input.threadId,
       input.throughEntryId,
       input.workAnchorId,
+      input.workPageCursor,
     );
   });
 

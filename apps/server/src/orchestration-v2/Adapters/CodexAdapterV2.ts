@@ -4953,6 +4953,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             });
             yield* emitProviderEvent({
               type: "plan.updated",
+              observedAt: artifacts.turnItem.updatedAt,
               driver: CODEX_PROVIDER,
               plan: artifacts.plan,
             });

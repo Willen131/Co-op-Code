@@ -3,6 +3,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./activityPrivacy": {
+      "types": "./src/activityPrivacy.ts",
+      "import": "./src/activityPrivacy.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"
@@ -362,6 +366,10 @@
     "./testing/longTempDir": {
       "types": "./src/testing/longTempDir.ts",
       "import": "./src/testing/longTempDir.ts"
+    },
+    "./testing/nodeServices": {
+      "types": "./src/testing/nodeServices.ts",
+      "import": "./src/testing/nodeServices.ts"
     },
     "./testing/symlinks": {
       "types": "./src/testing/symlinks.ts",

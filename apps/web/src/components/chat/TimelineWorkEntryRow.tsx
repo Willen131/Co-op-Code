@@ -403,8 +403,14 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const questionHeading = workEntry.questionAnswer
     ? getQuestionTextPreview(workEntry.questionAnswer)
     : "";
-  const previewText =
-    isReasoning && expanded
+  const payload = workEntry.structuredPayload;
+  const contextPreview =
+    payload?.type === "dynamic_tool" && payload.toolName === "expert_context_preview";
+  const previewText = contextPreview
+    ? [gt("Expert context preview"), workEntry.projectedItem?.item.title]
+        .filter(Boolean)
+        .join(" \u00b7 ")
+    : isReasoning && expanded
       ? workEntry.toolLifecycleStatus === "inProgress"
         ? gt("Thinking")
         : gt("Thought")
@@ -414,7 +420,6 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? getQuestionAnswerPreview(workEntry.questionAnswer)
       : null;
   const viewedImagePath = workEntryViewedImagePath(workEntry);
-  const payload = workEntry.structuredPayload;
   const expertActivity =
     payload?.type === "dynamic_tool" &&
     payload.toolName === "expert_api_activity" &&
@@ -425,8 +430,11 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     payload?.type === "dynamic_tool"
       ? claudeSkillInvocation(payload.toolName, payload.input)
       : undefined;
-  const plainOutput =
-    expertActivity !== undefined
+  const plainOutput = contextPreview
+    ? typeof payload.output === "string"
+      ? payload.output
+      : ""
+    : expertActivity !== undefined
       ? expertActivity
       : toolGroupAction(workEntry) === "read"
         ? workEntryReadOutput(workEntry, workspaceRoot)

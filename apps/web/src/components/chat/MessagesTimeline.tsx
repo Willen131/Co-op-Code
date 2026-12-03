@@ -9,6 +9,8 @@ import { MarkdownFindContext } from "./markdownFindContext";
 import { useChatCanvas } from "./ChatCanvasContext";
 import { WorkLogBlock } from "./WorkLog";
 import { TimelinePendingApprovalRow } from "./TimelinePendingApprovalRow";
+import { TaskProgressCard } from "./TaskProgressCard";
+import type { TaskProgress } from "./taskProgress.logic";
 import type { WorktreeSetupSnapshot } from "@coop-code/contracts";
 import { deriveTimelineMinimapItems } from "./timelineMinimapItems";
 import {
@@ -36,6 +38,7 @@ const NOOP_OPEN_ATTACHMENT = (_attachment: ChatFileAttachment) => {};
 import { resolveChatListAnchoredEndSpace } from "@coop-code/shared/chatList";
 import { observeVisibleAnimation } from "../../lib/visibleAnimation";
 import {
+  createContext,
   memo,
   use,
   useContext,
@@ -221,6 +224,7 @@ export interface MessagesTimelineHistoryControls {
 }
 
 interface MessagesTimelineProps {
+  historicalTaskProgress?: (messageId: MessageId) => TaskProgress | null;
   pendingApprovals?: ReadonlyArray<PendingApproval>;
   heldApprovalRequestIds?: ReadonlySet<string> | undefined;
   respondingRequestIds?: TimelineRowSharedState["respondingRequestIds"];
@@ -332,15 +336,20 @@ interface MessagesTimelineProps {
   findNavigationId?: number;
 }
 
-export function MessagesTimeline(props: MessagesTimelineProps) {
+const HistoricalTaskProgressContext =
+  createContext<MessagesTimelineProps["historicalTaskProgress"]>(undefined);
+
+export function MessagesTimeline({ historicalTaskProgress, ...props }: MessagesTimelineProps) {
   const find = useContext(ThreadFindTimelineContext);
   const findOpen = find?.findOpen ?? props.findOpen;
   return (
-    <ConversationTimeline
-      {...props}
-      {...find}
-      liveFollowEnabled={!findOpen && props.liveFollowEnabled}
-    />
+    <HistoricalTaskProgressContext value={historicalTaskProgress}>
+      <ConversationTimeline
+        {...props}
+        {...find}
+        liveFollowEnabled={!findOpen && props.liveFollowEnabled}
+      />
+    </HistoricalTaskProgressContext>
   );
 }
 
@@ -1694,7 +1703,12 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
       {row.kind === "turn-fold" ? <TurnFoldTimelineRow key={row.id} row={row} /> : null}
       {row.kind === "attempt-fold" ? <AttemptFoldTimelineRow row={row} /> : null}
       {row.kind === "context-compaction" ? <ContextCompactionTimelineRow row={row} /> : null}
-      {row.kind === "message" && row.message.role === "user" ? <UserMessageRow row={row} /> : null}
+      {row.kind === "message" && row.message.role === "user" ? (
+        <>
+          <UserMessageRow row={row} />
+          <HistoricalTaskProgress key={row.message.id} messageId={row.message.id} />
+        </>
+      ) : null}
       {row.kind === "message" && row.message.role === "assistant" ? (
         <AssistantTimelineRow row={row} />
       ) : null}
@@ -1710,6 +1724,19 @@ const TimelineRowContent = memo(function TimelineRowContent({ row }: { row: Time
     </div>
   );
 });
+
+function HistoricalTaskProgress({ messageId }: { messageId: MessageId }) {
+  const lookup = use(HistoricalTaskProgressContext);
+  const ctx = use(TimelineRowCtx);
+  const progress = lookup?.(messageId);
+  return progress ? (
+    <TaskProgressCard
+      progress={progress}
+      environmentId={ctx.activeThreadEnvironmentId}
+      onOpenThread={ctx.onOpenThread}
+    />
+  ) : null;
+}
 
 function WorktreeSetupTimelineRow({
   row,
