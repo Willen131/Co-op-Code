@@ -2708,7 +2708,7 @@ it.effect("keeps a snooze when a live question is cancelled or an approval is an
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect.each(["file_approval", "context_approval"] as const)(
+it.effect.each(["file_approval", "context_approval", "attachment_approval"] as const)(
   "resolves an expert %s without completing its parent turn or calling the provider",
   (kind) =>
     Effect.gen(function* () {
@@ -2834,7 +2834,9 @@ it.effect.each(["file_approval", "context_approval"] as const)(
           status: "completed",
         },
       });
-      const requestId = RuntimeRequestId.make("expert-approval:test");
+      const requestId = RuntimeRequestId.make(
+        kind === "attachment_approval" ? "expert-attachment:test" : "expert-approval:test",
+      );
       const itemId = TurnItemId.make(requestId);
       yield* orchestrator.dispatch({
         ...record,
@@ -2843,7 +2845,9 @@ it.effect.each(["file_approval", "context_approval"] as const)(
         payload:
           kind === "context_approval"
             ? { kind, requestId, title: "Analysis", preview: "Question and initial context" }
-            : { kind, requestId, path: "src/main.ts", preview: "replace one line" },
+            : kind === "attachment_approval"
+              ? { kind, requestId, path: ".env.local", origin: "https://model.test" }
+              : { kind, requestId, path: "src/main.ts", preview: "replace one line" },
       });
       assert.deepInclude(yield* projections.getRuntimeRequest(threadId, requestId), {
         status: "pending",
@@ -2860,7 +2864,12 @@ it.effect.each(["file_approval", "context_approval"] as const)(
         "Private source plaintext",
       ])
         assert.notInclude(JSON.stringify(stored), raw);
-      if (kind === "file_approval") {
+      if (kind === "attachment_approval") {
+        assert.include(yield* projections.getTurnItem({ threadId, itemId }), {
+          prompt: ".env.local",
+          reason: "Send this attachment once to https://model.test",
+        });
+      } else if (kind === "file_approval") {
         assert.include(yield* projections.getTurnItem({ threadId, itemId }), {
           prompt: "src/main.ts",
           reason: "replace one line",

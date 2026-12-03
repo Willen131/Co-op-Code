@@ -1006,7 +1006,11 @@ const expertProfiles = Schema.Array(ExpertProfile).check(
     (profiles) => new Set(profiles.map(({ name }) => name.toLowerCase())).size === profiles.length,
   ),
 );
+const credentialGuardMode = Schema.Literals(["redact", "block", "minimal", "off"]);
 export const ApiDelegationSettings = Schema.Struct({
+  credentialGuardMode: credentialGuardMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed("redact" as const)),
+  ),
   enabled: Schema.Boolean,
   target: Schema.NullOr(
     Schema.Struct({
@@ -1020,6 +1024,7 @@ export const ApiDelegationSettings = Schema.Struct({
 });
 export type ApiDelegationSettings = typeof ApiDelegationSettings.Type;
 const apiDelegationPatch = Schema.Struct({
+  credentialGuardMode: Schema.optionalKey(credentialGuardMode),
   enabled: Schema.optionalKey(ApiDelegationSettings.fields.enabled),
   target: Schema.optionalKey(ApiDelegationSettings.fields.target),
   rule: Schema.optionalKey(apiDelegationRule),
@@ -1027,6 +1032,7 @@ const apiDelegationPatch = Schema.Struct({
   defaultSpecialist: ApiDelegationSettings.fields.defaultSpecialist,
 });
 const defaultApiDelegation = {
+  credentialGuardMode: "redact",
   enabled: false,
   target: null,
   rule: "",

@@ -10895,6 +10895,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const mayClose =
       payload.kind !== "file_approval" &&
       payload.kind !== "context_approval" &&
+      payload.kind !== "attachment_approval" &&
       payload.status !== "running" &&
       existing?.type === "dynamic_tool" &&
       existing.runId === command.runId;
@@ -10932,7 +10933,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: privateExpertTurnItem(item),
       });
-    if (payload.kind === "file_approval" || payload.kind === "context_approval") {
+    if (
+      payload.kind === "file_approval" ||
+      payload.kind === "context_approval" ||
+      payload.kind === "attachment_approval"
+    ) {
+      const attachment = payload.kind === "attachment_approval";
       const edit = payload.kind === "file_approval";
       const requestKind = edit ? "file-change" : "permission";
       if ((edit && projection.thread.interactionMode === "plan") || existing !== null) {
@@ -10966,11 +10972,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         type: "approval_request",
         status: "waiting",
         completedAt: null,
-        title: edit ? "Expert file edit" : "Expert context preview",
+        title: edit
+          ? "Expert file edit"
+          : attachment
+            ? "Send sensitive attachment"
+            : "Expert context preview",
         requestId: payload.requestId,
         requestKind,
-        prompt: edit ? payload.path : safeExpertScope(payload.preview),
-        reason: edit ? payload.preview : "One-time expert context approval",
+        prompt: edit || attachment ? payload.path : safeExpertScope(payload.preview),
+        reason: edit
+          ? payload.preview
+          : attachment
+            ? "Send this attachment once to " + payload.origin
+            : "One-time expert context approval",
         options: [
           { decision: "accept", label: "Allow once" },
           { decision: "decline", label: "Decline" },

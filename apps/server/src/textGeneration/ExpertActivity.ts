@@ -44,7 +44,7 @@ export interface ExpertParentTurn {
   readonly approve: (
     path: string,
     preview: string,
-    kind?: "context_approval",
+    kind?: "context_approval" | "attachment_approval",
   ) => Effect.Effect<boolean, ExpertDelegationError>;
 }
 
@@ -201,13 +201,15 @@ const make = Effect.gen(function* () {
     const approve = Effect.fn("ExpertActivity.approve")(function* (
       path: string,
       preview: string,
-      kind?: "context_approval",
+      kind?: "context_approval" | "attachment_approval",
     ) {
       const id = yield* random.randomBytes(16).pipe(
         Effect.orDie,
         Effect.map((bytes) => Buffer.from(bytes).toString("hex")),
       );
-      const requestId = RuntimeRequestId.make(`expert-approval:${id}`);
+      const requestId = RuntimeRequestId.make(
+        (kind === "attachment_approval" ? "expert-attachment:" : "expert-approval:") + id,
+      );
       const turnItemId = TurnItemId.make(requestId);
       const afterSequence = yield* threads
         .getThreadEventSequence(threadId)
@@ -231,7 +233,9 @@ const make = Effect.gen(function* () {
             payload:
               kind === "context_approval"
                 ? { kind, requestId, title: path, preview }
-                : { kind: "file_approval", requestId, path, preview },
+                : kind === "attachment_approval"
+                  ? { kind, requestId, path, origin: preview }
+                  : { kind: "file_approval", requestId, path, preview },
           })
           .pipe(
             Effect.mapError(() =>
@@ -266,7 +270,7 @@ const make = Effect.gen(function* () {
         permission.deletedAt === null &&
         permission.archivedAt === null &&
         !permission.latestRunStopRequested &&
-        (kind === "context_approval" || permission.interactionMode !== "plan") &&
+        (kind !== undefined || permission.interactionMode !== "plan") &&
         current.runs.some(
           (item) =>
             item.id === run.id &&

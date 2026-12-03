@@ -39,7 +39,9 @@ model.
 In **Settings → API delegation**, add a named delegation target backed by an enabled text generator.
 The first target becomes the default. To use another target by default, choose **Set as default** in
 the list. Set when Code should delegate and turn on automatic delegation. You can also ask Code to
-use a specific target for a task.
+use a specific target for a task. Once a target is configured, you can switch **API delegation** on or off in the chat model picker. The switch applies to all chats in the current environment.
+
+**Outbound credential protection** defaults to redacting suspected credentials in source, tool results, and replies. Source line numbers are preserved. Choose **Block all credential matches** to stop the delegation on a match, or **Block only sensitive files and configured keys** to share ordinary code verbatim. **Allow sensitive attachments with approval** lets you send a specific sensitive file to the displayed model API. Approval applies to that attachment for the current turn. Reattach it to share it again. The model's own file reads still block sensitive files and configured keys.
 
 Expand **Expert context preview** to see the scope and size of the context selected for a delegation. To approve that scope before sending, enable **Review context before sending** on the delegation target. Declining stops the delegation. Subsequent expert tool calls appear separately in its activity.
 

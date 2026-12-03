@@ -1,10 +1,8 @@
 import {
   apiDelegationTargets,
-  AuthProvidersManageScope,
   ExpertProfile,
   MAX_API_DELEGATION_RULE_CHARS,
   MAX_API_DELEGATION_TARGETS,
-  type ApiDelegationSettings as DelegationSettings,
   type EnvironmentId,
   type ProviderInstanceId,
   type ServerSettings,
@@ -16,9 +14,10 @@ import * as Schema from "effect/Schema";
 import { AsyncResult } from "effect/reactivity";
 import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
-import { serverEnvironment } from "../../state/server";
-import { useEnvironmentScope } from "../../state/session";
-import { useAtomCommand } from "../../state/use-atom-command";
+import {
+  hasEnabledDelegationTarget,
+  useApiDelegationSettingsUpdate,
+} from "../../hooks/useApiDelegationSettingsUpdate";
 import {
   refreshTextGeneratorModels,
   textGeneratorDisplayName,
@@ -37,7 +36,6 @@ import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
-import { toastManager } from "../ui/toast";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
@@ -431,38 +429,28 @@ function DelegationForm({
 }) {
   const gt = useGT();
   const setting = useSearchableSetting();
-  const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
-  const save = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
-  const [saving, setSaving] = useState(false);
-  const [draft, setDraft] = useState<{
-    enabled: boolean;
-    rule: string;
-  } | null>(null);
+  const { disabled, persistPatch } = useApiDelegationSettingsUpdate(environmentId);
+  const [draft, setDraft] = useState<{ enabled?: boolean; rule?: string } | null>(null);
   const { apiDelegation } = settings;
-  const current = draft ?? {
-    enabled: apiDelegation.enabled,
-    rule: apiDelegation.rule,
-  };
+  const current = { ...apiDelegation, ...draft };
   const generators = (
     Object.entries(settings.textGenerators) as Array<[ProviderInstanceId, TextGeneratorConfig]>
   ).filter(([, config]) => config.enabled);
-  const disabled = !canManage || saving;
   const { profiles, defaultName } = apiDelegationTargets(apiDelegation);
-  const hasTarget = profiles.some(({ instanceId }) => generators.some(([id]) => id === instanceId));
+  const hasTarget = hasEnabledDelegationTarget(settings);
 
-  async function persistPatch(apiDelegation: Partial<DelegationSettings>) {
-    setSaving(true);
-    const result = await save({ environmentId, input: { patch: { apiDelegation } } }).finally(() =>
-      setSaving(false),
-    );
-    if (result._tag === "Success") return true;
-    toastManager.add({ type: "error", title: gt("Could not save API delegation settings.") });
-    return false;
-  }
-
+  const guardLabels = {
+    redact: gt("Redact suspected credentials (default)"),
+    block: gt("Block all credential matches"),
+    minimal: gt("Block only sensitive files and configured keys"),
+    off: gt("Allow sensitive attachments with approval"),
+  };
   async function persist() {
-    if (disabled || (current.enabled && !hasTarget)) return;
-    if (await persistPatch({ enabled: current.enabled, rule: current.rule.trim() })) setDraft(null);
+    if (!draft || disabled || (current.enabled && !hasTarget)) return;
+    if (
+      await persistPatch({ ...draft, ...(draft.rule !== undefined && { rule: draft.rule.trim() }) })
+    )
+      setDraft(null);
   }
 
   return (
@@ -477,7 +465,7 @@ function DelegationForm({
             aria-label={gt("On-demand automatic delegation")}
             checked={current.enabled}
             disabled={disabled || (!current.enabled && !hasTarget)}
-            onCheckedChange={(enabled) => setDraft({ ...current, enabled })}
+            onCheckedChange={(enabled) => setDraft({ ...draft, enabled })}
           />
         }
       />
@@ -494,7 +482,7 @@ function DelegationForm({
             rows={3}
             maxLength={MAX_API_DELEGATION_RULE_CHARS}
             disabled={disabled}
-            onChange={(event) => setDraft({ ...current, rule: event.target.value })}
+            onChange={(event) => setDraft({ ...draft, rule: event.target.value })}
           />
           <Button
             size="sm"
@@ -505,6 +493,38 @@ function DelegationForm({
             {gt("Save")}
           </Button>
         </div>
+      </SettingsRow>
+      <SettingsRow
+        title={gt("Outbound credential protection")}
+        control={
+          <Select
+            value={apiDelegation.credentialGuardMode}
+            disabled={disabled}
+            onValueChange={(mode) => {
+              if (mode && Object.hasOwn(guardLabels, mode))
+                void persistPatch({ credentialGuardMode: mode });
+            }}
+          >
+            <SelectTrigger size="sm" aria-label={gt("Outbound credential protection")}>
+              <SelectValue>{guardLabels[apiDelegation.credentialGuardMode]}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {(["redact", "block", "minimal", "off"] as const).map((mode) => (
+                <SelectItem key={mode} value={mode}>
+                  {guardLabels[mode]}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        }
+      >
+        {apiDelegation.credentialGuardMode === "off" && (
+          <p role="alert" className="mt-2 text-sm text-destructive">
+            {gt(
+              "Approved attachments can send local .env files or real keys to the external model API. The model cannot request these files or keys on its own.",
+            )}
+          </p>
+        )}
       </SettingsRow>
       <DelegationTargets
         environmentId={environmentId}

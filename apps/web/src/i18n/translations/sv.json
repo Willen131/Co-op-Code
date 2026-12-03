@@ -1,4 +1,10 @@
 {
+  "55374650ddf44c74": "Maskera misstänkta autentiseringsuppgifter (standard)",
+  "4aa53cba2bf45924": "Blockera alla träffar på autentiseringsuppgifter",
+  "d04727758053eafa": "Blockera endast känsliga filer och konfigurerade nycklar",
+  "ec51845b78bc3378": "Tillåt känsliga bilagor efter godkännande",
+  "df6d6f8bd9bdce5f": "Skydd av autentiseringsuppgifter vid sändning",
+  "e3157c199682227a": "Godkända bilagor kan skicka lokala .env-filer eller riktiga nycklar till modellens externa API. Modellen kan inte själv hämta dessa filer eller nycklar.",
   "5b9934793a89b259": "Förhandsvisning av expertens kontext",
   "f48668ca6d71f0fb": "Granska kontexten före sändning",
   "853d71024c3f5328": "Kontroller misslyckades för #{number}",

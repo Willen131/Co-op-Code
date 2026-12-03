@@ -4,7 +4,8 @@ import {
   isReasoningControl,
   selectableProviderOptionChoices,
 } from "@coop-code/client-runtime/model-traits";
-import type { ProviderOptionDescriptor, RuntimeMode } from "@coop-code/contracts";
+import { useAtomValue } from "@effect/atom-react";
+import type { EnvironmentId, ProviderOptionDescriptor, RuntimeMode } from "@coop-code/contracts";
 import type { EffortDisplay } from "@coop-code/contracts/settings";
 import { getProviderOptionCurrentLabel } from "@coop-code/shared/model";
 import { msg, T, useGT, useMessages } from "gt-react";
@@ -17,6 +18,11 @@ import {
 } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, use, useRef, useState } from "react";
 
+import {
+  hasEnabledDelegationTarget,
+  useApiDelegationSettingsUpdate,
+} from "../../hooks/useApiDelegationSettingsUpdate";
+import { serverEnvironment } from "../../state/server";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import {
@@ -941,15 +947,47 @@ function PermissionsMenu(props: {
   );
 }
 
-/** The model picker's footer: speed stays one click away, permissions sit one menu deeper. */
+function ApiDelegationControl({ environmentId }: { environmentId: EnvironmentId }) {
+  const gt = useGT();
+  const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
+  const { disabled, persistPatch } = useApiDelegationSettingsUpdate(environmentId);
+  const enabled = settings?.apiDelegation.enabled ?? false;
+  const needsTarget = settings !== null && !enabled && !hasEnabledDelegationTarget(settings);
+  const hint = needsTarget
+    ? [gt("Settings"), gt("API delegation"), gt("Add delegation target")].join(" → ")
+    : gt("This setting is environment-wide and cannot be overridden by a project.");
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <label className="flex min-h-7 cursor-pointer items-center gap-1.5 text-xs text-muted-foreground has-disabled:cursor-default" />
+        }
+      >
+        <Switch
+          size="sm"
+          checked={enabled}
+          disabled={!settings || disabled || needsTarget}
+          aria-label={gt("API delegation")}
+          aria-description={hint}
+          onCheckedChange={(enabled) => void persistPatch({ enabled })}
+        />
+        {gt("API delegation")}
+      </TooltipTrigger>
+      <TooltipPopup>{hint}</TooltipPopup>
+    </Tooltip>
+  );
+}
+
 export function ComposerPickerFooter(props: {
+  environmentId: EnvironmentId;
   traits: TraitsSelectionInput | null;
   runtimeMode: RuntimeMode;
   runtimeModeOptions: ReadonlyArray<RuntimeModeOption>;
   onRuntimeModeChange: (mode: RuntimeMode) => void;
 }) {
   return (
-    <div className="flex flex-wrap items-center gap-2 border-t border-border/70 bg-muted/40 px-3 py-2">
+    <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border/70 bg-muted/40 px-3 py-2">
+      <ApiDelegationControl key={props.environmentId} environmentId={props.environmentId} />
       {props.traits ? <SpeedControl traits={props.traits} /> : null}
       {props.traits ? <UltracodeControl traits={props.traits} /> : null}
       <PermissionsMenu

@@ -50,7 +50,12 @@ const request = {
 
 it.effect("delegates once to the configured API and uses public search only for research", () =>
   Effect.gen(function* () {
-    const delegation = { enabled: true, target: request.modelSelection, rule: "" };
+    const delegation = {
+      enabled: true,
+      target: request.modelSelection,
+      rule: "",
+      credentialGuardMode: "block" as const,
+    };
     const generators = yield* TextGenerators.TextGenerators.pipe(
       Effect.provide(layer({ apiKey: "test-key" }, undefined, delegation)),
     );
@@ -145,7 +150,12 @@ it.effect("makes no API calls while disabled or when a prompt contains a credent
     ).toMatchObject({ status: "unavailable" });
     const enabled = yield* TextGenerators.TextGenerators.pipe(
       Effect.provide(
-        layer({}, undefined, { enabled: true, target: request.modelSelection, rule: "" }),
+        layer({}, undefined, {
+          enabled: true,
+          target: request.modelSelection,
+          rule: "",
+          credentialGuardMode: "block" as const,
+        }),
       ),
     );
     expect(

@@ -2,7 +2,6 @@ import type { ExpertToolName, TextGeneratorKind } from "@coop-code/contracts";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { HttpClient, HttpClientRequest } from "effect/http";
 
@@ -12,7 +11,10 @@ import {
   expertOutputCacheKey,
   lowerExpertOutputLimit,
 } from "./expertOutputLimits.ts";
-import { containsExpertCredential, containsExpertValueCredential } from "./promptSecrets.ts";
+import {
+  delegationCredentialGuard,
+  type DelegationCredentialGuard,
+} from "./delegationCredentialGuard.ts";
 import type { ExpertImage } from "./ExpertContext.ts";
 import {
   anthropicRequest,
@@ -191,9 +193,7 @@ const integer = (v: unknown) =>
   typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : null;
 const items = (v: unknown): ReadonlyArray<unknown> => (Array.isArray(v) ? v : []);
 
-const decodeDraft = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
-
-function accumulator(kind: TextGeneratorKind, apiKey: string) {
+function accumulator(kind: TextGeneratorKind, guard: DelegationCredentialGuard) {
   let text = "";
   let finish = "";
   let model = "";
@@ -384,17 +384,14 @@ function accumulator(kind: TextGeneratorKind, apiKey: string) {
       !tools.length &&
       (kind !== "anthropic" || ended)
     ) {
-      const decoded = decodeDraft(text);
-      if (
-        containsExpertCredential(text, apiKey) ||
-        (Option.isSome(decoded) && containsExpertValueCredential(decoded.value, apiKey))
-      )
+      const draft = guard.modelText(text);
+      if (draft === null)
         return expertError(
           "blocked_secret",
           "The truncated draft contains credential-like content.",
         );
       const error = failure("provider_stop");
-      truncatedTurns.set(error, { draft: text.trim().slice(0, 12_000), usage });
+      truncatedTurns.set(error, { draft: draft.trim().slice(0, 12_000), usage });
       return error;
     }
     if (!finish) return failure("missing_finish", true);
@@ -449,6 +446,7 @@ export const requestExpertTurn = Effect.fn("ExpertModel.turn")(function* (
   input: {
     readonly model: string;
     readonly system: string;
+    readonly guard?: DelegationCredentialGuard;
     readonly messages: ReadonlyArray<ExpertMessage>;
     readonly tools: ReadonlyArray<ExpertToolName>;
     readonly effort: keyof typeof effortTokens;
@@ -523,7 +521,10 @@ export const requestExpertTurn = Effect.fn("ExpertModel.turn")(function* (
           }),
         );
   const http = yield* HttpClient.HttpClient;
-  const state = accumulator(kind, connection.apiKey);
+  const state = accumulator(
+    kind,
+    input.guard ?? delegationCredentialGuard("redact", connection.apiKey),
+  );
   const send = (cap: number) =>
     http
       .execute(request(cap))

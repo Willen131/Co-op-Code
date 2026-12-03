@@ -37,6 +37,7 @@ import * as ExpertTurnBroker from "./ExpertTurnBroker.ts";
 import * as OfficialResearch from "./officialResearch.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 import { expertError } from "./expertErrors.ts";
+import { delegationCredentialGuard } from "./delegationCredentialGuard.ts";
 import { expertHandoff } from "./expertHandoff.ts";
 import { hasMissingExpertReference } from "./expertReferences.ts";
 import { requestExpertTurn, type ExpertAssistantTurn } from "./expertModelTurns.ts";
@@ -121,6 +122,7 @@ const unsupportedReply = {
 const setup = Effect.fn("ExpertTurnBrokerTest.setup")(function* (options: {
   readonly api: TextGenerators.TextGenerators["Service"]["expertTurn"];
   readonly delegate?: TextGenerators.TextGenerators["Service"]["delegate"];
+  readonly credentialGuardMode?: "redact" | "block" | "minimal" | "off";
   readonly defaultSpecialist?: string;
   readonly model?: string;
   readonly maxContextChars?: number;
@@ -180,6 +182,7 @@ const setup = Effect.fn("ExpertTurnBrokerTest.setup")(function* (options: {
             },
           },
           apiDelegation: {
+            credentialGuardMode: options.credentialGuardMode ?? "block",
             enabled: true,
             target: { instanceId, model: profile.model },
             specialists: [
@@ -229,6 +232,99 @@ const setup = Effect.fn("ExpertTurnBrokerTest.setup")(function* (options: {
 });
 
 describe("ExpertTurnBroker", () => {
+  it.effect.each(["redact", "block", "minimal", "off"] as const)(
+    "guards attached source, model-requested reads, replies and session snapshots in %s mode",
+    (mode) =>
+      Effect.gen(function* () {
+        const token = "sk-synthetic123456789";
+        const safe = mode === "redact" ? "<REDACTED>" : token;
+        const api = vi
+          .fn<TextGenerators.TextGenerators["Service"]["expertTurn"]>()
+          .mockReturnValueOnce(
+            Effect.succeed(
+              toolTurn({ id: "read", name: "read_file", arguments: '{"path":"more.md"}' }),
+            ),
+          )
+          .mockReturnValue(Effect.succeed(assistant("Found " + token)));
+        const { broker, read } = yield* setup({ api, credentialGuardMode: mode });
+        read.mockImplementation(({ path }) =>
+          Effect.succeed(
+            path === "more.md" ? "Documentation " + token : "before\r\n" + token + "\r\nafter",
+          ),
+        );
+        const result = yield* broker.run(
+          { ...analysis, context_refs: [{ kind: "file", path: "auth.ts" }] },
+          caller,
+        );
+        if (mode === "block") {
+          expect(result.error?.code).toBe("blocked_secret");
+          expect(api).not.toHaveBeenCalled();
+          return;
+        }
+        expect(result.summary).toBe("Found " + safe);
+        expect(api.mock.calls[0]?.[1].messages[0]).toMatchObject({
+          text: expect.stringContaining("before\r\n" + safe + "\r\nafter"),
+        });
+        expect(api.mock.calls[1]?.[1].messages.at(-1)).toMatchObject({
+          results: [{ content: "Documentation " + safe }],
+        });
+        const next = yield* broker.run(
+          {
+            routing: { session_mode: "retained", delegate_session_id: result.delegate_session_id! },
+            task: { objective: "Review the source again" },
+          },
+          caller,
+        );
+        expect(next.status).toBe("completed");
+        expect(api.mock.calls[2]?.[1].messages[0]).toMatchObject({
+          text: expect.stringContaining("1\tbefore\r\n2\t" + safe + "\r\n3\tafter"),
+        });
+      }),
+  );
+
+  it.effect.each([true, false])(
+    "requires an attachment-specific decision before sending sensitive content (approved=%s)",
+    (approved) =>
+      Effect.gen(function* () {
+        const api = vi
+          .fn<TextGenerators.TextGenerators["Service"]["expertTurn"]>()
+          .mockReturnValue(Effect.succeed(assistant("Done")));
+        const { broker, approve, read } = yield* setup({
+          api,
+          credentialGuardMode: "off",
+          approve: () => Effect.succeed(approved),
+        });
+        read.mockReturnValue(Effect.succeed("fixture"));
+        const result = yield* broker.run(
+          { ...analysis, context_refs: [{ kind: "file", path: ".env.local" }] },
+          caller,
+        );
+        expect(approve).toHaveBeenCalledWith(
+          ".env.local",
+          "https://api.example.com",
+          "attachment_approval",
+        );
+        expect(JSON.stringify(approve.mock.calls)).not.toContain("fixture");
+        expect(api).toHaveBeenCalledTimes(approved ? 1 : 0);
+        if (!approved) {
+          expect(result.error?.code).toBe("cancelled");
+          return;
+        }
+        expect(result.status).toBe("completed");
+        expect(api.mock.calls[0]?.[1].messages[0]).toMatchObject({
+          text: expect.stringContaining("fixture"),
+        });
+        const next = yield* broker.run(
+          {
+            routing: { session_mode: "retained", delegate_session_id: result.delegate_session_id! },
+            task: { objective: "Continue" },
+          },
+          caller,
+        );
+        expect(next.error?.code).toBe("invalid_context");
+        expect(api).toHaveBeenCalledTimes(1);
+      }),
+  );
   it.effect.each(["task", "url", "file", "tool", "argument", "result", "source"] as const)(
     "checks private content before use (%s)",
     (stage) =>
@@ -747,12 +843,14 @@ describe("ExpertTurnBroker", () => {
     (boundary) =>
       Effect.gen(function* () {
         const api = vi.fn<TextGenerators.TextGenerators["Service"]["expertTurn"]>();
-        const reader = ExpertContext.makeExpertFileReader((relativePath) =>
-          Effect.succeed({
-            relativePath,
-            contents: boundary === "blocked_secret" ? "safe\nsk-1234567890abcdefghijk" : "safe",
-            truncated: boundary === "file-size",
-          }),
+        const reader = ExpertContext.makeExpertFileReader(
+          (relativePath) =>
+            Effect.succeed({
+              relativePath,
+              contents: boundary === "blocked_secret" ? "safe\nsk-1234567890abcdefghijk" : "safe",
+              truncated: boundary === "file-size",
+            }),
+          delegationCredentialGuard("block"),
         );
         const { broker } = yield* setup({ api, reader });
         const result = yield* broker.run(
@@ -1616,7 +1714,9 @@ describe("ExpertTurnBroker", () => {
           { ...analysis, context_refs: [{ kind: "file", path }] },
           caller,
         );
-        expect(rejected.error?.code).toBe("invalid_context");
+        expect(rejected.error?.code).toBe(
+          path.endsWith("/.env") ? "blocked_secret" : "invalid_context",
+        );
       }
       expect(read).toHaveBeenCalledTimes(1);
     }),

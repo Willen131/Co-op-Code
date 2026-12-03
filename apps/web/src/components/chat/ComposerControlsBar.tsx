@@ -236,6 +236,7 @@ export function ComposerControlsBar(props: {
       }
       footer={
         <ComposerPickerFooter
+          environmentId={environmentId}
           traits={traitsInput}
           runtimeMode={compatibleRuntimeMode}
           runtimeModeOptions={compatibleRuntimeModeOptions}

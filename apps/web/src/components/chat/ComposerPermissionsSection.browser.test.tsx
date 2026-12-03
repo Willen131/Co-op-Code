@@ -1,4 +1,4 @@
-import type { RuntimeMode } from "@coop-code/contracts";
+import { EnvironmentId, type RuntimeMode } from "@coop-code/contracts";
 import { type ReactNode, useRef, useState } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -108,6 +108,7 @@ function PickerWithPermissions() {
         <PopoverTrigger>Model</PopoverTrigger>
         <PopoverPopup {...composerMenuProps}>
           <ComposerPickerFooter
+            environmentId={EnvironmentId.make("test-environment")}
             traits={null}
             runtimeMode={mode}
             runtimeModeOptions={options}
