@@ -1,0 +1,554 @@
+import {
+  MessageId,
+  NodeId,
+  PlanId,
+  ProviderTurnId,
+  RunId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2PlanStep,
+  type OrchestrationV2TurnItem,
+} from "@coop-code/contracts";
+import * as DateTime from "effect/DateTime";
+import { describe, expect, it } from "vite-plus/test";
+import { indexTaskProgress, taskActivityStatus } from "./taskProgress.logic";
+
+const threadId = ThreadId.make("thread");
+const runId = RunId.make("run");
+const root = NodeId.make("root");
+const messageId = MessageId.make("prompt");
+const at = (second: number) => DateTime.makeUnsafe(second * 1000);
+const run = {
+  id: runId,
+  userMessageId: messageId,
+  status: "completed" as const,
+  completedAt: at(60),
+};
+const first = { id: "a", text: "Inspect", status: "running" } as const;
+const second = { id: "b", text: "Verify", status: "pending" } as const;
+
+function node(id: string, parent = root): OrchestrationV2ExecutionNode {
+  return {
+    id: NodeId.make(id),
+    parentNodeId: parent,
+    rootNodeId: root,
+    threadId,
+    runId,
+    kind: "tool_call",
+    status: "completed",
+    countsForRun: false,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    runtimeRequestId: null,
+    checkpointScopeId: null,
+    startedAt: at(0),
+    completedAt: at(60),
+  };
+}
+function base(id: string, time: number) {
+  return {
+    id: TurnItemId.make(id),
+    threadId,
+    runId,
+    nodeId: NodeId.make(id),
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: time,
+    title: null,
+    status: "completed" as const,
+    startedAt: at(time),
+    completedAt: at(time + 1),
+    updatedAt: at(time + 1),
+  };
+}
+function snapshot(id: string, time: number, steps: readonly OrchestrationV2PlanStep[]) {
+  return {
+    ...base(id, time),
+    type: "todo_list" as const,
+    planId: PlanId.make(id),
+    updatedAt: at(time),
+    steps,
+  };
+}
+function command(id: string, time: number) {
+  return { ...base(id, time), type: "command_execution" as const, input: "vp test run" };
+}
+
+describe("task progress", () => {
+  it.each(["pending", "running", "waiting"] as const)(
+    "only presents a %s activity as current in a live step",
+    (status) => {
+      const item = { ...command("snapshot", 1), status };
+      for (const live of ["running", "waiting"] as const) {
+        expect(taskActivityStatus(item, live)).toBe(status);
+      }
+      for (const inactive of [
+        "pending",
+        "completed",
+        "failed",
+        "cancelled",
+        "interrupted",
+      ] as const) {
+        expect(taskActivityStatus(item, inactive)).toBeNull();
+      }
+    },
+  );
+
+  it("preserves recorded activity outcomes independently of step completion", () => {
+    const item = command("snapshot", 1);
+    for (const status of ["completed", "failed", "cancelled", "interrupted"] as const) {
+      expect(taskActivityStatus({ ...item, status }, "completed")).toBe(status);
+    }
+    expect(taskActivityStatus({ ...item, exitCode: 1 }, "completed")).toBe("failed");
+  });
+
+  const plan1 = snapshot("plan-1", 10, [first, second]);
+  const plan2 = {
+    ...snapshot("plan-2", 20, [
+      { ...first, status: "completed" },
+      { ...second, status: "running" },
+    ]),
+    planId: plan1.planId,
+  };
+  const plan3 = {
+    ...snapshot(
+      "plan-3",
+      40,
+      plan2.steps.map((step) => ({ ...step, status: "completed" })),
+    ),
+    planId: plan1.planId,
+  };
+  const inspect = { ...command("inspect", 15), completedAt: at(35), updatedAt: at(35) };
+  const check = { ...base("check", 25), type: "file_change" as const, fileName: "src/main.ts" };
+  const items = [plan3, inspect, plan1, check, plan2];
+  const source = {
+    plans: [],
+    runs: [run],
+    subagents: [],
+    nodes: items.map((item) => node(item.nodeId)),
+    turnItems: items,
+  };
+
+  it("restores the historical card by its prompt and attributes work at its start across snapshots", () => {
+    const progress = indexTaskProgress(source, "showAll").forMessage(
+      messageId,
+      RunId.make("later"),
+    );
+    expect(progress?.steps).toEqual(plan3.steps);
+    expect(progress?.stepActivities.get("a")).toEqual([inspect]);
+    expect(progress?.stepActivities.get("b")).toEqual([check]);
+    expect(progress?.activity).toBeNull();
+    expect(indexTaskProgress(source, "showAll").forMessage(messageId, runId)).toBeNull();
+  });
+
+  it("requires a unique running step, execution scope, matching step identity and a recorded start", () => {
+    const parallel = {
+      ...snapshot("parallel", 20, [first, { ...second, status: "running" }]),
+      planId: plan1.planId,
+    };
+    const rename = {
+      ...snapshot("renamed", 30, [{ ...first, text: "Different task" }, second]),
+      planId: plan1.planId,
+    };
+    const invalid = [
+      command("parallel-work", 24),
+      command("too-late", 62),
+      command("too-early", 6),
+      { ...command("no-start", 35), startedAt: null },
+      { ...command("other-run", 35), runId: RunId.make("other") },
+      { ...command("other-node", 36), nodeId: NodeId.make("foreign") },
+      { ...command("unknown", 37), nodeId: null },
+      { ...command("skipped", 37), toolNonExecutionKind: "rejected" },
+      {
+        ...base("reason", 39),
+        type: "reasoning",
+        streaming: false,
+        text: "private",
+      } satisfies OrchestrationV2TurnItem,
+    ];
+    const valid = command("late", 39);
+    const progress = indexTaskProgress(
+      {
+        ...source,
+        turnItems: [inspect, plan1, parallel, rename, ...invalid, valid],
+        nodes: [
+          ...source.nodes,
+          node("parallel"),
+          node("renamed"),
+          node("foreign", NodeId.make("child")),
+          node("late"),
+          ...invalid.map((item) => node(item.id)),
+        ],
+      },
+      "showAll",
+    ).forMessage(messageId, null);
+    expect([...progress!.stepActivities]).toEqual([["a", [valid]]]);
+  });
+
+  it("leaves ambiguous work at the exact plan transition unassigned", () => {
+    const boundary = { ...command("boundary", 20), nodeId: check.nodeId };
+    const progress = indexTaskProgress(
+      { ...source, turnItems: [...items, boundary] },
+      "showAll",
+    ).forMessage(messageId, null);
+    expect(progress?.stepActivities.get("a")).toEqual([inspect]);
+    expect(progress?.stepActivities.get("b")).toEqual([check]);
+  });
+
+  it("checks provider turn ownership on plan and tool nodes when their rows lack it", () => {
+    const planTurn = ProviderTurnId.make("plan-turn");
+    const otherTurn = ProviderTurnId.make("other-turn");
+    const nodes = source.nodes.map((entry) => ({
+      ...entry,
+      providerTurnId: entry.id === inspect.nodeId ? otherTurn : planTurn,
+    }));
+    const index = indexTaskProgress({ ...source, nodes }, "showAll");
+    expect(index.forMessage(messageId, null)?.stepActivities.get("a")).toBeUndefined();
+    expect(index.forMessage(messageId, null)?.stepActivities.get("b")).toEqual([check]);
+  });
+
+  it("exposes only this run's deferred cursors and uses the scope of a paged tool without its node", () => {
+    const anchor = {
+      ...base("anchor", 12),
+      type: "reasoning" as const,
+      streaming: false,
+      text: "private",
+      deferredWork: { cursor: "cursor", itemCount: 180, lastOrdinal: 192 },
+    };
+    const other = {
+      ...anchor,
+      id: TurnItemId.make("other-anchor"),
+      runId: RunId.make("elsewhere"),
+    };
+    const paged = { ...check, historyExecutionScopeId: root };
+    const newer = {
+      ...anchor,
+      id: TurnItemId.make("newer-anchor"),
+      ordinal: 250,
+      deferredWork: { cursor: "later-cursor", itemCount: 151, lastOrdinal: 400 },
+    };
+    const projection = {
+      ...source,
+      nodes: [],
+      turnItems: [newer, anchor, other, { ...plan2, historyExecutionScopeId: root }, paged],
+    };
+    const progress = indexTaskProgress(projection, "showAll").forMessage(messageId, null);
+    expect(progress?.deferredWork).toEqual({
+      threadId,
+      anchors: [
+        { id: anchor.id, cursor: anchor.deferredWork.cursor },
+        { id: newer.id, cursor: newer.deferredWork.cursor },
+      ],
+    });
+    expect(progress?.stepActivities.get("b")).toEqual([paged]);
+    expect(
+      indexTaskProgress(projection, "hideAll").forMessage(messageId, null)?.deferredWork,
+    ).toBeUndefined();
+  });
+
+  it("keys native child progress by provider turn and root for both the footer and past prompts", () => {
+    const native = (name: string) => {
+      const rootNodeId = NodeId.make(name);
+      const providerTurnId = ProviderTurnId.make(name);
+      const origin = { providerTurnId, runId: null };
+      const rootNode = {
+        ...node(name),
+        ...origin,
+        rootNodeId,
+        kind: "root_turn" as const,
+        parentNodeId: null,
+      };
+      const plan = { ...snapshot(name + "-plan", 10, [first]), ...origin };
+      const tool = { ...command(name + "-tool", 19), ...origin };
+      const prompt = {
+        ...base(name + "-prompt", 5),
+        ...origin,
+        nodeId: rootNodeId,
+        providerTurnId: null,
+        type: "user_message" as const,
+        inputIntent: "turn_start" as const,
+        createdBy: "agent" as const,
+        creationSource: "provider" as const,
+        messageId: MessageId.make(name),
+        text: "Check",
+        attachments: [],
+      };
+      return {
+        prompt,
+        plan,
+        tool,
+        nodes: [
+          rootNode,
+          ...[plan, tool].map((item) => ({
+            ...node(item.nodeId, rootNodeId),
+            ...origin,
+            rootNodeId,
+          })),
+        ],
+      };
+    };
+    const old = native("earlier");
+    const latest = native("latest");
+    const conflicting = {
+      ...latest.tool,
+      id: TurnItemId.make("conflict"),
+      providerTurnId: old.tool.providerTurnId,
+    };
+    const progress = indexTaskProgress(
+      {
+        ...source,
+        runs: [],
+        nodes: [...old.nodes, ...latest.nodes],
+        turnItems: [
+          old.plan,
+          latest.prompt,
+          old.tool,
+          old.prompt,
+          latest.plan,
+          latest.tool,
+          conflicting,
+        ],
+      },
+      "showAll",
+      true,
+    );
+    expect(progress.forRun(null, "running", null)?.stepActivities.get("a")).toEqual([latest.tool]);
+    expect(progress.forMessage(old.prompt.messageId, null)?.stepActivities.get("a")).toEqual([
+      old.tool,
+    ]);
+    expect(progress.forMessage(latest.prompt.messageId, null)).toBeNull();
+  });
+
+  it("uses paged local prompt and checklist rows when the bounded snapshot omitted the old run", () => {
+    const prompt = {
+      ...base("prompt", 1),
+      type: "user_message" as const,
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+      inputIntent: "turn_start" as const,
+      messageId,
+      text: "Run checks",
+      attachments: [],
+    };
+    const index = indexTaskProgress(
+      { ...source, runs: [], turnItems: [prompt, ...items] },
+      "showAll",
+    );
+    const history = index.forMessage(messageId, RunId.make("new"));
+    expect(history?.status).toBeNull();
+    expect(history?.steps).toEqual(plan3.steps);
+    expect(history?.stepActivities.get("b")).toEqual([check]);
+  });
+
+  it("accepts an explicit plan parent on a paged item and excludes other nodes and missing origins", () => {
+    const plan = { ...plan1, nodeId: null };
+    const attached = { ...inspect, nodeId: null, parentItemId: plan.id };
+    const unattached = { ...check, nodeId: null };
+    const progress = indexTaskProgress(
+      { ...source, nodes: [], turnItems: [plan, attached, unattached] },
+      "showAll",
+    ).forMessage(messageId, null);
+    expect([...progress!.stepActivities]).toEqual([["a", [attached]]]);
+  });
+
+  it("does not infer a winner from a partly dated parallel plan", () => {
+    const plan = {
+      kind: "todo_list" as const,
+      status: "active" as const,
+      runId,
+      threadId,
+      nodeId: root,
+      id: plan1.planId,
+      steps: [
+        { ...first, durationAnchorAt: DateTime.formatIso(at(10)) },
+        { ...second, status: "running" as const },
+      ],
+    };
+    const progress = indexTaskProgress(
+      { ...source, plans: [plan], turnItems: [inspect] },
+      "showAll",
+    ).forRun(runId, "running", null);
+    expect([...progress!.stepActivities]).toEqual([]);
+  });
+
+  it("keeps dated history ahead of older retained plan artifacts and excludes concurrent sibling plans", () => {
+    const prior = {
+      kind: "todo_list" as const,
+      status: "active" as const,
+      id: PlanId.make("independent"),
+      nodeId: plan1.nodeId,
+      threadId,
+      runId,
+      steps: [{ ...first, durationAnchorAt: DateTime.formatIso(at(10)) }, second],
+    };
+    const actual = { ...prior, id: plan2.planId, nodeId: plan2.nodeId, steps: plan2.steps };
+    const progress = indexTaskProgress(
+      { ...source, plans: [actual, prior], turnItems: [plan2, check] },
+      "showAll",
+    ).forRun(runId, "running", null);
+    expect(progress?.steps).toEqual(actual.steps);
+    expect([...progress!.stepActivities]).toEqual([]);
+  });
+
+  it("keeps independent plan lifetimes through a sibling's completion, including explicit parents", () => {
+    const a = snapshot("continuous", 10, [first]);
+    const b = snapshot("temporary", 40, [
+      {
+        ...second,
+        status: "completed",
+        durationAnchorAt: DateTime.formatIso(at(20)),
+        durationMs: 20_000,
+      },
+    ]);
+    const unowned = command("ambiguous", 25);
+    const linkedB = { ...command("linked-b", 26), parentItemId: b.id };
+    const linkedA = { ...command("linked-a", 27), parentItemId: a.id };
+    const afterB = command("after-b", 45);
+    const bStart = {
+      ...b,
+      id: TurnItemId.make("b-start"),
+      startedAt: at(20),
+      updatedAt: at(20),
+      steps: [{ ...second, status: "running" as const }],
+    };
+    const rows = [a, bStart, b, unowned, linkedB, linkedA, afterB];
+    const nodes = rows.map((row) => node(row.nodeId));
+    const completed = indexTaskProgress(
+      { ...source, nodes, turnItems: rows },
+      "showAll",
+    ).forMessage(messageId, null);
+    expect([...completed!.stepActivities]).toEqual([[second.id, [linkedB]]]);
+    const stillRunning = {
+      ...a,
+      updatedAt: at(50),
+      steps: [{ ...first, durationAnchorAt: DateTime.formatIso(at(10)) }],
+    };
+    const latest = indexTaskProgress(
+      { ...source, nodes, turnItems: [stillRunning, ...rows.slice(1)] },
+      "showAll",
+    ).forMessage(messageId, null);
+    expect([...latest!.stepActivities]).toEqual([[first.id, [linkedA, afterB]]]);
+  });
+
+  it("checks overlapping windows once instead of reading every origin for every command", () => {
+    const steps = Array.from({ length: 64 }, (_, i) => ({ ...first, id: String(i) }));
+    const plan = snapshot("crowded", 10, steps);
+    const commands = Array.from({ length: 40 }, (_, i) => command("command-" + i, 11 + i));
+    let originReads = 0;
+    const planNode = {
+      ...node(plan.nodeId),
+      get providerTurnId() {
+        originReads++;
+        return null;
+      },
+    };
+    const progress = indexTaskProgress(
+      {
+        ...source,
+        nodes: [planNode, ...commands.map((c) => node(c.nodeId))],
+        turnItems: [plan, ...commands],
+      },
+      "showAll",
+    ).forMessage(messageId, null);
+    expect(originReads).toBe(0);
+    const records = progress?.stepActivities;
+    expect(records?.size).toBe(0);
+    expect(progress?.stepActivities).toBe(records);
+    expect(originReads).toBeLessThan(steps.length + commands.length);
+  });
+
+  it("restores overwritten plans from explicit running intervals without inventing starts from durations", () => {
+    const final = {
+      ...plan3,
+      steps: [
+        {
+          ...first,
+          status: "completed" as const,
+          durationAnchorAt: DateTime.formatIso(at(10)),
+          durationMs: 10_000,
+        },
+        { ...second, status: "completed" as const, durationMs: 15_000 },
+      ],
+    };
+    const plan = {
+      id: final.planId,
+      nodeId: final.nodeId,
+      threadId,
+      runId,
+      kind: "todo_list" as const,
+      status: "completed" as const,
+      steps: final.steps,
+    };
+    const progress = indexTaskProgress(
+      { ...source, plans: [plan], turnItems: [inspect, check, { ...final, steps: plan3.steps }] },
+      "showAll",
+    ).forMessage(messageId, null);
+    expect([...progress!.stepActivities]).toEqual([["a", [inspect]]]);
+  });
+
+  it("keeps expert labels and legacy titles without exposing reasoning or context previews", () => {
+    const expert = {
+      ...base("expert", 16),
+      type: "dynamic_tool" as const,
+      toolName: "expert_api_activity",
+      input: "reasoning_delta",
+      output: "private reasoning",
+      status: "running" as const,
+      title: "Research sources",
+      expertTitle: "Compare transports",
+      expertModel: "model-v2",
+    };
+    const legacy = {
+      ...base("legacy", 17),
+      type: "dynamic_tool" as const,
+      toolName: "expert_api_activity",
+      input: "tool_activity",
+      output: "read_file",
+      title: "Legacy title",
+    };
+    const preview = {
+      ...expert,
+      id: TurnItemId.make("preview"),
+      toolName: "expert_context_preview",
+      input: "context_preview",
+      output: "private prompt",
+    };
+    const progress = indexTaskProgress(
+      { ...source, turnItems: [plan1, expert, legacy, preview] },
+      "showAll",
+    ).forRun(runId, "running", null);
+    expect(progress?.experts).toMatchObject([
+      { title: "Compare transports", model: "model-v2", activity: null },
+      { title: "Legacy title", activity: null },
+    ]);
+    expect(progress?.activity?.id).toBe(legacy.id);
+    expect(progress?.stepActivities.get("a")).toBeUndefined();
+  });
+
+  it.each(["showAll", "hideSuccessful", "hideAll", "zen"] as const)(
+    "respects %s for historical records and the current activity",
+    (visibility) => {
+      const failed = { ...command("failed", 18), exitCode: 1 };
+      const index = indexTaskProgress(
+        { ...source, nodes: [...source.nodes, node("failed")], turnItems: [...items, failed] },
+        visibility,
+      );
+      const history = index.forMessage(messageId, null);
+      const current = index.forRun(runId, "running", null);
+      const expected =
+        visibility === "showAll"
+          ? [inspect, failed]
+          : visibility === "hideSuccessful"
+            ? [failed]
+            : [];
+      expect(history?.stepActivities.get("a") ?? []).toEqual(expected);
+      expect(current?.activity ?? null).toBe(
+        visibility === "showAll" ? inspect : visibility === "hideSuccessful" ? failed : null,
+      );
+    },
+  );
+});

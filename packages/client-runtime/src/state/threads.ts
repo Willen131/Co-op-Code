@@ -728,6 +728,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   const loadEarlier = Effect.fn("EnvironmentThreadState.loadEarlier")(function* (
     throughEntryId?: string,
     workAnchorId?: string,
+    workPageCursor?: string,
   ): Effect.fn.Return<ThreadHistoryController.ThreadHistoryLoadEarlierResult> {
     const workCursor = (latest: EnvironmentThreadState) =>
       Option.getOrNull(latest.data)?.visibleTurnItems.find(
@@ -740,6 +741,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       current.status === "deleted" ||
       Option.isNone(current.data) ||
       initialCursor === null ||
+      (workPageCursor !== undefined &&
+        (workAnchorId === undefined || initialCursor !== workPageCursor)) ||
       (workAnchorId === undefined && !current.history.hasMoreHistory)
     )
       return { _tag: "noop" };
@@ -869,7 +872,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           if (complete) yield* applyLock.withPermits(1)(remember);
           nextCursor = keepPaging ? page.nextCursor : null;
         }
-        if (nextCursor === null) return { _tag: "loaded" } as const;
+        if (nextCursor === null || workPageCursor !== undefined) return { _tag: "loaded" } as const;
         requestCursor = nextCursor;
       }
     });
@@ -949,11 +952,8 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   if (Option.isSome(historyController)) {
     const scope = yield* Scope.Scope;
     const registration = yield* historyController.value.register(environmentId, threadId, {
-      loadEarlier: (throughEntryId, workAnchorId) =>
-        loadEarlier(throughEntryId, workAnchorId).pipe(
-          Effect.forkIn(scope),
-          Effect.flatMap(Fiber.join),
-        ),
+      loadEarlier: (...args) =>
+        loadEarlier(...args).pipe(Effect.forkIn(scope), Effect.flatMap(Fiber.join)),
       reconcilePendingWork: () =>
         reconcilePendingWork().pipe(
           Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),

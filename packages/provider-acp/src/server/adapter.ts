@@ -5037,7 +5037,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               completedAt: completed ? now : null,
             },
           });
-          yield* emitProviderEvent({ type: "plan.updated", driver, plan });
+          yield* emitProviderEvent({ type: "plan.updated", observedAt: now, driver, plan });
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver,

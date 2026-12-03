@@ -2,7 +2,25 @@ import { describe, expect, it } from "vite-plus/test";
 import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@coop-code/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { isJsonToolText, turnItemOutputImages, turnItemOutputText } from "./itemDetail.ts";
+import {
+  isJsonToolText,
+  toolCallLines,
+  turnItemOutputImages,
+  turnItemOutputText,
+} from "./itemDetail.ts";
+
+it("hides expert progress event names while preserving the error output", () => {
+  const args = "content_delta";
+  expect(toolCallLines({ toolName: "expert_api_activity", args }).argsText).toBeNull();
+  expect(toolCallLines({ toolName: "other", args }).argsText).toBe(args);
+  expect(
+    turnItemOutputText({
+      ...toolItem("invalid_context"),
+      toolName: "expert_api_activity",
+      input: args,
+    }),
+  ).toBe("invalid_context");
+});
 
 describe("isJsonToolText", () => {
   it.each([
@@ -23,7 +41,7 @@ describe("isJsonToolText", () => {
   });
 });
 
-function toolItem(output: unknown): OrchestrationV2TurnItem {
+function toolItem(output: unknown): Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> {
   return {
     id: TurnItemId.make("images"),
     threadId: ThreadId.make("thread"),

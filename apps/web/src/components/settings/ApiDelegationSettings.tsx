@@ -347,6 +347,17 @@ function DelegationTargets({
             />
           )}
           <SettingsRow
+            title={gt("Review context before sending")}
+            control={
+              <Switch
+                aria-label={gt("Review context before sending")}
+                checked={current.reviewBeforeSend ?? false}
+                disabled={disabled}
+                onCheckedChange={(reviewBeforeSend) => update({ reviewBeforeSend })}
+              />
+            }
+          />
+          <SettingsRow
             title={gt("Allow workspace context")}
             description={gt(
               "Referenced files, diffs, images, and selected conversation excerpts can be sent to this model API.",

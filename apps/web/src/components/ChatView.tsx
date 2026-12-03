@@ -3254,12 +3254,15 @@ export default function ChatView(props: ChatViewProps) {
     activePendingUserInput && !heldRequestIds.has(activePendingUserInput.requestId)
       ? activePendingUserInput
       : null;
-  const taskProgress = useTaskProgress(
-    routeThreadDetailRef,
+  const { taskProgress, historicalTaskProgress } = useTaskProgress(
+    serverProjection,
+    settings.toolCallVisibility,
+    isProviderSubagent,
     activeActivityRun?.runId ?? null,
     activeActivityRun?.status ?? providerSubagentStatus?.status ?? null,
-    activePendingApproval !== null,
+    activePendingApproval,
   );
+
   const timelineFooter =
     pendingHandoff === null &&
     taskProgress === null &&
@@ -3576,6 +3579,7 @@ export default function ChatView(props: ChatViewProps) {
             >
               <WorkspaceMutationIdContext value={workspaceMutationId}>
                 <ThreadTimeline
+                  historicalTaskProgress={historicalTaskProgress}
                   pendingApprovals={pendingApprovals}
                   heldApprovalRequestIds={heldRequestIds}
                   respondingRequestIds={respondingRequestIds}

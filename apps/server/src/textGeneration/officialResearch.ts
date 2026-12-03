@@ -110,13 +110,16 @@ const entities: Record<string, string> = {
   nbsp: " ",
 };
 
+const htmlWhitespace = /\s{2,}|[^\S ]/gu;
+
 function textContent(html: string) {
+  if (!html.includes("<") && !html.includes("&")) return html.trim().replace(htmlWhitespace, " ");
   return html
     .replace(
       /<!--[\s\S]*?-->|<(script|style|template|noscript|svg|nav|footer|aside)\b[^>]*>[\s\S]*?<\/\1>/giu,
       " ",
     )
-    .replace(/\s+/gu, " ")
+    .replace(htmlWhitespace, " ")
     .replace(/<\/(p|li|tr|h[1-6]|div|section)>|<br\s*\/?\s*>/giu, "\n")
     .replace(/<[^>]{0,8192}>/gu, " ")
     .replace(/&(#x[0-9a-f]+|#\d+|\w+);/giu, (entity: string, code: string) => {
@@ -125,34 +128,57 @@ function textContent(html: string) {
       const value = Number.parseInt(code.slice(hex ? 2 : 1), hex ? 16 : 10);
       return value > 0 && value <= 0x10ffff ? String.fromCodePoint(value) : " ";
     })
-    .split(/\r?\n/u)
-    .map((line) => line.replace(/\s+/gu, " ").trim())
-    .filter(Boolean);
+    .trim()
+    .replace(/\s{2,}|[^\S \n]/gu, (space) => (space.includes("\n") ? "\n" : " "));
+}
+
+function researchExcerpt(text: string, query: string): string {
+  const limit = 4200;
+  const width = 1380;
+  if (text.length <= width) return text;
+  const terms = [...new Set(query.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}_.-]{2,}/gu))].slice(
+    0,
+    24,
+  );
+  if (!terms.length) return text.slice(0, limit);
+  const frequencies = new Map<string, number>();
+  // ASCII folds preserve offsets. Unicode casing can expand characters or depend on window edges.
+  const folded = /\P{ASCII}/u.test(text) ? undefined : text.toLowerCase();
+  const passages: Array<{ start: number; passage: string; matches: string[] }> = [];
+  // Overlap keeps phrases spanning a window boundary eligible, including in single-line API docs.
+  for (let start = 0; start < text.length; start += 1000) {
+    const passage =
+      folded?.slice(start, start + width) ?? text.slice(start, start + width).toLowerCase();
+    const matches = terms.filter((term) => passage.includes(term));
+    if (!matches.length) continue;
+    passages.push({ start, passage, matches });
+    for (const term of matches) frequencies.set(term, (frequencies.get(term) ?? 0) + 1);
+  }
+  const ranked = passages.map(({ start, passage, matches }) => {
+    const weight = (term: string) => 1 / frequencies.get(term)!;
+    const strongest = matches.reduce((a, b) => (weight(a) >= weight(b) ? a : b));
+    const offset = passage.indexOf(strongest);
+    return {
+      start: Math.max(0, start + offset - 160),
+      score: matches.reduce((sum, term) => sum + weight(term), 0),
+    };
+  });
+  const selected: number[] = [];
+  for (const { start } of ranked.sort((a, b) => b.score - a.score)) {
+    if (selected.every((other) => Math.abs(other - start) >= width)) selected.push(start);
+    if (selected.length === 3) break;
+  }
+  return selected.length
+    ? selected.map((start) => text.slice(start, start + width).trim()).join("\n\u2026\n")
+    : text.slice(0, limit);
 }
 
 export function extractResearchPage(body: string, url: URL, query: string): ResearchPage | null {
   const pageTitle = /<title(?:\s[^>]*)?>([\s\S]*?)<\/title>/iu.exec(body)?.[1];
   const main = /<(?:main|article)\b[^>]*>([\s\S]*?)<\/(?:main|article)>/iu.exec(body)?.[1] ?? body;
-  const lines = textContent(main);
-  const terms = (query.toLowerCase().match(/[\p{L}\p{N}][\p{L}\p{N}.-]{2,}/gu) ?? []).slice(0, 24);
-  const scored = lines
-    .map((line, index) => {
-      const text = line.toLowerCase();
-      return { index, score: terms.filter((term) => text.includes(term)).length };
-    })
-    .sort((a, b) => b.score - a.score);
-  const windows = new Set<number>([0, 1, 2]);
-  for (const { index, score } of scored.slice(0, 8)) {
-    if (score > 0) for (let n = Math.max(0, index - 1); n <= index + 2; n++) windows.add(n);
-  }
-  const excerpt = [...windows]
-    .sort((a, b) => a - b)
-    .map((index) => lines[index] ?? "")
-    .join("\n")
-    .trim()
-    .slice(0, 4200);
+  const excerpt = researchExcerpt(textContent(main), query);
   if (excerpt.length < 24 || containsDelegationSecret(excerpt)) return null;
-  const title = (textContent(pageTitle ?? "").join(" ") || url.hostname).slice(0, 256);
+  const title = (textContent(pageTitle ?? "").replaceAll("\n", " ") || url.hostname).slice(0, 256);
   return { title: containsDelegationSecret(title) ? url.hostname : title, url: url.href, excerpt };
 }
 

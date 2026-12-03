@@ -18,6 +18,15 @@ it finished, and an interrupt or cancellation request does not mean the thread s
 details are unavailable, summaries use a broader description instead of guessing how many threads
 were affected.
 
+## Task progress
+
+Open **Task progress** to see the agent’s checklist and which step it is working on.
+Expand a step to inspect the commands, files, and tool results recorded while it was active.
+Use **Load earlier activity** on a long thread to see another page of work.
+The count follows the steps the agent marked complete. When the agent hasn’t provided a checklist,
+the card shows its recorded activity. Under **Delegated tasks**, each expert’s assignment appears
+alongside its model when those details are available.
+
 ## Hide tool calls
 
 **Tool calls in chat** in **Settings → Chat** (web and desktop) or **Settings → Appearance**

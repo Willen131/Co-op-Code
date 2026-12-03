@@ -138,8 +138,10 @@ This is on by default. Turn it off with **Settings → General → Working secti
 or **Settings → General → Working section** on iOS and Android. Each device keeps its own
 choice.
 
-While this is on, the active list is ordered by when each thread last came back to you, so you
-cannot drag or move threads within it. Your saved order returns when you turn it off.
+While this is on, threads awaiting your input, approval, or plan review appear first, along with
+open pull requests awaiting workflow approval or review after checks pass. Within each group the
+most recently returned thread comes first. Open a question's thread to answer it, or select the
+pull request number to review it. You cannot drag or move threads within this list. Your saved order returns when you turn it off.
 
 ### Group threads by project (beta)
 

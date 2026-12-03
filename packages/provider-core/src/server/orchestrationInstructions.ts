@@ -4,7 +4,7 @@ import type { ProviderInteractionMode } from "@coop-code/contracts";
 export const COOP_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
   `## Co-op Code orchestration
 
-Ordinary coding tasks need no Co-op Code tools.
+Ordinary coding tasks need no Co-op Code tools. For work with several verifiable milestones, use your native progress tool if available (Codex \`update_plan\`, Claude \`TodoWrite\` or \`TaskCreate\`/\`TaskUpdate\`). Record the main steps before starting, including work you delegate. Update the active step as work advances and mark it complete when verified. Skip the checklist for short tasks.
 
 - Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`. Workflow only when asked.
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.

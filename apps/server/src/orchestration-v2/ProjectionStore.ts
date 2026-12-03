@@ -1,4 +1,6 @@
+import { privateExpertTurnItem } from "../textGeneration/expertActivityLabel.ts";
 import { EVENT_LOG_DELETED_THROUGH } from "../persistence/OrchestrationEventStore.ts";
+import { containsActivityCredential } from "@coop-code/shared/activityPrivacy";
 import type { ProjectThreadAwarenessV2Input } from "@coop-code/shared/agentAwareness";
 import { applyOrchestrationV2ThreadVisit, pendingGuestMessageCount } from "@coop-code/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
@@ -1455,15 +1457,25 @@ const decodeProviderTurnPayload = Schema.decodeUnknownEffect(
 const decodeRuntimeRequestPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2RuntimeRequestJsonSchema),
 );
+const decodePendingRequestSummary = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      request: OrchestrationV2RuntimeRequestJsonSchema,
+      question: Schema.NullOr(Schema.String),
+    }),
+  ),
+);
 const decodeMessagePayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ConversationMessageJsonSchema),
 );
 const decodePlanJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2PlanArtifactSchema),
 );
-const decodeTurnItemPayload = Schema.decodeUnknownEffect(
+const decodeStoredTurnItem = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
 );
+const decodeTurnItemPayload = (payload: string) =>
+  decodeStoredTurnItem(payload).pipe(Effect.map(privateExpertTurnItem));
 const decodeCheckpointScopePayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2CheckpointScopeJsonSchema),
 );
@@ -1788,6 +1800,7 @@ function buildVisibleTurnItems(input: {
 
 function pendingRuntimeRequestSummary(
   request: OrchestrationV2ThreadProjection["runtimeRequests"][number] | null,
+  question?: string | null,
 ): OrchestrationV2PendingRuntimeRequestSummary | null {
   if (request === null) return null;
   return {
@@ -1795,6 +1808,9 @@ function pendingRuntimeRequestSummary(
     kind: request.kind,
     createdAt: request.createdAt,
     blocking: request.responseCapability.type !== "message",
+    ...(request.kind === "user_input" && question && !containsActivityCredential(question)
+      ? { questionPreview: /^.{0,140}/su.exec(question)![0] }
+      : {}),
   };
 }
 
@@ -1859,14 +1875,23 @@ export function threadShellFromProjection(
     runs.filter(isActivityRunForShell).toSorted((left, right) => right.ordinal - left.ordinal)[0] ??
     null;
   const liveRunIds = new Set(runs.filter(isActivityRunForShell).map((run) => run.id));
-  let pendingRuntimeRequest = pendingRuntimeRequestSummary(
+  const pendingRequest =
     projection.runtimeRequests
       .filter((request) => request.status === "pending")
       .toSorted(
         (left, right) =>
           Number(left.kind === "user_input") - Number(right.kind === "user_input") ||
           DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
-      )[0] ?? null,
+      )[0] ?? null;
+  const question =
+    pendingRequest?.kind === "user_input"
+      ? projection.turnItems.findLast(
+          (item) => item.type === "user_input_request" && item.requestId === pendingRequest.id,
+        )
+      : undefined;
+  let pendingRuntimeRequest = pendingRuntimeRequestSummary(
+    pendingRequest,
+    question?.type === "user_input_request" ? question.questions[0]?.question : undefined,
   );
 
   const userMessages = projection.messages
@@ -3101,7 +3126,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               break;
             }
             case "turn-item.updated": {
-              const payloadJson = yield* encodeTurnItemPayload(event.payload);
+              const payloadJson = yield* encodeTurnItemPayload(
+                privateExpertTurnItem(event.payload),
+              );
               const updatedAt = yield* encodePayloadTimestamp(event.payload.updatedAt);
               yield* sql`
               INSERT INTO orchestration_v2_projection_turn_items (
@@ -7849,32 +7876,85 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 thread_id: string;
                 turn_item_id: string;
                 payload_json: string;
+                scope_id: NodeId | null;
+                provider_thread_id: ProviderThreadId | null;
+                provider_turn_id: ProviderTurnId | null;
+                plan_json: string | null;
               }>`
-          SELECT item.thread_id, item.turn_item_id, item.payload_json
+          SELECT item.thread_id, item.turn_item_id, item.payload_json, node.parent_node_id AS scope_id,
+            node.provider_thread_id, node.provider_turn_id,
+            CASE WHEN item.type = 'todo_list' AND item.thread_id = ${threadId} THEN (
+              SELECT plan.payload_json FROM orchestration_v2_projection_plans AS plan
+              WHERE plan.plan_id = json_extract(item.payload_json, '$.planId')
+                AND plan.kind = 'todo_list' AND plan.thread_id = item.thread_id
+                AND plan.node_id = item.node_id AND plan.run_id IS item.run_id
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_turn_items AS other
+                  WHERE other.node_id = item.node_id AND other.type = 'todo_list'
+                    AND other.turn_item_id <> item.turn_item_id
+                )
+            ) END AS plan_json
           FROM orchestration_v2_projection_turn_items item JOIN json_each(${sources}) wanted
           ON item.thread_id = json_extract(wanted.value, '$.threadId')
-            AND item.turn_item_id = json_extract(wanted.value, '$.id')`;
+            AND item.turn_item_id = json_extract(wanted.value, '$.id')
+          LEFT JOIN orchestration_v2_projection_nodes AS node
+            ON node.node_id = item.node_id AND node.thread_id = item.thread_id
+            AND node.thread_id = ${threadId} AND node.run_id IS item.run_id
+            AND (item.provider_thread_id IS NULL OR node.provider_thread_id IS NULL OR node.provider_thread_id = item.provider_thread_id)
+            AND (item.provider_turn_id IS NULL OR node.provider_turn_id IS NULL OR node.provider_turn_id = item.provider_turn_id)
+            AND node.kind IN ('tool_call', 'todo_list')`;
               const byIdentity = new Map(
-                payloads.map((row) => [`${row.thread_id}:${row.turn_item_id}`, row.payload_json]),
+                payloads.map((row) => [`${row.thread_id}:${row.turn_item_id}`, row]),
               );
               return yield* Effect.forEach(rows, (row) =>
                 Effect.gen(function* () {
                   const payload = byIdentity.get(`${row.sourceThreadId}:${row.sourceItemId}`);
-                  const item =
+                  let item =
                     row.synthetic ??
                     (payload === undefined
                       ? yield* new ProjectionStoreReadError({ threadId })
-                      : yield* decodeTurnItemPayload(payload));
+                      : yield* decodeTurnItemPayload(payload.payload_json));
+                  if (item.type === "todo_list" && payload?.plan_json) {
+                    const plan = yield* decodePlanJson(payload.plan_json);
+                    const { steps } = item;
+                    if (
+                      plan.kind === "todo_list" &&
+                      plan.steps.length === steps.length &&
+                      plan.steps.every(
+                        (prior, i) =>
+                          prior.id === steps[i]?.id &&
+                          prior.text === steps[i]?.text &&
+                          prior.status === steps[i]?.status,
+                      )
+                    ) {
+                      item = {
+                        ...item,
+                        steps: steps.map((step, i) =>
+                          step.status === "completed" ? plan.steps[i]! : step,
+                        ),
+                      };
+                    }
+                  }
                   return {
                     position: row.canonicalPosition,
                     visibility: row.visibility,
                     sourceThreadId: row.sourceThreadId,
                     sourceItemId: row.sourceItemId,
-                    item: projectTurnItemForWire(
-                      row.item.deferredWork === undefined
-                        ? item
-                        : { ...item, deferredWork: row.item.deferredWork },
-                    ),
+                    item: projectTurnItemForWire({
+                      ...item,
+                      ...(item.providerThreadId === null &&
+                        payload?.provider_thread_id && {
+                          providerThreadId: payload.provider_thread_id,
+                        }),
+                      ...(item.providerTurnId === null &&
+                        payload?.provider_turn_id && {
+                          providerTurnId: payload.provider_turn_id,
+                        }),
+                      ...(payload?.scope_id != null && {
+                        historyExecutionScopeId: payload.scope_id,
+                      }),
+                      ...(row.item.deferredWork && { deferredWork: row.item.deferredWork }),
+                    }),
                   };
                 }),
               );
@@ -8447,7 +8527,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 LIMIT 1
               ) AS blocking_failure_payload_json,
               (
-                SELECT request.payload_json
+                SELECT json_object('request', json(request.payload_json), 'question',
+                  CASE WHEN request.kind = 'user_input' THEN (
+                    SELECT json_extract(question_item.payload_json, '$.questions[0].question')
+                    FROM orchestration_v2_projection_turn_items question_item
+                    WHERE question_item.thread_id = request.thread_id AND question_item.node_id = request.node_id
+                      AND question_item.type = 'user_input_request'
+                      AND json_extract(question_item.payload_json, '$.requestId') = request.runtime_request_id
+                    ORDER BY question_item.ordinal DESC LIMIT 1
+                  ) END)
                 FROM orchestration_v2_projection_runtime_requests request
                 WHERE request.thread_id = t.thread_id
                   AND request.status = 'pending'
@@ -9027,12 +9115,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             (item) =>
               item.type !== "link_request" || linkCardStillAsks(item, latestUserAuthoredMessageAt),
           );
-        let pendingRuntimeRequest =
-          row.pending_request_payload_json !== null
-            ? pendingRuntimeRequestSummary(
-                yield* decodeRuntimeRequestPayload(row.pending_request_payload_json),
-              )
-            : null;
+        const pending =
+          row.pending_request_payload_json === null
+            ? null
+            : yield* decodePendingRequestSummary(row.pending_request_payload_json);
+        let pendingRuntimeRequest = pendingRuntimeRequestSummary(
+          pending?.request ?? null,
+          pending?.question,
+        );
         if (
           (pendingRuntimeRequest === null || pendingRuntimeRequest.kind === "user_input") &&
           waitingCards.length > 0

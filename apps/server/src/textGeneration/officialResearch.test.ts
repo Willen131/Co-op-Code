@@ -34,6 +34,26 @@ describe("official research sources", () => {
     ).toBe(false);
   });
 
+  it.each(["html", "markdown", "single-line"])(
+    "prioritizes late query matches in a long %s page",
+    (format) => {
+      const intro = "Unrelated introductory material. ".repeat(200);
+      const answer = "The finish_reason field describes why generation stopped.";
+      const body =
+        format === "html"
+          ? "<main><nav>finish_reason navigation</nav><p>" +
+            intro +
+            "</p><p>" +
+            answer +
+            "</p></main>"
+          : intro + (format === "markdown" ? "\n\n" : "") + answer;
+      const page = extractResearchPage(body, new URL("https://example.org/docs"), "finish_reason");
+      expect(page?.excerpt.slice(0, 300)).toContain(answer);
+      expect(page?.excerpt).not.toContain("navigation");
+      expect(page!.excerpt.length).toBeLessThanOrEqual(4200);
+    },
+  );
+
   it("refuses private targets, credentials, and unencrypted URLs", () => {
     for (const url of [
       "http://python.org/",
@@ -63,6 +83,49 @@ describe("official research sources", () => {
     expect(extractResearchPage(html, page, "Python latest release date")?.excerpt).toContain(
       "Python 3.15.2 Oct. 25, 2026",
     );
+  });
+
+  it("keeps equal-score windows in document order after the rarest match", () => {
+    const text = ["a", "b", "c", "d"]
+      .map(
+        (letter, index) =>
+          letter.repeat(400) +
+          "common" +
+          letter.repeat(194) +
+          (index === 3 ? "unique" : letter.repeat(6)) +
+          letter.repeat(1394),
+      )
+      .join("");
+    const page = extractResearchPage(text, new URL("https://example.org/"), "common unique");
+    expect(page?.excerpt).toBe(
+      [6440, 240, 2240].map((start) => text.slice(start, start + 1380)).join("\n…\n"),
+    );
+  });
+
+  it("keeps window-local Unicode casing and its original match offset", () => {
+    const text = "İ" + "x".repeat(1377) + "ΟΣΑ" + "y".repeat(2000);
+    const page = extractResearchPage(text, new URL("https://example.org/"), "xος");
+    expect(page?.excerpt).toBe(text.slice(1218, 2598));
+  });
+
+  it("preserves decoded line boundaries and literal whitespace in the visible citation", () => {
+    const page = extractResearchPage(
+      "<title> Notes &#13;&#10; &#10; today </title><main> \t First\r\n sentence &nbsp; here. " +
+        "</p><br> &#10; Another &amp; final&#160;sentence. </main>",
+      new URL("https://example.org/"),
+      "",
+    );
+    expect(page?.title).toBe("Notes today");
+    expect(page?.excerpt).toBe("First sentence here.\nAnother & final sentence.");
+  });
+
+  it("checks the decoded title and excerpt before exposing a source", () => {
+    const url = new URL("https://example.org/docs");
+    const marker = "sk&#45;1234567890abcdefghijk";
+    const body = "The published notes describe the release.";
+    const page = extractResearchPage(`<title>${marker}</title><main>${body}</main>`, url, "");
+    expect(page?.title).toBe(url.hostname);
+    expect(extractResearchPage(`<main>${body} ${marker}</main>`, url, "")).toBeNull();
   });
 
   it("uses only public A records from the HTTPS resolver", () => {

@@ -1670,6 +1670,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             turn.todoPlanId = planId;
             yield* emit({
               type: "plan.updated",
+              observedAt: time,
               driver: MUSE_PROVIDER,
               plan: {
                 id: planId,

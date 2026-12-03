@@ -201,6 +201,10 @@ async function main() {
       (spec) => !values.preflight && rules.has(relativePath(root, spec.moduleId)),
     );
     const baseline = mixed.length ? await vitest.collectTests(mixed) : undefined;
+    // Collection leaves Playwright's manual mock routes on the browser context reused for execution.
+    for (const project of new Set(mixed.map((spec) => spec.project))) {
+      await project.browser?.closeBrowserProvider();
+    }
     const baselineStates = new Map<string, string>();
     for (const spec of mixed) {
       const file = relativePath(root, spec.moduleId);

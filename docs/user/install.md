@@ -2,6 +2,12 @@
 
 Follow the [local build and launch instructions](../../README.md#在-windows-上启动). Use the same data directory each time you start the application.
 
+## Windows desktop
+
+Run the x64 installer and choose your language and installation directory. Closing the window keeps Co-op Code running in the system tray. Click the tray icon to return to the app, or use its menu to quit. To quit when closing the window, turn off **Settings ? General ? Close to system tray**.
+
+The uninstaller lets you choose its language independently. Keep the default **No** at the cleanup prompt to retain your settings for the next installation.
+
 ## The coop-code command
 
 Run `coop-code --help` to see the available commands. In the desktop app, open Settings and search for `coop-code command` to add the launcher to your PATH. Open a new terminal after changing PATH.

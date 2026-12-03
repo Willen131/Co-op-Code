@@ -86,23 +86,33 @@ describe("orchestration V2 wire projection", () => {
     expect(item.summary).toBe("PRIVATE_HANDOFF_TRANSCRIPT");
   });
 
-  it("preserves image metadata through wire and JSON contracts while redacting output", () => {
-    const item = {
-      ...base,
-      toolName: "Read",
-      input: { file_path: "/workspace/reference.png" },
-      viewedImagePath: "/workspace/reference.png",
-      output: { data: "private-image-data" },
-    } satisfies OrchestrationV2TurnItem;
-    const projected = projectTurnItemForWire(item);
-    const live = decodeTurnItem(projected);
-    const encoded = encodeTurnItemJson(live);
-    const json = decodeTurnItemJson(encoded);
-    const decoded = decodeTurnItem(json);
-    expect(decoded).toMatchObject({ viewedImagePath: "/workspace/reference.png" });
-    expect(decoded).not.toHaveProperty("output");
-    expect(item.output.data).toBe("private-image-data");
-  });
+  it.each([
+    { toolName: "Read", viewedImagePath: "/workspace/reference.png" },
+    {
+      toolName: "expert_api_activity",
+      expertTitle: "Check retry limits",
+      expertPurpose: "analysis" as const,
+      expertModel: "expert-test",
+    },
+  ])(
+    "preserves $toolName metadata through wire and JSON contracts while redacting output",
+    (metadata) => {
+      const item = {
+        ...base,
+        ...metadata,
+        input: {},
+        output: { data: "private-image-data" },
+      } satisfies OrchestrationV2TurnItem;
+      const projected = projectTurnItemForWire(item);
+      const live = decodeTurnItem(projected);
+      const encoded = encodeTurnItemJson(live);
+      const json = decodeTurnItemJson(encoded);
+      const decoded = decodeTurnItem(json);
+      expect(decoded).toMatchObject(metadata);
+      expect(decoded).not.toHaveProperty("output");
+      expect(item.output.data).toBe("private-image-data");
+    },
+  );
 
   it("keeps transcript bodies out of shell rows", () => {
     const now = DateTime.makeUnsafe("2026-08-13T00:00:00.000Z");

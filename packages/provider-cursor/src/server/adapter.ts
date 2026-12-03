@@ -1591,6 +1591,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           });
           yield* emitProviderEvent({
             type: "plan.updated",
+            observedAt: now,
             driver: CursorAgentSdk.CURSOR_PROVIDER,
             plan,
           });

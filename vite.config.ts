@@ -151,6 +151,7 @@ export default defineConfig({
                 exclude: [
                   ...TEST_EXCLUDE,
                   ...TEST_CONFIG_PACKAGES.map((dir) => `${dir}/**`),
+                  "release/**", // Local release artifacts can contain complete repository copies.
                   "native/kde-snap-shot/**",
                   ".github/scripts/test-delta.test.cjs", // Runs with node --test in CI and the full offline gate.
                 ],

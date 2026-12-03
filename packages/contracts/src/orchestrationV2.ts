@@ -41,6 +41,11 @@ import {
   TrimmedNonEmptyString,
   TurnItemId,
 } from "./baseSchemas.ts";
+import {
+  ExpertActivityModel,
+  ExpertActivityPurpose,
+  ExpertActivityTitle,
+} from "./apiDelegation.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
@@ -1647,7 +1652,15 @@ export type OrchestrationV2ModelSwitch = typeof OrchestrationV2ModelSwitch.Type;
 
 const AssistantMessagePhase = Schema.Literals(["commentary", "partial_answer", "final_answer"]);
 
+const ExpertActivityFields = {
+  expertTitle: Schema.optionalKey(ExpertActivityTitle),
+  expertPurpose: Schema.optionalKey(ExpertActivityPurpose),
+  expertModel: Schema.optionalKey(ExpertActivityModel),
+};
+
 const OrchestrationV2TurnItemBaseFields = {
+  /** Execution parent of a paged tool or checklist whose node is outside the snapshot. */
+  historyExecutionScopeId: Schema.optionalKey(NodeId),
   /** Wire-only cursor for collapsed work; persisted items keep their complete history. */
   deferredWork: Schema.optionalKey(
     Schema.Struct({
@@ -1972,6 +1985,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("dynamic_tool"),
     toolName: Schema.NullOr(TrimmedNonEmptyString),
+    ...ExpertActivityFields,
     viewedImagePath: Schema.optional(TrimmedNonEmptyString),
     input: Schema.Unknown,
     output: Schema.optional(Schema.Unknown),
@@ -2223,6 +2237,7 @@ export const OrchestrationV2PendingRuntimeRequestSummary = Schema.Struct({
   id: RuntimeRequestId,
   kind: OrchestrationV2RuntimeRequest.fields.kind,
   createdAt: Schema.DateTimeUtc,
+  questionPreview: Schema.optionalKey(Schema.String),
   /** False for async questions the run keeps working past. Absent from older servers. */
   blocking: Schema.optional(Schema.Boolean),
   /** Secret and link cards: only the user can answer them, never a coordinating agent. */
@@ -2853,6 +2868,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("dynamic_tool"),
     toolName: Schema.NullOr(TrimmedNonEmptyString),
+    ...ExpertActivityFields,
     viewedImagePath: Schema.optional(TrimmedNonEmptyString),
     input: Schema.Unknown,
     output: Schema.optional(Schema.Unknown),
@@ -3858,11 +3874,23 @@ const OrchestrationV2InternalCommand = Schema.Union([
     turnItemId: TurnItemId,
     payload: Schema.Union([
       Schema.Struct({
-        kind: Schema.Literals(["reasoning_delta", "tool_activity", "content_delta"]),
+        kind: Schema.Literals([
+          "reasoning_delta",
+          "tool_activity",
+          "content_delta",
+          "context_preview",
+        ]),
+        ...ExpertActivityFields,
         title: TrimmedNonEmptyString,
         text: Schema.String,
         elapsedMs: Schema.optionalKey(NonNegativeInt),
         status: Schema.Literals(["running", "completed", "failed", "cancelled"]),
+      }),
+      Schema.Struct({
+        kind: Schema.Literal("context_approval"),
+        requestId: RuntimeRequestId,
+        title: TrimmedNonEmptyString,
+        preview: Schema.String,
       }),
       Schema.Struct({
         kind: Schema.Literal("file_approval"),

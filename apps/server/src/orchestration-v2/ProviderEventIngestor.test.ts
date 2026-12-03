@@ -9,6 +9,7 @@ import {
   GitCommandError,
   type ModelSelection,
   NodeId,
+  PlanId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ExecutionNode,
@@ -37,6 +38,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 
 import { toolOutputImages } from "@coop-code/shared/toolOutput";
@@ -348,6 +350,64 @@ it.effect("takes a hub's reset for an unreset usage_limit, then refreshes the sn
       }),
     );
   }),
+);
+
+it.effect("retains only observed execution windows when a checklist is overwritten", () =>
+  Effect.gen(function* () {
+    const started = yield* DateTime.now;
+    const sink = yield* EventSink.EventSinkV2;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const allocator = yield* IdAllocator.IdAllocatorV2;
+    const thread = yield* threadCreatedEvent(started);
+    yield* sink.write({ events: [thread] });
+    const threadId = thread.threadId;
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const providerSessionId = yield* allocator.allocate.providerSession({
+      providerInstanceId,
+      threadId,
+    });
+    const id = PlanId.make("checklist");
+    for (const status of ["running", "completed", "completed"] as const) {
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId,
+        threadId,
+        event: {
+          type: "plan.updated",
+          driver: CODEX_DRIVER,
+          observedAt: DateTime.subtract(yield* DateTime.now, { seconds: 5 }),
+          plan: {
+            kind: "todo_list",
+            status: "active",
+            threadId,
+            id,
+            nodeId: NodeId.make("root"),
+            runId: null,
+            steps: [
+              { id: "seen", text: "Verify patch", status },
+              {
+                id: "unseen",
+                text: "Read notes",
+                status: status === "completed" ? "completed" : "pending",
+              },
+            ],
+          },
+        },
+      });
+      yield* TestClock.adjust(1000);
+    }
+    const plan = yield* projections.getPlan(threadId, id);
+    assert.equal(plan?.kind, "todo_list");
+    if (plan?.kind === "todo_list") {
+      assert.equal(
+        plan.steps[0]?.durationAnchorAt,
+        DateTime.formatIso(DateTime.subtract(started, { seconds: 5 })),
+      );
+      assert.equal(plan.steps[0]?.durationMs, 1000);
+      assert.isUndefined(plan.steps[1]?.durationAnchorAt);
+    }
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect(

@@ -92,9 +92,46 @@ it.effect("delegates once to the configured API and uses public search only for 
       sources: [{ title: "SQLite", url: "https://en.wikipedia.org/wiki/SQLite" }],
     });
     expect(upstream).toHaveBeenCalledTimes(3);
+    for (const field of [
+      { prompt: "test-key" },
+      { searchQuery: "Bearer audit-marker" },
+      { officialUrls: ["https://docs.python.org/test-key"] },
+    ]) {
+      const rejected = yield* generators
+        .delegate({
+          purpose: "research",
+          prompt: "Research the docs",
+          ...field,
+        })
+        .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
+      expect(rejected.status).toBe("blocked_secret");
+    }
+    expect(upstream).toHaveBeenCalledTimes(3);
+    const declined = yield* generators
+      .delegate(
+        {
+          purpose: "analysis",
+          prompt: "Private material selected for review.",
+        },
+        (_target, scope) => {
+          expect(scope).toMatch(
+            /^Context: \d+ chars; files: 0; diffs: 0; history: 0; images: 0; sources: 0\.$/u,
+          );
+          return Effect.succeed(false);
+        },
+      )
+      .pipe(Effect.provideService(FetchHttpClient.Fetch, upstream));
+    expect(declined.status).toBe("unavailable");
+    expect(upstream).toHaveBeenCalledTimes(3);
     const requestBody = String(upstream.mock.calls[2]?.[1]?.body);
     expect(requestBody).toContain("Concurrent reads");
     expect(requestBody).not.toContain("<span>");
+    upstream.mockResolvedValueOnce(
+      Response.json({
+        choices: [{ finish_reason: "stop", message: { content: "Bearer audit-marker" } }],
+      }),
+    );
+    expect((yield* delegate("analysis")).status).toBe("blocked_secret");
   }),
 );
 

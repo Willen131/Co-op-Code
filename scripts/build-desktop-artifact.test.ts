@@ -70,6 +70,7 @@ import {
   releasePackageFiles,
 } from "./update-release-package-versions.ts";
 import * as HostProcess from "@coop-code/shared/HostProcess";
+import { testNodeServices } from "@coop-code/shared/testing/nodeServices";
 import { symlinksSupported } from "@coop-code/shared/testing/symlinks";
 
 const encodeModuleUrl = Schema.encodeEffect(Schema.fromJsonString(Schema.String));
@@ -248,7 +249,7 @@ const makePackagedAppFixture = Effect.fn("test.makePackagedAppFixture")(function
   return { stageDistDir } as const;
 });
 
-it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
+it.layer(testNodeServices)("build-desktop-artifact", (it) => {
   it.effect("rejects overlapping builds from another process until restoration finishes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

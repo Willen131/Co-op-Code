@@ -6,6 +6,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 
 import * as Electron from "electron";
@@ -1253,6 +1254,46 @@ export const make = Effect.gen(function* () {
     window.on("move", scheduleBoundsPersist);
     window.on("maximize", scheduleBoundsPersist);
     window.on("unmaximize", scheduleBoundsPersist);
+    if (environment.platform === "win32" && iconOption.icon) {
+      const tray = new Electron.Tray(iconOption.icon);
+      const restore = () => runFork(electronWindow.reveal(window));
+      tray.setToolTip(environment.displayName);
+      tray.on("click", restore);
+      tray.setContextMenu(
+        Electron.Menu.buildFromTemplate([
+          { label: environment.displayName, click: restore },
+          { role: "quit" },
+        ]),
+      );
+      let hideOnClose = DEFAULT_CLIENT_SETTINGS.closeToTray;
+      const settingsWatcher = runFork(
+        clientSettings.updates.pipe(
+          Stream.runForEach(() =>
+            clientSettings.get.pipe(
+              Effect.tap((value) =>
+                Effect.sync(() => {
+                  hideOnClose = Option.getOrElse(value, () => DEFAULT_CLIENT_SETTINGS).closeToTray;
+                }),
+              ),
+              Effect.ignore,
+            ),
+          ),
+        ),
+      );
+      window.on("close", (event) => {
+        if (Ref.getUnsafe(desktopState.quitting)) return;
+        event.preventDefault();
+        if (hideOnClose) {
+          window.hide();
+        } else {
+          runFork(electronApp.quit);
+        }
+      });
+      window.once("closed", () => {
+        tray.destroy();
+        runFork(Fiber.interrupt(settingsWatcher));
+      });
+    }
     window.on("close", () => {
       runFork(flushBoundsPersist);
     });

@@ -1,5 +1,15 @@
-import type { ExpertContextRef, ExpertFileReference, ThreadId } from "@coop-code/contracts";
-import { isNetworkPath } from "@coop-code/shared/path";
+import type {
+  ExpertContextRef,
+  ExpertFileReference,
+  TextGeneratorConfig,
+  ThreadId,
+} from "@coop-code/contracts";
+import {
+  isAbsolutePath,
+  isNetworkPath,
+  isWindowsDrivePath,
+  workspaceRelativeFilePath,
+} from "@coop-code/shared/path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -13,8 +23,8 @@ import { fileHeaderMimeType } from "../workspace/fileHeaderMimeType.ts";
 import * as WorkspaceFileSystem from "../workspace/WorkspaceFileSystem.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
-import { type ExpertDelegationError, expertError } from "./expertErrors.ts";
-import { containsDelegationSecret } from "./promptSecrets.ts";
+import { ExpertDelegationError, expertError } from "./expertErrors.ts";
+import { containsExpertCredential } from "./promptSecrets.ts";
 
 export interface ExpertImage {
   readonly mediaType: string;
@@ -46,6 +56,7 @@ export class ExpertContext extends Context.Service<
   {
     readonly open: (
       threadId: ThreadId,
+      apiKey?: TextGeneratorConfig["apiKey"],
     ) => Effect.Effect<ExpertContextReader, ExpertDelegationError>;
   }
 >()("@coop-code/server/textGeneration/ExpertContext") {}
@@ -68,8 +79,23 @@ export function permittedExpertPath(input: string): boolean {
   );
 }
 
-function checkedText(value: string) {
-  if (containsDelegationSecret(value)) {
+export const normalizeExpertReference = Effect.fn("ExpertContext.normalizeReference")(function* (
+  ref: ExpertContextRef,
+  root: string,
+) {
+  if ((ref.kind !== "file" && ref.kind !== "image") || !isAbsolutePath(ref.path)) return ref;
+  const windows = isWindowsDrivePath(root);
+  if (isNetworkPath(ref.path) || (windows && !isWindowsDrivePath(ref.path)))
+    return yield* invalid("Use a permitted workspace-relative path.");
+  const absolute = windows ? ref.path.replaceAll("\\", "/") : ref.path;
+  const relative = workspaceRelativeFilePath(absolute.replace(/\/(?:\.\/|\/)+/gu, "/"), root);
+  if (!relative || !permittedExpertPath(relative))
+    return yield* invalid("Use a permitted workspace-relative path.");
+  return { ...ref, path: relative };
+});
+
+function checkedText(value: string, apiKey?: TextGeneratorConfig["apiKey"]) {
+  if (containsExpertCredential(value, apiKey)) {
     return Effect.fail(
       expertError("blocked_secret", "Remove credentials from the selected context."),
     );
@@ -77,20 +103,32 @@ function checkedText(value: string) {
   return Effect.succeed(value);
 }
 
+export interface AttachedExpertFile {
+  readonly path: string;
+  readonly start: number;
+  readonly text: string;
+  readonly wholeFile: boolean;
+}
+
+export type ExpertAttachment =
+  | { readonly kind: "text"; readonly text: string; readonly file?: AttachedExpertFile }
+  | { readonly kind: "image"; readonly image: ExpertImage };
+
 export const assembleExpertContext = Effect.fn("ExpertContext.assemble")(function* (
   refs: ReadonlyArray<ExpertContextRef>,
   reader: ExpertContextReader,
   budget: number,
+  apiKey?: TextGeneratorConfig["apiKey"],
 ) {
-  const parts: string[] = [];
-  const images: ExpertImage[] = [];
+  const parts: ExpertAttachment[] = [];
+  let images = 0;
   let remaining = budget;
   for (const ref of refs) {
     if (ref.kind === "image") {
-      if (images.length >= 2) return yield* invalid("Use at most two image references.");
+      if (++images > 2) return yield* invalid("Use at most two image references.");
       if (!permittedExpertPath(ref.path))
         return yield* invalid("Use a permitted workspace-relative path.");
-      images.push(yield* reader.image(ref.path));
+      parts.push({ kind: "image", image: yield* reader.image(ref.path) });
       continue;
     }
     if (remaining < 1) return yield* invalid("References exceed this specialist's context budget.");
@@ -100,7 +138,11 @@ export const assembleExpertContext = Effect.fn("ExpertContext.assemble")(functio
         : ref.kind === "git_diff"
           ? yield* reader.diff(ref.paths)
           : yield* reader.history(ref.parent_history_mode);
-    const caption = ref.kind === "file" ? ref.path : ref.kind;
+    yield* checkedText(content, apiKey);
+    const caption =
+      ref.kind === "file"
+        ? ref.path + (ref.lines ? " (lines " + ref.lines.start + "-" + ref.lines.end + ")" : "")
+        : ref.kind;
     const header = `Reference ${caption}:\n`;
     if (remaining <= header.length)
       return yield* invalid("References exceed this specialist's context budget.");
@@ -112,11 +154,76 @@ export const assembleExpertContext = Effect.fn("ExpertContext.assemble")(functio
             0,
             available,
           );
-    parts.push(header + bounded);
+    parts.push({
+      kind: "text",
+      text: header + bounded,
+      ...(ref.kind === "file" &&
+        content.length <= available && {
+          file: {
+            path: ref.path,
+            start: ref.lines?.start ?? 1,
+            text: content,
+            wholeFile: !ref.lines && content.length < maxText,
+          },
+        }),
+    });
     remaining -= header.length + bounded.length + 2;
   }
-  return { text: parts.join("\n\n"), images };
+  return parts;
 });
+
+export function makeExpertFileReader(
+  readFile: (path: string) => Effect.Effect<
+    {
+      readonly contents: string;
+      readonly relativePath: string;
+      readonly truncated: boolean;
+    },
+    ExpertDelegationError
+  >,
+  apiKey?: TextGeneratorConfig["apiKey"],
+) {
+  const readRaw = Effect.fn("ExpertContext.readRaw")(function* (relativePath: string) {
+    const result = yield* readFile(relativePath);
+    if (result.truncated)
+      return yield* new ExpertDelegationError({
+        code: "invalid_context",
+        detail: "The referenced file exceeds the 1 MiB safe read limit.",
+        nextActionHint:
+          "The file exceeds 1 MiB. Filter it locally in the parent and delegate only relevant, non-sensitive excerpts.",
+      });
+    yield* checkedText(result.contents, apiKey);
+    return result;
+  });
+  const read = Effect.fn("ExpertContext.read")(function* (ref: ExpertFileReference) {
+    const raw = yield* readRaw(ref.path);
+    if (!ref.lines) return raw.contents.slice(0, maxText);
+    if (ref.lines.start > ref.lines.end) return yield* invalid("Use an ordered line range.");
+    if (ref.lines.end - ref.lines.start > 1000)
+      return yield* new ExpertDelegationError({
+        code: "invalid_context",
+        detail: "One reference accepts at most 1001 lines.",
+        nextActionHint:
+          "Narrow the range or split it into lines references of at most 1000 lines each.",
+      });
+    let start = 0;
+    for (let line = 1; line < ref.lines.start; line++) {
+      const newline = raw.contents.indexOf("\n", start);
+      if (newline < 0) return yield* invalid("The line range starts after the end of the file.");
+      start = newline + 1;
+    }
+    const bounded = raw.contents.slice(start, start + maxText);
+    let cursor = 0;
+    for (let line = ref.lines.start; line <= ref.lines.end; line++) {
+      const newline = bounded.indexOf("\n", cursor);
+      if (newline < 0) break;
+      if (line === ref.lines.end) return bounded.slice(0, newline);
+      cursor = newline + 1;
+    }
+    return bounded;
+  });
+  return { readRaw, read };
+}
 
 const make = Effect.gen(function* () {
   const paths = yield* WorkspacePaths.WorkspacePaths;
@@ -127,7 +234,10 @@ const make = Effect.gen(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const deps = yield* Effect.context<Effect.Services<ReturnType<typeof threadWorkspaceRoot>>>();
 
-  const open = Effect.fn("ExpertContext.open")(function* (threadId: ThreadId) {
+  const open = Effect.fn("ExpertContext.open")(function* (
+    threadId: ThreadId,
+    apiKey?: TextGeneratorConfig["apiKey"],
+  ) {
     const root = yield* threadWorkspaceRoot(threadId).pipe(Effect.provide(deps));
     if (!root || !path.isAbsolute(root) || isNetworkPath(root))
       return yield* invalid("The calling thread has no local workspace.");
@@ -148,27 +258,18 @@ const make = Effect.gen(function* () {
         return yield* invalid("The file resolves outside the permitted workspace.");
       return { real, relativePath: resolvedRelative };
     });
-    const readRaw = Effect.fn("ExpertContext.readRaw")(function* (relativePath: string) {
-      const file = yield* resolveFile(relativePath);
-      const result = yield* files
-        .readFile({ cwd, relativePath: file.relativePath })
-        .pipe(Effect.mapError(() => invalid("The referenced file cannot be read as local text.")));
-      if (result.truncated)
-        return yield* invalid("The referenced file exceeds the safe read limit.");
-      yield* checkedText(result.contents);
-      return result;
-    });
-    const read = Effect.fn("ExpertContext.read")(function* (ref: ExpertFileReference) {
-      const raw = yield* readRaw(ref.path);
-      if (ref.lines && (ref.lines.start > ref.lines.end || ref.lines.end - ref.lines.start > 1000))
-        return yield* invalid("Use an ordered range of at most 1001 lines.");
-      const lines = raw.contents.split("\n");
-      if (ref.lines && ref.lines.start > lines.length)
-        return yield* invalid("The line range starts after the end of the file.");
-      return (
-        ref.lines ? lines.slice(ref.lines.start - 1, ref.lines.end).join("\n") : raw.contents
-      ).slice(0, maxText);
-    });
+    const { readRaw, read } = makeExpertFileReader(
+      (relativePath) =>
+        Effect.gen(function* () {
+          const file = yield* resolveFile(relativePath);
+          return yield* files
+            .readFile({ cwd, relativePath: file.relativePath })
+            .pipe(
+              Effect.mapError(() => invalid("The referenced file cannot be read as local text.")),
+            );
+        }),
+      apiKey,
+    );
     const diff = Effect.fn("ExpertContext.diff")(function* (requested?: ReadonlyArray<string>) {
       if (requested?.some((p) => !permittedExpertPath(p)))
         return yield* invalid("The diff contains a disallowed path specification.");
@@ -202,7 +303,7 @@ const make = Effect.gen(function* () {
       if (selected.length > 80)
         return yield* invalid("The diff spans too many paths. Specify paths.");
       const result = yield* run(["HEAD", "--", ...selected], maxText);
-      const source = yield* checkedText(result.stdout);
+      const source = yield* checkedText(result.stdout, apiKey);
       return result.stdoutTruncated ? source + "\n[diff truncated]" : source;
     });
     const image = Effect.fn("ExpertContext.image")(function* (relativePath: string) {
@@ -231,13 +332,9 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError(() => invalid("The parent thread history is unavailable.")));
       const limit = mode === "summary" ? 500 : 1800;
-      return yield* checkedText(
-        messages
-          .slice(-8)
-          .filter(({ text }) => text.trim())
-          .map(({ role, text }) => `${role}: ${text.trim().slice(0, limit)}`)
-          .join("\n\n"),
-      );
+      const recent = messages.slice(-8).filter(({ text }) => text.trim());
+      for (const { text } of recent) yield* checkedText(text, apiKey);
+      return recent.map(({ role, text }) => `${role}: ${text.trim().slice(0, limit)}`).join("\n\n");
     });
     const prepareWrite = Effect.fn("ExpertContext.prepareWrite")(function* (
       input: Parameters<ExpertContextReader["prepareWrite"]>[0],
@@ -246,7 +343,7 @@ const make = Effect.gen(function* () {
       const { expected, replacement } = input;
       if (!expected || expected === replacement || expected.length + replacement.length > 12_000)
         return yield* invalid("A write needs a bounded, nonempty exact replacement.");
-      yield* checkedText(replacement);
+      yield* checkedText(replacement, apiKey);
       const start = current.contents.indexOf(expected);
       if (start < 0 || current.contents.indexOf(expected, start + 1) >= 0)
         return yield* invalid("The text to replace must appear exactly once.");

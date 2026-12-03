@@ -41,10 +41,16 @@ The first target becomes the default. To use another target by default, choose *
 the list. Set when Code should delegate and turn on automatic delegation. You can also ask Code to
 use a specific target for a task.
 
+Expand **Expert context preview** to see the scope and size of the context selected for a delegation. To approve that scope before sending, enable **Review context before sending** on the delegation target. Declining stops the delegation. Subsequent expert tool calls appear separately in its activity.
+
 For public research, Code can provide the official links it wants checked. The tool reads the
 publisher's pages first and returns source links, short supporting excerpts, and any outstanding
 questions. Code can ask the same expert to look into those gaps without starting the research over.
-Text-only analysis stays separate from public web research.
+Follow-ups reuse the original expert, task mode and permissions. A narrower follow-up can use approved source excerpts from the same session even if the earlier answer was cut short. If the result asks for source again, attach the relevant lines to the follow-up. If the session has expired, Code can start a new one for the remaining question. When an expert reaches its tool budget, it gets a final opportunity to summarize the evidence and identify gaps.
+
+For longer tasks, Code can delegate in the background while it works on another part of your request. During the same turn it can check the current phase, the last observed activity, and the remaining tool-output budget, then collect the result. The initial task, attached text and evidence share a character budget with later tool results. Images have separate size and count limits. Collect finished results promptly to free capacity. Each uncollected result keeps its slot for up to 20 minutes.
+
+If an expert returns a short answer in the wrong format, Code can ask the same expert to reformat that draft once. This extra API call has no tools and its result goes through the usual evidence checks.
 
 Allow workspace context on an expert profile only if you want its API to receive the files, diffs,
 images, or conversation excerpts that Code references. You can also allow that expert to propose

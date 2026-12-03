@@ -403,17 +403,13 @@ describe("bounded binary previews", () => {
         asset={{ environmentId: EnvironmentId.make("test-environment"), attachmentId: "image" }}
       />,
     );
-    await vi.waitFor(() =>
-      expect(screen.container.querySelector('[role="alert"]')?.textContent).toContain(
-        "Unable to load image.",
-      ),
-    );
-    await act(() =>
-      screen.container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click(),
-    );
-    await vi.waitFor(() =>
-      expect(screen.container.querySelector("img")?.getAttribute("src")).toBe(image),
-    );
+    const failure = screen.getByRole("alert").filter({ hasText: "Unable to load image." });
+    await failure.getByRole("button", { name: "Try again" }).click();
+    const preview = screen.getByRole("img", { name: "photo.png" });
+    await expect.element(preview).toHaveAttribute("src", image);
+    const element = preview.element() as HTMLImageElement;
+    await element.decode();
+    expect(element.naturalWidth).toBe(2);
     expect(refresh).toHaveBeenCalledTimes(2);
   });
 

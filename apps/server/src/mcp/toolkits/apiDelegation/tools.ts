@@ -2,6 +2,9 @@ import {
   ApiDelegationInput,
   ExpertDelegationEnvelope,
   ExpertDelegationResult,
+  ExpertRunSnapshot,
+  ExpertRunQuery,
+  ExpertRunUnchanged,
   OrchestratorMcpFailure,
 } from "@coop-code/contracts";
 import { McpSchema, Tool, Toolkit } from "effect/ai";
@@ -14,9 +17,11 @@ import { continueWithDelegationResult } from "./instructions.ts";
 
 const ApiDelegateTool = Tool.make("api_delegate", {
   description:
-    "Delegate a subtask to a configured expert API. Pass task with purpose and objective. Omit routing for a fresh call to the default expert. For research use task.official_urls or task.search_query. Workspace references require a profile that permits them. " +
+    "Delegate a subtask to a configured expert API. Pass task.objective; fresh calls also require task.purpose. Omit routing for a fresh call to the default expert. For research use task.official_urls or task.search_query. Workspace references require an opted-in profile. Use background only for independent work. Query status_query alone with delegate_run_id, wait_ms (0-60000), and after_revision to wait for a change. " +
     continueWithDelegationResult,
   parameters: Schema.Struct({
+    background: Schema.optionalKey(Schema.Boolean),
+    status_query: Schema.optionalKey(ExpertRunQuery),
     purpose: Schema.optionalKey(ApiDelegationInput.fields.purpose),
     prompt: Schema.optionalKey(ApiDelegationInput.fields.prompt),
     searchQuery: ApiDelegationInput.fields.searchQuery,
@@ -27,6 +32,8 @@ const ApiDelegateTool = Tool.make("api_delegate", {
     governance: ExpertDelegationEnvelope.fields.governance,
   }),
   success: Schema.Union([
+    ExpertRunSnapshot,
+    ExpertRunUnchanged,
     ExpertDelegationResult,
     Schema.Struct({
       status: Schema.Literal("ok"),
