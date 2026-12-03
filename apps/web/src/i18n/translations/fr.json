@@ -1,4 +1,10 @@
 {
+  "55374650ddf44c74": "Masquer les identifiants présumés (par défaut)",
+  "4aa53cba2bf45924": "Bloquer toute correspondance avec un identifiant",
+  "d04727758053eafa": "Bloquer uniquement les fichiers sensibles et les clés configurées",
+  "ec51845b78bc3378": "Autoriser les pièces jointes sensibles après approbation",
+  "df6d6f8bd9bdce5f": "Protection des identifiants à l’envoi",
+  "e3157c199682227a": "Les pièces jointes approuvées peuvent transmettre des fichiers .env locaux ou de vraies clés à l’API externe du modèle. Le modèle ne peut pas obtenir ces fichiers ou clés de sa propre initiative.",
   "5b9934793a89b259": "Aperçu du contexte de l’expert",
   "f48668ca6d71f0fb": "Vérifier le contexte avant l’envoi",
   "853d71024c3f5328": "Échec des vérifications sur la PR nº {number}",

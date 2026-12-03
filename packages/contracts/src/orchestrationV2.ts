@@ -3893,6 +3893,12 @@ const OrchestrationV2InternalCommand = Schema.Union([
         preview: Schema.String,
       }),
       Schema.Struct({
+        kind: Schema.Literal("attachment_approval"),
+        requestId: RuntimeRequestId,
+        path: TrimmedNonEmptyString,
+        origin: TrimmedNonEmptyString,
+      }),
+      Schema.Struct({
         kind: Schema.Literal("file_approval"),
         requestId: RuntimeRequestId,
         path: TrimmedNonEmptyString,

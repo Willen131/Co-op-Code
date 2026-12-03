@@ -46,7 +46,11 @@ import {
   type ExpertTokenUsage,
   type ExpertToolCall,
 } from "./expertModelTurns.ts";
-import { containsExpertValueCredential, containsExpertCredential } from "./promptSecrets.ts";
+import {
+  delegationCredentialGuard,
+  type DelegationCredentialGuard,
+} from "./delegationCredentialGuard.ts";
+import { containsExpertCredential } from "./promptSecrets.ts";
 import { searchPublicPages } from "./publicSearch.ts";
 
 const reviewExpertContext = Effect.fn("ExpertTurnBroker.reviewContext")(function* (
@@ -76,7 +80,11 @@ const toolContextHint =
 const maxActive = 12;
 const unresolved = "A complete expert conclusion was not received.";
 
-type Target = { readonly profile: ExpertProfile; readonly config: TextGeneratorConfig };
+type Target = {
+  readonly profile: ExpertProfile;
+  readonly config: TextGeneratorConfig;
+  readonly guard: DelegationCredentialGuard;
+};
 type Evidence = Array<ExpertEvidence>;
 type Usage = ExpertDelegationResult["usage"];
 
@@ -565,39 +573,42 @@ export const make = Effect.gen(function* () {
         "configuration",
         "The requested expert has no enabled text generator and model.",
       );
-    return {
-      profile,
-      config: isSecretReference(config.apiKey)
-        ? yield* generators.resolveExpertConfig(config)
-        : config,
-    } satisfies Target;
+    const resolved = isSecretReference(config.apiKey)
+      ? yield* generators.resolveExpertConfig(config)
+      : config;
+    const guard = delegationCredentialGuard(
+      delegation.credentialGuardMode,
+      resolved.apiKey,
+      ...Object.values(settings.textGenerators).map((generator) => generator.apiKey),
+    );
+    return { profile, config: resolved, guard } satisfies Target;
   });
 
   const readOriginals = Effect.fn("ExpertTurnBroker.readOriginals")(function* (
     query: string,
     supplied: ReadonlyArray<string>,
     evidence: Evidence,
-    apiKey: TextGeneratorConfig["apiKey"],
+    guard: DelegationCredentialGuard,
     read: OfficialResearch.OfficialResearch["Service"]["read"],
   ) {
     const pages = yield* OfficialResearch.readOfficialSources(read, query, supplied);
-    if (containsExpertValueCredential(pages, apiKey)) return yield* blockedContext();
-    return pages.map((page) => registerEvidence(evidence, page, "official"));
+    return (yield* guard.value(pages)).map((page) => registerEvidence(evidence, page, "official"));
   });
   const collect = Effect.fn("ExpertTurnBroker.collect")(function* (
     query: string,
     supplied: ReadonlyArray<string>,
     evidence: Evidence,
-    apiKey: TextGeneratorConfig["apiKey"],
+    guard: DelegationCredentialGuard,
     read: OfficialResearch.OfficialResearch["Service"]["read"],
   ) {
-    const originals = yield* readOriginals(query, supplied, evidence, apiKey, read);
+    const originals = yield* readOriginals(query, supplied, evidence, guard, read);
     if (originals.length > 0) return originals;
     const secondary = yield* searchPublicPages(query).pipe(
       Effect.provideService(HttpClient.HttpClient, http),
     );
-    if (containsExpertValueCredential(secondary, apiKey)) return yield* blockedContext();
-    return secondary.map((page) => registerEvidence(evidence, page, "secondary"));
+    return (yield* guard.value(secondary)).map((page) =>
+      registerEvidence(evidence, page, "secondary"),
+    );
   });
 
   const execute = Effect.fn("ExpertTurnBroker.execute")(function* (
@@ -774,15 +785,11 @@ export const make = Effect.gen(function* () {
             target.profile,
             target.config.apiKey,
           );
-          if (
-            containsExpertValueCredential({ ...request, task: expertTask }, target.config.apiKey) ||
-            containsExpertCredential(target.profile.model, target.config.apiKey) ||
-            containsExpertValueCredential(
-              [prior?.evidence, prior?.officialUrls, prior?.summary],
-              target.config.apiKey,
-            )
-          )
+          const { guard } = target;
+          const safeRequest = yield* guard.value({ ...request, task: expertTask });
+          if ((yield* guard.value(target.profile.model)) !== target.profile.model)
             return yield* blockedContext();
+          if (prior) yield* guard.value([prior.evidence, prior.officialUrls, prior.summary]);
           if (prior && prior.specialist !== target.profile.name)
             return yield* expertError(
               "invalid_context",
@@ -790,8 +797,8 @@ export const make = Effect.gen(function* () {
             );
           const allowedTools = request.governance?.allowed_tools ?? prior?.tools;
           const input = {
-            ...request,
-            task: { ...expertTask, purpose },
+            ...safeRequest,
+            task: { ...safeRequest.task, purpose },
             governance: {
               ...request.governance,
               access,
@@ -832,7 +839,7 @@ export const make = Effect.gen(function* () {
               (tool) => tool === "read_file" || tool === "git_diff" || tool === "write_file",
             );
           const reader = requiresWorkspace
-            ? yield* workspace.open(turn.threadId, apiKey)
+            ? yield* workspace.open(turn.threadId, guard)
             : undefined;
           const identity = yield* encodeJson([
             caller.environmentId,
@@ -844,6 +851,7 @@ export const make = Effect.gen(function* () {
             config.kind,
             config.baseUrl,
             apiKey,
+            guard.mode,
             profile.allowWorkspaceContext === true,
             profile.allowWorkspaceWrites === true,
             input.task.purpose,
@@ -914,7 +922,7 @@ export const make = Effect.gen(function* () {
           }
           const freshRefs = reader
             ? yield* Effect.forEach(requestedRefs, (ref) =>
-                ExpertContext.normalizeExpertReference(ref, reader.scope),
+                ExpertContext.normalizeExpertReference(ref, reader.scope, guard.mode === "off"),
               )
             : requestedRefs;
           const originals = session.originals;
@@ -945,9 +953,9 @@ export const make = Effect.gen(function* () {
             const cached = originals.get(key);
             if (cached) return cached;
             const page = yield* official.read(url, query);
-            if (page && !containsExpertValueCredential(page, apiKey) && originals.size < 12)
-              originals.set(key, page);
-            return page;
+            const safe = guard.inspect(page)?.value;
+            if (safe && originals.size < 12) originals.set(key, safe);
+            return safe ?? page;
           });
           yield* turn.report(
             { kind: "reasoning_delta", text: "Preparing the expert task" },
@@ -977,7 +985,7 @@ export const make = Effect.gen(function* () {
               context.images.push(attachment.image);
               continue;
             }
-            if (containsExpertCredential(attachment.text, apiKey)) return yield* blockedContext();
+            yield* guard.value(attachment);
             retainedText += attachment.text.length;
             const file = attachment.file;
             if (file) {
@@ -998,7 +1006,26 @@ export const make = Effect.gen(function* () {
                 freshRefs,
                 reader,
                 contextLimit - prepared.length - 2,
-                apiKey,
+                guard,
+                Effect.fnUntraced(function* (path) {
+                  if (!URL.canParse(config.baseUrl))
+                    return yield* expertError("configuration", "Invalid model API URL.");
+                  const origin = new URL(config.baseUrl).origin;
+                  yield* guard.value([path, origin]);
+                  if (
+                    /[\p{Cc}\p{Cf}]/u.test(path) ||
+                    containsExpertCredential(path) ||
+                    containsExpertCredential(origin)
+                  )
+                    return yield* blockedContext();
+                  progress({ stage: "awaiting_approval" });
+                  const approved = yield* turn.approve(path, origin, "attachment_approval");
+                  if (!approved)
+                    return yield* expertError(
+                      "cancelled",
+                      "The sensitive attachment was not approved.",
+                    );
+                }),
               )
             : [];
           for (const attachment of attachments) {
@@ -1006,7 +1033,8 @@ export const make = Effect.gen(function* () {
               context.images.push(attachment.image);
             } else {
               prepared += "\n\n" + attachment.text;
-              if (attachment.file) context.attachedFiles.push(attachment.file);
+              if (attachment.file && !attachment.sensitive)
+                context.attachedFiles.push(attachment.file);
             }
           }
           context.text = prepared.slice(contextStart);
@@ -1024,7 +1052,7 @@ export const make = Effect.gen(function* () {
               { kind: "tool_activity", text: "Reading official sources" },
               activityLabel,
             );
-            yield* readOriginals(query, officialUrls, findings, apiKey, read);
+            yield* readOriginals(query, officialUrls, findings, guard, read);
           }
           const recoverFileAnalysis =
             hasFileReference &&
@@ -1039,6 +1067,11 @@ export const make = Effect.gen(function* () {
             prepared +=
               evidenceHeader +
               (yield* encodeJson(evidence).pipe(Effect.mapError(invalidArguments)));
+          const hasSensitiveAttachment = attachments.some(
+            (part) => part.kind === "text" && part.sensitive,
+          );
+          if (!hasSensitiveAttachment) prepared = yield* guard.value(prepared);
+          if (prepared.length > contextLimit) return yield* contextBudgetError();
           contextChars = prepared.length;
           let remainingToolChars = contextLimit - contextChars;
           progress({ remaining_tool_chars: remainingToolChars });
@@ -1055,11 +1088,6 @@ export const make = Effect.gen(function* () {
             progress({ remaining_tool_chars: remainingToolChars });
             return content;
           };
-          if (containsExpertCredential(prepared, apiKey))
-            return yield* expertError(
-              "blocked_secret",
-              "The prepared context contains credentials.",
-            );
           const preview = expertContextScope(prepared.length, {
             ranges: refs.flatMap((ref) => (ref.kind === "file" && ref.lines ? [ref.lines] : [])),
             files: refs.filter((ref) => ref.kind === "file").length,
@@ -1077,7 +1105,7 @@ export const make = Effect.gen(function* () {
               if (retainedImages + attachment.image.data.length > maxRetainedImageChars) continue;
               retainedImages += attachment.image.data.length;
             } else {
-              if (entry.ref.kind === "file" && !attachment.file) continue;
+              if (attachment.sensitive || (entry.ref.kind === "file" && !attachment.file)) continue;
               if (retainedText + attachment.text.length > maxRetainedTextChars) continue;
               retainedText += attachment.text.length;
             }
@@ -1124,6 +1152,7 @@ export const make = Effect.gen(function* () {
             const modelRequest = Effect.suspend(() =>
               generators.expertTurn(config, {
                 model: profile.model,
+                guard,
                 system:
                   repairDraft !== undefined
                     ? lengthStop
@@ -1178,8 +1207,7 @@ export const make = Effect.gen(function* () {
             if (outcome._tag === "Failure") {
               const error = outcome.failure;
               const partial = truncatedExpertTurn(error);
-              if (partial && containsExpertCredential(partial.draft, apiKey))
-                return yield* blockedContext();
+              if (partial) yield* guard.value(partial.draft);
               if (partial) tokens = mergeUsage(tokens, partial.usage, turns++);
               if (!partial || repaired || !claimRetry()) {
                 return yield* lengthStop && error.code === "upstream" ? lengthStop : error;
@@ -1255,30 +1283,23 @@ export const make = Effect.gen(function* () {
                   ? basis + "\n" + excerpt.slice(0, Math.min(2000, limit - basis.length - 1))
                   : basis;
               }
-              if (containsExpertCredential(repairDraft, config.apiKey))
-                return yield* expertError(
-                  "blocked_secret",
-                  "The repair context contains credentials.",
-                );
+              repairDraft = yield* guard.value(repairDraft);
               repaired = true;
               lengthStop = error;
               continue;
             }
-            const reply = outcome.success;
+            const rawText = outcome.success.text;
+            const framedText = rawText.trim().replace(/^```(?:json)?\s*|\s*```$/gu, "");
+            const safeText = guard.modelText(framedText);
+            if (safeText === null) return yield* blockedContext();
+            const reply = { ...outcome.success, text: safeText };
             model = finiteLabel(reply.model, apiKey) ?? model;
             tokens = mergeUsage(tokens, reply.usage, turns++);
-            if (containsExpertCredential(reply.text, apiKey))
-              return yield* expertError(
-                "blocked_secret",
-                "The expert returned credential-like content.",
-              );
             if (!reply.calls.length) {
-              const text = reply.text.trim().replace(/^```(?:json)?\s*|\s*```$/gu, "");
-              const decoded = yield* parseToolJson(text).pipe(
+              const decoded = yield* parseToolJson(reply.text).pipe(
                 Effect.option,
                 Effect.map(Option.getOrUndefined),
               );
-              if (containsExpertValueCredential(decoded, apiKey)) return yield* blockedContext();
               const parsed = recoveryFiles
                 ? Option.some(fileRecoveryResult(decoded, recoveryFiles))
                 : decodeModelResult(decoded);
@@ -1291,8 +1312,6 @@ export const make = Effect.gen(function* () {
                 repairDraft = draft;
                 continue;
               }
-              if (containsExpertValueCredential(parsed.value, apiKey))
-                return yield* blockedContext();
               const result = safeModelResult(
                 parsed.value,
                 evidence,
@@ -1304,7 +1323,7 @@ export const make = Effect.gen(function* () {
                 artifacts: [...verifiedEdits, ...result.artifacts].slice(0, 12),
                 ...(reattachHint && { next_action_hint: reattachHint }),
               } satisfies ExpertDelegationResult;
-              if (session) {
+              if (session && !hasSensitiveAttachment) {
                 session.evidence = evidence.slice(-6);
                 const kept = new Set(session.evidence.map((source) => source.id));
                 const retainedView = expertHandoff({
@@ -1337,22 +1356,21 @@ export const make = Effect.gen(function* () {
                 "capability_denied",
                 "The expert requested a tool outside its allowlist.",
               );
-            if (
-              containsExpertValueCredential(
-                [reply.privateReasoning, reply.privateBlocks, reply.calls],
-                apiKey,
-              )
-            )
-              return yield* blockedContext();
+            const privateFields = yield* guard.value({
+              privateReasoning: reply.privateReasoning,
+              ...(reply.privateBlocks && { privateBlocks: reply.privateBlocks }),
+            });
             const argumentsByCall = new Map<ExpertToolCall, Option.Option<unknown>>();
+            const replayCalls: ExpertToolCall[] = [];
             for (const call of reply.calls) {
-              const decoded = yield* parseToolJson(call.arguments).pipe(Effect.option);
-              if (Option.isSome(decoded) && containsExpertValueCredential(decoded.value, apiKey))
-                return yield* blockedContext();
+              if ((yield* guard.value(call.id)) !== call.id) return yield* blockedContext();
+              const safe = guard.modelText(call.arguments);
+              if (safe === null) return yield* blockedContext();
+              const decoded = yield* parseToolJson(safe).pipe(Effect.option);
               argumentsByCall.set(call, decoded);
+              replayCalls.push({ ...call, arguments: safe });
             }
-            const replayCalls = [...reply.calls];
-            messages.push({ ...reply, calls: replayCalls });
+            messages.push({ ...reply, ...privateFields, calls: replayCalls });
             const results = [];
             for (const call of reply.calls) {
               if (remainingToolChars < minimumToolResultChars) {
@@ -1368,7 +1386,7 @@ export const make = Effect.gen(function* () {
               progress({ stage: "running_tool", tool, tool_rounds: rounds });
               yield* turn.report({ kind: "tool_activity", text: call.name }, activityLabel);
               const executed = yield* runTool(call, argumentsByCall.get(call)!, {
-                apiKey,
+                guard,
                 reader,
                 attachedFiles: context.attachedFiles,
                 remainingToolChars,
@@ -1384,7 +1402,7 @@ export const make = Effect.gen(function* () {
                 query,
                 officialUrls,
                 evidence,
-                collect: (query, urls, evidence) => collect(query, urls, evidence, apiKey, read),
+                collect: (query, urls, evidence) => collect(query, urls, evidence, guard, read),
                 official: { read },
                 confirmWrite: configuration(specialist).pipe(
                   Effect.flatMap((current) =>
@@ -1429,10 +1447,9 @@ export const make = Effect.gen(function* () {
                   }),
                 }),
               );
-              if (containsExpertCredential(executed.content, apiKey))
-                return yield* blockedContext();
+              const safe = yield* guard.value(executed.content);
               if (executed.artifact) verifiedEdits.push(executed.artifact);
-              const content = chargeToolResult(executed.content);
+              const content = chargeToolResult(safe);
               results.push({ id: call.id, tool: call.name, content });
               yield* turn.report(
                 {
@@ -1719,7 +1736,7 @@ const runTool = Effect.fn("ExpertTurnBroker.tool")(function* (
   call: ExpertToolCall,
   decoded: Option.Option<unknown>,
   state: {
-    readonly apiKey: TextGeneratorConfig["apiKey"];
+    readonly guard: DelegationCredentialGuard;
     readonly reader: ExpertContext.ExpertContextReader | undefined;
     readonly attachedFiles: ReadonlyArray<{ path: string; start: number; text: string }>;
     readonly remainingToolChars: number;
@@ -1747,8 +1764,7 @@ const runTool = Effect.fn("ExpertTurnBroker.tool")(function* (
       const ref = yield* decodeRead({ ...(args as object), kind: "file" }).pipe(
         Effect.mapError(badToolShape),
       );
-      const content = yield* state.reader.read(ref);
-      if (containsExpertCredential(content, state.apiKey)) return yield* blockedContext();
+      const content = yield* state.guard.value(yield* state.reader.read(ref));
       const prefix = content.slice(0, state.remainingToolChars);
       const start = ref.lines?.start ?? 1;
       const attached = state.attachedFiles.some((file) => {
@@ -1804,7 +1820,7 @@ const runTool = Effect.fn("ExpertTurnBroker.tool")(function* (
         );
       const page = yield* state.official.read(url, state.query);
       if (!page) return { content: "The original page could not be read." };
-      if (containsExpertValueCredential(page, state.apiKey)) return yield* blockedContext();
+      const safe = yield* state.guard.value(page);
       const starts = OfficialResearch.officialResearchStarts(state.query, state.officialUrls);
       const finalUrl = OfficialResearch.publicResearchUrl(page.url);
       const type =
@@ -1812,7 +1828,7 @@ const runTool = Effect.fn("ExpertTurnBroker.tool")(function* (
           ? "official"
           : "secondary";
       return {
-        content: yield* encodeJson(registerEvidence(state.evidence, page, type)).pipe(
+        content: yield* encodeJson(registerEvidence(state.evidence, safe, type)).pipe(
           Effect.mapError(invalidArguments),
         ),
       };
@@ -1822,9 +1838,8 @@ const runTool = Effect.fn("ExpertTurnBroker.tool")(function* (
       yield* state.confirmWrite;
       const edit = yield* decodeWrite(args).pipe(Effect.mapError(badToolShape));
       const plan = yield* state.reader.prepareWrite(edit);
-      if (containsExpertValueCredential([plan.path, plan.preview], state.apiKey))
-        return yield* blockedContext();
-      if (!(yield* state.approval(plan.path, plan.preview)))
+      const preview = yield* state.guard.value(plan.preview);
+      if (!(yield* state.approval(plan.path, preview)))
         return { content: "The user declined the edit." };
       yield* state.confirmWrite;
       yield* plan.apply;

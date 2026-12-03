@@ -514,6 +514,7 @@ it("defaults an omitted stored delegation rule without resetting it in a partial
   expect(decodeServerSettings({ apiDelegation: { enabled: true, target } }).apiDelegation).toEqual({
     enabled: true,
     target,
+    credentialGuardMode: "redact",
     rule: "",
   });
   expect(decodeServerSettingsPatch({ apiDelegation: { enabled: false } }).apiDelegation).toEqual({

@@ -711,16 +711,22 @@ it.layer(Layer.mergeAll(testNodeServices, NodeCrypto.layer))("server settings", 
         enabled: false,
         target: null,
         rule: "",
+        credentialGuardMode: "redact",
         specialists,
       });
       yield* service.updateSettings({
-        apiDelegation: { enabled: true, defaultSpecialist: "Documentation" },
+        apiDelegation: {
+          enabled: true,
+          credentialGuardMode: "minimal",
+          defaultSpecialist: "Documentation",
+        },
       });
       assert.deepEqual((yield* read).apiDelegation, {
         enabled: true,
         target: null,
         rule: "",
         specialists,
+        credentialGuardMode: "minimal",
         defaultSpecialist: "Documentation",
       });
     }).pipe(Effect.provide(layerServerSettings())),

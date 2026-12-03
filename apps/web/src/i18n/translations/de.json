@@ -1,4 +1,10 @@
 {
+  "55374650ddf44c74": "Verdächtige Zugangsdaten schwärzen (Standard)",
+  "4aa53cba2bf45924": "Alle erkannten Zugangsdaten blockieren",
+  "d04727758053eafa": "Nur sensible Dateien und konfigurierte Schlüssel blockieren",
+  "ec51845b78bc3378": "Sensible Anhänge nach Freigabe zulassen",
+  "df6d6f8bd9bdce5f": "Schutz ausgehender Zugangsdaten",
+  "e3157c199682227a": "Freigegebene Anhänge können lokale .env-Dateien oder echte Schlüssel an die externe Modell-API senden. Das Modell kann diese Dateien oder Schlüssel nicht selbst abrufen.",
   "5b9934793a89b259": "Kontextvorschau für Experten",
   "f48668ca6d71f0fb": "Kontext vor dem Senden prüfen",
   "853d71024c3f5328": "Fehlgeschlagene Prüfungen bei #{number}",

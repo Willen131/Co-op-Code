@@ -1,4 +1,10 @@
 {
+  "55374650ddf44c74": "Redact suspected credentials (default)",
+  "4aa53cba2bf45924": "Block all credential matches",
+  "d04727758053eafa": "Block only sensitive files and configured keys",
+  "ec51845b78bc3378": "Allow sensitive attachments with approval",
+  "df6d6f8bd9bdce5f": "Outbound credential protection",
+  "e3157c199682227a": "Approved attachments can send local .env files or real keys to the external model API. The model cannot request these files or keys on its own.",
   "5b9934793a89b259": "Expert context preview",
   "f48668ca6d71f0fb": "Review context before sending",
   "853d71024c3f5328": "Checks failing on #{number}",

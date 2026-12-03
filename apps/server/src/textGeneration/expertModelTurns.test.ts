@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { expect, vi } from "vite-plus/test";
 
-import { requestExpertTurn, type ExpertMessage } from "./expertModelTurns.ts";
+import { requestExpertTurn, truncatedExpertTurn, type ExpertMessage } from "./expertModelTurns.ts";
 
 const connection = {
   baseUrl: "https://api.deepseek.com",
@@ -166,6 +166,20 @@ it.effect.each(["openaiCompatible", "anthropic"] as const)(
       expect(result.text).toBe(parts.join(""));
       expect(activity).toBe(frames.length);
     }),
+);
+
+it.effect("redacts escaped credential-like text before keeping a length-recovery draft", () =>
+  Effect.gen(function* () {
+    const content = '{"summary":"Bearer test-value"}'.replace("Bearer", "Bea\\u0072er");
+    const error = yield* requestExpertTurn(connection, "openaiCompatible", turn).pipe(
+      Effect.provide(FetchHttpClient.layer),
+      Effect.provideService(FetchHttpClient.Fetch, async () =>
+        sse({ choices: [{ delta: { content }, finish_reason: "length" }] }, "[DONE]"),
+      ),
+      Effect.flip,
+    );
+    expect(truncatedExpertTurn(error)?.draft).toBe('{"summary":"<REDACTED>"}');
+  }),
 );
 
 it.effect("rejects an escaped configured key before retaining a truncated JSON draft", () =>

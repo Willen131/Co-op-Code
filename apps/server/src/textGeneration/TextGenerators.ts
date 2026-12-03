@@ -25,7 +25,7 @@ import { requireSettingsSecret } from "../secrets/settingsSecretValue.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { SECRET_REDACTED } from "../settingsSecrets.ts";
 import { expertContextScope } from "./expertActivityLabel.ts";
-import { containsExpertCredential, containsExpertValueCredential } from "./promptSecrets.ts";
+import { delegationCredentialGuard } from "./delegationCredentialGuard.ts";
 import { searchPublicPages } from "./publicSearch.ts";
 import { requestExpertTurn } from "./expertModelTurns.ts";
 import { expertError, type ExpertDelegationError } from "./expertErrors.ts";
@@ -143,21 +143,28 @@ export const make = Effect.gen(function* () {
         error: "The expert credentials could not be loaded.",
       } as const;
     const apiKey = connection.value.apiKey;
-    if (
-      containsExpertValueCredential(input, apiKey) ||
-      containsExpertCredential(target.model, apiKey)
-    )
+    const guard = delegationCredentialGuard(
+      delegation.credentialGuardMode,
+      apiKey,
+      ...Object.values(settings.textGenerators).map((generator) => generator.apiKey),
+    );
+    const safeInput = guard.inspect(input);
+    if (!safeInput || guard.inspect(target.model)?.value !== target.model)
       return {
         status: "blocked_secret",
         error: "Remove credentials from the delegation request.",
       } as const;
 
-    const query = input.searchQuery ?? input.prompt.slice(0, 500);
+    const query = safeInput.value.searchQuery ?? safeInput.value.prompt.slice(0, 500);
     const official =
       input.purpose === "research" && officialResearch._tag === "Some"
-        ? yield* readOfficialSources(officialResearch.value.read, query, input.officialUrls)
+        ? yield* readOfficialSources(
+            officialResearch.value.read,
+            query,
+            safeInput.value.officialUrls,
+          )
         : [];
-    const sources =
+    const rawSources =
       input.purpose !== "research"
         ? []
         : official.length
@@ -165,6 +172,12 @@ export const make = Effect.gen(function* () {
           : yield* searchPublicPages(query).pipe(
               Effect.provideService(HttpClient.HttpClient, http),
             );
+    const sources = guard.inspect(rawSources)?.value;
+    if (!sources)
+      return {
+        status: "blocked_secret",
+        error: "Remove credentials from the selected context.",
+      } as const;
     if (input.purpose === "research" && sources.length === 0) {
       return { status: "unavailable", error: "Public search returned no usable sources." } as const;
     }
@@ -174,10 +187,11 @@ export const make = Effect.gen(function* () {
         : "Analyze the supplied public text. Work only from the provided material and note any gaps.";
     const prompt = [
       instruction,
-      input.prompt,
+      safeInput.value.prompt,
       ...sources.map(({ title, url, excerpt }) => `${title}\n${url}\n${excerpt}`),
     ].join("\n\n");
-    if (containsExpertCredential(prompt, apiKey))
+    const safePrompt = guard.inspect(prompt)?.value;
+    if (safePrompt === undefined)
       return {
         status: "blocked_secret",
         error: "Remove credentials from the selected context.",
@@ -186,14 +200,14 @@ export const make = Effect.gen(function* () {
       preview
         ? !(yield* preview(
             target,
-            expertContextScope(prompt.length, { sources: sources.length }),
+            expertContextScope(safePrompt.length, { sources: sources.length }),
             apiKey,
           ))
         : target.reviewBeforeSend
     )
       return { status: "unavailable", error: "The expert context was not approved." } as const;
     return yield* TEXT_GENERATOR_DRIVERS[config.kind]
-      .generate(connection.value, target.model, prompt)
+      .generate(connection.value, target.model, safePrompt)
       .pipe(
         Effect.provideService(HttpClient.HttpClient, http),
         Effect.match({
@@ -202,14 +216,16 @@ export const make = Effect.gen(function* () {
             error:
               "The selected model API did not return a usable answer. Check its configuration and connection.",
           }),
-          onSuccess: (answerMarkdown): ApiDelegationResult =>
-            containsExpertCredential(answerMarkdown, apiKey)
+          onSuccess: (raw): ApiDelegationResult => {
+            const answerMarkdown = guard.modelText(raw);
+            return answerMarkdown === null
               ? { status: "blocked_secret", error: "The expert returned credential-like content." }
               : {
                   status: "ok",
                   answerMarkdown,
                   sources: sources.map(({ title, url }) => ({ title, url })),
-                },
+                };
+          },
         }),
       );
   });

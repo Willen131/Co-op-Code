@@ -1,4 +1,10 @@
 {
+  "55374650ddf44c74": "Ocultar posibles credenciales (predeterminado)",
+  "4aa53cba2bf45924": "Bloquear todas las coincidencias de credenciales",
+  "d04727758053eafa": "Bloquear solo archivos sensibles y claves configuradas",
+  "ec51845b78bc3378": "Permitir adjuntos sensibles previa aprobación",
+  "df6d6f8bd9bdce5f": "Protección de credenciales salientes",
+  "e3157c199682227a": "Al aprobar un adjunto, puedes enviar archivos .env locales o claves reales a la API externa del modelo. El modelo no puede obtener estos archivos ni claves por su cuenta.",
   "5b9934793a89b259": "Vista previa del contexto del experto",
   "f48668ca6d71f0fb": "Revisar el contexto antes de enviarlo",
   "853d71024c3f5328": "Hay comprobaciones fallidas en #{number}",

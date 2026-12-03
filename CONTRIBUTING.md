@@ -4,7 +4,7 @@
 
 ## 报告问题
 
-先在最新发布版复现。请写清版本号或提交号、操作系统、使用的是 Web 还是 Windows 桌面端，以及最短操作步骤、预期结果和实际结果。涉及智能体时请注明 provider。报告托盘问题时，请说明关闭窗口后的现象和「关闭窗口时最小化到系统托盘」的设置。安全问题请走私下报告渠道。[Bug 报告表单](https://github.com/Willen131/Co-op-Code/issues/new?template=bug_report.yml) · [安全报告说明](.github/SECURITY.md)
+先在最新发布版复现。请写清版本号或提交号、操作系统、使用的是 Web 还是 Windows 桌面端，以及最短操作步骤、预期结果和实际结果。涉及智能体时请注明 provider。报告托盘问题时，请说明关闭窗口后的现象和「关闭窗口时最小化到系统托盘」的设置。报告 API 委派问题时，请注明使用的保护档位，以及从模型选择弹窗还是设置页操作。安全问题请走私下报告渠道。[Bug 报告表单](https://github.com/Willen131/Co-op-Code/issues/new?template=bug_report.yml) · [安全报告说明](.github/SECURITY.md)
 
 <a id="prior-approval"></a>
 
