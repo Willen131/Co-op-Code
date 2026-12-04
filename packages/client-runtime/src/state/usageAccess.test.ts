@@ -10,7 +10,7 @@ describe("resolveUsageAccess", () => {
       expect(
         resolveUsageAccess({ connectionPhase, session: null, hasSessionError: false }),
       ).toEqual({
-        canReadDiagnostics: false,
+        canReadUsage: false,
         isPending: false,
         error: "This environment is not connected.",
       });
@@ -22,7 +22,7 @@ describe("resolveUsageAccess", () => {
     (connectionPhase) => {
       expect(
         resolveUsageAccess({ connectionPhase, session: null, hasSessionError: false }),
-      ).toEqual({ canReadDiagnostics: false, isPending: true, error: null });
+      ).toEqual({ canReadUsage: false, isPending: true, error: null });
     },
   );
 
@@ -33,7 +33,7 @@ describe("resolveUsageAccess", () => {
         session: { authenticated: true, scopes: [AuthDiagnosticsReadScope] },
         hasSessionError: false,
       }),
-    ).toEqual({ canReadDiagnostics: true, isPending: false, error: null });
+    ).toEqual({ canReadUsage: true, isPending: false, error: null });
   });
 
   it("distinguishes a failed check from a resolved grant without diagnostics access", () => {
@@ -46,6 +46,17 @@ describe("resolveUsageAccess", () => {
       },
       hasSessionError: false,
     });
+    expect(
+      resolveUsageAccess({
+        connectionPhase: "connected",
+        hasSessionError: false,
+        session: {
+          authenticated: true,
+          mobileAccess: true,
+          permissions: [AuthOrchestrationReadScope],
+        },
+      }).canReadUsage,
+    ).toBe(true);
     const failed = resolveUsageAccess({
       connectionPhase: "connected",
       session: null,
@@ -53,12 +64,12 @@ describe("resolveUsageAccess", () => {
     });
 
     expect(denied).toEqual({
-      canReadDiagnostics: false,
+      canReadUsage: false,
       isPending: false,
       error: "This connection does not have access to diagnostics and usage.",
     });
     expect(failed).toEqual({
-      canReadDiagnostics: false,
+      canReadUsage: false,
       isPending: false,
       error: "Could not check this connection's access to diagnostics and usage.",
     });

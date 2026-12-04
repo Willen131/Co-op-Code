@@ -76,6 +76,21 @@ it.effect("accepts only a paired phone on the active mapping and only the enable
     };
     expect(yield* post(MOBILE_FILES_PATH, { action: "roots" })).toBe(200);
     expect(yield* post(MOBILE_FILES_PATH, { action: "roots" }, "other")).toBe(401);
+    const link = { action: "locate", path: "/outside" };
+    expect(yield* post(MOBILE_FILES_PATH, link, "other")).toBe(401);
+    expect(yield* post(MOBILE_FILES_PATH, link)).toBe(404);
+    const chunk = {
+      action: "chunk",
+      root: "project",
+      path: "clip.mp4",
+      offset: 0,
+      length: 1,
+      revision: "test",
+    };
+    expect(yield* post(MOBILE_FILES_PATH, chunk, "other")).toBe(401);
+    expect(yield* post(MOBILE_FILES_PATH, { ...chunk, length: 1024 * 1024 + 1 })).toBe(400);
+    expect(yield* post(MOBILE_FILES_PATH, { ...chunk, offset: -1 })).toBe(400);
+    expect(yield* post(MOBILE_FILES_PATH, chunk)).toBe(404);
     expect(yield* post(MOBILE_DELEGATION_PATH, { enabled: false }, "paired", "127.0.0.1")).toBe(
       403,
     );

@@ -1,6 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
-  AuthDiagnosticsReadScope,
   USAGE_CONTRACT_VERSION,
   type EnvironmentId,
   type UsageBucket,
@@ -9,7 +8,10 @@ import {
   type UsageSummaryInput,
 } from "@coop-code/contracts";
 import { refreshUsage, usageSummaryInput } from "@coop-code/client-runtime/state/usage";
-import { resolveUsageAccess } from "@coop-code/client-runtime/state/usage-access";
+import {
+  resolveUsageAccess,
+  sessionCanReadUsage,
+} from "@coop-code/client-runtime/state/usage-access";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { msg } from "gt-react";
 import { useState } from "react";
@@ -18,22 +20,22 @@ import { mergeUsage, type EnvironmentUsage, type MergedUsage } from "@coop-code/
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { environmentPresentations } from "./presentation";
 import { serverEnvironment } from "./server";
-import { environmentSession, readEnvironmentScope } from "./session";
+import { environmentSession } from "./session";
 import { m } from "../i18n/messages";
 
 export interface EnvironmentUsageStatus {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly isPending: boolean;
-  readonly canReadDiagnostics: boolean;
+  readonly canReadUsage: boolean;
   readonly isConnected: boolean;
   readonly error: string | null;
   readonly summary: UsageSummary | null;
 }
 
-const usageByWindowAtom = Atom.family((windowKey: string) =>
+const usageByWindowAtom = Atom.family((windowKey: string | null) =>
   Atom.make((get): readonly EnvironmentUsageStatus[] => {
-    const input = JSON.parse(windowKey) as UsageSummaryInput;
+    const input = windowKey === null ? null : (JSON.parse(windowKey) as UsageSummaryInput);
     const presentations = get(environmentPresentations.presentationsAtom);
 
     const statuses: EnvironmentUsageStatus[] = [];
@@ -45,7 +47,7 @@ const usageByWindowAtom = Atom.family((windowKey: string) =>
         session: AsyncResult.getOrElse(sessionResult, () => null),
         hasSessionError: sessionResult._tag === "Failure",
       });
-      if (!access.canReadDiagnostics) {
+      if (!access.canReadUsage || input === null) {
         statuses.push({
           environmentId,
           label: presentation.entry.target.label,
@@ -69,7 +71,7 @@ const usageByWindowAtom = Atom.family((windowKey: string) =>
         environmentId,
         label: presentation.entry.target.label,
         isPending: result.waiting,
-        canReadDiagnostics: true,
+        canReadUsage: true,
         isConnected,
         error:
           result._tag === "Failure" ? m(msg("This environment could not report usage.")) : null,
@@ -158,6 +160,7 @@ export function useUsage(
   input: UsageSummaryInput,
   selectedEnvironmentIds: ReadonlySet<EnvironmentId> | null = null,
   hiddenProviders: ReadonlySet<UsageProviderKind> = NO_HIDDEN_PROVIDERS,
+  loadSummary = true,
 ): UsageView {
   const windowKey = JSON.stringify({
     sinceDay: input.sinceDay,
@@ -167,7 +170,7 @@ export function useUsage(
     sinceTime: input.sinceTime,
     untilTime: input.untilTime,
   });
-  const atom = usageByWindowAtom(windowKey);
+  const atom = usageByWindowAtom(loadSummary ? windowKey : null);
   const environments = useAtomValue(atom);
   // Identity-based render sync needs a derivation retained by inputs across renders.
   const [derived, setDerived] = useState(() =>
@@ -191,9 +194,14 @@ export function useUsage(
       presentations: environmentPresentations,
       environmentIds: selectedEnvironments
         .filter(
-          (environment) =>
-            environment.canReadDiagnostics &&
-            readEnvironmentScope(environment.environmentId, AuthDiagnosticsReadScope),
+          ({ canReadUsage, environmentId }) =>
+            canReadUsage &&
+            sessionCanReadUsage(
+              AsyncResult.getOrElse(
+                appAtomRegistry.get(environmentSession.sessionStateAtom(environmentId)),
+                () => null,
+              ),
+            ),
         )
         .map(({ environmentId }) => environmentId),
       input: nextInput ?? (JSON.parse(windowKey) as UsageSummaryInput),

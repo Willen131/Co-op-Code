@@ -87,7 +87,8 @@ import { useEnvironmentHttpBaseUrl, usePrimaryEnvironmentId } from "~/state/envi
 import { hostEnvironmentIdAtom } from "~/state/primaryEnvironment";
 import { previewEnvironment } from "~/state/preview";
 import { serverEnvironment } from "~/state/server";
-import { useEnvironmentScope } from "~/state/session";
+import { useEnvironmentScope, useEnvironmentSessionState } from "~/state/session";
+import { MobileFileLink } from "./MobileFileLink";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useAtomQueryRunner } from "~/state/use-atom-query-runner";
 
@@ -1245,6 +1246,7 @@ export default function FilePreviewPanel({
   const wordWrap = wordWrapOverride ?? defaultWordWrap;
   const canOperatePreview = useEnvironmentScope(environmentId, AuthPreviewOperateScope);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const mobileSession = useEnvironmentSessionState(environmentId);
   const hostEnvironmentId = useAtomValue(hostEnvironmentIdAtom);
   const remoteOpenState = useRemoteOpenState(environmentId);
   const serverConfig = useAtomValue(serverEnvironment.configValueAtom(environmentId));
@@ -1512,6 +1514,13 @@ export default function FilePreviewPanel({
   };
 
   if (attachment === undefined && !canReadFiles) {
+    if (
+      absolutePath &&
+      environmentId === primaryEnvironmentId &&
+      mobileSession.data?.mobileAccess
+    ) {
+      return <MobileFileLink key={absolutePath} absolutePath={absolutePath} />;
+    }
     if (fileAccess.isPending) {
       return (
         <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-sm text-muted-foreground">

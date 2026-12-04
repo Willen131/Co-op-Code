@@ -8,6 +8,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import "~/index.css";
 import { act, fakeTimers, render, stubGlobal } from "../../../test/render";
+import { MobileFileLink } from "../files/MobileFileLink";
 import { MobileSharedFiles } from "./MobileSharedFiles";
 import { MobileAccessSettingsPage } from "./MobileAccessSettings";
 
@@ -78,6 +79,19 @@ it("fits the phone viewport and lets the desktop owner pair and revoke a device"
   await page.getByRole("button", { name: "Revoke", exact: true }).click();
   await expect.element(page.getByText("No paired phones.")).toBeVisible();
   expect(commands).toEqual(["status", "enable", "pair", "revoke"]);
+});
+
+it("resolves a linked file through the phone share and reads it without a filesystem grant", async () => {
+  using _http = stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    const request = JSON.parse(String(init.body));
+    if (request.action === "locate" && request.path === "/repo/src/readme.md")
+      return Response.json({ root: "/repo", path: "src/readme.md", directory: false });
+    if (request.action === "read" && request.root === "/repo" && request.path === "src/readme.md")
+      return new Response("Shared link content");
+    return new Response(null, { status: 404 });
+  });
+  await using screen = await render(<MobileFileLink absolutePath="/repo/src/readme.md" />);
+  await expect.element(screen.getByText("Shared link content")).toBeVisible();
 });
 
 it("browses a shared directory, previews text and returns to its listing", async () => {

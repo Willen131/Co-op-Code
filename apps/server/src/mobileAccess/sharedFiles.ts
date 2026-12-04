@@ -34,11 +34,20 @@ export const browseSharedFiles = Effect.fn("MobileAccess.browseSharedFiles")(fun
       const roots = access.roots.filter(local);
       if (input.action === "roots")
         return { entries: roots.map((name) => ({ name, directory: true })) };
-      if (!input.root || !roots.includes(input.root)) return deny();
-      const parts = input.path ? input.path.split("/") : [];
+      const sharedRoot =
+        input.action === "locate"
+          ? local(input.path) &&
+            roots.filter((root) => within(root, input.path)).sort((a, b) => b.length - a.length)[0]
+          : input.root;
+      if (!sharedRoot || !roots.includes(sharedRoot)) return deny();
+      const relative =
+        input.action === "locate"
+          ? NodePath.relative(sharedRoot, input.path).split(NodePath.sep).join("/")
+          : input.path;
+      const parts = relative ? relative.split("/") : [];
       if (!parts.every(safePart)) return deny();
       // Check each component before realpath can follow a junction to a network share.
-      const absolute = NodePath.resolve(input.root, ...parts);
+      const absolute = NodePath.resolve(sharedRoot, ...parts);
       let ancestor = NodePath.parse(absolute).root;
       for (const part of NodePath.relative(ancestor, absolute)
         .split(NodePath.sep)
@@ -46,8 +55,8 @@ export const browseSharedFiles = Effect.fn("MobileAccess.browseSharedFiles")(fun
         ancestor = NodePath.join(ancestor, part);
         if ((await NodeFSP.lstat(ancestor)).isSymbolicLink()) return deny();
       }
-      const root = await NodeFSP.realpath(input.root);
-      if (NodePath.relative(root, NodePath.resolve(input.root)) !== "") return deny();
+      const root = await NodeFSP.realpath(sharedRoot);
+      if (NodePath.relative(root, NodePath.resolve(sharedRoot)) !== "") return deny();
       const candidate = NodePath.join(root, ...parts);
       const internal = await NodeFSP.realpath(stateDir);
       const verify = async () => {
@@ -66,6 +75,14 @@ export const browseSharedFiles = Effect.fn("MobileAccess.browseSharedFiles")(fun
           return deny();
       };
       await verify();
+      if (input.action === "locate") {
+        const stat = await NodeFSP.lstat(candidate);
+        if (!stat.isDirectory() && !(stat.isFile() && stat.nlink === 1)) return deny();
+        await verify();
+        return {
+          location: { root: sharedRoot, path: parts.join("/"), directory: stat.isDirectory() },
+        };
+      }
       if (input.action === "list") {
         const children = await NodeFSP.readdir(candidate, { withFileTypes: true });
         const entries = children
@@ -83,7 +100,12 @@ export const browseSharedFiles = Effect.fn("MobileAccess.browseSharedFiles")(fun
         return { entries };
       }
       const before = await NodeFSP.lstat(candidate, { bigint: true });
-      if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(maxBytes)) return deny();
+      if (
+        !before.isFile() ||
+        before.nlink !== 1n ||
+        (input.action === "read" && before.size > BigInt(maxBytes))
+      )
+        return deny();
       const handle = await NodeFSP.open(
         candidate,
         NodeFS.constants.O_RDONLY |
@@ -96,19 +118,43 @@ export const browseSharedFiles = Effect.fn("MobileAccess.browseSharedFiles")(fun
           !opened.isFile() ||
           opened.dev !== before.dev ||
           opened.ino !== before.ino ||
-          opened.size > BigInt(maxBytes)
+          opened.nlink !== 1n ||
+          opened.size > BigInt(Number.MAX_SAFE_INTEGER) ||
+          (input.action === "read" && opened.size > BigInt(maxBytes))
         )
           return deny();
-        const bytes = new Uint8Array(Number(opened.size));
+        const size = Number(opened.size);
+        const revision = [opened.dev, opened.ino, opened.size, opened.ctimeNs, opened.mtimeNs].join(
+          ".",
+        );
+        await verify();
+        if (input.action === "stat") return { size, revision };
+        const start = input.action === "chunk" ? input.offset : 0;
+        if (input.action === "chunk" && (input.revision !== revision || start > size))
+          return deny();
+        const bytes = new Uint8Array(
+          input.action === "chunk" ? Math.min(input.length, size - start) : size,
+        );
         let offset = 0;
         while (offset < bytes.length) {
-          const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+          const { bytesRead } = await handle.read(
+            bytes,
+            offset,
+            bytes.length - offset,
+            start + offset,
+          );
           if (!bytesRead) break;
           offset += bytesRead;
         }
         await verify();
         const after = await NodeFSP.lstat(candidate, { bigint: true });
-        if (after.dev !== opened.dev || after.ino !== opened.ino || after.nlink !== 1n)
+        if (
+          after.dev !== opened.dev ||
+          after.ino !== opened.ino ||
+          after.nlink !== 1n ||
+          after.ctimeNs !== opened.ctimeNs ||
+          offset !== bytes.length
+        )
           return deny();
         return { bytes: bytes.subarray(0, offset) };
       } finally {

@@ -1,0 +1,6 @@
+Co-op Code for Android
+
+ZXing Core © ZXing authors. ZXing Android Embedded © Journey Mobile, Inc.
+These libraries and the bundled AndroidX libraries from the Android Open Source Project are distributed under the Apache License, Version 2.0 (Apache-2.0.txt).
+
+commonmark-java is distributed under the BSD 2-Clause License (commonmark.txt).

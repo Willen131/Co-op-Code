@@ -1,5 +1,6 @@
 import {
   AuthDiagnosticsReadScope,
+  AuthOrchestrationReadScope,
   sessionGrantsScope,
   type SessionGrantInput,
 } from "@coop-code/contracts";
@@ -8,17 +9,27 @@ import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
+type UsageSession = SessionGrantInput & { readonly mobileAccess?: boolean | undefined };
+
+export function sessionCanReadUsage(session: UsageSession | null) {
+  return (
+    session !== null &&
+    (sessionGrantsScope(session, AuthDiagnosticsReadScope) ||
+      (session.mobileAccess === true && sessionGrantsScope(session, AuthOrchestrationReadScope)))
+  );
+}
+
 export function resolveUsageAccess(
   input: {
     readonly connectionPhase: EnvironmentConnectionPhase;
-    readonly session: SessionGrantInput | null;
+    readonly session: UsageSession | null;
     readonly hasSessionError: boolean;
   },
   resolve: MFunctionType = mFallback,
 ) {
   if (input.hasSessionError) {
     return {
-      canReadDiagnostics: false,
+      canReadUsage: false,
       isPending: false,
       error: resolve(msg("Could not check this connection's access to diagnostics and usage.")),
     };
@@ -31,16 +42,16 @@ export function resolveUsageAccess(
       input.connectionPhase === "connecting" ||
       input.connectionPhase === "reconnecting";
     return {
-      canReadDiagnostics: false,
+      canReadUsage: false,
       isPending,
       error: isPending ? null : resolve(msg("This environment is not connected.")),
     };
   }
-  const canReadDiagnostics = sessionGrantsScope(input.session, AuthDiagnosticsReadScope);
+  const canReadUsage = sessionCanReadUsage(input.session);
   return {
-    canReadDiagnostics,
+    canReadUsage,
     isPending: false,
-    error: canReadDiagnostics
+    error: canReadUsage
       ? null
       : resolve(msg("This connection does not have access to diagnostics and usage.")),
   };

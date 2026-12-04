@@ -198,6 +198,7 @@ export function UsagePage() {
     ),
   }));
   const metric = preferences.metric;
+  const limits = metric === "limits";
   const [isRefreshing, setIsRefreshing] = useState(false);
   const refreshingRef = useRef(false);
   const [priceDialog, setPriceDialog] = useState<{ readonly model?: string } | null>(null);
@@ -213,7 +214,7 @@ export function UsagePage() {
     shown,
     isPartial,
     refresh,
-  } = useUsage(window, selectedEnvironmentIds, hiddenProviders);
+  } = useUsage(window, selectedEnvironmentIds, hiddenProviders, !limits);
   const merged = shown?.merged ?? answeredUsage;
   const shownWindow = shown?.window ?? window;
   const shownHourly = shownWindow.resolution === "hour";
@@ -222,9 +223,7 @@ export function UsagePage() {
   const presentationsWithProviders = useAtomValue(
     environmentPresentations.presentationsWithProvidersAtom,
   );
-  const canReadDiagnostics = selectedEnvironments.some(
-    (environment) => environment.canReadDiagnostics,
-  );
+  const canReadUsage = selectedEnvironments.some((environment) => environment.canReadUsage);
 
   const updatePreferences = (patch: Partial<UsagePagePreferences>) => {
     const nextPreferences = { ...preferences, ...patch };
@@ -255,7 +254,7 @@ export function UsagePage() {
     const command = resolveUsageShortcut(event, keybindings);
     const metricOption = METRIC_OPTIONS.find((option) => option.command === command);
     const periodOption = WINDOW_OPTIONS.find((option) => option.command === command);
-    if (!metricOption && !periodOption) return;
+    if (!metricOption && (!periodOption || limits)) return;
 
     event.preventDefault();
     event.stopPropagation();
@@ -328,7 +327,7 @@ export function UsagePage() {
             selectedEnvironments={selectedEnvironments}
             selectedEnvironmentIds={selectedEnvironmentIds}
             onSelectionChange={setSelectedEnvironmentIds}
-            showUsageStatus
+            showUsageStatus={!limits}
             refreshing={refreshingUsage}
             isPartial={isPartial}
             duplicateSources={merged.duplicateSources}
@@ -336,33 +335,41 @@ export function UsagePage() {
             onOpenModelPrices={() => setPriceDialog({})}
           />
         </WorkspaceBreadcrumbItem>
-        <WorkspaceBreadcrumbSeparator />
-        <WorkspaceBreadcrumbItem current className="min-w-10">
-          <UsageProviderFilter
-            hiddenProviders={hiddenProviders}
-            onChange={(next) => updatePreferences({ hiddenProviders: next })}
-          />
-        </WorkspaceBreadcrumbItem>
+        {!limits && (
+          <>
+            <WorkspaceBreadcrumbSeparator />
+            <WorkspaceBreadcrumbItem current className="min-w-10">
+              <UsageProviderFilter
+                hiddenProviders={hiddenProviders}
+                onChange={(next) => updatePreferences({ hiddenProviders: next })}
+              />
+            </WorkspaceBreadcrumbItem>
+          </>
+        )}
       </WorkspaceBreadcrumb>
-      <span className="hidden min-w-0 truncate text-xs text-muted-foreground @7xl/usage-header:block">
-        {windowLabel}
-      </span>
+      {!limits && (
+        <span className="hidden min-w-0 truncate text-xs text-muted-foreground @7xl/usage-header:block">
+          {windowLabel}
+        </span>
+      )}
       <div className="ms-auto hidden shrink-0 items-center justify-end gap-2 @4xl/usage-header:flex">
-        <ToggleGroup
-          aria-label={gt("Usage period")}
-          variant="segmented"
-          value={[String(windowDays)]}
-          onValueChange={(next) => {
-            const value = next[0];
-            if (value) selectWindow(Number(value));
-          }}
-        >
-          {WINDOW_OPTIONS.map((option) => (
-            <Toggle key={option.days} value={String(option.days)} title={shortcutTitle(option)}>
-              {m(option.label)}
-            </Toggle>
-          ))}
-        </ToggleGroup>
+        {!limits && (
+          <ToggleGroup
+            aria-label={gt("Usage period")}
+            variant="segmented"
+            value={[String(windowDays)]}
+            onValueChange={(next) => {
+              const value = next[0];
+              if (value) selectWindow(Number(value));
+            }}
+          >
+            {WINDOW_OPTIONS.map((option) => (
+              <Toggle key={option.days} value={String(option.days)} title={shortcutTitle(option)}>
+                {m(option.label)}
+              </Toggle>
+            ))}
+          </ToggleGroup>
+        )}
         <ToggleGroup
           aria-label={gt("Usage metric")}
           variant="segmented"
@@ -378,39 +385,43 @@ export function UsagePage() {
             </Toggle>
           ))}
         </ToggleGroup>
-        <Button
-          onClick={refreshWindow}
-          aria-label={gt("Refresh usage")}
-          aria-busy={isRefreshing}
-          disabled={isRefreshing || !canReadDiagnostics}
-          size="icon-sm"
-          variant="ghost"
-        >
-          <RefreshIcon size="sm" refreshing={isRefreshing} />
-        </Button>
+        {!limits && (
+          <Button
+            onClick={refreshWindow}
+            aria-label={gt("Refresh usage")}
+            aria-busy={isRefreshing}
+            disabled={isRefreshing || !canReadUsage}
+            size="icon-sm"
+            variant="ghost"
+          >
+            <RefreshIcon size="sm" refreshing={isRefreshing} />
+          </Button>
+        )}
       </div>
       <div className="ms-auto flex shrink-0 items-center justify-end gap-1 @4xl/usage-header:hidden">
-        <Select value={String(windowDays)} onValueChange={(value) => selectWindow(Number(value))}>
-          <SelectTrigger
-            aria-label={gt("Usage period")}
-            size="compact"
-            variant="ghost"
-            className="w-auto min-w-0"
-          >
-            <SelectValue>{windowOptionLabel && m(windowOptionLabel)}</SelectValue>
-          </SelectTrigger>
-          <SelectPopup align="end" alignItemWithTrigger={false}>
-            {WINDOW_OPTIONS.map((option) => (
-              <SelectItem
-                key={option.days}
-                value={String(option.days)}
-                title={shortcutTitle(option)}
-              >
-                {m(option.label)}
-              </SelectItem>
-            ))}
-          </SelectPopup>
-        </Select>
+        {!limits && (
+          <Select value={String(windowDays)} onValueChange={(value) => selectWindow(Number(value))}>
+            <SelectTrigger
+              aria-label={gt("Usage period")}
+              size="compact"
+              variant="ghost"
+              className="w-auto min-w-0"
+            >
+              <SelectValue>{windowOptionLabel && m(windowOptionLabel)}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end" alignItemWithTrigger={false}>
+              {WINDOW_OPTIONS.map((option) => (
+                <SelectItem
+                  key={option.days}
+                  value={String(option.days)}
+                  title={shortcutTitle(option)}
+                >
+                  {m(option.label)}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        )}
         <Select
           value={metric}
           onValueChange={(value) => {
@@ -433,16 +444,18 @@ export function UsagePage() {
             ))}
           </SelectPopup>
         </Select>
-        <Button
-          onClick={refreshWindow}
-          aria-label={gt("Refresh usage")}
-          aria-busy={isRefreshing}
-          disabled={isRefreshing || !canReadDiagnostics}
-          size="icon-sm"
-          variant="ghost"
-        >
-          <RefreshIcon size="sm" refreshing={isRefreshing} />
-        </Button>
+        {!limits && (
+          <Button
+            onClick={refreshWindow}
+            aria-label={gt("Refresh usage")}
+            aria-busy={isRefreshing}
+            disabled={isRefreshing || !canReadUsage}
+            size="icon-sm"
+            variant="ghost"
+          >
+            <RefreshIcon size="sm" refreshing={isRefreshing} />
+          </Button>
+        )}
       </div>
     </div>
   );
@@ -463,9 +476,23 @@ export function UsagePage() {
                   ? gt("Connect an environment to see usage.")
                   : gt("Select an environment to see usage.")}
               </p>
+            ) : limits ? (
+              selectedEnvironments.map((environment) =>
+                environment.canReadUsage ? (
+                  <UsageMonitoring
+                    key={environment.environmentId}
+                    environmentId={environment.environmentId}
+                    {...(selectedEnvironments.length > 1 ? { label: environment.label } : {})}
+                  />
+                ) : (
+                  <p key={environment.environmentId} className="text-sm text-muted-foreground">
+                    {environment.error ?? gt("Loading…")}
+                  </p>
+                ),
+              )
             ) : shown === null ? (
               <UsageSkeleton />
-            ) : !canReadDiagnostics ? (
+            ) : !canReadUsage ? (
               <div className="space-y-2 py-12 text-center text-sm text-muted-foreground">
                 {selectedEnvironments.map((environment) => (
                   <p key={environment.environmentId}>
@@ -486,7 +513,7 @@ export function UsagePage() {
                 days={days}
                 hours={hours}
                 showingKept={showingKept}
-                metric={metric === "tokens" ? "tokens" : "cost"}
+                metric={metric}
                 selectedEnvironments={selectedEnvironments}
                 hiddenProviders={hiddenProviders}
                 refreshingUsage={refreshingUsage}
@@ -494,32 +521,25 @@ export function UsagePage() {
                 onSelectModel={selectUsageModel}
               />
             )}
-            {selectedEnvironments
-              .filter((environment) => environment.canReadDiagnostics)
-              .map((environment) => (
-                <UsageMonitoring
-                  key={environment.environmentId}
-                  environmentId={environment.environmentId}
-                  {...(selectedEnvironments.length > 1 ? { label: environment.label } : {})}
-                />
-              ))}
           </WorkspacePageContainer>
         </ScrollArea>
       </div>
-      <UsageModelDialogHost
-        models={merged.models}
-        environments={selectedEnvironments}
-        metric={metric === "tokens" ? "tokens" : "cost"}
-        chartWindow={{
-          days,
-          hours,
-          resolution: shownHourly ? "hour" : "day",
-          timeZone: shownWindow.timeZone,
-          referenceTime: shownWindow.untilTime,
-          hour12,
-        }}
-        onSetPrice={(model) => setPriceDialog({ model })}
-      />
+      {!limits && (
+        <UsageModelDialogHost
+          models={merged.models}
+          environments={selectedEnvironments}
+          metric={metric}
+          chartWindow={{
+            days,
+            hours,
+            resolution: shownHourly ? "hour" : "day",
+            timeZone: shownWindow.timeZone,
+            referenceTime: shownWindow.untilTime,
+            hour12,
+          }}
+          onSetPrice={(model) => setPriceDialog({ model })}
+        />
+      )}
       {priceDialog ? (
         <UsagePriceOverrides
           usage={environments}
@@ -1243,11 +1263,15 @@ function UsageEnvironmentFilter({
             contractMismatches={contractMismatches}
           />
         ) : null}
-        <MenuSeparator />
-        <MenuItem onClick={onOpenModelPrices}>
-          <SlidersHorizontalIcon aria-hidden />
-          <T>Model prices</T>
-        </MenuItem>
+        {showUsageStatus && (
+          <>
+            <MenuSeparator />
+            <MenuItem onClick={onOpenModelPrices}>
+              <SlidersHorizontalIcon aria-hidden />
+              <T>Model prices</T>
+            </MenuItem>
+          </>
+        )}
       </MenuPopup>
     </Menu>
   );

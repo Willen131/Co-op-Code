@@ -93,8 +93,55 @@ it.effect("applies desktop project and folder changes to each read", () =>
         )).bytes,
       ),
     ).toBe("source");
+    const large = path.join(project, "video.mp4");
+    yield* fs.writeFileString(large, "header");
+    const size = 20 * 1024 * 1024;
+    yield* Effect.promise(() => NodeFSP.truncate(large, size));
+    const media = { root: project, path: "video.mp4" };
+    const locate = (absolute: string) =>
+      browseSharedFiles(access, { action: "locate", path: absolute }, state);
+    expect((yield* locate(large)).location).toEqual({
+      root: project,
+      path: "video.mp4",
+      directory: false,
+    });
+    expect((yield* locate(project)).location).toEqual({ root: project, path: "", directory: true });
+    for (const denied of [path.join(extra, "outside"), path.join(project, ".env")]) {
+      expect((yield* Effect.result(locate(denied)))._tag).toBe("Failure");
+    }
+    const metadata = yield* browseSharedFiles(access, { ...media, action: "stat" }, state);
+    expect(metadata.size).toBe(size);
+    const revision = metadata.revision!;
+    const chunk = yield* browseSharedFiles(
+      access,
+      { ...media, action: "chunk", revision, offset: 0, length: 3 },
+      state,
+    );
+    expect(new TextDecoder().decode(chunk.bytes)).toBe("hea");
+    expect(
+      (yield* browseSharedFiles(
+        access,
+        { ...media, action: "chunk", revision, offset: size - 1, length: 10 },
+        state,
+      )).bytes?.length,
+    ).toBe(1);
+    expect(
+      (yield* Effect.result(browseSharedFiles(access, { ...media, action: "read" }, state)))._tag,
+    ).toBe("Failure");
+    expect(
+      (yield* Effect.result(
+        browseSharedFiles(
+          access,
+          { ...media, action: "chunk", revision: "stale", offset: 0, length: 1 },
+          state,
+        ),
+      ))._tag,
+    ).toBe("Failure");
     yield* Effect.promise(() => NodeFSP.symlink(extra, path.join(project, "linked"), "junction"));
     yield* fs.writeFileString(path.join(extra, "private.txt"), "outside");
+    expect((yield* Effect.result(locate(path.join(project, "linked", "private.txt"))))._tag).toBe(
+      "Failure",
+    );
     for (const name of [
       "../source.txt",
       ".env",

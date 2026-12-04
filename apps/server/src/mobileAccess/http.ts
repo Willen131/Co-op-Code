@@ -165,6 +165,13 @@ const browse = HttpRouter.add(
       config.stateDir,
     ).pipe(Effect.option);
     if (Option.isNone(result)) return HttpServerResponse.empty({ status: 404 });
+    if (result.value.location)
+      return HttpServerResponse.jsonUnsafe(result.value.location, { headers });
+    if (result.value.size !== undefined)
+      return HttpServerResponse.jsonUnsafe(
+        { size: result.value.size, revision: result.value.revision },
+        { headers },
+      );
     const mime = result.value.bytes && fileHeaderMimeType(result.value.bytes.subarray(0, 16));
     return result.value.bytes
       ? HttpServerResponse.uint8Array(result.value.bytes, {

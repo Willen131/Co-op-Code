@@ -1,0 +1,17 @@
+<resources>
+    <color name="canvas">#FAF9F5</color>
+    <color name="card">#FFFFFF</color>
+    <color name="nav">#F4F2EC</color>
+    <color name="ink">#1F1E1D</color>
+    <color name="muted">#68665F</color>
+    <color name="line">#DFDCD3</color>
+    <color name="soft">#EFEDE6</color>
+    <color name="primary">#B45536</color>
+    <color name="on_primary">#FFFFFF</color>
+    <color name="tint">#F7E7DE</color>
+    <color name="accent_ink">#93452D</color>
+    <color name="danger">#AE382B</color>
+    <color name="success">#38694E</color>
+    <color name="code">#F6F4EE</color>
+    <style name="PhoneBase" parent="@android:style/Theme.Material.Light.NoActionBar" />
+</resources>

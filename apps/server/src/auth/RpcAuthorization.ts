@@ -1,5 +1,6 @@
 import {
   CLIENT_GUARDED_RPC_SCOPES,
+  MOBILE_ACCESS_SUBJECT,
   type DeviceListInput,
   clientRpcRequiredScopes,
   containsSecretReference,
@@ -333,9 +334,18 @@ const requiredScopesForRpcCall = (
     : scopes;
 };
 
-export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+const phoneUsageMethods: ReadonlySet<string> = new Set([
+  WS_METHODS.serverGetUsageSummary,
+  WS_METHODS.serverUsageMonitor,
+  WS_METHODS.serverRefreshUsageRates,
+]);
+
+export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>, subject?: string) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
-    const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
+    const requiredScopes =
+      subject === MOBILE_ACCESS_SUBJECT && phoneUsageMethods.has(rpc._tag)
+        ? [AuthOrchestrationReadScope]
+        : requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
     return effect;
