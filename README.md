@@ -31,11 +31,24 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 - **后台委派给专家模型**。Code 可以在专家分析期间继续当前任务，稍后取回结果。在「设置 → API 委派」中为目标启用「发送前预览上下文」，就能先确认要交给该模型的内容。[API 委派指南](docs/user/text-generation.md#delegate-to-an-expert-api)
 - **Windows 安装和托盘**。安装时可选择语言和目录。默认关闭主窗口后，应用会留在系统托盘；点击托盘图标可恢复窗口，从托盘菜单可退出。
 
-## 下载 Windows x64 安装包
+## 下载安装包
 
-打开 [Co-op Code v0.1.15 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.15)，在 **Assets** 下下载 x64 `.exe`。可在 PowerShell 运行 `Get-FileHash .\文件名.exe -Algorithm SHA256`，与同页 `SHA256SUMS.txt` 中的值核对后再安装。
+| 平台 | 版本 | 下载 |
+| --- | --- | --- |
+| Windows x64 电脑端 | **0.1.15** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.15/Co-op-Code-0.1.15-x64.exe) |
+| Android 手机端 | **1.3.1** | [下载 Android 安装包（APK）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.15/Co-op-Code-Mobile-1.3.1.apk) |
 
-安装包由本项目自行构建，未使用商业代码签名证书。首次打开时，若 Windows SmartScreen 提示且你已核对下载来源和校验值，可点击「更多信息 → 仍要运行」。Code 模式所用的智能体需要在本机单独安装和配置。
+两个安装包均收录在 [v0.1.15 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.15)。在 PowerShell 中运行 `Get-FileHash .\文件名 -Algorithm SHA256`，将文件名替换为下载的 EXE 或 APK，再与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.15/SHA256SUMS.txt) 核对。
+
+Windows 安装包由本项目自行构建，未使用商业代码签名证书。首次打开时，若 Windows SmartScreen 提示且你已核对下载来源和校验值，可点击「更多信息 → 仍要运行」。Code 模式所用的智能体需要在本机单独安装和配置。
+
+### 手机扫码配对
+
+1. 在电脑和手机上分别安装对应版本的 Co-op Code。两台设备都连接 Tailscale，登录同一个 Tailscale 账号，并在 [Tailscale DNS 设置](https://login.tailscale.com/admin/dns) 中启用 **MagicDNS** 和 **HTTPS Certificates**。
+2. 在电脑端打开 **设置 → 手机访问**，开启 **Tailscale 手机访问**，生成配对二维码。
+3. 在 Android App 中点 **扫描配对码**，允许使用相机，对准电脑上的二维码。每个码只能使用一次，3 分钟内有效；过期后可在电脑端重新生成。
+
+配对成功后，手机会记住这台电脑。保持电脑端运行、两台设备连接 Tailscale，即可在手机上查看会话、发送消息和浏览电脑共享的文件。
 
 ## 从源码构建
 
