@@ -1,0 +1,115 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import {
+  AuthSessionId,
+  ProviderInstanceId,
+  MOBILE_DELEGATION_PATH,
+  MOBILE_FILES_PATH,
+  MOBILE_ACCESS_SUBJECT,
+} from "@coop-code/contracts";
+import { expect, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import { HttpRouter, HttpServerRequest } from "effect/http";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as MobileAccess from "./MobileAccess.ts";
+import * as Routes from "./http.ts";
+
+it.effect("accepts only a paired phone on the active mapping and only the enabled field", () =>
+  Effect.gen(function* () {
+    const origin = "https://desktop.example.ts.net";
+    const config = yield* ServerConfig.ServerConfig;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const app = yield* HttpRouter.toHttpEffect(
+      Routes.layer.pipe(
+        Layer.provide([
+          Layer.succeed(ServerConfig.ServerConfig, {
+            ...config,
+            mode: "desktop",
+            desktopMobileAccess: true,
+          }),
+          Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          Layer.mock(MobileAccess.MobileAccess)({
+            mapping: Effect.succeed({ origin, login: "phone", port: 1234 }),
+            fileAccess: Effect.succeed({ mode: "project", roots: [] }),
+          }),
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+            authenticateHttpRequest: (req) =>
+              Effect.succeed({
+                sessionId: AuthSessionId.make("test"),
+                subject: req.headers.cookie === "paired" ? MOBILE_ACCESS_SUBJECT : "other",
+                scopes: [],
+                method: "browser-session-cookie",
+              }),
+          }),
+        ]),
+      ),
+    );
+    const post = (
+      url: string,
+      body: unknown,
+      cookie = "paired",
+      host = "desktop.example.ts.net",
+    ) => {
+      const request = HttpServerRequest.fromWeb(
+        new Request(origin + url, {
+          method: "POST",
+          headers: {
+            host,
+            origin,
+            cookie,
+            "content-type": "application/json",
+            ...(host === "127.0.0.1"
+              ? {}
+              : { "x-forwarded-proto": "https", "tailscale-user-login": "phone" }),
+          },
+          body: JSON.stringify(body),
+        }),
+      ).modify({ remoteAddress: Option.some("127.0.0.1") });
+      return app.pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+        Effect.map((r) => r.status),
+      );
+    };
+    expect(yield* post(MOBILE_FILES_PATH, { action: "roots" })).toBe(200);
+    expect(yield* post(MOBILE_FILES_PATH, { action: "roots" }, "other")).toBe(401);
+    expect(yield* post(MOBILE_DELEGATION_PATH, { enabled: false }, "paired", "127.0.0.1")).toBe(
+      403,
+    );
+    expect(
+      yield* post(MOBILE_DELEGATION_PATH, { enabled: false, credentialGuardMode: "off" }),
+    ).toBe(400);
+    expect(yield* post(MOBILE_DELEGATION_PATH, { enabled: false })).toBe(204);
+    expect((yield* settings.getSettings).apiDelegation).toMatchObject({
+      enabled: false,
+      credentialGuardMode: "block",
+    });
+    expect(yield* post(MOBILE_DELEGATION_PATH, { enabled: true })).toBe(409);
+    const instanceId = ProviderInstanceId.make("mock");
+    yield* settings.updateSettings({
+      textGenerators: {
+        [instanceId]: {
+          kind: "openaiCompatible",
+          baseUrl: "https://example.test",
+          apiKey: "",
+          enabled: true,
+        },
+      },
+      apiDelegation: { target: { instanceId, model: "test" } },
+    });
+    expect(yield* post(MOBILE_DELEGATION_PATH, { enabled: true })).toBe(204);
+    expect((yield* settings.getSettings).apiDelegation.enabled).toBe(true);
+  }).pipe(
+    Effect.provide([
+      ServerSettings.layerTest({ apiDelegation: { enabled: true, credentialGuardMode: "block" } }),
+      ServerConfig.layerTest(process.cwd(), { prefix: "mobile-route-" }).pipe(
+        Layer.provide(NodeServices.layer),
+      ),
+      NodeCrypto.layer,
+      NodeServices.layer,
+    ]),
+  ),
+);

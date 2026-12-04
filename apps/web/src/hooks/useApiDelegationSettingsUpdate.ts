@@ -1,6 +1,7 @@
 import {
   apiDelegationTargets,
   AuthProvidersManageScope,
+  MOBILE_DELEGATION_PATH,
   textGeneratorForSelection,
   type ApiDelegationSettings,
   type EnvironmentId,
@@ -10,7 +11,8 @@ import { useGT } from "gt-react";
 import { useState } from "react";
 import { toastManager } from "../components/ui/toast";
 import { serverEnvironment } from "../state/server";
-import { useEnvironmentScope } from "../state/session";
+import { usePrimaryEnvironmentId } from "../state/environments";
+import { useEnvironmentScope, useEnvironmentSessionState } from "../state/session";
 import { useAtomCommand } from "../state/use-atom-command";
 
 export function hasEnabledDelegationTarget(settings: ServerSettings) {
@@ -22,18 +24,40 @@ export function hasEnabledDelegationTarget(settings: ServerSettings) {
 export function useApiDelegationSettingsUpdate(environmentId: EnvironmentId) {
   const gt = useGT();
   const canManage = useEnvironmentScope(environmentId, AuthProvidersManageScope);
+  const primary = usePrimaryEnvironmentId();
+  const session = useEnvironmentSessionState(environmentId);
+  const mobile = primary === environmentId && session.data?.mobileAccess === true;
   const save = useAtomCommand(serverEnvironment.updateSettings, { reportFailure: false });
   const [saving, setSaving] = useState(false);
   async function persistPatch(apiDelegation: Partial<ApiDelegationSettings>) {
-    if (!canManage || saving) return false;
+    const toggle =
+      mobile &&
+      typeof apiDelegation.enabled === "boolean" &&
+      Object.keys(apiDelegation).length === 1;
+    if (saving || (!toggle && !canManage)) return false;
     setSaving(true);
-    const result = await save({ environmentId, input: { patch: { apiDelegation } } }).finally(() =>
-      setSaving(false),
-    );
-    if (result._tag === "Success") return true;
+    const operation = toggle
+      ? fetch(MOBILE_DELEGATION_PATH, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ enabled: apiDelegation.enabled }),
+        }).then(
+          (response) => response.ok,
+          () => false,
+        )
+      : save({ environmentId, input: { patch: { apiDelegation } } }).then(
+          (result) => result._tag === "Success",
+        );
+    if (await operation.finally(() => setSaving(false))) return true;
     toastManager.add({ type: "error", title: gt("Could not save API delegation settings.") });
     return false;
   }
 
-  return { disabled: !canManage || saving, persistPatch };
+  return {
+    disabled: !canManage || saving,
+    toggleDisabled: (!canManage && !mobile) || saving,
+    mobile,
+    persistPatch,
+  };
 }

@@ -1803,6 +1803,15 @@ export default function ChatView(props: ChatViewProps) {
     : null;
   const hasTimelineTopBanner = Boolean(timelineThreadError) || visibleProviderStatus !== null;
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Only the foreground desktop project may set the phone file-sharing root.
+  useEffect(() => {
+    const manage = window.desktopBridge?.manageMobileAccess;
+    if (!manage || embedded || hostEnvironmentId !== environmentId) return;
+    void manage({ action: "project", path: activeProjectCwd }).catch(() => {});
+    return () => {
+      void manage({ action: "project", path: null }).catch(() => {});
+    };
+  }, [activeProjectCwd, embedded, environmentId, hostEnvironmentId]);
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;
   const activeWorkspaceRoot = activeThreadWorktreePath ?? activeProjectCwd ?? undefined;
   const activeTerminalLaunchContext =

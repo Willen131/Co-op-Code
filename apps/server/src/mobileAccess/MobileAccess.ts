@@ -1,8 +1,10 @@
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   MOBILE_ACCESS_ORIGIN_PATTERN,
   MOBILE_ACCESS_SUBJECT,
+  MobileFileMode,
   type MobileAccessCommand,
   type MobileAccessState,
 } from "@coop-code/contracts";
@@ -22,7 +24,7 @@ import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
@@ -39,6 +41,8 @@ const Preferences = Schema.Struct({
   enabled: Schema.Boolean,
   autoClose: Schema.Boolean,
   mapping: Schema.NullOr(Mapping),
+  fileMode: Schema.optionalKey(MobileFileMode),
+  folders: Schema.optionalKey(Schema.Array(Schema.String)),
 });
 const defaults: typeof Preferences.Type = { enabled: false, autoClose: true, mapping: null };
 const PreferencesJson = Schema.fromJsonString(Preferences);
@@ -51,6 +55,7 @@ export class MobileAccess extends Context.Service<
   MobileAccess,
   {
     readonly command: (command: MobileAccessCommand) => Effect.Effect<MobileAccessState>;
+    readonly fileAccess: Effect.Effect<{ mode: MobileFileMode; roots: readonly string[] }>;
     readonly mapping: Effect.Effect<Mapping | null>;
     readonly awaitDisabled: Effect.Effect<void>;
     readonly withPairing: <A, E, R>(operation: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R>;
@@ -78,6 +83,7 @@ const make = Effect.gen(function* () {
       )
     : defaults;
   const state = yield* SubscriptionRef.make(saved.autoClose ? { ...saved, enabled: false } : saved);
+  let project: string | null = null;
   const lock = yield* Semaphore.make(1);
   const activeMapping = SubscriptionRef.get(state).pipe(
     Effect.map((value) =>
@@ -171,6 +177,9 @@ const make = Effect.gen(function* () {
       ...detection,
       enabled: mapping !== null,
       autoClose: value.autoClose,
+      fileMode: value.fileMode ?? "project",
+      folders: value.folders ?? [],
+      project,
       devices,
       ...(problem ? { problem } : {}),
       ...(pairing ? { pairing } : {}),
@@ -211,6 +220,25 @@ const make = Effect.gen(function* () {
       const value = yield* SubscriptionRef.get(state);
       if (!supported) return yield* view();
       switch (input.action) {
+        case "project":
+          project = input.path;
+          return yield* view();
+        case "fileMode":
+          yield* save({ ...value, fileMode: input.mode });
+          return yield* view();
+        case "addFolder":
+        case "removeFolder": {
+          const folders = new Set(value.folders);
+          if (input.action === "addFolder") {
+            if (!path.isAbsolute(input.path) || /^(?:\\\\|\/\/)/u.test(input.path))
+              return yield* view(undefined, "requestFailed");
+            const stat = yield* fs.stat(input.path);
+            if (stat.type !== "Directory") return yield* view(undefined, "requestFailed");
+            folders.add(path.resolve(input.path));
+          } else folders.delete(input.path);
+          yield* save({ ...value, folders: [...folders] });
+          return yield* view();
+        }
         case "status":
           return yield* view();
         case "detect": {
@@ -289,9 +317,48 @@ const make = Effect.gen(function* () {
     })),
   );
 
+  const env = yield* HostProcess.Environment;
+  const systemRoot = env.SystemRoot || env.SYSTEMROOT || env.windir || "C:\\Windows";
+  const windowsDrives = yield* spawner
+    .string(
+      ChildProcess.make(path.join(systemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe"), [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -in 'Fixed','Removable','CDRom' -and $_.IsReady } | ForEach-Object { $_.Name }",
+      ]),
+    )
+    .pipe(
+      Effect.orElseSucceed(() => ""),
+      Effect.cachedWithTTL("5 seconds"),
+    );
   return MobileAccess.of({
     command,
     mapping: activeMapping,
+    fileAccess: Effect.gen(function* () {
+      const value = yield* SubscriptionRef.get(state);
+      const mode = value.fileMode ?? "project";
+      if (mode === "global") {
+        if (path.sep === "/") return { mode, roots: ["/"] };
+        const drives = yield* windowsDrives;
+        return {
+          mode,
+          roots: drives
+            .split(/\r?\n/u)
+            .map((drive) => drive.trim())
+            .filter((drive) => /^[A-Z]:\\$/iu.test(drive)),
+        };
+      }
+      return {
+        mode,
+        roots: [
+          ...new Set([
+            ...(project ? [project] : []),
+            ...(mode === "folders" ? (value.folders ?? []) : []),
+          ]),
+        ],
+      };
+    }),
     awaitDisabled: SubscriptionRef.changes(state).pipe(
       Stream.filter((value) => !value.enabled || value.mapping?.port !== config.port),
       Stream.take(1),

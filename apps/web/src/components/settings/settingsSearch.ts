@@ -1,3 +1,4 @@
+import { readMobileAccessOrigin } from "../../environments/primary/target";
 import { isElectron, isSecretsFeatureEnabled } from "~/env";
 import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
 import { STATIC_KEYBINDING_COMMANDS, type KeybindingCommand } from "@coop-code/contracts";
@@ -138,7 +139,7 @@ const settingsCategories: readonly SettingsCategory[] = [
   {
     label: SETTINGS_SECTION_LABELS["/settings/mobile-access"],
     paths: ["/settings/mobile-access"],
-    desktopOnly: true,
+    desktopOnly: !readMobileAccessOrigin(),
   },
   {
     label: SETTINGS_SECTION_LABELS["/settings/usage-monitor"],
@@ -315,7 +316,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Mobile Access"),
     to: "/settings/mobile-access",
     targetId: "mobile-access",
-    desktopOnly: true,
+    desktopOnly: !readMobileAccessOrigin(),
     searchTerms: ["Tailscale", "MagicDNS", "HTTPS", "QR", msg("Pair a phone")],
   },
   {

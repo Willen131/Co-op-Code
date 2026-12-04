@@ -126,6 +126,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           });
           const authenticated = yield* auth.authenticateHttpRequest(request);
           expect(authenticated.subject).toBe(MOBILE_ACCESS_SUBJECT);
+          expect((yield* auth.getSessionState(request)).mobileAccess).toBe(true);
           expect([...authenticated.scopes]).toEqual([
             "orchestration:read",
             "orchestration:operate",

@@ -532,6 +532,7 @@ export const AuthCreatePairingCredentialInput = Schema.Union([
 export type AuthCreatePairingCredentialInput = typeof AuthCreatePairingCredentialInput.Type;
 
 export const AuthSessionState = Schema.Struct({
+  mobileAccess: Schema.optionalKey(Schema.Boolean),
   authenticated: Schema.Boolean,
   auth: ServerAuthDescriptor,
   scopes: Schema.optionalKey(AuthEnvironmentScopes),
