@@ -1,4 +1,11 @@
-import { type MobileAccessCommand, type MobileAccessState } from "@coop-code/contracts";
+import { MobileSharedFiles } from "./MobileSharedFiles";
+import { readMobileAccessOrigin } from "../../environments/primary/target";
+import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import {
+  type MobileAccessCommand,
+  type MobileAccessState,
+  type MobileFileMode,
+} from "@coop-code/contracts";
 import { QrCode } from "@coop-code/shared/qrCode";
 import { T, useGT } from "gt-react";
 import { useEffect, useState } from "react";
@@ -128,6 +135,11 @@ function DesktopMobileAccessSettings({
     setBusy(false);
   }
 
+  const modes = {
+    project: gt("Current project"),
+    folders: gt("Project and selected folders"),
+    global: gt("All local drives"),
+  };
   const status = state?.status === "unsupported" ? "unsupported" : detection;
   const statusText = {
     unchecked: gt("Check this computer’s Tailscale status."),
@@ -213,6 +225,69 @@ function DesktopMobileAccessSettings({
           </div>
         )}
       </SettingsSection>
+      {state && status !== "unsupported" && (
+        <SettingsSection title={gt("Read-only file sharing")}>
+          <SettingsRow
+            title={gt("Shared folders")}
+            description={
+              state.fileMode === "global"
+                ? gt("Paired phones can browse files on all local drives.")
+                : state.project
+            }
+            control={
+              <Select
+                value={state.fileMode ?? "project"}
+                disabled={busy}
+                onValueChange={(mode) => {
+                  if (mode) void run({ action: "fileMode", mode });
+                }}
+              >
+                <SelectTrigger aria-label={gt("Shared folders")} size="sm">
+                  <SelectValue>{modes[state.fileMode ?? "project"]}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {(Object.keys(modes) as MobileFileMode[]).map((mode) => (
+                    <SelectItem key={mode} value={mode}>
+                      {modes[mode]}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            }
+          />
+          {state.fileMode === "folders" && (
+            <>
+              {(state.folders ?? []).map((path) => (
+                <SettingsRow
+                  key={path}
+                  title={path}
+                  control={
+                    <Button
+                      disabled={busy}
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void run({ action: "removeFolder", path })}
+                    >
+                      {gt("Remove")}
+                    </Button>
+                  }
+                />
+              ))}
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={async () => {
+                  const path = await window.desktopBridge?.pickFolder();
+                  if (path) await run({ action: "addFolder", path });
+                }}
+              >
+                {gt("Add folder")}
+              </Button>
+            </>
+          )}
+        </SettingsSection>
+      )}
       {state?.enabled && (
         <SettingsSection title={gt("Pair a phone")}>
           <SettingsRow
@@ -312,6 +387,8 @@ export function MobileAccessSettingsPage() {
     <SettingsPageContainer>
       {command ? (
         <DesktopMobileAccessSettings command={command} />
+      ) : readMobileAccessOrigin() ? (
+        <MobileSharedFiles />
       ) : (
         <p className="text-sm text-muted-foreground">
           <T>Manage Mobile Access on the computer running Co-op Code.</T>

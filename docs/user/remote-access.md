@@ -16,6 +16,10 @@ In the [Tailscale DNS settings](https://login.tailscale.com/admin/dns), enable *
 4. Use **Paired devices** on the computer to remove a phone's access. Turning Mobile Access off
    disconnects all phones. The app does this on quit by default.
 
+A paired phone can switch API delegation on or off from the model picker or **Settings → API delegation**. This changes the setting for the whole environment. Configure model credentials and delegation targets on the desktop.
+
+Open **Settings → Mobile Access** on the phone to browse shared files. The default scope follows the current project on the desktop. From the same settings page on the desktop, choose **Project and selected folders** to add or remove directories, or **All local drives** to browse across disks. Narrowing the scope applies to subsequent requests. Phone file sharing is read-only. Hidden entries, private-key files, server state and linked paths are excluded. Text previews support UTF-8 files up to 1 MiB. Images and downloads support files up to 16 MiB.
+
 The computer must remain running and connected to Tailscale. You can add the web page to your
 phone's home screen after pairing. When using a proxy such as Clash TUN, route
 `100.64.0.0/10` and `*.ts.net` directly on both devices.

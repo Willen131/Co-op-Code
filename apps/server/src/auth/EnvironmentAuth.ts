@@ -851,6 +851,7 @@ export const make = Effect.gen(function* () {
           ({
             authenticated: true,
             auth,
+            ...(session.subject === MOBILE_ACCESS_SUBJECT && { mobileAccess: true }),
             ...authScopeResponse(session.scopes),
             sessionMethod: session.method,
             ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),

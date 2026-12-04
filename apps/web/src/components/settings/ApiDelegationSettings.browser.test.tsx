@@ -9,7 +9,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { RegistryContext, useAtomValue } from "@effect/atom-react";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { page, userEvent } from "vite-plus/test/browser";
-import { act, render } from "../../../test/render";
+import { act, render, stubGlobal } from "../../../test/render";
 import { ApiDelegationSettingsPage } from "./ApiDelegationSettings";
 import { ComposerPickerFooter } from "../chat/ComposerModelEffort";
 import "../../index.css";
@@ -17,12 +17,14 @@ import "../../index.css";
 const state = vi.hoisted(() => ({
   settings: null as unknown as Atom.Writable<ServerSettings>,
   mayManage: true,
+  phone: false,
   save: vi.fn(),
 }));
 const environmentId = EnvironmentId.make("remote");
 function setup() {
   state.settings = Atom.make(DEFAULT_SERVER_SETTINGS);
   state.mayManage = true;
+  state.phone = false;
   state.save.mockReset().mockResolvedValue({ _tag: "Success" });
 }
 vi.mock(import("../../state/server"), async (original) => {
@@ -40,9 +42,14 @@ vi.mock(import("./SettingsScopeContext"), () => ({
   })) as never,
   useOptionalSettingsScope: () => null,
 }));
+vi.mock(import("../../state/environments"), async (original) => ({
+  ...(await original()),
+  usePrimaryEnvironmentId: () => environmentId,
+}));
 vi.mock(import("../../state/session"), async (original) => ({
   ...(await original()),
   useEnvironmentScope: () => state.mayManage,
+  useEnvironmentSessionState: (() => ({ data: { mobileAccess: state.phone } })) as never,
 }));
 vi.mock(import("../../state/use-atom-command"), () => ({ useAtomCommand: () => state.save }));
 
@@ -158,4 +165,27 @@ it("keeps the picker and an unsaved delegation rule in sync with the same enviro
   await act(() => registry.set(state.settings, configured));
   await expect.element(toggle).toBeChecked();
   await expect.element(toggle).toBeDisabled();
+});
+
+it("lets a paired phone change only the delegation switch", async () => {
+  setup();
+  state.phone = true;
+  state.mayManage = false;
+  state.settings = Atom.make<ServerSettings>({
+    ...DEFAULT_SERVER_SETTINGS,
+    apiDelegation: { ...DEFAULT_SERVER_SETTINGS.apiDelegation, enabled: true },
+  });
+  const send = vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
+  using _http = stubGlobal("fetch", send);
+  await using screen = await render(<ApiDelegationSettingsPage />);
+  await expect
+    .element(screen.getByRole("combobox", { name: "Outbound credential protection" }))
+    .toBeDisabled();
+  await expect.element(screen.getByRole("textbox", { name: "When to delegate" })).toBeDisabled();
+  await screen.getByRole("switch", { name: "On-demand automatic delegation" }).click();
+  expect(send).toHaveBeenCalledWith(
+    "/api/mobile/api-delegation",
+    expect.objectContaining({ method: "POST", body: JSON.stringify({ enabled: false }) }),
+  );
+  expect(state.save).not.toHaveBeenCalled();
 });

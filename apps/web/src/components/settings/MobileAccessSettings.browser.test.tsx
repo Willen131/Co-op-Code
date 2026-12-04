@@ -8,6 +8,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import "~/index.css";
 import { act, fakeTimers, render, stubGlobal } from "../../../test/render";
+import { MobileSharedFiles } from "./MobileSharedFiles";
 import { MobileAccessSettingsPage } from "./MobileAccessSettings";
 
 it("fits the phone viewport and lets the desktop owner pair and revoke a device", async () => {
@@ -77,4 +78,27 @@ it("fits the phone viewport and lets the desktop owner pair and revoke a device"
   await page.getByRole("button", { name: "Revoke", exact: true }).click();
   await expect.element(page.getByText("No paired phones.")).toBeVisible();
   expect(commands).toEqual(["status", "enable", "pair", "revoke"]);
+});
+
+it("browses a shared directory, previews text and returns to its listing", async () => {
+  const send = vi.fn(async (_url: string, init: RequestInit) => {
+    const request = JSON.parse(String(init.body));
+    if (request.action === "read") return new Response("File preview content");
+    return Response.json({
+      entries:
+        request.action === "roots"
+          ? [{ name: "project", directory: true }]
+          : [{ name: "readme.txt", directory: false }],
+    });
+  });
+  using _http = stubGlobal("fetch", send);
+  await using screen = await render(<MobileSharedFiles />);
+  await screen.getByRole("button", { name: "project/" }).click();
+  await screen.getByRole("button", { name: "readme.txt" }).click();
+  await expect.element(screen.getByText("File preview content")).toBeVisible();
+  await expect
+    .element(screen.getByRole("link", { name: "Download" }))
+    .toHaveAttribute("download", "readme.txt");
+  await screen.getByRole("button", { name: "Back" }).click();
+  await expect.element(screen.getByRole("button", { name: "readme.txt" })).toBeVisible();
 });

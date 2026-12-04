@@ -950,7 +950,7 @@ function PermissionsMenu(props: {
 function ApiDelegationControl({ environmentId }: { environmentId: EnvironmentId }) {
   const gt = useGT();
   const settings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
-  const { disabled, persistPatch } = useApiDelegationSettingsUpdate(environmentId);
+  const { toggleDisabled: disabled, persistPatch } = useApiDelegationSettingsUpdate(environmentId);
   const enabled = settings?.apiDelegation.enabled ?? false;
   const needsTarget = settings !== null && !enabled && !hasEnabledDelegationTarget(settings);
   const hint = needsTarget

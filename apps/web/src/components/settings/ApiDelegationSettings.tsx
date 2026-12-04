@@ -429,7 +429,8 @@ function DelegationForm({
 }) {
   const gt = useGT();
   const setting = useSearchableSetting();
-  const { disabled, persistPatch } = useApiDelegationSettingsUpdate(environmentId);
+  const { disabled, toggleDisabled, mobile, persistPatch } =
+    useApiDelegationSettingsUpdate(environmentId);
   const [draft, setDraft] = useState<{ enabled?: boolean; rule?: string } | null>(null);
   const { apiDelegation } = settings;
   const current = { ...apiDelegation, ...draft };
@@ -464,8 +465,10 @@ function DelegationForm({
           <Switch
             aria-label={gt("On-demand automatic delegation")}
             checked={current.enabled}
-            disabled={disabled || (!current.enabled && !hasTarget)}
-            onCheckedChange={(enabled) => setDraft({ ...draft, enabled })}
+            disabled={toggleDisabled || (!current.enabled && !hasTarget)}
+            onCheckedChange={(enabled) =>
+              mobile ? void persistPatch({ enabled }) : setDraft({ ...draft, enabled })
+            }
           />
         }
       />

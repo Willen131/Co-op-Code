@@ -1,9 +1,15 @@
 import {
   MOBILE_ACCESS_CONTROL_PATH,
+  MOBILE_DELEGATION_PATH,
+  MOBILE_FILES_PATH,
+  MobileFileRequest,
+  apiDelegationTargets,
+  textGeneratorForSelection,
   MOBILE_ACCESS_SUBJECT,
   MobileAccessCommand,
 } from "@coop-code/contracts";
 import { desktopMobileAccessToken } from "@coop-code/shared/desktopBootstrapToken";
+import * as Context from "effect/Context";
 import * as Mac from "effect/crypto/Mac";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -15,6 +21,9 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerConfig from "../config.ts";
 import { requestUrl } from "../requestUrl.ts";
 import * as MobileAccess from "./MobileAccess.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { fileHeaderMimeType } from "../workspace/fileHeaderMimeType.ts";
+import { browseSharedFiles } from "./sharedFiles.ts";
 import { classifyMobileRequest } from "./request.ts";
 
 function isBrowserBootstrap(path: string, method: string) {
@@ -29,6 +38,8 @@ function isBrowserBootstrap(path: string, method: string) {
     /^\/(?:favicon[^/]*|apple-touch-icon[^/]*|manifest\.webmanifest|sw\.js)$/u.test(path)
   );
 }
+
+const PhoneGrant = Context.Service<true>("@coop-code/server/mobileAccess/PhoneGrant");
 
 const gate = Layer.unwrap(
   Effect.gen(function* () {
@@ -57,7 +68,7 @@ const gate = Layer.unwrap(
           if (Option.isNone(session) || session.value.subject !== MOBILE_ACCESS_SUBJECT) {
             return HttpServerResponse.empty({ status: 401 });
           }
-          return yield* handle;
+          return yield* handle.pipe(Effect.provideService(PhoneGrant, true));
         }).pipe(Effect.provideService(MobileAccess.MobileAccess, mobile)),
       { global: true },
     );
@@ -99,4 +110,68 @@ const control = HttpRouter.add(
   }),
 );
 
-export const layer = control.pipe(Layer.provide(gate));
+const toggleDelegation = HttpRouter.add(
+  "POST",
+  MOBILE_DELEGATION_PATH,
+  Effect.gen(function* () {
+    if (Option.isNone(yield* Effect.serviceOption(PhoneGrant)))
+      return HttpServerResponse.empty({ status: 403 });
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const headers = { "cache-control": "no-store" };
+    const body = yield* request.json.pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(Schema.Struct({ enabled: Schema.Boolean }), {
+          onExcessProperty: "error",
+        }),
+      ),
+      Effect.option,
+    );
+    if (Option.isNone(body)) return HttpServerResponse.empty({ status: 400 });
+    return yield* Effect.gen(function* () {
+      const current = yield* settings.getSettings;
+      if (
+        body.value.enabled &&
+        (settings.managedPolicy?.limits?.providers?.allowedDrivers !== undefined ||
+          !apiDelegationTargets(current.apiDelegation).profiles.some(
+            (p) => textGeneratorForSelection(current, p.instanceId)?.enabled,
+          ))
+      )
+        return HttpServerResponse.empty({ status: 409 });
+      yield* settings.updateSettings({ apiDelegation: { enabled: body.value.enabled } });
+      return HttpServerResponse.empty({ status: 204, headers });
+    }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 400 })));
+  }),
+);
+const browse = HttpRouter.add(
+  "POST",
+  MOBILE_FILES_PATH,
+  Effect.gen(function* () {
+    if (Option.isNone(yield* Effect.serviceOption(PhoneGrant)))
+      return HttpServerResponse.empty({ status: 403 });
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
+    if (Option.isNone(mobile)) return HttpServerResponse.empty({ status: 403 });
+    const config = yield* ServerConfig.ServerConfig;
+    const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
+    const body = yield* request.json.pipe(
+      Effect.flatMap(Schema.decodeUnknownEffect(MobileFileRequest)),
+      Effect.option,
+    );
+    if (Option.isNone(body)) return HttpServerResponse.empty({ status: 400 });
+    const result = yield* browseSharedFiles(
+      yield* mobile.value.fileAccess,
+      body.value,
+      config.stateDir,
+    ).pipe(Effect.option);
+    if (Option.isNone(result)) return HttpServerResponse.empty({ status: 404 });
+    const mime = result.value.bytes && fileHeaderMimeType(result.value.bytes.subarray(0, 16));
+    return result.value.bytes
+      ? HttpServerResponse.uint8Array(result.value.bytes, {
+          headers,
+          contentType: mime?.startsWith("image/") ? mime : "application/octet-stream",
+        })
+      : HttpServerResponse.jsonUnsafe({ entries: result.value.entries }, { headers });
+  }),
+);
+export const layer = Layer.mergeAll(control, toggleDelegation, browse).pipe(Layer.provide(gate));
