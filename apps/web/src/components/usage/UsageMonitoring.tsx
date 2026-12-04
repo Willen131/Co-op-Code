@@ -224,10 +224,14 @@ export function UsageMonitoring({
       <p className="mt-6 text-sm text-muted-foreground">
         {gt("Usage monitoring is unavailable on this environment.")}
       </p>
-    ) : null;
+    ) : (
+      <p role="status" className="text-sm text-muted-foreground">
+        {gt("Loading…")}
+      </p>
+    );
   }
   return (
-    <section className="mt-8 space-y-5 border-t pt-5">
+    <section className="space-y-5 py-5">
       {label && <h2 className="font-medium">{label}</h2>}
       {(["api", "subscription"] as const).map((tier) => (
         <UsageMonitorSection

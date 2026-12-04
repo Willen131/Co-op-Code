@@ -35,7 +35,7 @@ once it has one.
 | Managed policy                                                                       | Admin-deployed file, read at startup        | Ceilings and locks the server enforces for every client.                                               |
 | Preview pages, HTML renders, file previews, agent output                             | Rendered by clients                         | Untrusted content. It must never run script in the app's origin or reach Electron IPC or Node.         |
 
-A paired Mobile Access session can change the environment’s API delegation enabled flag and browse the read-only files shared by the desktop owner. These requests require the active private Tailscale mapping and a phone session. Only the local desktop control channel selects the file scope. The default root follows the desktop’s current project.
+A paired Mobile Access session can change the environment’s API delegation enabled flag, read usage totals and quota snapshots, refresh usage pricing, and browse the read-only files shared by the desktop owner. These requests require the active private Tailscale mapping and a phone session. Only the local desktop control channel selects the file scope. The default root follows the desktop’s current project.
 
 ## A real finding crosses one of these
 

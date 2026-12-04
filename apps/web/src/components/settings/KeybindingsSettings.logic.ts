@@ -473,6 +473,7 @@ const USAGE_COMMAND_LABELS: Record<
   (typeof METRIC_OPTIONS)[number]["command"] | (typeof WINDOW_OPTIONS)[number]["command"],
   string
 > = {
+  "usage.limits": msg("Usage: Quotas"),
   "usage.cost": msg("Usage: Cost"),
   "usage.tokens": msg("Usage: Tokens"),
   "usage.period.day": msg("Usage: Period: Past 24h"),

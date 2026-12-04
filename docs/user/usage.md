@@ -63,7 +63,7 @@ uses the last saved prices.
 
 ## Set custom model prices
 
-On web or desktop, open the environment dropdown on **Usage**, then choose **Model prices** to add,
+On web or desktop, open the environment dropdown on **Cost** or **Tokens**, then choose **Model prices** to add,
 edit, or reset a model's estimated price. **Apply to** starts with your current Usage filter;
 choose all environments or select individual destinations. Enter the exact model ID and USD
 rates per million input and output tokens. You can enter any model ID, including models
@@ -116,7 +116,7 @@ setting removes it from `settings.json`.
 
 In **Settings → Subscription limits & advanced usage**, select an environment and choose
 **Add usage provider** under **API usage**. Save a key for that provider, enable its switch, then use
-**Refresh API usage** in **Usage**. Choose the region that issued your key for Kimi or MiniMax.
+**Refresh API usage** in **Usage → Quotas**. Choose the region that issued your key for Kimi or MiniMax.
 
 | Provider                    | What Usage shows                             | Credential                                             |
 | --------------------------- | -------------------------------------------- | ------------------------------------------------------ |
@@ -138,7 +138,7 @@ provider's HTTPS console. Open these links from **Usage** or **Settings** to che
 Subscription quota queries default to off. In **Settings → Subscription limits & advanced usage**,
 choose **Add usage provider** under **Subscription limits**. Enable subscription queries, read the
 provider's terms, and confirm the provider's switch.
-Choose **Refresh limits** in **Usage** to see the reported windows, remaining percentages, and
+Choose **Refresh limits** in **Usage → Quotas** to see the reported windows, remaining percentages, and
 reset times. The cards identify the source and when the environment last checked it.
 
 Codex can query the official CLI's App Server for limits. Using this source may start the CLI

@@ -10,11 +10,29 @@ export const MOBILE_FILES_PATH = "/api/mobile/files";
 export const MOBILE_DELEGATION_PATH = "/api/mobile/api-delegation";
 export const MobileFileMode = Schema.Literals(["project", "folders", "global"]);
 export type MobileFileMode = typeof MobileFileMode.Type;
-export const MobileFileRequest = Schema.Struct({
-  action: Schema.Literals(["roots", "list", "read"]),
+const mobileFileLocation = {
   root: Schema.optionalKey(Schema.String),
   path: Schema.optionalKey(Schema.String),
+};
+export const MobileLocatedFile = Schema.Struct({
+  root: Schema.String,
+  path: Schema.String,
+  directory: Schema.Boolean,
 });
+export const MobileFileRequest = Schema.Union([
+  Schema.Struct({ action: Schema.Literal("locate"), path: Schema.NonEmptyString }),
+  Schema.Struct({
+    ...mobileFileLocation,
+    action: Schema.Literals(["roots", "list", "read", "stat"]),
+  }),
+  Schema.Struct({
+    ...mobileFileLocation,
+    action: Schema.Literal("chunk"),
+    offset: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+    length: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1024 * 1024 })),
+    revision: Schema.NonEmptyString,
+  }),
+]);
 export const MobileFileEntries = Schema.Struct({
   entries: Schema.Array(Schema.Struct({ name: Schema.String, directory: Schema.Boolean })),
 });

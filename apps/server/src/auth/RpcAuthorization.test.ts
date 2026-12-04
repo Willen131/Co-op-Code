@@ -1,4 +1,5 @@
 import {
+  MOBILE_ACCESS_SUBJECT,
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
@@ -145,6 +146,33 @@ describe("RPC scope middleware", () => {
     }),
   );
 });
+
+it.effect(
+  "lets paired phones refresh usage prices without granting general diagnostics access",
+  () =>
+    Effect.gen(function* () {
+      const method = WS_METHODS.serverRefreshUsageRates;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+        ),
+      );
+      const price = { status: "cached" as const, source: "local", knownModels: 1, fetchedAt: null };
+      const handler = group.toLayerHandler(method, () => Effect.succeed(price));
+      const connect = (subject: string) =>
+        RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationReadScope], subject)),
+          ),
+        );
+      const phone = yield* connect(MOBILE_ACCESS_SUBJECT);
+      expect(yield* phone[method]({})).toEqual(price);
+      const other = yield* connect("reader");
+      expect(yield* other[method]({}).pipe(Effect.flip)).toMatchObject({
+        requiredPermission: AuthDiagnosticsReadScope,
+      });
+    }),
+);
 
 it.effect("allows issue reads but requires a source-control grant before commenting", () =>
   Effect.gen(function* () {

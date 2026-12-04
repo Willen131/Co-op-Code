@@ -10,6 +10,11 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 - **多智能体支持**。Code 模式统一管理项目、智能体会话、终端和 Git 改动。
 - **独立的 Chat 浏览器**。在桌面端打开 AI 网站，重启应用后可继续使用已登录的会话。
 
+## v0.1.15 更新
+
+- 手机上的会话文件链接现在按电脑设置的共享范围打开。新版 Android 客户端可预览和分段保存大文件，并显示保存进度。
+- 已配对手机可以查看电脑的用量统计。用量页新增「配额」标签，集中查看 API 用量和订阅限额。
+
 ## v0.1.14 更新
 
 - 已配对的手机可以直接开关 API 委派，修改对当前环境的所有会话生效。
@@ -28,7 +33,7 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 
 ## 下载 Windows x64 安装包
 
-打开 [Co-op Code v0.1.14 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.14)，在 **Assets** 下下载 x64 `.exe`。可在 PowerShell 运行 `Get-FileHash .\文件名.exe -Algorithm SHA256`，与同页 `SHA256SUMS.txt` 中的值核对后再安装。
+打开 [Co-op Code v0.1.15 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.15)，在 **Assets** 下下载 x64 `.exe`。可在 PowerShell 运行 `Get-FileHash .\文件名.exe -Algorithm SHA256`，与同页 `SHA256SUMS.txt` 中的值核对后再安装。
 
 安装包由本项目自行构建，未使用商业代码签名证书。首次打开时，若 Windows SmartScreen 提示且你已核对下载来源和校验值，可点击「更多信息 → 仍要运行」。Code 模式所用的智能体需要在本机单独安装和配置。
 

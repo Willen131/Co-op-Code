@@ -12,9 +12,9 @@ type Content =
   | { listing: typeof MobileFileEntries.Type }
   | { file: { url: string; preview: string | null; image: boolean } };
 
-export function MobileSharedFiles() {
+export function MobileSharedFiles({ initialLocation }: { initialLocation?: Location } = {}) {
   const gt = useGT();
-  const [location, setLocation] = useState<Location>({ parts: [] });
+  const [location, setLocation] = useState<Location>(initialLocation ?? { parts: [] });
   const [result, setResult] = useState<{ location: Location; content: Content }>();
   const content = result?.location === location ? result.content : undefined;
   const listing = content && "listing" in content ? content.listing : undefined;
