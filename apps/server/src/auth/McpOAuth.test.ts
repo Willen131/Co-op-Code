@@ -876,3 +876,58 @@ it("matches loopback redirects on everything but the port, and https redirects e
   expect(matches("https://bot.example/cb", "https://bot.example/cb?x=1")).toBe(false);
   expect(matches("https://bot.example/cb", "https://evil.example/cb")).toBe(false);
 });
+
+it.live("rejects oversized bodies on /oauth/mcp/register and /oauth/mcp/decision", () =>
+  withRoutes((handler) =>
+    Effect.gen(function* () {
+      const reg = yield* handler(
+        at("/oauth/mcp/register", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            client_name: "x".repeat(70_000),
+            redirect_uris: [REDIRECT],
+          }),
+        }),
+      );
+      expect([400, 413]).toContain(reg.status);
+
+      const clientId = yield* registeredClientId(handler);
+      const decision = yield* handler(
+        postJson("/oauth/mcp/decision", {
+          authorization: authorizeParams(clientId),
+          decision: { _tag: "pairing-code", access: "auto", code: "x".repeat(70_000) },
+        }),
+      );
+      expect([400, 413]).toContain(decision.status);
+    }),
+  ),
+);
+
+it.live("rate-limits pairing-code attempts on /oauth/mcp/decision", () =>
+  withRoutes((handler) =>
+    Effect.gen(function* () {
+      const clientId = yield* registeredClientId(handler);
+      const params = authorizeParams(clientId);
+      for (let i = 0; i < 30; i += 1) {
+        const attempt = yield* decide(handler, params, {
+          _tag: "pairing-code",
+          access: "auto",
+          code: `wrong-${i}`,
+        });
+        expect(attempt.status).toBe(400);
+      }
+      // 31st attempt is rate-limited before pairing-code verification runs.
+      const blocked = yield* handler(
+        postJson("/oauth/mcp/decision", {
+          authorization: params,
+          decision: { _tag: "pairing-code", access: "auto", code: "wrong-30" },
+        }),
+      );
+      expect(blocked.status).toBe(400);
+      expect(yield* json<{ message?: string }>(blocked)).toMatchObject({
+        message: expect.stringContaining("Too many pairing code attempts"),
+      });
+    }),
+  ),
+);

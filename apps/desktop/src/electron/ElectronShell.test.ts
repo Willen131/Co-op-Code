@@ -184,9 +184,19 @@ describe("ElectronShell", () => {
   it.effect("does not open unsafe external URLs", () =>
     Effect.gen(function* () {
       const electronShell = yield* ElectronShell.ElectronShell;
-      const result = yield* electronShell.openExternal("file:///etc/passwd");
+      const results = yield* Effect.all([
+        electronShell.openExternal("file:///etc/passwd"),
+        electronShell.openExternal("cursor://file//attacker.test/share/secret.md"),
+        electronShell.openExternal("vscode://file/\\attacker.test\\share\\secret.md"),
+        electronShell.openExternal("vscode://file/%5cattacker.test/share/secret.md"),
+        electronShell.openExternal("cursor://file/Users/me/repo/file.md?windowId=_blank"),
+        electronShell.openExternal("cursor://file/Users/me/repo/file.md#fragment"),
+        electronShell.openExternal(
+          "vscode://vscode-remote/ssh-remote+example.com/home/user?extra=1",
+        ),
+      ]);
 
-      assert.equal(result, false);
+      assert.deepEqual(results, Array(7).fill(false));
       assert.equal(openExternalMock.mock.calls.length, 0);
     }).pipe(Effect.provide(ElectronShell.layer)),
   );

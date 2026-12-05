@@ -240,6 +240,13 @@ describe("composerDraftStore addImages", () => {
     URL.revokeObjectURL = originalRevokeObjectUrl;
   });
 
+  it("revokes object preview URLs when threadKey is empty", () => {
+    const store = useComposerDraftStore.getState();
+    const leaked = makeImage({ id: "leaked", previewUrl: "blob:leaked-empty-key" });
+    expect(store.addImages(DraftId.make(""), [leaked])).toEqual([]);
+    expect(revokeSpy).toHaveBeenCalledWith("blob:leaked-empty-key");
+  });
+
   it("restores images with matching metadata without replacing unsent bytes", () => {
     const store = useComposerDraftStore.getState();
     const unsent = makeImage({ id: "unsent", previewUrl: "blob:unsent" });

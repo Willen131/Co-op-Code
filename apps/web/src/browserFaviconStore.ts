@@ -38,7 +38,7 @@ const MAX_PENDING_THREADS = 20;
 type PendingFavicon = DesktopPreviewFavicon;
 type PendingFaviconsByOrigin = Record<string, PendingFavicon>;
 
-export interface BrowserFaviconStoreState {
+interface BrowserFaviconStoreState {
   byKey: Record<string, BrowserFaviconEntry>;
   pendingByThreadKey: Record<string, PendingFaviconsByOrigin>;
   recordFavicon: (
@@ -316,15 +316,6 @@ export function lookupFaviconForThread(
   const pending = originKey ? state.pendingByThreadKey[threadKey]?.[originKey] : undefined;
   if (pending && (!stored || pending.capturedAt > stored.capturedAt)) return pending.dataUrl;
   return stored?.dataUrl ?? null;
-}
-
-export function lookupFavicon(
-  byKey: Record<string, BrowserFaviconEntry>,
-  projectRef: ScopedProjectRef | null,
-  url: string,
-  environmentHostname: string | null,
-): string | null {
-  return lookupFaviconEntry(byKey, projectRef, url, environmentHostname)?.dataUrl ?? null;
 }
 
 function lookupFaviconEntry(

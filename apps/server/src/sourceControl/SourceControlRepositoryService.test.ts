@@ -90,7 +90,7 @@ function layer(input: {
         ...input.git,
       }),
     ),
-    Layer.provide(
+    Layer.provideMerge(
       ServerConfig.layerTest(
         process.cwd(),
         input.fileSystem
@@ -201,41 +201,69 @@ it.effect("clones a looked-up repository after creating missing parent directori
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
-it.effect.each(["--bare", "source.git"])(
-  "clones a local repository named %s as a working tree",
-  (repositoryName) =>
+it.effect.each([
+  "--bare",
+  "source.git",
+  "file:///tmp/repo.git",
+  "/tmp/local-repo",
+  "C:\\Users\\dev\\repo",
+  "\\\\attacker.test\\share\\repo",
+  "ext::sh -c touch% /tmp/pwned",
+])("rejects disallowed clone remote URL %s", (remoteUrl) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.makeTempDirectoryScoped({ prefix: "coop-clone-reject-" });
+    const destinationPath = path.join(parent, "checkout");
+    const error = yield* Effect.gen(function* () {
+      const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+      return yield* service.prepareClone({ remoteUrl, destinationPath }).pipe(Effect.flip);
+    }).pipe(Effect.provide(layer({})));
+    assert.include(error.detail, "Only https://, http://, ssh://");
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect(
+  "rejects clone destination inside server internal paths and sets GIT_ALLOW_PROTOCOL",
+  () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const git = yield* GitVcsDriver.GitVcsDriver;
-      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "coop-clone-options-" });
-      yield* git.execute({
-        operation: "test.init",
-        cwd: parent,
-        args: ["init", "--bare", path.join(parent, repositoryName)],
-      });
-      const destinationPath = path.join(parent, "checkout");
+      const fs = yield* FileSystem.FileSystem;
+      const parent = yield* fs.makeTempDirectoryScoped({ prefix: "coop-clone-env-" });
+      let capturedEnv: NodeJS.ProcessEnv | undefined;
+
+      const internalError = yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
+        return yield* service
+          .prepareClone({
+            remoteUrl: CLONE_URLS.url,
+            destinationPath: path.join(config.secretsDir, "repo"),
+          })
+          .pipe(Effect.flip);
+      }).pipe(Effect.provide(layer({})));
+      assert.include(internalError.detail, "server internal directories");
+
       yield* Effect.gen(function* () {
         const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-        const result = yield* service.cloneRepository({
-          remoteUrl: repositoryName,
-          destinationPath,
+        yield* service.cloneRepository({
+          remoteUrl: CLONE_URLS.url,
+          destinationPath: path.join(parent, "checkout"),
         });
-        assert.strictEqual(result.cwd, destinationPath);
-        assert.isTrue(yield* fs.exists(path.join(destinationPath, ".git")));
-      }).pipe(Effect.provide(layer({ git })));
-    }).pipe(
-      Effect.provide(
-        GitVcsDriver.layer.pipe(
-          Layer.provide(
-            ServerConfig.layerTest(process.cwd(), {
-              prefix: "coop-clone-options-config-",
-            }),
-          ),
-          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      }).pipe(
+        Effect.provide(
+          layer({
+            git: {
+              execute: (input) => {
+                capturedEnv = input.env;
+                return Effect.succeed(processOutput());
+              },
+            },
+          }),
         ),
-      ),
-    ),
+      );
+      assert.strictEqual(capturedEnv?.GIT_ALLOW_PROTOCOL, "http:https:ssh");
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 
 it.effect.each([
@@ -276,7 +304,7 @@ it.effect.each([
     });
     yield* Effect.gen(function* () {
       const service = yield* SourceControlRepositoryService.SourceControlRepositoryService;
-      yield* service.cloneRepository({ remoteUrl: source, destinationPath });
+      yield* service.cloneRepository({ remoteUrl: CLONE_URLS.url, destinationPath });
     }).pipe(
       Effect.provide(
         layer({

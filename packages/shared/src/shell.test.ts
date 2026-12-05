@@ -27,6 +27,7 @@ import {
   listLoginShellCandidates,
   mergePathEntries,
   mergePathValues,
+  npmNodeShimScript,
   npmShimExecutable,
   preferGitForWindowsBinary,
   readEnvironmentFromLoginShell,
@@ -914,15 +915,7 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
     Effect.gen(function* () {
       const command = yield* resolveSpawnCommand(
         "vp",
-        [
-          "run",
-          "value & calc",
-          "%PATH%",
-          'quote"value',
-          "C:\\dir with space\\",
-          'slash\\"quote',
-          "x|y<z>^",
-        ],
+        ["run", "--model", "gpt-5", "value & calc", "C:\\dir with space\\", "x|y<z>^"],
         { env: { PATH: "", PATHEXT: ".COM;.EXE;.BAT;.CMD" } },
       ).pipe(
         Effect.provideService(HostProcess.Platform, "win32"),
@@ -938,16 +931,93 @@ effectIt.layer(NodeServices.layer)("resolveSpawnCommand", (it) => {
         command: [
           String.raw`^"C:\Program^ Files\npm^ ^&^ tools\vp.cmd^"`,
           String.raw`^"run^"`,
+          String.raw`^"--model^"`,
+          String.raw`^"gpt-5^"`,
           String.raw`^"value^ ^&^ calc^"`,
-          String.raw`^"^%PATH^%^"`,
-          String.raw`^"quote\^"value^"`,
           String.raw`^"C:\dir^ with^ space\\^"`,
-          String.raw`^"slash\\\^"quote^"`,
           String.raw`^"x^|y^<z^>^^^"`,
         ].join(" "),
         args: [],
         shell: true,
       });
+    }),
+  );
+
+  it.effect("bypasses cmd.exe for npm and pnpm Node .cmd shims", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const prefix = yield* fs.makeTempDirectoryScoped({ prefix: "coop-node-shim-" });
+      const npmShim = path.join(prefix, "codex.cmd");
+      const pnpmShim = path.join(prefix, "claude.cmd");
+      const script = path.join(prefix, "node_modules", "pkg", "bin", "cli.js");
+      yield* fs.makeDirectory(path.dirname(script), { recursive: true });
+      yield* fs.writeFileString(script, "console.log('ok');\n");
+      yield* fs.writeFileString(
+        npmShim,
+        [
+          "@ECHO off",
+          "GOTO start",
+          ":find_dp0",
+          "SET dp0=%~dp0",
+          "EXIT /b",
+          ":start",
+          "SETLOCAL",
+          "CALL :find_dp0",
+          `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\pkg\\bin\\cli.js" %*`,
+        ].join("\r\n"),
+      );
+      yield* fs.writeFileString(
+        pnpmShim,
+        [
+          "@SETLOCAL",
+          "@SET PATHEXT=%PATHEXT:;.JS;=;%",
+          `node  "%~dp0\\node_modules\\pkg\\bin\\cli.js" %*`,
+        ].join("\r\n"),
+      );
+
+      expect(npmNodeShimScript(npmShim)?.scriptPath).toBe(
+        NodePath.win32.join(NodePath.win32.dirname(npmShim), "node_modules\\pkg\\bin\\cli.js"),
+      );
+      expect(npmNodeShimScript(pnpmShim)?.scriptPath).toBe(
+        NodePath.win32.join(NodePath.win32.dirname(pnpmShim), "node_modules\\pkg\\bin\\cli.js"),
+      );
+
+      const resolved = yield* resolveSpawnCommand("codex", ["--prompt", 'line1\r\n%PATH%"&calc'], {
+        env: { PATH: "", PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+      }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(CommandResolutionCache, new Map()),
+        Effect.provideService(SpawnExecutableResolution, (cmd) =>
+          cmd === "node" ? "C:\\Program Files\\nodejs\\node.exe" : npmShim,
+        ),
+      );
+
+      expect(resolved).toEqual({
+        command: "C:\\Program Files\\nodejs\\node.exe",
+        args: [
+          NodePath.win32.join(NodePath.win32.dirname(npmShim), "node_modules\\pkg\\bin\\cli.js"),
+          "--prompt",
+          'line1\r\n%PATH%"&calc',
+        ],
+        shell: false,
+      });
+    }),
+  );
+
+  it.effect("rejects control chars, percent expansion, and quotes on .cmd shell fallback", () =>
+    Effect.gen(function* () {
+      for (const unsafeArg of ["foo\r\ncalc", "foo\ncalc", "foo\0bar", "%PATH%", 'a"&calc']) {
+        const exit = yield* resolveSpawnCommand("custom", [unsafeArg], {
+          env: { PATH: "", PATHEXT: ".COM;.EXE;.BAT;.CMD" },
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(CommandResolutionCache, new Map()),
+          Effect.provideService(SpawnExecutableResolution, () => "C:\\tools\\custom.cmd"),
+          Effect.exit,
+        );
+        expect(exit._tag, unsafeArg).toBe("Failure");
+      }
     }),
   );
 

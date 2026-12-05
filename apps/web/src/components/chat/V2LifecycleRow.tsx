@@ -1,4 +1,5 @@
 import { T, Var, msg, useGT, useMessages } from "gt-react";
+import { connectionRetryLabel } from "../../session-logic";
 import { ThreadHoverCardPopup } from "../ThreadHoverCard";
 import { AgentElapsed } from "./AgentElapsed";
 import { projectedSubagentsToRuntime } from "@coop-code/client-runtime/state/subagentRuntime";
@@ -474,7 +475,8 @@ function SubagentTimelineLink(props: {
   const progress = (agent?.progress ?? props.progress)?.trim();
   const settled = SETTLED_SUBAGENT_STATUSES.has(status ?? liveStatus);
   const rawDetail = settled ? result || progress : progress || result;
-  const detail = subagentCardDetail(rawDetail);
+  const retry = !settled ? agent?.connectionRetry : undefined;
+  const detail = retry ? connectionRetryLabel(retry, m) : subagentCardDetail(rawDetail);
   const failed = status === "failed";
   const timing = {
     status: liveStatus,
@@ -542,7 +544,11 @@ function SubagentTimelineLink(props: {
         delay={200}
         render={
           open === null ? (
-            <div data-v2-item-type="subagent" aria-description={statusLabel} className={className}>
+            <div
+              data-v2-item-type="subagent"
+              aria-description={retry ? (detail ?? statusLabel) : statusLabel}
+              className={className}
+            >
               {content}
             </div>
           ) : (
@@ -570,7 +576,7 @@ function SubagentTimelineLink(props: {
           modelSelection={agent?.modelSelection}
           status={liveStatus}
           result={agent?.result ?? props.result}
-          progress={agent?.progress ?? props.progress}
+          progress={retry ? (detail ?? undefined) : (agent?.progress ?? props.progress)}
         />
       </ThreadHoverCardPopup>
     </Tooltip>

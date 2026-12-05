@@ -65,7 +65,7 @@ const CODE_VERIFIER_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/;
 
 const MCP_OAUTH_SCOPES = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope];
 
-export interface McpOAuthUrls {
+interface McpOAuthUrls {
   readonly issuer: string;
   readonly resource: string;
 }
@@ -151,7 +151,7 @@ const ClientIdPayload = Schema.Struct({
 });
 const decodeClientIdPayload = Schema.decodeUnknownOption(Schema.fromJsonString(ClientIdPayload));
 
-export interface McpOAuthClient {
+interface McpOAuthClient {
   readonly clientId: string;
   readonly name: string;
   readonly redirectUris: ReadonlyArray<string>;
@@ -177,7 +177,7 @@ export class McpOAuthRedirectError extends Schema.TaggedError<McpOAuthRedirectEr
   },
 ) {}
 
-export interface AuthorizationRequest {
+interface AuthorizationRequest {
   readonly client: McpOAuthClient;
   readonly redirectUri: string;
   readonly codeChallenge: string;
@@ -197,7 +197,7 @@ interface PendingCode {
   readonly expiresAtMs: number;
 }
 
-export type ApprovalDecision = Exclude<AuthMcpApprovalDecision, { readonly _tag: "deny" }>;
+type ApprovalDecision = Exclude<AuthMcpApprovalDecision, { readonly _tag: "deny" }>;
 
 export class McpOAuth extends Context.Service<
   McpOAuth,

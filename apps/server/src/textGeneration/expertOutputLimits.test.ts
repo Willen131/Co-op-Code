@@ -8,6 +8,7 @@ import {
 it.each([
   ["max_tokens must be <= 4096", 8192, 4096],
   ["max_tokens: 8192 > 4096, which is the maximum allowed number of output tokens", 8192, 4096],
+  ["max_tokens exceeds the model's limit", 16384, 8192],
   ["max_tokens exceeds the model's limit", 8192, 4096],
   ["The model example was not found. max_tokens must be <= 4096", 8192, undefined],
   [
@@ -35,7 +36,7 @@ it.each([
     4096,
   ],
   ["max_tokens is too large", 6000, 4096],
-  ["max_tokens exceeds the supported limit", 3200, 2048],
+  ["max_tokens exceeds the supported limit", 4096, 2048],
   ["max_tokens exceeds the limit", 2048, 1024],
   ["max_tokens is too high", 1024, undefined],
   ["max_tokens must be <= 4096", 3200, undefined],

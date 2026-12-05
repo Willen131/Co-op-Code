@@ -38,7 +38,7 @@ function prettyCauseFields(value: unknown): unknown {
   let changed = false;
   for (const descriptor of Object.values(descriptors)) {
     if ("value" in descriptor && Cause.isCause(descriptor.value)) {
-      descriptor.value = Cause.pretty(descriptor.value);
+      descriptor.value = Cause.pretty(SharedObservability.redactCauseCredentials(descriptor.value));
       changed = true;
     }
   }

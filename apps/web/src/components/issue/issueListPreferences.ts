@@ -58,7 +58,7 @@ function storage(): PreferenceStorage | undefined {
 }
 
 /** Only list controls are remembered. The selected issue remains a URL and right-panel concern. */
-export function issueListPreferences(search: {
+function issueListPreferences(search: {
   readonly who: IssueInvolvement;
   readonly status: IssueListState;
   readonly hideProjects?: ReadonlyArray<readonly [EnvironmentId, ProjectId]> | undefined;

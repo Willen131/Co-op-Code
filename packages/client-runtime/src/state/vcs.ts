@@ -348,13 +348,6 @@ export function createVcsEnvironmentAtoms<R, E>(
       tag: WS_METHODS.vcsRefreshStatus,
       onSettled: invalidateRefs,
     }),
-    createWorktree: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:vcs:create-worktree",
-      tag: WS_METHODS.vcsCreateWorktree,
-      scheduler: vcsCommandScheduler,
-      concurrency: vcsCommandConcurrency,
-      onSettled: invalidateRefs,
-    }),
     worktreeSetup: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:vcs:worktree-setup",
       tag: WS_METHODS.subscribeWorktreeSetup,

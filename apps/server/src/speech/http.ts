@@ -92,13 +92,6 @@ export const speechHttpApiLayer = HttpApiBuilder.group(
         }),
       )
       .handle(
-        "prepareModel",
-        Effect.fn("environment.voice.prepareModel")(function* (args) {
-          yield* guard(args.endpoint.name);
-          yield* speech.prepareModel.pipe(mapSpeechError);
-        }),
-      )
-      .handle(
         "models",
         Effect.fn("environment.voice.models")(function* (args) {
           yield* guard(args.endpoint.name);

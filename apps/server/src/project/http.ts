@@ -1,6 +1,8 @@
 import {
   AuthOrchestrationReadScope,
+  EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
+  MOBILE_ACCESS_SUBJECT,
   requiredScopesForProjectMutation,
 } from "@coop-code/contracts";
 import * as Effect from "effect/Effect";
@@ -12,6 +14,7 @@ import {
   failEnvironmentInvalidRequest,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import { isMobileProjectMutationAllowed } from "../mobileAccess/sharedFiles.ts";
 import { withLocalTracing } from "@coop-code/shared/relayTracing";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as ProjectCloneTracker from "./ProjectCloneTracker.ts";
@@ -58,6 +61,13 @@ export const layer = HttpApiBuilder.group(
           yield* annotateEnvironmentRequest(args.endpoint.name);
           for (const scope of requiredScopesForProjectMutation(args.payload)) {
             yield* requireEnvironmentScope(scope);
+          }
+          const session = yield* EnvironmentAuthenticatedPrincipal;
+          if (
+            session.subject === MOBILE_ACCESS_SUBJECT &&
+            !(yield* isMobileProjectMutationAllowed(args.payload, projects.getById))
+          ) {
+            return yield* failEnvironmentInvalidRequest("invalid_command");
           }
           const operation = mutateProjectWithClone(projects, projectClones, args.payload);
           return yield* startup

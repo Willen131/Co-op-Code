@@ -5525,6 +5525,57 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
           { ...queued, payload: { ...queued.payload, startedAt: null, completedAt: null } },
         ],
       });
+      for (const status of ["running", "completed"] as const) {
+        const cursor = yield* eventSink.latestSequence();
+        yield* eventSink.write({
+          commandId: CommandId.make(`command:failed-hold-child:retry:${status}`),
+          events: [
+            {
+              id: EventId.make(`event:failed-hold-child:retry:${status}`),
+              type: "turn-item.updated",
+              threadId: child.childThreadId,
+              runId: activeRun.runId,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make("turn-item:failed-hold-child:retry"),
+                type: "error",
+                threadId: child.childThreadId,
+                runId: activeRun.runId,
+                nodeId: activeRun.payload.rootNodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                status,
+                title: "Provider retry",
+                startedAt: now,
+                completedAt: status === "running" ? null : now,
+                updatedAt: now,
+                failure: {
+                  class: "provider_error",
+                  message: "Connection lost.",
+                  code: "CONNECTION_INTERRUPTED",
+                  retryable: true,
+                },
+                retry: { attempt: 3, retryDelayMs: 12000, maxAttempts: null },
+              },
+            },
+          ],
+        });
+        yield* eventSink.stream({ afterSequence: cursor, eventType: "subagent.updated" }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "subagent.updated" &&
+              event.threadId === threadId &&
+              event.payload.id === child.taskId &&
+              (status === "running"
+                ? event.payload.connectionRetry?.attempt === 3
+                : event.payload.connectionRetry === undefined),
+          ),
+          Stream.runHead,
+        );
+      }
       const afterSequence = yield* eventSink.latestSequence();
       const errorItemId = TurnItemId.make("turn-item:failed-hold-child:error");
       yield* eventSink.write({

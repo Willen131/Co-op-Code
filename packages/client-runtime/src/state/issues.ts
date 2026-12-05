@@ -286,12 +286,6 @@ export function createIssueEnvironmentAtoms<R, E>(
       tag: WS_METHODS.issuesCandidates,
       staleTimeMs: 60_000,
     }),
-    create: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:issues:create",
-      tag: WS_METHODS.issuesCreate,
-      scheduler: commandScheduler,
-      concurrency: serialPerEnvironment,
-    }),
     comment: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:issues:comment",
       tag: WS_METHODS.issuesComment,

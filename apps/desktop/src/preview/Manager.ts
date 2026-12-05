@@ -896,6 +896,27 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     const next = yield* SynchronizedRef.modify(tabsRef, (tabs) => {
       const current = tabs.get(tabId);
       if (!current) return [Option.none<PreviewTabState>(), tabs] as const;
+      let changed = false;
+      for (const key of Object.keys(patch) as Array<keyof PreviewTabState>) {
+        if (key === "updatedAt") continue;
+        const incoming = patch[key];
+        const existing = current[key];
+        if (incoming === existing) continue;
+        if (
+          key === "favicon" &&
+          incoming !== undefined &&
+          existing !== undefined &&
+          (incoming as DesktopPreviewFavicon).dataUrl ===
+            (existing as DesktopPreviewFavicon).dataUrl &&
+          (incoming as DesktopPreviewFavicon).pageUrl ===
+            (existing as DesktopPreviewFavicon).pageUrl
+        ) {
+          continue;
+        }
+        changed = true;
+        break;
+      }
+      if (!changed) return [Option.none<PreviewTabState>(), tabs] as const;
       const state: PreviewTabState = { ...current, ...patch, updatedAt };
       return [
         Option.some(state),
@@ -3588,18 +3609,40 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   });
 
   let pointerSequence = 0;
+  const AGENT_POINTER_MOVE_MIN_INTERVAL_MS = 16;
+  const lastAgentPointerMoveAt = new Map<string, number>();
+  const findServerTab = (
+    tabs: ReadonlyMap<string, PreviewTabState>,
+    key: { readonly threadId: string; readonly tabId: string },
+  ): PreviewTabState | undefined => {
+    for (const candidate of tabs.values()) {
+      if (
+        candidate.serverTab?.threadId === key.threadId &&
+        candidate.serverTab.tabId === key.tabId
+      ) {
+        return candidate;
+      }
+    }
+    return undefined;
+  };
   const emitAgentPointer = Effect.fn("PreviewManager.emitAgentPointer")(function* (pointer: {
     readonly key: { readonly threadId: string; readonly tabId: string };
     readonly phase: "move" | "click";
     readonly x: number;
     readonly y: number;
   }) {
-    const tab = [...(yield* SynchronizedRef.get(tabsRef)).values()].find(
-      (candidate) =>
-        candidate.serverTab?.threadId === pointer.key.threadId &&
-        candidate.serverTab.tabId === pointer.key.tabId,
-    );
+    const tab = findServerTab(yield* SynchronizedRef.get(tabsRef), pointer.key);
     if (!tab) return;
+    const now = yield* Clock.currentTimeMillis;
+    if (pointer.phase === "move") {
+      const lastAt = lastAgentPointerMoveAt.get(tab.tabId);
+      if (lastAt !== undefined && now - lastAt < AGENT_POINTER_MOVE_MIN_INTERVAL_MS) {
+        return;
+      }
+      lastAgentPointerMoveAt.set(tab.tabId, now);
+    } else {
+      lastAgentPointerMoveAt.delete(tab.tabId);
+    }
     const event: DesktopPreviewPointerEvent = {
       tabId: tab.tabId,
       phase: pointer.phase,
@@ -3628,11 +3671,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       readonly key: { readonly threadId: string; readonly tabId: string };
       readonly active: boolean;
     }) {
-      const tab = [...(yield* SynchronizedRef.get(tabsRef)).values()].find(
-        (candidate) =>
-          candidate.serverTab?.threadId === painting.key.threadId &&
-          candidate.serverTab.tabId === painting.key.tabId,
-      );
+      const tab = findServerTab(yield* SynchronizedRef.get(tabsRef), painting.key);
       if (tab && tab.capturing !== painting.active) {
         yield* update(tab.tabId, { capturing: painting.active });
       }

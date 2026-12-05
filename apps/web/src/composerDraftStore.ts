@@ -3567,6 +3567,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
           const threadKey = resolveComposerDraftKey(get(), threadRef);
           const threadId = resolveComposerThreadId(get(), threadRef);
           if (!threadKey || !threadId) {
+            revokeObjectPreviewUrl(image.previewUrl);
             return false;
           }
           const acceptedIds = get().addImages(
@@ -3578,6 +3579,9 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
         addImages: (threadRef, images, options) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
           if (threadKey.length === 0 || images.length === 0) {
+            for (const image of images) {
+              revokeObjectPreviewUrl(image.previewUrl);
+            }
             return [];
           }
           let acceptedIds: string[] = [];

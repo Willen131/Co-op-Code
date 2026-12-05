@@ -19,10 +19,6 @@
       "types": "./src/changedFileKind.ts",
       "import": "./src/changedFileKind.ts"
     },
-    "./authScopeOptions": {
-      "types": "./src/authScopeOptions.ts",
-      "import": "./src/authScopeOptions.ts"
-    },
     "./orchestrationV2ThreadError": {
       "types": "./src/orchestrationV2ThreadError.ts",
       "import": "./src/orchestrationV2ThreadError.ts"
@@ -210,10 +206,6 @@
     "./dpopCommon": {
       "types": "./src/dpopCommon.ts",
       "import": "./src/dpopCommon.ts"
-    },
-    "./relayUrl": {
-      "types": "./src/relayUrl.ts",
-      "import": "./src/relayUrl.ts"
     },
     "./oauthScope": {
       "types": "./src/oauthScope.ts",
@@ -438,10 +430,6 @@
     "./coopMcpToolPresentation": {
       "types": "./src/coopMcpToolPresentation.ts",
       "import": "./src/coopMcpToolPresentation.ts"
-    },
-    "./coopMcpToolPresentationCopy": {
-      "types": "./src/coopMcpToolPresentationCopy.ts",
-      "import": "./src/coopMcpToolPresentationCopy.ts"
     },
     "./Array": {
       "types": "./src/Array.ts",

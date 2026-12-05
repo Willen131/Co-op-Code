@@ -45,9 +45,9 @@ export const AuthFilesystemWriteScope = "filesystem:write" as const;
 const AuthReviewWriteScope = "review:write" as const;
 export const AuthAccessReadScope = "access:read" as const;
 export const AuthAccessWriteScope = "access:write" as const;
-// Legacy authenticated clients still use these scopes for relay compatibility RPCs.
-export const AuthRelayReadScope = "relay:read" as const;
-export const AuthRelayWriteScope = "relay:write" as const;
+// Retained for decoding existing credentials; relay RPCs have been removed.
+const AuthRelayReadScope = "relay:read" as const;
+const AuthRelayWriteScope = "relay:write" as const;
 export const AuthRelayConfigureScope = "relay:configure" as const;
 export const AuthEnvironmentScope = Schema.Literals([
   AuthOrchestrationReadScope,
@@ -491,26 +491,6 @@ export const AuthRevokeClientSessionInput = Schema.Struct({
   sessionId: AuthSessionId,
 });
 export type AuthRevokeClientSessionInput = typeof AuthRevokeClientSessionInput.Type;
-
-export const AuthApproveConnectDeviceInput = Schema.Struct({
-  pairingLinkId: TrimmedNonEmptyString,
-});
-export type AuthApproveConnectDeviceInput = typeof AuthApproveConnectDeviceInput.Type;
-
-export const AuthApproveConnectDeviceResult = Schema.Struct({
-  approved: Schema.Boolean,
-});
-export type AuthApproveConnectDeviceResult = typeof AuthApproveConnectDeviceResult.Type;
-
-export const AuthRevokeConnectDeviceInput = Schema.Struct({
-  proofKeyThumbprint: TrimmedNonEmptyString,
-});
-export type AuthRevokeConnectDeviceInput = typeof AuthRevokeConnectDeviceInput.Type;
-
-export const AuthRevokeConnectDeviceResult = Schema.Struct({
-  revoked: Schema.Boolean,
-});
-export type AuthRevokeConnectDeviceResult = typeof AuthRevokeConnectDeviceResult.Type;
 
 const pairingCredentialFields = {
   label: Schema.optionalKey(TrimmedNonEmptyString),

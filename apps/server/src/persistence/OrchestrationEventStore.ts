@@ -44,6 +44,22 @@ export type UnsequencedProjectEvent = ApplicationProjectEvent extends infer Even
     : never
   : never;
 
+export type ShellEventHeader =
+  | {
+      readonly aggregateKind: "project";
+      readonly aggregateId: ProjectId;
+      readonly type: typeof ProjectEventType.Type;
+      readonly sequence: number;
+    }
+  | {
+      readonly aggregateKind: "thread";
+      readonly sequence: number;
+      readonly threadId: ThreadId;
+      readonly eventType: string;
+      readonly relationshipToParent: string | null;
+      readonly turnItemType: string | null;
+    };
+
 export class OrchestrationEventStore extends Context.Service<
   OrchestrationEventStore,
   {
@@ -107,6 +123,13 @@ export class OrchestrationEventStore extends Context.Service<
       readonly throughSequence: number;
       readonly skipUnknownEventTypes?: boolean;
     }) => Stream.Stream<ApplicationStoredEvent, OrchestrationEventStoreError>;
+
+    /** Lightweight header-only scan for shell catchup/reconnect, skipping full payload decoding. */
+    readonly readShellEventHeaders: (input: {
+      readonly afterSequence: number;
+      readonly throughSequence: number;
+      readonly skipUnknownEventTypes?: boolean;
+    }) => Stream.Stream<ShellEventHeader, OrchestrationEventStoreError>;
 
     /** Publish only after the surrounding event/projection transaction commits. */
     readonly publishCommitted: (
@@ -251,7 +274,10 @@ function rowToApplicationStoredEvent(
 
 const isKnownProjectEventType = Schema.is(ProjectEventType);
 
-const keepReplayRow = (row: ApplicationEventRow, skipUnknownEventTypes?: boolean) =>
+const keepReplayRow = (
+  row: Pick<ApplicationEventRow, "aggregate_kind" | "sequence" | "event_type">,
+  skipUnknownEventTypes?: boolean,
+) =>
   skipUnknownEventTypes !== true ||
   (row.aggregate_kind === "project"
     ? isKnownProjectEventType(row.event_type)
@@ -528,11 +554,20 @@ const makeEventStore = Effect.gen(function* () {
               if (oldest !== undefined) promptHints.delete(oldest);
             }
           }
-          return yield* decodeV2StoredEvent({
-            sequence: rows[0]?.sequence,
+          const sequence = row?.sequence;
+          if (typeof sequence !== "number" || !Number.isInteger(sequence) || sequence < 0) {
+            return yield* decodeV2StoredEvent({
+              sequence,
+              commandId: input.commandId ?? null,
+              event,
+            });
+          }
+          // `event` is already a validated OrchestrationV2DomainEvent encoded above; avoid re-decoding its full tree.
+          return {
+            sequence: NonNegativeInt.make(sequence),
             commandId: input.commandId ?? null,
             event,
-          });
+          } satisfies OrchestrationV2StoredEvent;
         }),
       { concurrency: 1 },
     ).pipe(
@@ -728,6 +763,80 @@ const makeEventStore = Effect.gen(function* () {
       ),
     );
 
+  interface ShellHeaderRow {
+    readonly sequence: number;
+    readonly aggregate_kind: ApplicationEventRow["aggregate_kind"];
+    readonly stream_id: string;
+    readonly event_type: string;
+    readonly relationship_to_parent: string | null;
+    readonly turn_item_type: string | null;
+  }
+
+  const readShellEventHeaders: OrchestrationEventStore["Service"]["readShellEventHeaders"] = (
+    input,
+  ) =>
+    Stream.paginate(input.afterSequence, (afterSequence) =>
+      sql<ShellHeaderRow>`
+        SELECT
+          sequence,
+          aggregate_kind,
+          stream_id,
+          event_type,
+          CASE
+            WHEN event_type = 'thread.created'
+            THEN json_extract(payload_json, '$.lineage.relationshipToParent')
+          END AS relationship_to_parent,
+          CASE
+            WHEN event_type = 'turn-item.updated'
+            THEN json_extract(payload_json, '$.type')
+          END AS turn_item_type
+        FROM orchestration_events
+        WHERE sequence > ${afterSequence}
+          AND sequence <= ${input.throughSequence}
+          AND (
+            aggregate_kind = 'project'
+            OR (application_event_version = 2 AND aggregate_kind = 'thread')
+          )
+        ORDER BY sequence ASC
+        LIMIT ${READ_PAGE_SIZE}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.mapError(
+          toPersistenceSqlError("OrchestrationEventStore.readShellEventHeaders:query"),
+        ),
+        Effect.map((rows) => {
+          const last = rows.at(-1);
+          return [
+            rows,
+            last === undefined ||
+            rows.length < READ_PAGE_SIZE ||
+            last.sequence >= input.throughSequence
+              ? Option.none()
+              : Option.some(last.sequence),
+          ] as const;
+        }),
+      ),
+    ).pipe(
+      Stream.filterEffect((row) => keepReplayRow(row, input.skipUnknownEventTypes)),
+      Stream.map((row): ShellEventHeader =>
+        row.aggregate_kind === "project"
+          ? {
+              aggregateKind: "project",
+              aggregateId: ProjectId.make(row.stream_id),
+              type: row.event_type as typeof ProjectEventType.Type,
+              sequence: row.sequence,
+            }
+          : {
+              aggregateKind: "thread",
+              sequence: row.sequence,
+              threadId: ThreadId.make(row.stream_id),
+              eventType: row.event_type,
+              relationshipToParent: row.relationship_to_parent,
+              turnItemType: row.turn_item_type,
+            },
+      ),
+    );
+
   const streamProjectedApplicationEvents: OrchestrationEventStore["Service"]["streamProjectedApplicationEvents"] =
     (input) =>
       replayAndBufferProjectedLiveEvents<
@@ -768,6 +877,7 @@ const makeEventStore = Effect.gen(function* () {
     latestApplicationSequence,
     prunedThroughSequence,
     readApplicationEvents: catchUpApplicationEvents,
+    readShellEventHeaders,
     publishCommitted: (events) => PubSub.publishAll(committedEvents, events).pipe(Effect.asVoid),
     streamApplicationEvents,
     streamProjectedApplicationEvents,

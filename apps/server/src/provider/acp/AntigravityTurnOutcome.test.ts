@@ -8,6 +8,9 @@ import * as Path from "effect/Path";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import type { OrchestrationV2ProviderFailure } from "@coop-code/contracts";
 
+import * as Deferred from "effect/Deferred";
+import type { OrchestrationV2ProviderRetry } from "@coop-code/contracts";
+import { watchAntigravityConnectionRetries } from "./AntigravityConnectionRetries.ts";
 import { watchAntigravityPromptOutcome } from "./AntigravityTurnOutcome.ts";
 
 const USER_INPUT = 14;
@@ -48,6 +51,43 @@ const reusable = (failure: OrchestrationV2ProviderFailure) =>
   ({ failure, threadDisposition: "reusable" }) as const;
 
 describe("watchAntigravityPromptOutcome", () => {
+  it.effect("reports only new complete retry lines from the active process log", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fs.makeTempDirectoryScoped();
+      const logs = path.join(profile, "antigravity-acp", "log");
+      yield* fs.makeDirectory(logs, { recursive: true });
+      const own = path.join(logs, "acp-server-20261204_153631-10816.log");
+      const prefix = "I1204 15:48:21.944151     521 run.go:308] Run: attempt ";
+      const suffix = " failed (stream reading error: unexpected EOF), retrying in ";
+      yield* fs.writeFileString(own, prefix + "1" + suffix + "4s\n");
+      const other = path.join(logs, "acp-server-20261204_155733-34544.log");
+      yield* fs.writeFileString(other, "");
+      const ready = yield* Deferred.make<void>();
+      const observed = yield* Deferred.make<OrchestrationV2ProviderRetry>();
+      yield* watchAntigravityConnectionRetries(
+        profile,
+        10816,
+        {
+          ...fs,
+          watch: (file) =>
+            fs.watch(file, { onReady: () => Deferred.doneUnsafe(ready, Effect.void) }),
+        },
+        (retry) => Deferred.succeed(observed, retry).pipe(Effect.asVoid),
+      ).pipe(Effect.forkScoped);
+      yield* Deferred.await(ready);
+      yield* fs.writeFileString(other, prefix + "2" + suffix + "4s\n", { flag: "a" });
+      yield* fs.writeFileString(own, "unrelated line\n" + prefix + "3", { flag: "a" });
+      yield* fs.writeFileString(own, suffix + "13.3240125s\r\n", { flag: "a" });
+      assert.deepEqual(yield* Deferred.await(observed), {
+        attempt: 3,
+        maxAttempts: null,
+        retryDelayMs: 13324,
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("fails only turns whose own steps end in an upstream error", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

@@ -7,13 +7,17 @@ import {
   EnvironmentHttpApi,
   mcpClientScopes,
 } from "@coop-code/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpEffect from "effect/http/HttpEffect";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 
+import { layerAuthBodyLimit, makePairingRateLimiter } from "./http.ts";
 import * as McpOAuth from "./McpOAuth.ts";
 import { renderErrorPage } from "./mcpOAuthHtml.ts";
 
@@ -63,11 +67,12 @@ const forwardedAuthorization =
     );
   });
 
-export const layer = HttpApiBuilder.group(
+const mcpOAuthGroupLayer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "mcpOAuth",
   Effect.fnUntraced(function* (handlers) {
     const oauth = yield* McpOAuth.McpOAuth;
+    const allowPairingAttempt = makePairingRateLimiter();
     const protectedResource = () =>
       requestUrls.pipe(Effect.map(McpOAuth.protectedResourceMetadata));
 
@@ -79,14 +84,23 @@ export const layer = HttpApiBuilder.group(
       )
       .handleRaw("register", ({ request }) =>
         request.text.pipe(
-          Effect.orDie,
-          Effect.flatMap(decodeClientRegistration),
           Effect.mapError(
-            (cause) =>
+            () =>
               new AuthMcpRegistrationError({
                 error: "invalid_client_metadata",
-                error_description: `Invalid client metadata: ${cause.message}`,
+                error_description: "Client registration payload is too large or malformed.",
               }),
+          ),
+          Effect.flatMap((text) =>
+            decodeClientRegistration(text).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new AuthMcpRegistrationError({
+                    error: "invalid_client_metadata",
+                    error_description: `Invalid client metadata: ${cause.message}`,
+                  }),
+              ),
+            ),
           ),
           Effect.flatMap(oauth.register),
           Effect.map((client) => ({
@@ -158,6 +172,14 @@ export const layer = HttpApiBuilder.group(
           yield* noStore;
           const { decision } = payload;
           if (decision._tag === "deny") return { redirectTo: oauth.deny(resolved) };
+          if (decision._tag === "pairing-code") {
+            const rateKey = `mcp-decision:${Option.getOrElse(request.remoteAddress, () => "local")}`;
+            if (!allowPairingAttempt(rateKey, yield* Clock.currentTimeMillis)) {
+              return yield* new AuthMcpApprovalError({
+                message: "Too many pairing code attempts. Wait a minute and try again.",
+              });
+            }
+          }
           return yield* oauth.approve({ request, authorization: resolved, decision }).pipe(
             Effect.map((redirectTo) => ({ redirectTo })),
             Effect.mapError((error) => new AuthMcpApprovalError({ message: error.message })),
@@ -172,3 +194,5 @@ export const layer = HttpApiBuilder.group(
       );
   }),
 );
+
+export const layer = mcpOAuthGroupLayer.pipe(Layer.provide(layerAuthBodyLimit));

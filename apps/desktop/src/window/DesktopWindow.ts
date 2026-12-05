@@ -981,15 +981,31 @@ export const make = Effect.gen(function* () {
       }
       if (
         typeof params.partition !== "string" ||
-        !previewManager.isBrowserPartition(params.partition)
+        !previewManager.isBrowserPartition(params.partition) ||
+        !isSameOriginRendererNavigation({
+          applicationUrl,
+          navigationUrl: window.webContents.getURL(),
+        })
       ) {
         event.preventDefault();
         return;
       }
+      const previewSrc = params.src ?? "";
+      if (previewSrc.length > 0 && !webUrl(previewSrc) && previewSrc !== "about:blank") {
+        event.preventDefault();
+        return;
+      }
+      webPreferences.preload = environment.path.join(
+        environment.dirname,
+        "preview-pick-preload.cjs",
+      );
       webPreferences.sandbox = true;
       webPreferences.nodeIntegration = false;
       webPreferences.nodeIntegrationInSubFrames = false;
       webPreferences.contextIsolation = false;
+      webPreferences.webviewTag = false;
+      webPreferences.webSecurity = true;
+      webPreferences.allowRunningInsecureContent = false;
       webPreferences.disableHtmlFullscreenWindowResize = true;
       if (previewPasskeys.bridgeEnabled) {
         webPreferences.additionalArguments = [

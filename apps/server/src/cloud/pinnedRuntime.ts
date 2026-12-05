@@ -120,10 +120,13 @@ interface PinnedRuntimeInstallInput {
 
 // GitHub release downloads intermittently answer 5xx during incidents; a retry usually lands.
 const DOWNLOAD_RETRY = { times: 3, schedule: Schedule.exponential("2 seconds") } as const;
+const MAX_PINNED_RUNTIME_ARCHIVE_BYTES = 256 * 1024 * 1024;
+const MAX_PINNED_RUNTIME_CHECKSUMS_BYTES = 1 * 1024 * 1024;
 
 const isTransientDownloadFailure = (
-  error: HttpClientError.HttpClientError | Cause.TimeoutError,
+  error: HttpClientError.HttpClientError | Cause.TimeoutError | PinnedRuntimeInstallError,
 ): boolean => {
+  if (error._tag === "PinnedRuntimeInstallError") return false;
   // A slow link stalls past the bound and then recovers; the retry resumes from the bytes held.
   if (error._tag === "TimeoutError") return true;
   // Body bytes are read raw, so a DecodeError is a body that failed after the host answered.
@@ -150,6 +153,7 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
   step: string,
   // Only a digest-checked asset resumes; anything else restarts at byte 0 on each retry.
   resume: boolean,
+  maxBytes: number,
   onProgress?: (progress: PinnedRuntimeProgress) => void,
 ) {
   // Bytes from earlier attempts outlive the retry so a stalled download resumes with Range.
@@ -203,6 +207,11 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
           contentRange === null ? response.headers["content-length"] : contentRange[2],
         );
         const total = Number.isFinite(length) && length > 0 ? length : undefined;
+        if (total !== undefined && total > maxBytes) {
+          return yield* new PinnedRuntimeInstallError({
+            step: `${step} (response exceeds ${maxBytes} byte limit)`,
+          });
+        }
         onProgress?.({ stage: "download", received, total });
         const attemptStart = received;
         yield* response.stream.pipe(
@@ -211,11 +220,17 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
             orElse: () => Stream.fail(new Cause.TimeoutError()),
           }),
           Stream.runForEach((chunk) =>
-            Effect.sync(() => {
-              chunks.push(chunk);
-              received += chunk.byteLength;
-              onProgress?.({ stage: "download", received, total });
-            }),
+            received + chunk.byteLength > maxBytes
+              ? Effect.fail(
+                  new PinnedRuntimeInstallError({
+                    step: `${step} (response exceeds ${maxBytes} byte limit)`,
+                  }),
+                )
+              : Effect.sync(() => {
+                  chunks.push(chunk);
+                  received += chunk.byteLength;
+                  onProgress?.({ stage: "download", received, total });
+                }),
           ),
         );
         // A server may end a 206 before the declared total; a retry asks for the rest.
@@ -241,19 +256,20 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
       }),
     ),
     Effect.retry({ ...DOWNLOAD_RETRY, while: isTransientDownloadFailure }),
-    Effect.mapError(
-      (cause) =>
-        new PinnedRuntimeInstallError({
-          step: cause._tag === "TimeoutError" ? `${step} (timed out)` : step,
-          httpStatus:
-            HttpClientError.isHttpClientError(cause) && cause.reason._tag === "StatusCodeError"
-              ? cause.reason.response.status
-              : undefined,
-          downloadHost: URL.parse(
-            HttpClientError.isHttpClientError(cause) ? cause.request.url : url,
-          )?.host,
-          cause,
-        }),
+    Effect.mapError((cause) =>
+      isPinnedRuntimeInstallError(cause)
+        ? cause
+        : new PinnedRuntimeInstallError({
+            step: cause._tag === "TimeoutError" ? `${step} (timed out)` : step,
+            httpStatus:
+              HttpClientError.isHttpClientError(cause) && cause.reason._tag === "StatusCodeError"
+                ? cause.reason.response.status
+                : undefined,
+            downloadHost: URL.parse(
+              HttpClientError.isHttpClientError(cause) ? cause.request.url : url,
+            )?.host,
+            cause,
+          }),
     ),
   );
 });
@@ -277,6 +293,7 @@ const installFromArchive = Effect.fn("cloud.pinned_runtime.install_archive")(fun
     cliReleaseAssetUrl(input.version, fileName, input.releaseBaseUrl),
     "downloading the coop-code release archive",
     true,
+    MAX_PINNED_RUNTIME_ARCHIVE_BYTES,
     input.onProgress,
   );
   input.onProgress?.({ stage: "verify" });
@@ -338,6 +355,7 @@ const publishedArchive = Effect.fn("cloud.pinned_runtime.published_archive")(fun
         cliReleaseAssetUrl(input.version, CLI_RELEASE_CHECKSUMS_FILE, input.releaseBaseUrl),
         "downloading the coop-code release checksums",
         false,
+        MAX_PINNED_RUNTIME_CHECKSUMS_BYTES,
       ),
     ),
   );

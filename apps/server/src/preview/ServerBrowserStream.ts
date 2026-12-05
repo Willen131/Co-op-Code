@@ -23,6 +23,8 @@ import * as Socket from "effect/socket/Socket";
 import { authenticateMediaRequest, failEnvironmentInternal } from "../auth/http.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
 import { assetResponseHeaders } from "../http.ts";
+import * as MobileAccess from "../mobileAccess/MobileAccess.ts";
+import { isMobileTransport } from "../mobileAccess/request.ts";
 import * as PreviewBrowserHost from "./PreviewBrowserHost.ts";
 import * as ServerBrowser from "./ServerBrowser.ts";
 import { requestUrl } from "../requestUrl.ts";
@@ -213,14 +215,22 @@ const makeHandler = Effect.fnUntraced(function* (browser: ServerBrowser.ServerBr
     }),
     Effect.orElseSucceed(() => HttpServerResponse.empty()),
   );
+  const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
+  const mobileDisabled =
+    isMobileTransport(request.headers) && Option.isSome(mobile)
+      ? mobile.value.awaitDisabled
+      : Effect.never;
   return yield* Effect.raceFirst(
     stream,
-    sessions.awaitInvalidation(session.sessionId).pipe(
-      Effect.as(HttpServerResponse.empty()),
-      Effect.catchTags({
-        SessionCredentialVerificationError: (error) =>
-          failEnvironmentInternal("internal_error", error),
-      }),
+    Effect.raceFirst(
+      sessions.awaitInvalidation(session.sessionId).pipe(
+        Effect.as(HttpServerResponse.empty()),
+        Effect.catchTags({
+          SessionCredentialVerificationError: (error) =>
+            failEnvironmentInternal("internal_error", error),
+        }),
+      ),
+      mobileDisabled.pipe(Effect.as(HttpServerResponse.empty())),
     ),
   );
 });

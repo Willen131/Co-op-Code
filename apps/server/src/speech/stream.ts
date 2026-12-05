@@ -8,12 +8,16 @@ import {
 } from "@coop-code/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as Socket from "effect/socket/Socket";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
+import * as MobileAccess from "../mobileAccess/MobileAccess.ts";
+import { isMobileTransport } from "../mobileAccess/request.ts";
 import * as SpeechService from "./SpeechService.ts";
 
 const decodeCommand = Schema.decodeUnknownEffect(Schema.fromJsonString(SpeechStreamCommand));
@@ -93,6 +97,8 @@ export const speechStreamRouteLayer = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
     const speech = yield* SpeechService.SpeechService;
+    const sessions = yield* SessionStore.SessionStore;
+    const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
     return HttpRouter.add(
       "GET",
       SPEECH_STREAM_PATH,
@@ -105,7 +111,15 @@ export const speechStreamRouteLayer = Layer.unwrap(
         if (!session.success.scopes.includes(AuthOrchestrationOperateScope))
           return HttpServerResponse.empty({ status: 403 });
         const socket = yield* request.upgrade;
-        yield* runSpeechSocket(socket, speech).pipe(Effect.scoped);
+        const closed =
+          isMobileTransport(request.headers) && Option.isSome(mobile)
+            ? mobile.value.awaitDisabled
+            : Effect.never;
+        const invalidated = Effect.raceFirst(
+          sessions.awaitInvalidation(session.success.sessionId).pipe(Effect.ignore),
+          closed,
+        );
+        yield* Effect.raceFirst(runSpeechSocket(socket, speech).pipe(Effect.scoped), invalidated);
         return HttpServerResponse.empty();
       }),
     );

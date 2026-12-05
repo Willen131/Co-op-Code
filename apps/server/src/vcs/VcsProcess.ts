@@ -216,15 +216,32 @@ export const make = Effect.gen(function* () {
   const vcsProcesses = yield* Semaphore.make(VCS_PROCESS_CONCURRENCY);
   const nonGitProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY);
   const backgroundProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY - 1);
-  const keyedProcesses = new Map<string, Semaphore.Semaphore>();
-  const keyedPermit = (concurrency: NonNullable<VcsProcessInput["concurrency"]>) => {
-    let semaphore = keyedProcesses.get(concurrency.key);
-    if (semaphore === undefined) {
-      semaphore = Semaphore.makeUnsafe(concurrency.limit);
-      keyedProcesses.set(concurrency.key, semaphore);
-    }
-    return semaphore.withPermits(1);
-  };
+  const keyedProcesses = new Map<
+    string,
+    { readonly semaphore: Semaphore.Semaphore; active: number }
+  >();
+  const keyedPermit =
+    (concurrency: NonNullable<VcsProcessInput["concurrency"]>) =>
+    <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => {
+          let entry = keyedProcesses.get(concurrency.key);
+          if (entry === undefined) {
+            entry = { semaphore: Semaphore.makeUnsafe(concurrency.limit), active: 0 };
+            keyedProcesses.set(concurrency.key, entry);
+          }
+          entry.active += 1;
+          return entry;
+        }),
+        (entry) => entry.semaphore.withPermits(1)(effect),
+        (entry) =>
+          Effect.sync(() => {
+            entry.active -= 1;
+            if (entry.active <= 0 && keyedProcesses.get(concurrency.key) === entry) {
+              keyedProcesses.delete(concurrency.key);
+            }
+          }),
+      );
 
   const spawn = Effect.fn("VcsProcess.spawn")(function* (
     input: VcsProcessInput,

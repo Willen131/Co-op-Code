@@ -761,7 +761,7 @@ function OpenCommandPaletteDialog(props: {
     environmentId && currentProjectEnvironmentId === environmentId ? currentProjectCwd : null;
   const relativePathNeedsActiveProject =
     isExplicitRelativeProjectPath(query.trim()) && currentProjectCwdForBrowse === null;
-  const browseAccess = useFilesystemReadAccess(browseEnvironmentId, messages);
+  const browseAccess = useFilesystemReadAccess(browseEnvironmentId, messages, "browse-directories");
   const hasBrowseTarget =
     isBrowsing &&
     browsePath.directoryPath.length > 0 &&
@@ -805,7 +805,9 @@ function OpenCommandPaletteDialog(props: {
     }
     const environment = environments.find((candidate) => candidate.environmentId === environmentId);
     if (
-      !readEnvironmentScope(environmentId, AuthFilesystemReadScope) ||
+      !(environmentId === browseEnvironmentId
+        ? browseAccess.canReadFiles
+        : readEnvironmentScope(environmentId, AuthFilesystemReadScope)) ||
       !canPreloadBrowsePath(environment?.connection.phase)
     ) {
       return;

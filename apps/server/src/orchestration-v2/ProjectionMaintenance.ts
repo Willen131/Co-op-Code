@@ -54,6 +54,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
   ProjectionMaintenanceV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    let legacyEventsCursor = 0;
+    let legacyReceiptsCursor = 0;
+    let lastPrunedThrough = -1;
+    let lastPrunedHead = -1;
 
     const writeMetadata = (name: string, sequence: number, at: DateTime.Utc) => sql`
       INSERT INTO orchestration_v2_projection_metadata (
@@ -191,7 +195,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     ) {
       let deletedEventCount = 0;
       let deletedReceiptCount = 0;
-      for (let cursor = 0; ;) {
+      let sawUnimportedEvent = false;
+      for (let cursor = legacyEventsCursor; cursor < throughSequence;) {
         const rows = yield* sql<{ readonly sequence: number; readonly imported: number }>`
           SELECT
             event.sequence,
@@ -209,6 +214,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           LIMIT ${PAGE_SIZE}
         `.pipe(NodeSqliteClient.readOnly);
         const obsolete = rows.filter((row) => row.imported === 1).map((row) => row.sequence);
+        if (obsolete.length < rows.length) sawUnimportedEvent = true;
         yield* Effect.yieldNow;
         if (obsolete.length > 0) {
           yield* sql`DELETE FROM orchestration_events WHERE sequence IN ${sql.in(obsolete)}`;
@@ -216,10 +222,15 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* Effect.yieldNow;
         }
         yield* betweenPages;
-        if (rows.length < PAGE_SIZE) break;
+        if (rows.length < PAGE_SIZE) {
+          if (!sawUnimportedEvent) legacyEventsCursor = throughSequence;
+          break;
+        }
         cursor = rows.at(-1)?.sequence ?? cursor;
+        if (!sawUnimportedEvent) legacyEventsCursor = cursor;
       }
-      for (let cursor = 0; ;) {
+      let sawUnimportedReceipt = false;
+      for (let cursor = legacyReceiptsCursor; cursor < throughReceiptRowId;) {
         const rows = yield* sql<{
           readonly row_id: number;
           readonly command_id: string;
@@ -240,6 +251,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           LIMIT ${PAGE_SIZE}
         `.pipe(NodeSqliteClient.readOnly);
         const obsolete = rows.filter((row) => row.imported === 1).map((row) => row.command_id);
+        if (obsolete.length < rows.length) sawUnimportedReceipt = true;
         yield* Effect.yieldNow;
         if (obsolete.length > 0) {
           yield* sql`DELETE FROM orchestration_command_receipts WHERE command_id IN ${sql.in(obsolete)}`;
@@ -247,8 +259,12 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           yield* Effect.yieldNow;
         }
         yield* betweenPages;
-        if (rows.length < PAGE_SIZE) break;
+        if (rows.length < PAGE_SIZE) {
+          if (!sawUnimportedReceipt) legacyReceiptsCursor = throughReceiptRowId;
+          break;
+        }
         cursor = rows.at(-1)?.row_id ?? cursor;
+        if (!sawUnimportedReceipt) legacyReceiptsCursor = cursor;
       }
       return { deletedEventCount, deletedReceiptCount };
     });
@@ -288,7 +304,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             // Publish the boundary first so resuming clients take a snapshot, never a partial replay.
             yield* writeMetadata(EVENT_LOG_PRUNED_THROUGH, throughSequence, now);
           }
-          deletedEventCount += yield* pruneEvents(throughSequence, head, betweenPages);
+          if (throughSequence > lastPrunedThrough || head > lastPrunedHead) {
+            deletedEventCount += yield* pruneEvents(throughSequence, head, betweenPages);
+            lastPrunedThrough = throughSequence;
+            lastPrunedHead = head;
+          }
         }
         if (mark === undefined || markIsDue) yield* writeMetadata(EVENT_LOG_PRUNE_MARK, head, now);
 

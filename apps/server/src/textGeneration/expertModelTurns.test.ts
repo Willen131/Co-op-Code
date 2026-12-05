@@ -395,9 +395,9 @@ it.effect("keeps the non-streaming JSON cap in characters and reports the byte c
 );
 
 it.effect.each([
-  ["low", 3200],
-  ["medium", 6000],
-  ["high", 8192],
+  ["low", 4096],
+  ["medium", 8192],
+  ["high", 16384],
 ] as const)("sends the %s output cap with and without tools", ([effort, cap]) =>
   Effect.gen(function* () {
     for (const host of ["api.openai.com", "api.deepseek.com", "api.anthropic.com"])
@@ -433,7 +433,7 @@ it.effect.each([
 it.effect.each([
   ["api.openai.com", "openaiCompatible", 400, "max_completion_tokens must be <= 4096", 4096],
   ["gateway.test", "openaiCompatible", 422, "max_tokens valid range [1, 4096]", 4096],
-  ["gateway.test", "anthropic", 400, "max_tokens exceeds the output limit", 4096],
+  ["gateway.test", "anthropic", 400, "max_tokens exceeds the output limit", 8192],
   ["older-model.test", "openaiCompatible", 400, "max_output_tokens must be at most 2048", 2048],
 ] as const)(
   "negotiates and reuses an accepted output budget at %s (%s)",
@@ -470,7 +470,7 @@ it.effect.each([
           const body = JSON.parse(String(init?.body));
           return body.max_completion_tokens ?? body.max_tokens;
         }),
-      ).toEqual([8192, cap, cap, Math.min(3200, cap)]);
+      ).toEqual([16384, cap, cap, Math.min(4096, cap)]);
     }),
 );
 
@@ -499,7 +499,7 @@ it.effect.each([400, 503])("does not learn from a failed downgrade (HTTP %s)", (
     expect((yield* run).detail).toContain("HTTP 422");
     expect(
       upstream.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).max_tokens),
-    ).toEqual([8192, 4096, 8192]);
+    ).toEqual([16384, 4096, 16384]);
   }),
 );
 

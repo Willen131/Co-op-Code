@@ -443,7 +443,9 @@ function markdownUrlTransform(href: string) {
   if (parseThreadLinkHref(href)) return href;
   if (isWindowsDrivePathHref(href)) return href;
   if (isLocalEditorFileHref(href)) return href;
-  return rewriteMarkdownFileUriHref(href) ?? defaultUrlTransform(href);
+  const resolved = rewriteMarkdownFileUriHref(href) ?? defaultUrlTransform(href);
+  if (/^\/+mobile(?:\/|$|\?|#)/iu.test(resolved.trim())) return "";
+  return resolved;
 }
 
 const NO_MARKDOWN_EDITORS: ReadonlyArray<EditorId> = [];
@@ -1907,7 +1909,7 @@ const MarkdownSource = memo(function MarkdownSource({
   /** The text will not change again; streamed text would only fill the cache with prefixes. */
   cache: boolean;
 }) {
-  // Per-instance plugins, such as the incremental parser, set up their state on every render.
+  // Per-instance plugins, such as the incremental parser, keep one frozen processor per plugin list.
   const render = shared
     ? markdownRenderer(remarkPlugins, rehypePlugins)
     : createMarkdownRenderer({
@@ -1967,8 +1969,9 @@ function ChatMarkdown({
     ];
   // The incremental parser keeps per-instance state, so its output is not shared.
   const uncachedPlugins = incrementalParsing;
+  const [incrementalPlugin] = useState(createIncrementalMarkdownPlugin);
   const remarkPlugins = incrementalParsing
-    ? [...sharedRemarkPlugins, ...extraRemarkPlugins, createIncrementalMarkdownPlugin()]
+    ? [...sharedRemarkPlugins, ...extraRemarkPlugins, incrementalPlugin]
     : withExtraPlugins(
         hasInsights
           ? withExtraPlugins(INSIGHT_REMARK_PLUGINS, sharedRemarkPlugins)

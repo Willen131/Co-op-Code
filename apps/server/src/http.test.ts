@@ -33,7 +33,12 @@ import { FILE_PREVIEW_SCROLL_SCRIPT } from "@coop-code/shared/htmlRender";
 
 import * as ServerConfig from "./config.ts";
 
-import { assetResponseHeaders, assetFileResponse, downloadContentDisposition } from "./http.ts";
+import {
+  assetResponseHeaders,
+  assetFileResponse,
+  downloadContentDisposition,
+  isAllowedRequestHost,
+} from "./http.ts";
 import * as ServerHttp from "./http.ts";
 
 describe("MCP app asset responses", () => {
@@ -148,7 +153,7 @@ describe("browser API CORS", () => {
     const { handler, dispose } = HttpRouter.toWebHandler(layerApp, { disableLogger: true });
 
     try {
-      const response = await handler(
+      const blockedResponse = await handler(
         new Request("https://backend.example/api/environment", {
           method: "OPTIONS",
           headers: {
@@ -162,9 +167,25 @@ describe("browser API CORS", () => {
           },
         }),
       );
+      expect(blockedResponse.headers.get("access-control-allow-origin")).toBeNull();
+
+      const response = await handler(
+        new Request("https://backend.example/api/environment", {
+          method: "OPTIONS",
+          headers: {
+            origin: "coop-code://app",
+            "access-control-request-method": "GET",
+            "access-control-request-headers": [
+              ORCHESTRATION_PROTOCOL_HEADER,
+              "authorization",
+              "dpop",
+            ].join(", "),
+          },
+        }),
+      );
 
       expect(response.status).toBe(204);
-      expect(response.headers.get("access-control-allow-origin")).toBe("*");
+      expect(response.headers.get("access-control-allow-origin")).toBe("coop-code://app");
       const allowedHeaders = new Set(
         (response.headers.get("access-control-allow-headers") ?? "")
           .split(",")
@@ -490,8 +511,12 @@ it.layer(
         expect(response.status).toBe(200);
         expect(yield* response.text).toBe(nextHtml);
         expect(response.headers["cache-control"]).toBe("no-cache");
-        expect(response.headers["content-security-policy"]).toBe("frame-ancestors 'none'");
+        expect(response.headers["content-security-policy"]).toBe(
+          "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+        );
         expect(response.headers["x-frame-options"]).toBe("DENY");
+        expect(response.headers["x-content-type-options"]).toBe("nosniff");
+        expect(response.headers["referrer-policy"]).toBe("no-referrer");
         expect(response.headers["etag"]).toBeUndefined();
         expect(response.headers["last-modified"]).toBeUndefined();
       }
@@ -866,6 +891,7 @@ describe("assetResponseHeaders", () => {
   it("sandboxes SVG assets", () => {
     expect(assetResponseHeaders("/attachments/user-image.svg")).toMatchObject({
       "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      "Referrer-Policy": "no-referrer",
       "X-Content-Type-Options": "nosniff",
     });
     expect(assetResponseHeaders("/attachments/user-image.SVG")).toHaveProperty(
@@ -947,5 +973,29 @@ describe("downloadContentDisposition", () => {
     expect(downloadContentDisposition("bad\ud800name.pdf")).toBe(
       `attachment; filename="bad_name.pdf"; filename*=UTF-8''bad%EF%BF%BDname.pdf`,
     );
+  });
+});
+
+describe("isAllowedRequestHost", () => {
+  const baseConfig = {
+    host: "127.0.0.1",
+    devUrl: new URL("http://localhost:5733"),
+    devAllowedOrigins: ["https://dev.trusted.example:8443"],
+    tailscaleServeEnabled: false,
+  };
+
+  it("allows loopback, configured host, devUrl, devAllowedOrigins, and tailnet hosts", () => {
+    expect(isAllowedRequestHost("127.0.0.1:3773", baseConfig)).toBe(true);
+    expect(isAllowedRequestHost("localhost:3773", baseConfig)).toBe(true);
+    expect(isAllowedRequestHost("[::1]:3773", baseConfig)).toBe(true);
+    expect(isAllowedRequestHost("dev.trusted.example:8443", baseConfig)).toBe(true);
+    expect(isAllowedRequestHost("box.tail1234.ts.net", baseConfig)).toBe(true);
+  });
+
+  it("rejects missing, malformed, or untrusted rebinding hosts", () => {
+    expect(isAllowedRequestHost(undefined, baseConfig)).toBe(false);
+    expect(isAllowedRequestHost("", baseConfig)).toBe(false);
+    expect(isAllowedRequestHost("evil.example:3773", baseConfig)).toBe(false);
+    expect(isAllowedRequestHost("127.0.0.1.evil.example", baseConfig)).toBe(false);
   });
 });

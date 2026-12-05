@@ -2733,6 +2733,141 @@ function isStreamingThoughtUpdate(previous: WorkLogEntry, next: WorkLogEntry): b
   return shallow(rest, nextRest);
 }
 
+function sameTimelineRowsContext(
+  previous: MessagesTimelineRowsInput,
+  input: MessagesTimelineRowsInput,
+): boolean {
+  const {
+    timelineEntries: _previousEntries,
+    latestRun: previousRun,
+    turnDiffSummaries: previousCheckpoints,
+    expandedRunIds: previousExpandedRuns,
+    expandedAttemptIds: previousExpandedAttempts,
+    expandedWorkGroupIds: previousExpandedGroups,
+    pendingApprovalRequestIds: previousPendingApprovalRequestIds,
+    availableRevertTurnCounts: previousAvailableRevertTurnCounts,
+    ...previousContext
+  } = previous;
+  const {
+    timelineEntries: _timelineEntries,
+    latestRun,
+    turnDiffSummaries,
+    expandedRunIds,
+    expandedAttemptIds,
+    expandedWorkGroupIds,
+    pendingApprovalRequestIds,
+    availableRevertTurnCounts,
+    ...context
+  } = input;
+  // Shell/checkpoint selectors rebuild summaries per event; compare contents.
+  return (
+    shallow(previousContext, context) &&
+    shallow(previousRun, latestRun) &&
+    shallow(previousExpandedRuns, expandedRunIds) &&
+    shallow(previousExpandedAttempts, expandedAttemptIds) &&
+    shallow(previousExpandedGroups, expandedWorkGroupIds) &&
+    shallow(previousPendingApprovalRequestIds, pendingApprovalRequestIds) &&
+    shallow(previousAvailableRevertTurnCounts, availableRevertTurnCounts) &&
+    sameCheckpointSummaries(previousCheckpoints, turnDiffSummaries)
+  );
+}
+
+function reuseSettledHistoryPrefixRows(
+  input: MessagesTimelineRowsInput,
+  previous: MessagesTimelineRowsProjection,
+  resolve: MessageResolver,
+): MessagesTimelineRow[] | null {
+  if (!sameTimelineRowsContext(previous.input, input)) return null;
+  const previousEntries = previous.input.timelineEntries;
+  const timelineEntries = input.timelineEntries;
+  const minLen = Math.min(previousEntries.length, timelineEntries.length);
+  let commonLen = 0;
+  while (commonLen < minLen && previousEntries[commonLen] === timelineEntries[commonLen]) {
+    commonLen += 1;
+  }
+  if (commonLen < 4) return null;
+
+  let splitIndex = -1;
+  for (let i = commonLen - 1; i >= 1; i -= 1) {
+    const entry = timelineEntries[i]!;
+    if (entry.kind !== "message" || entry.message.role !== "user") continue;
+    const prevEntry = timelineEntries[i - 1]!;
+    if (prevEntry.kind === "message" && prevEntry.message.role === "user") continue;
+    splitIndex = i;
+    break;
+  }
+  if (splitIndex === -1) return null;
+
+  const suffixRunIds = new Set<RunId>();
+  let nextUserCount = 0;
+  for (let i = splitIndex; i < timelineEntries.length; i += 1) {
+    const entry = timelineEntries[i]!;
+    if (entry.kind === "message" && entry.message.role === "user") {
+      nextUserCount += 1;
+      continue;
+    }
+    const runId = timelineEntryRunId(entry);
+    if (runId === null) return null;
+    suffixRunIds.add(runId);
+  }
+  let prevUserCount = 0;
+  for (let i = splitIndex; i < previousEntries.length; i += 1) {
+    const entry = previousEntries[i]!;
+    if (entry.kind === "message" && entry.message.role === "user") {
+      prevUserCount += 1;
+      continue;
+    }
+    const runId = timelineEntryRunId(entry);
+    if (runId === null) return null;
+    suffixRunIds.add(runId);
+  }
+  if (input.supportsConversationRollback && (nextUserCount !== 1 || prevUserCount !== 1)) {
+    return null;
+  }
+  if (suffixRunIds.size > 0) {
+    for (let i = 0; i < splitIndex; i += 1) {
+      const runId = timelineEntryRunId(timelineEntries[i]!);
+      if (runId !== null && suffixRunIds.has(runId)) return null;
+    }
+  }
+
+  const splitEntryId = timelineEntries[splitIndex]!.id;
+  let splitRowIndex = -1;
+  for (let i = previous.rows.length - 1; i >= 1; i -= 1) {
+    const row = previous.rows[i]!;
+    if (row.kind === "message" && row.id === splitEntryId) {
+      splitRowIndex = i;
+      break;
+    }
+  }
+  if (splitRowIndex <= 0) return null;
+
+  const previousSplitRow = previous.rows[splitRowIndex]!;
+  const suffixRows = deriveMessagesTimelineRows(
+    {
+      ...input,
+      timelineEntries: timelineEntries.slice(splitIndex),
+      worktreeSetup: null,
+      supportsConversationRollback: false,
+    },
+    resolve,
+  );
+  if (
+    input.supportsConversationRollback &&
+    previousSplitRow.kind === "message" &&
+    previousSplitRow.revertTurnCount !== undefined &&
+    suffixRows[0]?.kind === "message" &&
+    suffixRows[0].id === splitEntryId
+  ) {
+    suffixRows[0] = { ...suffixRows[0], revertTurnCount: previousSplitRow.revertTurnCount };
+  }
+  const combined = previous.rows.slice(0, splitRowIndex);
+  for (let i = 0; i < suffixRows.length; i += 1) {
+    combined.push(suffixRows[i]!);
+  }
+  return combined;
+}
+
 export function deriveMessagesTimelineRowsWithState(
   input: MessagesTimelineRowsInput,
   previous: MessagesTimelineRowsProjection | null = null,
@@ -2741,7 +2876,10 @@ export function deriveMessagesTimelineRowsWithState(
   return {
     input,
     rows:
-      (previous === null ? null : replaceStreamingMessageRows(input, previous)) ??
+      (previous === null
+        ? null
+        : (replaceStreamingMessageRows(input, previous) ??
+          reuseSettledHistoryPrefixRows(input, previous, resolve))) ??
       deriveMessagesTimelineRows(input, resolve),
   };
 }

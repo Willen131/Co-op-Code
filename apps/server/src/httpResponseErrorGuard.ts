@@ -24,10 +24,14 @@ export function guardHttpResponseWriteErrors<T extends NodeHttp.Server>(
 // seconds. Node's 5 second default closes it first, so they can send a request
 // into a closed connection, and a slow client reconnects in the middle of a connect.
 const HTTP_KEEP_ALIVE_TIMEOUT_MS = 95_000;
+const HTTP_HEADERS_TIMEOUT_MS = 100_000;
+const HTTP_REQUEST_TIMEOUT_MS = 180_000;
 
 /** Install before `rejectRequestsUntilServing`, whose handoff starts at the next request listener. */
 export function keepIdleConnections<T extends NodeHttp.Server>(server: T): T {
   server.keepAliveTimeout = HTTP_KEEP_ALIVE_TIMEOUT_MS;
+  server.headersTimeout = HTTP_HEADERS_TIMEOUT_MS;
+  server.requestTimeout = HTTP_REQUEST_TIMEOUT_MS;
   // `close` drops only the connections idle at that moment. One that finishes
   // its responses later would hold shutdown for the whole keep-alive time.
   // `closeIdleConnections` cannot do this: it destroys a socket whose next

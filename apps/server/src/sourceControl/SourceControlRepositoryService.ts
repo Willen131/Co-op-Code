@@ -24,6 +24,7 @@ import {
 } from "@coop-code/contracts";
 
 import * as ServerConfig from "../config.ts";
+import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import { expandHomePath } from "@coop-code/provider-core/server/pathExpansion";
 import * as SourceControlRateLimit from "@coop-code/source-control-core/server/SourceControlRateLimit";
 import {
@@ -35,6 +36,7 @@ import * as SourceControlProvider from "@coop-code/source-control-core/server/So
 import * as SourceControlProviderRegistry from "./SourceControlProviderRegistry.ts";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import { cloneUrlForProtocol, cloneUrlProtocol } from "@coop-code/shared/cloneUrl";
+import { isNetworkPath } from "@coop-code/shared/path";
 const isSourceControlRepositoryError = Schema.is(SourceControlRepositoryError);
 const isSourceControlProviderError = Schema.is(SourceControlProviderError);
 const isGitCommandError = Schema.is(GitCommandError);
@@ -77,12 +79,34 @@ export interface SourceControlCloneOptions {
 // Older/mobile synchronous RPCs need deadlines; tracked clones use progress and Cancel instead.
 const CLONE_TIMEOUT_MS = 120_000;
 const CLONE_ENV = {
+  // Restrict Git transports to remote network protocols; block file://, ext::, and local paths.
+  GIT_ALLOW_PROTOCOL: "http:https:ssh",
   // Force piped progress immediately; refuse credential prompts that would hang without a tty.
   GIT_PROGRESS_DELAY: "0",
   GIT_TERMINAL_PROMPT: "0",
   // English progress without overriding LC_CTYPE, which a global post-checkout hook inherits.
   LANGUAGE: "C",
 } satisfies NodeJS.ProcessEnv;
+
+const ALLOWED_CLONE_URL_PROTOCOLS = new Set(["https:", "http:", "ssh:"]);
+const SCP_CLONE_URL_WITH_USER = /^[a-zA-Z0-9._-]+@[a-zA-Z0-9][a-zA-Z0-9.-]*:[^\\/].*$/;
+const SCP_CLONE_URL_HOST_ONLY = /^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+:[^\\/].*$/;
+
+function isAllowedCloneRemoteUrl(remoteUrl: string): boolean {
+  if (
+    remoteUrl.length === 0 ||
+    remoteUrl.startsWith("-") ||
+    /[\u0000-\u001f\u007f\s]/.test(remoteUrl) ||
+    isNetworkPath(remoteUrl)
+  ) {
+    return false;
+  }
+  const parsed = URL.parse(remoteUrl);
+  if (parsed !== null) {
+    return ALLOWED_CLONE_URL_PROTOCOLS.has(parsed.protocol) && parsed.hostname.length > 0;
+  }
+  return SCP_CLONE_URL_WITH_USER.test(remoteUrl) || SCP_CLONE_URL_HOST_ONLY.test(remoteUrl);
+}
 
 function mapRepositoryError(operation: string, provider: SourceControlProviderKind) {
   return Effect.mapError((cause: unknown) =>
@@ -202,6 +226,7 @@ export const make = Effect.gen(function* () {
   const git = yield* GitVcsDriver.GitVcsDriver;
   const path = yield* Path.Path;
   const providers = yield* SourceControlProviderRegistry.SourceControlProviderRegistry;
+  const isServerInternalPath = yield* makeIsServerInternalPath;
 
   const ensureConcreteProvider = (input: {
     readonly operation: string;
@@ -256,6 +281,16 @@ export const make = Effect.gen(function* () {
   const prepareDestination = Effect.fn("SourceControlRepositoryService.prepareDestination")(
     function* (destinationPath: string) {
       const normalizedDestination = yield* normalizeDestinationPath(destinationPath);
+      if (
+        (yield* isServerInternalPath(normalizedDestination)) ||
+        (yield* isServerInternalPath(path.dirname(normalizedDestination)))
+      ) {
+        return yield* new SourceControlRepositoryError({
+          operation: "cloneRepository",
+          provider: SourceControlProviderKind.make("unknown"),
+          detail: "Destination path cannot be inside server internal directories.",
+        });
+      }
       if (yield* fileSystem.exists(normalizedDestination)) {
         const entries = yield* fileSystem
           .readDirectory(normalizedDestination, { recursive: false })
@@ -317,6 +352,13 @@ export const make = Effect.gen(function* () {
         operation: "cloneRepository",
         provider,
         detail: "Enter a repository path or clone URL before cloning.",
+      });
+    }
+    if (!isAllowedCloneRemoteUrl(remoteUrl)) {
+      return yield* new SourceControlRepositoryError({
+        operation: "cloneRepository",
+        provider,
+        detail: "Only https://, http://, ssh://, and SCP-style SSH clone URLs are supported.",
       });
     }
 

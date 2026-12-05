@@ -547,6 +547,14 @@ const resolveEditorLaunch = Effect.fn("resolveEditorLaunch")(function* (
   }
 
   const target = input.cwd;
+  if (
+    target.trimStart().startsWith("-") ||
+    (input.projectRoot !== undefined && input.projectRoot.trimStart().startsWith("-")) ||
+    /[\u0000-\u001f\u007f]/.test(target) ||
+    (input.projectRoot !== undefined && /[\u0000-\u001f\u007f]/.test(input.projectRoot))
+  ) {
+    return yield* new ExternalLauncherUnsupportedTargetError({ editor: editorDef.id });
+  }
   let position = input.position;
   if (editorDef.id === "zed" && position?.line !== undefined) {
     // Zed resolves existing paths before positions, so ambiguous spellings must stay literal.
@@ -594,7 +602,26 @@ const resolveEditorLaunch = Effect.fn("resolveEditorLaunch")(function* (
   }
 
   if (input.reveal === true) {
+    if (/["\u0000-\u001f\u007f]/.test(target)) {
+      return yield* new ExternalLauncherUnsupportedTargetError({ editor: editorDef.id });
+    }
     return yield* resolveFileManagerRevealLaunch(target, platform, env, command);
+  }
+
+  const isUncOrUrlTarget =
+    /^(?:\\\\|\/\/)/.test(target) ||
+    (/^[a-z][a-z0-9+.-]+:/i.test(target) && !/^[a-z]:[\\/]/i.test(target));
+  const hasExecutableExtension =
+    /\.(?:exe|bat|cmd|com|ps1|vbs|vbe|js|jse|wsf|wsh|msc|msi|scr|pif|lnk|hta|cpl|jar|app|sh|command)$/i.test(
+      target.trimEnd(),
+    );
+  const targetStat = yield* (yield* FileSystem.FileSystem).stat(target).pipe(Effect.option);
+  if (
+    isUncOrUrlTarget ||
+    hasExecutableExtension ||
+    (Option.isSome(targetStat) && targetStat.value.type !== "Directory")
+  ) {
+    return yield* new ExternalLauncherUnsupportedTargetError({ editor: editorDef.id });
   }
 
   if (platform === "win32") {
@@ -785,6 +812,9 @@ const revealWindowsItem = Effect.fn("externalLauncher.revealWindowsItem")(functi
   target: string,
 ) {
   const command = `${resolveWindowsRoot(yield* readBrowserLaunchEnv)}\\explorer.exe`;
+  if (/["\u0000-\u001f\u007f]/.test(target)) {
+    return yield* new ExternalLauncherUnsupportedTargetError({ editor: "file-manager" });
+  }
   const args = [`/select,"${normalizeWindowsFileManagerPath(target)}"`];
   yield* (yield* WindowsVerbatimSpawn)(command, args).pipe(
     Effect.mapError(

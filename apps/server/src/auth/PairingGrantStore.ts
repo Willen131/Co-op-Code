@@ -259,19 +259,11 @@ export class PairingGrantStore extends Context.Service<
       /** Spendable only after someone trusts `proofKeyThumbprint` as a Coop Connect device. */
       readonly requiresConnectApproval?: boolean;
     }) => Effect.Effect<IssuedBootstrapCredential, BootstrapCredentialInternalError>;
-    /** A device's open or denied request, reused so retries keep one request and one code. */
-    readonly findPendingConnect: (
-      proofKeyThumbprint: string,
-    ) => Effect.Effect<Option.Option<IssuedBootstrapCredential>, BootstrapCredentialInternalError>;
     /** Shows approvers what a waiting device says it is. Only its first description sticks. */
     readonly recordConnectRequestClient: (
       pairingLinkId: string,
       client: AuthClientMetadata,
     ) => Effect.Effect<void, BootstrapCredentialInternalError>;
-    /** Trusts the device key behind a waiting request. False when it is gone or not a request. */
-    readonly approveConnectRequest: (
-      pairingLinkId: string,
-    ) => Effect.Effect<boolean, BootstrapCredentialInternalError>;
     readonly isConnectDeviceTrusted: (
       proofKeyThumbprint: string,
     ) => Effect.Effect<boolean, BootstrapCredentialInternalError>;
@@ -723,23 +715,6 @@ const make = Effect.gen(function* () {
     type: "connectDevicesChanged",
   }).pipe(Effect.asVoid);
 
-  const findPendingConnect: PairingGrantStore["Service"]["findPendingConnect"] = Effect.fn(
-    "PairingGrantStore.findPendingConnect",
-  )(
-    function* (proofKeyThumbprint) {
-      const now = yield* DateTime.now;
-      const row = yield* pairingLinks.findPendingConnect({ proofKeyThumbprint, now });
-      return Option.map(row, (link): IssuedBootstrapCredential => ({
-        id: link.id,
-        credential: link.credential,
-        ...(link.label ? { label: link.label } : {}),
-        proofKeyThumbprint,
-        expiresAt: link.expiresAt,
-      }));
-    },
-    Effect.mapError((cause) => new BootstrapCredentialLookupError({ cause })),
-  );
-
   const recordConnectRequestClient: PairingGrantStore["Service"]["recordConnectRequestClient"] =
     Effect.fn("PairingGrantStore.recordConnectRequestClient")(function* (pairingLinkId, client) {
       const recorded = yield* pairingLinks
@@ -765,32 +740,6 @@ const make = Effect.gen(function* () {
       .trust({ proofKeyThumbprint, client, approvedAt })
       .pipe(Effect.mapError((cause) => new ConnectDevicesError({ operation: "trust", cause })));
     yield* emitConnectDevicesChanged;
-  });
-
-  const approveConnectRequest: PairingGrantStore["Service"]["approveConnectRequest"] = Effect.fn(
-    "PairingGrantStore.approveConnectRequest",
-  )(function* (pairingLinkId) {
-    const now = yield* DateTime.now;
-    const row = yield* pairingLinks
-      .getActiveById({ id: pairingLinkId, now })
-      .pipe(Effect.mapError((cause) => new BootstrapCredentialLookupError({ cause })));
-    if (
-      Option.isNone(row) ||
-      row.value.requiresConnectApproval !== 1 ||
-      row.value.proofKeyThumbprint === null
-    ) {
-      return false;
-    }
-    yield* connectDevices
-      .trust({
-        proofKeyThumbprint: row.value.proofKeyThumbprint,
-        client: row.value.requestedClient,
-        approvedAt: now,
-      })
-      .pipe(Effect.mapError((cause) => new ConnectDevicesError({ operation: "trust", cause })));
-    yield* emitRemoved(pairingLinkId);
-    yield* emitConnectDevicesChanged;
-    return true;
   });
 
   const isConnectDeviceTrusted: PairingGrantStore["Service"]["isConnectDeviceTrusted"] = (
@@ -857,9 +806,7 @@ const make = Effect.gen(function* () {
 
   return PairingGrantStore.of({
     issueOneTimeToken,
-    findPendingConnect,
     recordConnectRequestClient,
-    approveConnectRequest,
     isConnectDeviceTrusted,
     trustConnectDevice,
     listConnectDevices,

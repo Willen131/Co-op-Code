@@ -209,6 +209,9 @@ export function UsageMonitoring({
   const canRefresh = useAtomValue(
     serverEnvironment.refreshUsageMonitor.permissionAtom(environmentId),
   );
+  const canManage = useAtomValue(
+    serverEnvironment.setUsageMonitorCredential.permissionAtom(environmentId),
+  );
   const run = useAtomCommand(serverEnvironment.refreshUsageMonitor, { reportFailure: false });
   const [pending, setPending] = useState<UsageMonitorTier | null>(null);
   const refresh = async (tier: UsageMonitorTier) => {
@@ -244,13 +247,15 @@ export function UsageMonitoring({
           onRefresh={(tier) => void refresh(tier)}
         />
       ))}
-      <Link
-        className="text-sm text-primary hover:underline"
-        to="/settings/usage-monitor"
-        search={{ machine: environmentId }}
-      >
-        {gt("Manage usage providers")}
-      </Link>
+      {canManage && (
+        <Link
+          className="text-sm text-primary hover:underline"
+          to="/settings/usage-monitor"
+          search={{ machine: environmentId }}
+        >
+          {gt("Manage usage providers")}
+        </Link>
+      )}
     </section>
   );
 }

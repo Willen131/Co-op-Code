@@ -349,4 +349,31 @@ describe("ssh command", () => {
       ),
     );
   });
+
+  it.effect("truncates oversized stdout/stderr past maxOutputBytes", () => {
+    const huge = "x".repeat(512);
+    const spawner = ChildProcessSpawner.make(() =>
+      Effect.succeed({
+        ...makeFailedProcess({ stdout: huge, stderr: huge }),
+        exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+      }),
+    );
+    return runSshCommand(
+      { alias: "devbox", hostname: "devbox", username: null, port: null },
+      { maxOutputBytes: 64 },
+    ).pipe(
+      Effect.map((result) => {
+        assert.isTrue(result.stdout.endsWith("\n[output truncated]"));
+        assert.isTrue(result.stderr.endsWith("\n[output truncated]"));
+        assert.isBelow(result.stdout.length, 100);
+      }),
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        ),
+      ),
+    );
+  });
 });

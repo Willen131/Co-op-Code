@@ -191,12 +191,15 @@ const decodeElicitationComplete = Schema.decodeUnknownEffect(
   AcpSchema.CompleteElicitationNotification,
 );
 const parserFactory = RpcSerialization.ndJsonRpc();
+const MAX_NDJSON_LINE_CHARS = 64 * 1024 * 1024;
+
 // ndJsonRpc skips lines that are not JSON. A malformed agent line has to end the
 // session, so frames are split here and each nonblank one goes through the strict codec.
 const makeStrictNdJsonRpcParser = () => {
   const codec = RpcSerialization.jsonRpc().makeUnsafe();
   const decoder = new TextDecoder();
-  let buffer = "";
+  let bufferChunks: string[] = [];
+  let bufferLength = 0;
   const decodeLine = (line: string): ReadonlyArray<AcpDecodedWireMessage> =>
     codec.decode(line).map((message) => ({
       message: normalizeAcpJsonRpcError(
@@ -211,17 +214,56 @@ const makeStrictNdJsonRpcParser = () => {
       const lastNewline = chunk.lastIndexOf("\n");
       // Splitting the whole buffer per chunk is quadratic for multi-megabyte lines.
       if (lastNewline === -1) {
-        buffer += chunk;
+        if (chunk.length > 0) {
+          bufferLength += chunk.length;
+          if (bufferLength > MAX_NDJSON_LINE_CHARS) {
+            bufferChunks = [];
+            bufferLength = 0;
+            throw new Error(`ACP NDJSON line exceeded ${MAX_NDJSON_LINE_CHARS} characters`);
+          }
+          bufferChunks.push(chunk);
+        }
         return [];
       }
-      const lines = (buffer + chunk.slice(0, lastNewline)).split("\n");
-      buffer = chunk.slice(lastNewline + 1);
-      return lines.flatMap((line) => (line.trim() === "" ? [] : decodeLine(line)));
+      const head = chunk.slice(0, lastNewline);
+      let combined: string;
+      if (bufferChunks.length === 0) {
+        combined = head;
+      } else {
+        if (head.length > 0) bufferChunks.push(head);
+        combined = bufferChunks.join("");
+        bufferChunks = [];
+        bufferLength = 0;
+      }
+      if (lastNewline + 1 < chunk.length) {
+        const tail = chunk.slice(lastNewline + 1);
+        bufferChunks = [tail];
+        bufferLength = tail.length;
+      }
+      const results: AcpDecodedWireMessage[] = [];
+      let lineStart = 0;
+      while (lineStart <= combined.length) {
+        const newlineIndex = combined.indexOf("\n", lineStart);
+        const lineEnd = newlineIndex === -1 ? combined.length : newlineIndex;
+        const line = combined.slice(lineStart, lineEnd);
+        if (line.length > 0 && line.trim() !== "") {
+          if (line.length > MAX_NDJSON_LINE_CHARS) {
+            throw new Error(`ACP NDJSON line exceeded ${MAX_NDJSON_LINE_CHARS} characters`);
+          }
+          for (const decoded of decodeLine(line)) results.push(decoded);
+        }
+        if (newlineIndex === -1) break;
+        lineStart = newlineIndex + 1;
+      }
+      return results;
     },
     // A truncated final line is left to the exit status, which explains a crash better.
     end: (): ReadonlyArray<AcpDecodedWireMessage> => {
-      const line = buffer + decoder.decode();
-      buffer = "";
+      const tail = decoder.decode();
+      if (tail.length > 0) bufferChunks.push(tail);
+      const line = bufferChunks.length === 0 ? "" : bufferChunks.join("");
+      bufferChunks = [];
+      bufferLength = 0;
       try {
         return line.trim() === "" ? [] : decodeLine(line);
       } catch {

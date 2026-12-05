@@ -90,9 +90,23 @@ export function createSkillManager({
       await NodeFSP.rm(temp, { force: true });
     }
   }
+  const isUncPath = (value: string) => value.startsWith("\\\\") || value.startsWith("//");
+  const isWithinRoot = (candidate: string, root: string) => {
+    const relative = NodePath.relative(root, candidate);
+    return (
+      relative === "" ||
+      (relative !== ".." &&
+        !relative.startsWith(`..${NodePath.sep}`) &&
+        !NodePath.isAbsolute(relative))
+    );
+  };
   async function allowedRoots(cwd: string) {
     const roots = homeRoots.map((root) => NodePath.join(home, root));
-    if (!NodePath.isAbsolute(cwd) || NodePath.resolve(cwd) === NodePath.parse(cwd).root)
+    if (
+      isUncPath(cwd) ||
+      !NodePath.isAbsolute(cwd) ||
+      NodePath.resolve(cwd) === NodePath.parse(cwd).root
+    )
       return roots;
     const project = NodePath.resolve(cwd);
     const parents = [project];
@@ -110,6 +124,7 @@ export function createSkillManager({
   }
   async function inspect(file: string, roots: string[]) {
     if (
+      isUncPath(file) ||
       !NodePath.isAbsolute(file) ||
       file.split(/[\\/]/).includes("..") ||
       !/^skill\.md$/i.test(NodePath.basename(file))
@@ -117,13 +132,9 @@ export function createSkillManager({
       return null;
     const dir = NodePath.dirname(file);
     const root = roots.find((r) => NodePath.relative(r, NodePath.dirname(dir)) === "");
-    if (
-      !root ||
-      NodePath.basename(dir).startsWith(".") ||
-      !(await stat(root)) ||
-      NodePath.relative(await NodeFSP.realpath(root), root) !== ""
-    )
-      return null;
+    if (!root || NodePath.basename(dir).startsWith(".") || !(await stat(root))) return null;
+    const realRoot = await NodeFSP.realpath(root);
+    if (NodePath.relative(realRoot, root) !== "") return null;
     const linked =
       (await stat(dir))?.isSymbolicLink() || (await stat(dir + suffix))?.isSymbolicLink();
     const target = linked ? dir : file;
@@ -134,12 +145,25 @@ export function createSkillManager({
       ((active && !active.isSymbolicLink()) || (disabled && !disabled.isSymbolicLink()))
     )
       return null;
-    if (
-      linked &&
-      !(await stat(NodePath.join(active ? dir : dir + suffix, NodePath.basename(file))))?.isFile()
-    )
-      return null;
-    if (!linked && ((active && !active.isFile()) || (disabled && !disabled.isFile()))) return null;
+    if (linked) {
+      const linkPath = active ? dir : dir + suffix;
+      const realLink = await NodeFSP.realpath(linkPath).catch(() => null);
+      if (!realLink || isUncPath(realLink) || !isWithinRoot(realLink, realRoot)) return null;
+      if (!(await stat(NodePath.join(linkPath, NodePath.basename(file))))?.isFile()) return null;
+    }
+    if (!linked) {
+      if ((active && !active.isFile()) || (disabled && !disabled.isFile())) return null;
+      const realDir = await NodeFSP.realpath(dir).catch(() => null);
+      if (!realDir || !isWithinRoot(realDir, realRoot)) return null;
+      if (active) {
+        const realActive = await NodeFSP.realpath(target).catch(() => null);
+        if (!realActive || !isWithinRoot(realActive, realRoot)) return null;
+      }
+      if (disabled) {
+        const realDisabled = await NodeFSP.realpath(target + suffix).catch(() => null);
+        if (!realDisabled || !isWithinRoot(realDisabled, realRoot)) return null;
+      }
+    }
     return { target, active: !!active, disabled: !!disabled };
   }
   async function manage(

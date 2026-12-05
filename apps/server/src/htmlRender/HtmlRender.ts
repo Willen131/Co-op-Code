@@ -26,7 +26,6 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import * as Stream from "effect/Stream";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { openMediaFile } from "../assets/MediaFile.ts";
@@ -38,6 +37,7 @@ import * as ServerConfig from "../config.ts";
 import * as HeadlessChrome from "./headlessChrome.ts";
 import * as PreviewBrowser from "../preview/PreviewBrowser.ts";
 import * as PreviewBrowserHost from "../preview/PreviewBrowserHost.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 
 const MIB = 1024 * 1024;
 const MAX_IMAGE_BYTES = 10 * MIB;
@@ -143,15 +143,24 @@ export interface HtmlPreview {
   readonly missingImages?: ReadonlyArray<string>;
 }
 
+export interface HtmlRenderLocalImagePolicy {
+  readonly allowHostPaths?: boolean | undefined;
+  readonly allowedRoots?: ReadonlyArray<string> | undefined;
+}
+
 export class HtmlRender extends Context.Service<
   HtmlRender,
   {
-    readonly prepare: (html: string) => Effect.Effect<string, HtmlRenderPrepareError>;
+    readonly prepare: (
+      html: string,
+      policy?: HtmlRenderLocalImagePolicy,
+    ) => Effect.Effect<string, HtmlRenderPrepareError>;
     readonly publish: (
       input: HtmlRenderSource & {
         readonly threadId: ThreadId;
         readonly title: string;
         readonly height: number;
+        readonly imagePolicy?: HtmlRenderLocalImagePolicy | undefined;
       },
     ) => Effect.Effect<
       HtmlRenderReference,
@@ -164,6 +173,7 @@ export class HtmlRender extends Context.Service<
       input: HtmlRenderSource & {
         readonly width?: number | undefined;
         readonly appearance?: ThemeAppearance | undefined;
+        readonly imagePolicy?: HtmlRenderLocalImagePolicy | undefined;
       },
     ) => Effect.Effect<
       HtmlPreview,
@@ -267,19 +277,90 @@ const afterDoctype = (text: string, from: number) => {
   return -1;
 };
 
-const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (html: string) {
+const readBoundedMediaBytes = Effect.fn("HtmlRender.readBoundedMediaBytes")(function* (
+  realPath: string,
+  maxBytes: number,
+) {
+  return yield* Effect.scoped(
+    Effect.gen(function* () {
+      const file = yield* openMediaFile(realPath).pipe(Effect.orElseSucceed(() => null));
+      if (file === null || file.info.nlink !== 1n) return Option.none<Uint8Array>();
+      const limit = Math.min(Number(file.info.size), maxBytes);
+      return yield* Effect.tryPromise({
+        try: async () => {
+          const buffer = Buffer.alloc(limit);
+          let filled = 0;
+          while (filled < buffer.length) {
+            const { bytesRead } = await file.handle.read(buffer, filled, buffer.length - filled);
+            if (bytesRead === 0) break;
+            filled += bytesRead;
+          }
+          return Option.some<Uint8Array>(buffer.subarray(0, filled));
+        },
+        catch: () => undefined,
+      }).pipe(Effect.orElseSucceed(() => Option.none<Uint8Array>()));
+    }),
+  );
+});
+
+const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (
+  html: string,
+  options: {
+    readonly isServerInternalPath: (filePath: string) => Effect.Effect<boolean>;
+    readonly policy?: HtmlRenderLocalImagePolicy | undefined;
+  },
+) {
   const fileSystem = yield* FileSystem.FileSystem;
+  const pathService = yield* Path.Path;
+  const allowHostPaths = options.policy?.allowHostPaths ?? true;
+  const rawRoots = (options.policy?.allowedRoots ?? []).map((root) => pathService.resolve(root));
+  if (!allowHostPaths && rawRoots.length === 0) {
+    return { html, missing: [] };
+  }
+  const realRoots = (yield* Effect.forEach(
+    rawRoots,
+    (root) => fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => null)),
+    { concurrency: 4 },
+  )).filter((root): root is string => root !== null);
+  const lexicalRoots = [...new Set([...rawRoots, ...realRoots])];
+
   const references = findLocalImages(html);
   const files = yield* Effect.forEach(
     [...new Set(references.map((reference) => reference.path))],
-    (path) =>
-      fileSystem.stat(filePathFor(path)).pipe(
-        Effect.map((info) => ({
-          path,
-          size: info.type === "File" ? Number(info.size) : undefined,
-        })),
-        Effect.orElseSucceed(() => ({ path, size: undefined })),
-      ),
+    (refPath) =>
+      Effect.gen(function* () {
+        const hostPath = filePathFor(refPath);
+        if (!pathService.isAbsolute(hostPath) || isNetworkPath(hostPath)) {
+          return { path: refPath, realPath: undefined, size: undefined, ignored: true };
+        }
+        const resolvedLexical = pathService.resolve(hostPath);
+        if (
+          !allowHostPaths &&
+          !lexicalRoots.some((root) => isWithinRoot(pathService, resolvedLexical, root))
+        ) {
+          return { path: refPath, realPath: undefined, size: undefined, ignored: true };
+        }
+        const realPath = yield* fileSystem
+          .realPath(hostPath)
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (realPath === undefined) {
+          return { path: refPath, realPath: undefined, size: undefined, ignored: false };
+        }
+        if (
+          (!allowHostPaths &&
+            !realRoots.some((root) => isWithinRoot(pathService, realPath, root))) ||
+          (yield* options.isServerInternalPath(realPath))
+        ) {
+          return { path: refPath, realPath: undefined, size: undefined, ignored: true };
+        }
+        const size = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const file = yield* openMediaFile(realPath).pipe(Effect.orElseSucceed(() => null));
+            return file !== null && file.info.nlink === 1n ? Number(file.info.size) : undefined;
+          }),
+        );
+        return { path: refPath, realPath, size, ignored: false };
+      }),
     { concurrency: 8 },
   );
   const oversized = files.find((file) => file.size !== undefined && file.size > MAX_IMAGE_BYTES);
@@ -305,12 +386,10 @@ const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (h
   // Files can grow after stat; bound each read and stop when accumulated images cannot fit.
   let readBytes = 0;
   const images = yield* Effect.forEach(
-    files.filter((file) => file.size !== undefined),
+    files.filter((file) => file.size !== undefined && file.realPath !== undefined),
     (file) =>
       Effect.gen(function* () {
-        const read = yield* fileSystem
-          .stream(filePathFor(file.path), { bytesToRead: MAX_IMAGE_BYTES + 1 })
-          .pipe(Stream.mkUint8Array, Effect.option);
+        const read = yield* readBoundedMediaBytes(file.realPath!, MAX_IMAGE_BYTES + 1);
         if (Option.isNone(read) || !isImageBytes(read.value)) return [];
         const bytes = read.value;
         if (bytes.byteLength > MAX_IMAGE_BYTES) {
@@ -352,7 +431,9 @@ const inlineLocalImages = Effect.fn("HtmlRender.inlineLocalImages")(function* (h
   }
   return {
     html: inlined,
-    missing: files.filter((file) => !dataUris.has(file.path)).map((file) => file.path),
+    missing: files
+      .filter((file) => !file.ignored && !dataUris.has(file.path))
+      .map((file) => file.path),
   };
 });
 
@@ -486,12 +567,18 @@ const make = Effect.gen(function* () {
     "path" in input ? readPageFile(input.path) : Effect.succeed(input.html);
 
   // The bootstrap goes in first so its head scan never runs over inlined image data.
-  const inline = (html: string) =>
-    inlineLocalImages(injectHtmlRenderBootstrap(html)).pipe(Effect.provideContext(services));
+  const inline = (html: string, policy?: HtmlRenderLocalImagePolicy) =>
+    inlineLocalImages(injectHtmlRenderBootstrap(html), {
+      isServerInternalPath,
+      policy,
+    }).pipe(Effect.provideContext(services));
 
-  const prepare = Effect.fn("HtmlRender.prepare")(function* (html: string) {
+  const prepare = Effect.fn("HtmlRender.prepare")(function* (
+    html: string,
+    policy?: HtmlRenderLocalImagePolicy,
+  ) {
     yield* rejectViewportHeight(html);
-    const inlined = yield* inline(html);
+    const inlined = yield* inline(html, policy);
     if (inlined.missing.length > 0) {
       return yield* new HtmlRenderImagesNotFoundError({ paths: inlined.missing });
     }
@@ -503,10 +590,11 @@ const make = Effect.gen(function* () {
       readonly threadId: ThreadId;
       readonly title: string;
       readonly height: number;
+      readonly imagePolicy?: HtmlRenderLocalImagePolicy | undefined;
     },
   ) {
     const source = yield* readSource(input);
-    const html = yield* prepare(source);
+    const html = yield* prepare(source, input.imagePolicy);
     // The `-html` id suffix makes the asset route serve it as a sandboxed text/html document.
     const attachmentId = createAttachmentId(input.threadId, "html");
     const filePath =
@@ -563,6 +651,7 @@ const make = Effect.gen(function* () {
     input: HtmlRenderSource & {
       readonly width?: number | undefined;
       readonly appearance?: ThemeAppearance | undefined;
+      readonly imagePolicy?: HtmlRenderLocalImagePolicy | undefined;
     },
   ) {
     const width = Math.min(
@@ -572,7 +661,7 @@ const make = Effect.gen(function* () {
     const appearance = input.appearance ?? "dark";
     const source = yield* readSource(input);
     yield* rejectViewportHeight(source);
-    const inlined = yield* inline(source);
+    const inlined = yield* inline(source, input.imagePolicy);
     const executable = yield* previewBrowser.executable;
     const theme = htmlRenderTheme(
       appearance === "light" ? COOP_CODE_LIGHT_THEME_COLORS : COOP_CODE_DARK_THEME_COLORS,

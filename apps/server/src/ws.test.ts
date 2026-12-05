@@ -7,11 +7,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
-  AuthAccessReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
   AuthSourceControlWriteScope,
+  CommandId,
+  MOBILE_ACCESS_SUBJECT,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_PROTOCOL_QUERY_PARAM,
   EnvironmentId,
@@ -31,7 +32,6 @@ import {
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
   WsSubscribeServerConfigRpc,
-  type AuthAccessStreamEvent,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2StoredEvent,
@@ -69,6 +69,9 @@ import * as Statement from "effect/sql/Statement";
 import { vi } from "vite-plus/test";
 
 import * as AssetSigner from "./assets/AssetSigner.ts";
+import * as HostProcess from "@coop-code/shared/HostProcess";
+import * as ServerConfigService from "./config.ts";
+import * as MobileAccess from "./mobileAccess/MobileAccess.ts";
 import * as PreviewAutomationBroker from "./mcp/PreviewAutomationBroker.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as AcpRegistryRuntimeCoordinator from "@coop-code/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
@@ -1347,129 +1350,6 @@ it.effect.each([
     ),
 );
 
-it.effect("access changes made while the snapshot loads reach the client after it", () =>
-  Effect.gen(function* () {
-    const pairingChanges = yield* PubSub.unbounded<PairingGrantStore.BootstrapCredentialChange>();
-    const sessionChanges = yield* PubSub.unbounded<SessionStore.SessionCredentialChange>();
-    const subscribed = yield* Queue.unbounded<void>();
-    const subscribe = <A>(changes: PubSub.PubSub<A>) =>
-      Stream.unwrap(
-        PubSub.subscribe(changes).pipe(
-          Effect.tap(() => Queue.offer(subscribed, undefined)),
-          Effect.map(Stream.fromSubscription),
-        ),
-      );
-    const revokedElsewhere = AuthSessionId.make("revoked-elsewhere");
-    const responses = yield* Queue.unbounded<AuthAccessStreamEvent>();
-    const server = yield* RpcServer.makeNoSerialization(WsRpcGroup, {
-      ...WS_RPC_SERVER_OPTIONS,
-      onFromServer: (response) =>
-        response._tag === "Chunk"
-          ? Effect.forEach(
-              response.values,
-              (event) => Queue.offer(responses, event as AuthAccessStreamEvent),
-              {
-                discard: true,
-              },
-            )
-          : Effect.void,
-    }).pipe(
-      Effect.provide(
-        layerWsRpc(
-          {
-            sessionId: AuthSessionId.make("current"),
-            subject: "current",
-            method: "browser-session-cookie",
-            scopes: [],
-          },
-          yield* ServerBrowser.ServerBrowser,
-          () => Effect.void,
-          { secretReferences: true },
-        ).pipe(
-          Layer.merge(RpcAuthorization.layer([AuthAccessReadScope])),
-          Layer.provide(
-            Layer.mergeAll(
-              layerUnusedConfigRpcServices,
-              Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-              Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-              Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-              Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
-              Layer.mock(DirectEndpoints.DirectEndpoints)({}),
-              Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-                namedProjectsRoot: "/unused",
-              }),
-              Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-              Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-              Layer.mock(EnvironmentAuth.EnvironmentAuth)({
-                listPairingLinks: () => Effect.succeed([]),
-                listConnectDevices: () => Effect.succeed([]),
-                // Another client revokes a session after the snapshot read it.
-                listClientSessions: () =>
-                  PubSub.publish(sessionChanges, {
-                    type: "clientRemoved",
-                    sessionId: revokedElsewhere,
-                  }).pipe(Effect.as([])),
-              }),
-              Layer.mock(PairingGrantStore.PairingGrantStore)({
-                streamChanges: subscribe(pairingChanges),
-              }),
-              Layer.mock(SessionStore.SessionStore)({
-                cookieName: "auth-access-test",
-                legacyCookieName: undefined,
-                streamChanges: subscribe(sessionChanges),
-              }),
-            ),
-          ),
-        ),
-      ),
-    );
-    const requestId = RpcMessage.RequestId("auth-access");
-    yield* server.write(0, {
-      _tag: "Request",
-      id: requestId,
-      tag: WS_METHODS.subscribeAuthAccess,
-      payload: {},
-      headers: Headers.empty,
-    });
-    const snapshot = yield* Queue.take(responses);
-    assert.equal(snapshot.type, "snapshot");
-    yield* server.write(0, { _tag: "Ack", requestId });
-    yield* Queue.take(subscribed);
-    yield* Queue.take(subscribed);
-
-    // A later change arrives either way, so a dropped revocation fails as a mismatch.
-    yield* PubSub.publish(pairingChanges, { type: "pairingLinkRemoved", id: "later" });
-    const next = yield* Queue.take(responses);
-    assert.deepEqual(next, {
-      version: 1,
-      revision: 2,
-      type: "clientRemoved",
-      payload: { sessionId: revokedElsewhere },
-    });
-    yield* server.write(0, { _tag: "Ack", requestId });
-    assert.equal((yield* Queue.take(responses)).type, "pairingLinkRemoved");
-    yield* server.write(0, { _tag: "Ack", requestId });
-
-    // Device trust has no incremental event, so a change re-sends the whole snapshot.
-    yield* PubSub.publish(pairingChanges, { type: "connectDevicesChanged" });
-    assert.deepEqual(yield* Queue.take(responses), {
-      version: 1,
-      revision: 4,
-      type: "snapshot",
-      payload: { pairingLinks: [], clientSessions: [], connectDevices: [] },
-    });
-    yield* server.write(0, { _tag: "Interrupt", requestId, interruptors: [] });
-  }).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        Layer.fresh(layerConfigSources),
-        Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
-        Layer.mock(ServerBrowser.ServerBrowser)({}),
-      ),
-    ),
-  ),
-);
-
 it.effect("on-demand clients get provider config without workspace snapshots", () =>
   Effect.gen(function* () {
     const instanceId = ProviderInstanceId.make("claudeAgent");
@@ -2251,7 +2131,7 @@ it.effect.each(["thread", "shell"] as const)(
       const gateReplayRead: Statement.Transformer = (statement) => {
         const [query] = statement.compile();
         // The paged replay read (readApplicationRows), not the stats or high-water queries.
-        if (!gated && /^\s*SELECT\s+sequence,\s+event_id,/.test(query)) {
+        if (!gated && /^\s*SELECT\s+sequence,\s+(?:event_id|aggregate_kind),/.test(query)) {
           gated = true;
           return Deferred.succeed(readStarted, undefined).pipe(
             Effect.andThen(Deferred.await(releaseRead)),
@@ -2707,4 +2587,181 @@ it.effect("ACP session RPCs list a thread missing its history and repair it on i
       ),
     ),
   ),
+);
+
+it.live(
+  "normalizes mobile filesystem.browse paths, blocks traversal/tilde bypasses, and filters private entries",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-mobile-browse-" });
+      const realRoot = yield* fs.realPath(root);
+      const sharedRoot = path.join(realRoot, "shared");
+      const deepDir = path.join(sharedRoot, "a", "b", "c");
+      const outsideDir = path.join(realRoot, "outside");
+      const outsideIcon = path.join(outsideDir, "secret.png");
+      const stateDir = path.join(realRoot, "state");
+      yield* fs.makeDirectory(deepDir, { recursive: true });
+      yield* fs.makeDirectory(outsideDir, { recursive: true });
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* fs.writeFileString(outsideIcon, "png");
+
+      const browseCalls: Array<{ readonly partialPath: string; readonly cwd?: string }> = [];
+      const outsideProjectId = ProjectId.make("outside-proj");
+      const dependencies = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        ServerConfigService.layerTest(realRoot, stateDir),
+        Layer.succeed(HostProcess.HomeDirectory, realRoot),
+        Layer.mock(MobileAccess.MobileAccess)({
+          fileAccess: Effect.succeed({ mode: "folders" as const, roots: [sharedRoot] }),
+        }),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+        Layer.mock(ProjectStore.ProjectStoreV2)({
+          findActiveByWorkspaceRoot: () =>
+            Effect.succeedSome({
+              projectId: outsideProjectId,
+              title: "Outside",
+              workspaceRoot: sharedRoot,
+              faviconPath: outsideIcon,
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-23T00:00:00.000Z",
+              deletedAt: null,
+            } as never),
+        }),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: () =>
+            Effect.succeedSome({
+              id: outsideProjectId,
+              title: "Outside",
+              workspaceRoot: outsideDir,
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-23T00:00:00.000Z",
+              deletedAt: null,
+            }),
+        }),
+        Layer.mock(WorkspaceEntries.WorkspaceEntries)({
+          browse: (input) =>
+            Effect.sync(() => {
+              browseCalls.push({
+                partialPath: input.partialPath,
+                ...(input.cwd !== undefined ? { cwd: input.cwd } : {}),
+              });
+              return {
+                parentPath: path.join(sharedRoot, "a", "b"),
+                entries: [
+                  { name: "c", fullPath: deepDir },
+                  { name: ".git", fullPath: path.join(sharedRoot, "a", "b", ".git") },
+                  {
+                    name: "secrets.json",
+                    fullPath: path.join(sharedRoot, "a", "b", "secrets.json"),
+                  },
+                  { name: "AppData", fullPath: path.join(sharedRoot, "a", "b", "AppData") },
+                ],
+              };
+            }),
+        }),
+      ).pipe(Layer.provideMerge(Layer.fresh(layerConfigSources)));
+
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("mobile-session"),
+              subject: MOBILE_ACCESS_SUBJECT,
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            },
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: false },
+          ).pipe(
+            Layer.merge(
+              RpcAuthorization.layer(
+                [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                MOBILE_ACCESS_SUBJECT,
+              ),
+            ),
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+
+      // Traversal out of shared root is blocked before reaching WorkspaceEntries.
+      const traversal = yield* client[WS_METHODS.filesystemBrowse]({
+        cwd: deepDir,
+        partialPath: "x/../../../../../",
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(traversal));
+
+      // Unshared tilde cwd is blocked.
+      const tilde = yield* client[WS_METHODS.filesystemBrowse]({
+        cwd: "~",
+        partialPath: "outside/",
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(tilde));
+
+      // Relative path without cwd is blocked (never falls back to process.cwd()).
+      const missingCwd = yield* client[WS_METHODS.filesystemBrowse]({
+        partialPath: "sub/",
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(missingCwd));
+      assert.deepEqual(browseCalls, []);
+
+      // Valid shared browse receives canonicalized absolute partialPath and filters private entries.
+      const allowed = yield* client[WS_METHODS.filesystemBrowse]({
+        cwd: path.join(sharedRoot, "a"),
+        partialPath: "b/",
+      });
+      assert.equal(browseCalls.length, 1);
+      assert.equal(browseCalls[0]!.partialPath, `${path.join(sharedRoot, "a", "b")}${path.sep}`);
+      assert.deepEqual(
+        allowed.entries.map((entry) => entry.name),
+        ["c"],
+      );
+
+      // SEC-01: mobile projectsMutate rejects unshared workspaceRoot and unshared delete.
+      const badCreate = yield* client[WS_METHODS.projectsMutate]({
+        type: "project.create",
+        commandId: CommandId.make("mobile-create-1"),
+        projectId: outsideProjectId,
+        title: "Outside",
+        workspaceRoot: outsideDir,
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(badCreate));
+
+      const badDelete = yield* client[WS_METHODS.projectsMutate]({
+        type: "project.delete",
+        commandId: CommandId.make("mobile-delete-1"),
+        projectId: outsideProjectId,
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(badDelete));
+
+      // SEC-01: mobile assetsCreateUrl rejects project-favicon pointing outside shared roots.
+      const badFavicon = yield* client[WS_METHODS.assetsCreateUrl]({
+        resource: { _tag: "project-favicon", cwd: sharedRoot },
+      }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(badFavicon));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
 );

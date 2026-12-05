@@ -32,16 +32,6 @@ export function isTaskInProgress(status: TaskProgressStatus): boolean {
   );
 }
 
-export function currentTaskSteps(
-  plans: ThreadStructure["plans"],
-  runId: RunId | null,
-): readonly OrchestrationV2PlanStep[] {
-  const plan = plans.findLast(
-    (entry) => entry.kind === "todo_list" && entry.runId === runId && entry.status !== "superseded",
-  );
-  return plan?.kind === "todo_list" ? plan.steps : [];
-}
-
 export type Activity = Extract<
   ThreadStructureTurnItem,
   {
@@ -75,6 +65,8 @@ export function taskActivityStatus(item: Activity, stepStatus?: TaskProgressStat
 
 export interface TaskProgress {
   readonly deferredWork?: TaskProgressDeferredWork;
+  readonly previousPlan?: boolean;
+  readonly phase?: "reasoning" | "assistant_message" | "waiting";
   readonly activity: Activity | null;
   readonly approvalDetail: string | null;
   readonly status: TaskProgressStatus | null;
@@ -94,12 +86,25 @@ export interface TaskProgress {
 type Todo = Extract<ThreadStructureTurnItem, { type: "todo_list" }>;
 type Plan = Extract<ThreadStructure["plans"][number], { kind: "todo_list" }>;
 type Node = ThreadStructure["nodes"][number];
-type Run = Pick<ThreadStructure["runs"][number], "id" | "userMessageId" | "status" | "completedAt">;
+type Run = Pick<
+  ThreadStructure["runs"][number],
+  | "id"
+  | "userMessageId"
+  | "status"
+  | "completedAt"
+  | "manualContinuationOfRunId"
+  | "usageLimitContinuationOfRunId"
+  | "restartContinuationOfRunId"
+  | "delegatedCompletion"
+  | "freshContext"
+>;
 type ProgressSource = Pick<ThreadStructure, "plans" | "turnItems" | "nodes" | "subagents"> & {
   readonly runs: readonly Run[];
+  readonly messages?: ThreadStructure["messages"] | undefined;
 };
 interface RunWork {
   deferredWork?: { threadId: ThreadId; anchors: { id: string; cursor: string; ordinal: number }[] };
+  phase?: "reasoning" | "assistant_message";
   readonly plans: Plan[];
   readonly snapshots: Todo[];
   readonly activities: Activity[];
@@ -388,6 +393,7 @@ export function indexTaskProgress(
   source: ProgressSource,
   visibility: ToolCallVisibility,
   nativeChild = false,
+  childThread = nativeChild,
 ) {
   type Owner = RunId | Node;
   const byRun = new Map<Owner, RunWork>();
@@ -454,6 +460,12 @@ export function indexTaskProgress(
       // Earlier history pages can restore a turn's prompt without its run record.
       const held = ownersByPrompt.get(item.messageId);
       ownersByPrompt.set(item.messageId, held === undefined || held === owner ? owner : null);
+    } else if (
+      childThread &&
+      (item.type === "reasoning" || item.type === "assistant_message") &&
+      item.streaming
+    ) {
+      workFor(owner).phase = item.type;
     } else if (item.type === "todo_list") workFor(owner).snapshots.push(item);
     else if (isActivity(item) && visibleActivity(item, visibility)) {
       const work = workFor(owner);
@@ -480,6 +492,44 @@ export function indexTaskProgress(
     const owner = ownerOf(child.runId, child.parentNodeId);
     if (owner) workFor(owner).subagents.push(child);
   }
+  const wakeParents = new Map(
+    source.messages?.flatMap((message) =>
+      message.delegatedCompletion
+        ? [[message.id, message.delegatedCompletion.parentRunId] as const]
+        : [],
+    ),
+  );
+  const parentRun = new Map<RunId, RunId>();
+  const indexedRuns = new Set<RunId>();
+  const continuedRuns = new Set<RunId>();
+  const planContext = new Map<RunId, RunId>();
+  let lastPlan: RunId | undefined;
+  for (const run of source.runs) {
+    if (run.freshContext) lastPlan = undefined;
+    const delivery = run.delegatedCompletion?.delivery;
+    if (delivery) wakeParents.set(delivery.messageId, run.id);
+    const parent =
+      run.manualContinuationOfRunId ??
+      run.restartContinuationOfRunId ??
+      run.usageLimitContinuationOfRunId ??
+      wakeParents.get(run.userMessageId);
+    if (parent && indexedRuns.has(parent) && !run.freshContext) {
+      parentRun.set(run.id, parent);
+      if (run.status !== "queued") continuedRuns.add(parent);
+    }
+    indexedRuns.add(run.id);
+    const work = byRun.get(run.id);
+    if (work && (work.plans.length || work.snapshots.length)) {
+      const plan = planSnapshots(work).findLast((s) => !s.superseded);
+      lastPlan =
+        plan?.steps.some((step) => step.status !== "completed") && run.status !== "rolled_back"
+          ? run.id
+          : undefined;
+    } else if (lastPlan && work?.subagents.length) {
+      // Manual follow-ups carry no task identity. Show the preceding plan as context only.
+      planContext.set(run.id, lastPlan);
+    } else if (!parent) lastPlan = undefined;
+  }
   const progressFor = (
     owner: Owner | undefined,
     status: TaskProgressStatus | null,
@@ -488,7 +538,31 @@ export function indexTaskProgress(
   ): TaskProgress | null => {
     if (visibility === "zen") return null;
     const work = owner && byRun.get(owner);
-    const snapshots = work && planSnapshots(work);
+    let planOwner = owner;
+    const chain: RunWork[] = [];
+    let planWork: RunWork | undefined;
+    let cursor = owner;
+    // parentRun links only to earlier indexed runs, so the chain cannot cycle.
+    while (cursor !== undefined) {
+      const member = byRun.get(cursor);
+      if (member) {
+        chain.push(member);
+        if (!planWork && (member.plans.length || member.snapshots.length)) {
+          planOwner = cursor;
+          planWork = member;
+        }
+      }
+      planOwner = planWork ? planOwner : cursor;
+      cursor = typeof cursor === "string" ? parentRun.get(cursor) : undefined;
+    }
+    const previous =
+      !planWork && typeof planOwner === "string" ? planContext.get(planOwner) : undefined;
+    if (previous) {
+      planOwner = previous;
+      planWork = byRun.get(previous);
+    }
+    chain.reverse();
+    const snapshots = planWork && planSnapshots(planWork);
     const current =
       snapshots?.findLast((s) => !s.superseded) ?? (historical ? snapshots?.at(-1) : undefined);
     const run = typeof owner === "string" ? runs.get(owner) : owner;
@@ -497,26 +571,46 @@ export function indexTaskProgress(
       : status && isTaskInProgress(status)
         ? Infinity
         : null;
-    const experts = work?.experts ?? [];
+    const experts = chain.flatMap((member) => member.experts);
     const activity =
       status && isTaskInProgress(status) && !approval && work
         ? currentRunActivity(work.activities)
         : null;
-    const subagents = work?.subagents ?? [];
-    if (!current?.steps.length && !experts.length && !subagents.length && !activity && !approval)
+    const subagents = chain.flatMap((member) => member.subagents);
+    const phase =
+      childThread && status && isTaskInProgress(status)
+        ? (work?.phase ??
+          (!activity && !current?.steps.length && !subagents.length && !experts.length && !approval
+            ? "waiting"
+            : undefined))
+        : undefined;
+    if (
+      !current?.steps.length &&
+      !experts.length &&
+      !subagents.length &&
+      !activity &&
+      !approval &&
+      !phase
+    )
       return null;
+    const planRun = typeof planOwner === "string" ? runs.get(planOwner) : planOwner;
+    const endOfPlanRun = planRun?.completedAt
+      ? DateTime.toEpochMillis(planRun.completedAt)
+      : runEnd;
     let records: TaskProgress["stepActivities"] | undefined;
     return {
       status,
+      ...(previous ? { previousPlan: true } : {}),
+      ...(phase ? { phase } : {}),
       waitingForApproval: approval !== null,
       approvalDetail: approval?.detail ?? approval?.reason ?? approval?.appName ?? null,
       activity,
       steps: current?.steps ?? [],
-      ...(current?.steps.length && work?.deferredWork
+      ...(current?.steps.length && planWork?.deferredWork
         ? {
             deferredWork: {
-              threadId: work.deferredWork.threadId,
-              anchors: work.deferredWork.anchors
+              threadId: planWork.deferredWork.threadId,
+              anchors: planWork.deferredWork.anchors
                 .toSorted((a, b) => a.ordinal - b.ordinal)
                 .map(({ id, cursor }) => ({ id, cursor })),
             },
@@ -526,14 +620,14 @@ export function indexTaskProgress(
       experts,
       get stepActivities() {
         return (records ??=
-          current && work && snapshots
+          current && planWork && snapshots
             ? stepRecords(
-                work,
+                planWork,
                 snapshots,
                 current,
                 nodes,
-                typeof owner === "string" ? owner : null,
-                runEnd,
+                typeof planOwner === "string" ? planOwner : null,
+                endOfPlanRun,
               )
             : new Map());
       },
@@ -551,6 +645,7 @@ export function indexTaskProgress(
     forMessage(messageId: MessageId, footerRunId: RunId | null) {
       const owner = ownersByPrompt.get(messageId);
       if (!owner || owner === (footerRunId ?? latestRoot)) return null;
+      if (typeof owner === "string" && continuedRuns.has(owner)) return null;
       if (!history.has(owner)) {
         const status = typeof owner === "string" ? runs.get(owner)?.status : owner.status;
         history.set(owner, progressFor(owner, status ?? null, null, true));
@@ -561,21 +656,27 @@ export function indexTaskProgress(
 }
 
 export function useTaskProgress(
-  source: ProgressSource | null,
+  source: ThreadStructure | null,
   visibility: ToolCallVisibility,
   nativeChild: boolean,
   runId: RunId | null,
   status: TaskProgressStatus | null,
   approval: ThreadPendingApproval | null,
 ) {
-  const { plans, runs, nodes, turnItems, subagents } = source ?? {};
+  const childThread = nativeChild || source?.thread.lineage.relationshipToParent === "subagent";
+  const { plans, runs, nodes, turnItems, subagents, messages } = source ?? {};
   // oxlint-disable-next-line coop/no-manual-memo -- The compiled chat otherwise reindexes all loaded work during unrelated renders.
   const index = useMemo(
     () =>
       plans && runs && nodes && turnItems && subagents && visibility !== "zen"
-        ? indexTaskProgress({ plans, runs, nodes, turnItems, subagents }, visibility, nativeChild)
+        ? indexTaskProgress(
+            { plans, runs, nodes, turnItems, subagents, messages },
+            visibility,
+            nativeChild,
+            childThread,
+          )
         : null,
-    [plans, runs, nodes, turnItems, subagents, visibility, nativeChild],
+    [plans, runs, nodes, turnItems, subagents, messages, visibility, nativeChild, childThread],
   );
   // oxlint-disable-next-line coop/no-manual-memo -- Mounted history rows subscribe to this lookup by identity.
   const historicalTaskProgress = useCallback(

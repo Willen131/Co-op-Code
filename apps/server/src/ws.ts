@@ -27,14 +27,11 @@ import { subscribeChatGptHandoff } from "./provider/CodexChatGptHandoff.ts";
 import {
   AcpRegistryOperationError,
   CommandId,
-  authScopeResponse,
-  AuthAccessStreamError,
-  type AuthAccessStreamEvent,
+  MOBILE_ACCESS_SUBJECT,
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
-  AuthSessionId,
   type DiscoveredLocalServerList,
   type EditorId,
   type FileManagerRevealKind,
@@ -76,7 +73,6 @@ import {
   ProjectMutationError,
   ProviderUploadFeedbackError,
   ProviderSetupError,
-  RelayClientInstallFailedError,
   type ServerConfig as ClientServerConfig,
   type ServerConfigStreamEvent,
   type ServerLifecycleStreamEvent,
@@ -121,7 +117,6 @@ import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts"
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
-import * as GuestShareService from "./guest/GuestShareService.ts";
 import {
   bufferShellLiveStream,
   coalesceShellApplicationEvents,
@@ -237,13 +232,9 @@ import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
-import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
-import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
-import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import { UsageMonitor } from "./usage/UsageMonitor.ts";
-import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
 import * as TriageService from "./triage/TriageService.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as IssueService from "./issue/IssueService.ts";
@@ -264,9 +255,13 @@ import * as SourceControlProviderRegistry from "./sourceControl/SourceControlPro
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "./vcs/VcsDriverRegistry.ts";
 import * as VcsProjectConfig from "./vcs/VcsProjectConfig.ts";
-import * as PairingGrantStore from "./auth/PairingGrantStore.ts";
 import * as SessionStore from "./auth/SessionStore.ts";
 import * as MobileAccess from "./mobileAccess/MobileAccess.ts";
+import {
+  isAllowedMobileSharedTarget,
+  isMobileProjectMutationAllowed,
+  isSafeMobileEntryName,
+} from "./mobileAccess/sharedFiles.ts";
 import { isMobileTransport } from "./mobileAccess/request.ts";
 import { failEnvironmentAuthInvalid, failEnvironmentInternal } from "./auth/http.ts";
 import * as SourceControlRateLimit from "@coop-code/source-control-core/server/SourceControlRateLimit";
@@ -736,49 +731,6 @@ const isOtherWsRpc = (rpc: ServerWsRpc): rpc is Exclude<ServerWsRpc, SplitWsRpc>
 const serverWsRpcs = Array.from(ServerWsRpcGroup.requests.values());
 const SplitWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isSplitWsRpc));
 const OtherWsRpcGroup = RpcGroup.make(...serverWsRpcs.filter(isOtherWsRpc));
-function toAuthAccessStreamEvent(
-  change: Exclude<
-    PairingGrantStore.BootstrapCredentialChange | SessionStore.SessionCredentialChange,
-    { readonly type: "connectDevicesChanged" }
-  >,
-  revision: number,
-  currentSessionId: AuthSessionId,
-): AuthAccessStreamEvent {
-  switch (change.type) {
-    case "pairingLinkUpserted":
-      return {
-        version: 1,
-        revision,
-        type: "pairingLinkUpserted",
-        payload: { ...change.pairingLink, ...authScopeResponse(change.pairingLink.scopes) },
-      };
-    case "pairingLinkRemoved":
-      return {
-        version: 1,
-        revision,
-        type: "pairingLinkRemoved",
-        payload: { id: change.id },
-      };
-    case "clientUpserted":
-      return {
-        version: 1,
-        revision,
-        type: "clientUpserted",
-        payload: {
-          ...change.clientSession,
-          ...authScopeResponse(change.clientSession.scopes),
-          current: change.clientSession.sessionId === currentSessionId,
-        },
-      };
-    case "clientRemoved":
-      return {
-        version: 1,
-        revision,
-        type: "clientRemoved",
-        payload: { sessionId: change.sessionId },
-      };
-  }
-}
 
 function hasCompatibleOrchestrationProtocol(url: URL): boolean {
   return (
@@ -1331,7 +1283,7 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
       // Read before replying: the range is budgeted above, and a prune pass during the read
       // publishes its boundary first, so the recheck below catches deleted rows.
       const replayed = yield* applicationEvents
-        .readApplicationEvents({
+        .readShellEventHeaders({
           afterSequence: input.afterSequence,
           throughSequence: highWater,
           // A row a newer build wrote (e.g. after a downgrade) must not fail
@@ -1339,7 +1291,44 @@ export const subscribeOrchestrationV2Shell = Effect.fn("ws.orchestrationV2.subsc
           // highWater, so a dropped row never hides later events.
           skipUnknownEventTypes: true,
         })
-        .pipe(Stream.filter(filterSubagentTranscript), Stream.runCollect);
+        .pipe(
+          Stream.filter((header) => {
+            if (header.aggregateKind === "project") return true;
+            if (header.eventType === "thread.created") {
+              if (header.relationshipToParent === "subagent") {
+                subagentThreadIds.add(header.threadId);
+              }
+              return true;
+            }
+            if (header.eventType === "thread.deleted") return true;
+            if (
+              header.eventType === "turn-item.updated" &&
+              (header.turnItemType === "secret_request" ||
+                header.turnItemType === "link_request" ||
+                header.turnItemType === "user_message")
+            ) {
+              return true;
+            }
+            return !(
+              subagentThreadIds.has(header.threadId) &&
+              (header.eventType === "node.updated" ||
+                header.eventType === "turn-item.updated" ||
+                header.eventType === "provider-turn.updated" ||
+                header.eventType === "message.updated")
+            );
+          }),
+          Stream.map((header): ShellApplicationEvent =>
+            header.aggregateKind === "project"
+              ? {
+                  aggregateKind: "project",
+                  aggregateId: header.aggregateId,
+                  type: header.type,
+                  sequence: header.sequence,
+                }
+              : { sequence: header.sequence, event: { threadId: header.threadId } },
+          ),
+          Stream.runCollect,
+        );
       if (
         input.afterSequence < highWater &&
         input.afterSequence < (yield* applicationEvents.prunedThroughSequence)
@@ -1417,7 +1406,6 @@ export const layerWsRpc = (
       const providerSessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const scheduledTasks = yield* ScheduledTasks.ScheduledTaskService;
       const secretRequests = yield* SecretRequests.SecretRequests;
-      const guestShares = yield* GuestShareService.GuestShareService;
       const pullRequests = yield* PullRequestService.PullRequestService;
       const issues = yield* IssueService.IssueService;
       const threadIssues = yield* ThreadIssueService.ThreadIssueService;
@@ -1482,7 +1470,6 @@ export const layerWsRpc = (
       const providerMaintenanceRunner = yield* ProviderMaintenanceRunner.ProviderMaintenanceRunner;
       const providerAuth = yield* ProviderAuthService.ProviderAuthService;
       const providerInstallation = yield* ProviderInstallation.ProviderInstallation;
-      const serverSelfUpdate = yield* ServerSelfUpdate.ServerSelfUpdate;
       const config = yield* ServerConfig.ServerConfig;
       const lifecycleEvents = yield* ServerLifecycleEvents.ServerLifecycleEvents;
       const storageCleanup = yield* StorageCleanup.StorageCleanup;
@@ -1515,7 +1502,6 @@ export const layerWsRpc = (
       const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
       const sourceControlDiscovery = yield* SourceControlDiscovery.SourceControlDiscovery;
       const secretCheck = yield* SecretCheck.SecretCheck;
-      const otlpEndpointCheck = yield* OtlpEndpointCheck.OtlpEndpointCheck;
       const textGenerators = yield* TextGenerators.TextGenerators;
       const sourceControlRepositories =
         yield* SourceControlRepositoryService.SourceControlRepositoryService;
@@ -1523,13 +1509,8 @@ export const layerWsRpc = (
       const withPullRequestViewer = pullRequests.withRoutingCredential;
       // The panel's reads for a pull request the user opened go out during a rate-limit pause.
       const openedPullRequestRead = Effect.provideService(SourceControlRateLimit.Interactive, true);
-      const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
-      const sessions = yield* SessionStore.SessionStore;
-      const processDiagnostics = yield* ProcessDiagnostics.ProcessDiagnostics;
       const triage = yield* TriageService.TriageService;
       const hostResources = yield* HostResources.HostResources;
-      const processResourceMonitor = yield* ProcessResourceMonitor.ProcessResourceMonitor;
-      const resourceTelemetry = yield* ResourceTelemetry.ResourceTelemetry;
       // Webhook URLs start agents; expose them only to operate-scoped sessions while keeping tasks readable.
       const withVisibleWebhookUrls = (result: ScheduledTaskListResult): ScheduledTaskListResult =>
         currentSession.scopes.includes(AuthOrchestrationOperateScope)
@@ -1737,19 +1718,6 @@ export const layerWsRpc = (
         yield* providerRegistry.refreshInstance(input.instanceId);
         return { disabled: true } as const;
       });
-      const loadAuthAccessSnapshot = () =>
-        Effect.all({
-          pairingLinks: serverAuth.listPairingLinks(),
-          clientSessions: serverAuth.listClientSessions(currentSessionId),
-          connectDevices: serverAuth.listConnectDevices(),
-        }).pipe(
-          Effect.mapError(
-            (error) =>
-              new AuthAccessStreamError({
-                message: error.message,
-              }),
-          ),
-        );
 
       const loadServerConfig = Effect.fn("ws.loadServerConfig")(function* (options: {
         readonly usageLimitsCommand: boolean;
@@ -1920,7 +1888,6 @@ export const layerWsRpc = (
         [WS_METHODS.issuesTemplates]: (input) => issues.templates(input),
         [WS_METHODS.issuesCandidates]: (input) => issues.candidates(input),
         [WS_METHODS.issuesLinkedThreads]: (input) => threadIssues.linkedThreads(input),
-        [WS_METHODS.issuesCreate]: (input) => issues.create(input),
         [WS_METHODS.issuesComment]: (input) => issues.comment(input),
         [WS_METHODS.issuesUpdate]: (input) => issues.update(input),
         [WS_METHODS.issuesSetState]: (input) => issues.setState(input),
@@ -2274,10 +2241,6 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
             Effect.andThen(scheduledTasks.rotateWebhookToken(input)),
           ),
-        [WS_METHODS.guestShareCreate]: (input) =>
-          Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-            Effect.andThen(guestShares.create(input)),
-          ),
         [WS_METHODS.secretsAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(secretRequests.answer(input)),
@@ -2601,12 +2564,6 @@ export const layerWsRpc = (
         [WS_METHODS.providerInstallCancel]: (input) => providerInstallation.cancel(input),
         [WS_METHODS.providerInstallSubscribe]: (input) => providerInstallation.subscribe(input),
         [WS_METHODS.providerInstallRemove]: (input) => providerInstallation.remove(input),
-        [WS_METHODS.serverUpdateServer]: (input) => serverSelfUpdate.update(input),
-        [WS_METHODS.serverGetNpmRelease]: () => Effect.succeed(null),
-        [WS_METHODS.serverUpdateServerWithProgress]: (input) =>
-          ServerSelfUpdate.updateProgressStream(serverSelfUpdate, input),
-        [WS_METHODS.serverCommitDesktopUpdate]: (input) =>
-          serverSelfUpdate.commitDesktopUpdate(input.requestId),
         [WS_METHODS.serverUpsertKeybinding]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (rule) {
@@ -2645,8 +2602,6 @@ export const layerWsRpc = (
         [WS_METHODS.peerLinksList]: (_input) =>
           peerLinks.list.pipe(Effect.map((links) => ({ links }))),
         [WS_METHODS.peerLinksLink]: (input) => peerLinks.link(input),
-        [WS_METHODS.peerLinksUnlink]: ({ environmentId }) =>
-          peerLinks.unlink(environmentId).pipe(Effect.map((removed) => ({ removed }))),
         [WS_METHODS.peerLinksAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input)),
@@ -2667,17 +2622,7 @@ export const layerWsRpc = (
           }),
         [WS_METHODS.serverDiscoverSourceControl]: (_input) => sourceControlDiscovery.discover,
         [WS_METHODS.serverCheckSecretSource]: (input) => secretCheck.check(input.source),
-        [WS_METHODS.serverGetTraceDiagnostics]: (_input) =>
-          TraceDiagnostics.readTraceDiagnostics({
-            traceFilePath: config.serverTracePath,
-            maxFiles: config.traceMaxFiles,
-          }),
-        [WS_METHODS.serverGetProcessDiagnostics]: (_input) => processDiagnostics.read,
         [WS_METHODS.serverGetHostResources]: (_input) => hostResources.read,
-        [WS_METHODS.serverGetProcessResourceHistory]: (input) =>
-          processResourceMonitor.readHistory(input),
-        [WS_METHODS.serverGetResourceTelemetryHistory]: (input) =>
-          resourceTelemetry.readHistory(input),
         [WS_METHODS.serverGetUsageSummary]: (input) => usage.readSummary(input),
         [WS_METHODS.serverUsageMonitor]: () =>
           Stream.unwrap(UsageMonitor.use((monitor) => Effect.succeed(monitor.snapshots))),
@@ -2687,11 +2632,8 @@ export const layerWsRpc = (
           UsageMonitor.use((monitor) => monitor.setCredential(input)),
         [WS_METHODS.serverClearUsageMonitor]: () => UsageMonitor.use((monitor) => monitor.clear),
         [WS_METHODS.serverRefreshUsageRates]: (_input) => usage.refreshRates,
-        [WS_METHODS.serverRetryResourceTelemetry]: (_input) => resourceTelemetry.retry,
-        [WS_METHODS.serverCheckOtlpEndpoint]: (input) => otlpEndpointCheck.check(input),
         [WS_METHODS.serverListTextGeneratorModels]: (input) => textGenerators.listModels(input),
         [WS_METHODS.serverPrepareTriage]: (input) => triage.prepare(input),
-        [WS_METHODS.serverSignalProcess]: (input) => processDiagnostics.signal(input),
         [WS_METHODS.serverReportClientActivity]: (input, metadata) =>
           Ref.update(rpcClientIds, (clientIds) => {
             const next = new Set(clientIds);
@@ -2705,23 +2647,6 @@ export const layerWsRpc = (
                 input,
               ),
             ),
-          ),
-        [WS_METHODS.cloudGetRelayClientStatus]: Effect.fn("ws.cloudGetRelayClientStatus")(
-          function* () {
-            return {
-              status: "unsupported" as const,
-              platform: yield* HostProcess.Platform,
-              arch: yield* HostProcess.Architecture,
-              version: "",
-            };
-          },
-        ),
-        [WS_METHODS.cloudInstallRelayClient]: () =>
-          Stream.fail(
-            new RelayClientInstallFailedError({
-              reason: "managed_by_policy",
-              message: "Managed tunnels are disabled in this build.",
-            }),
           ),
         [WS_METHODS.pullRequestsList]: (input) => pullRequests.list(input),
         [WS_METHODS.pullRequestsListStats]: (input) => pullRequests.listStats(input),
@@ -2816,14 +2741,11 @@ export const layerWsRpc = (
           withPullRequestViewer(input, pullRequests.setLabels(input)),
         [WS_METHODS.sourceControlLookupRepository]: (input) =>
           sourceControlRepositories.lookupRepository(input),
-        [WS_METHODS.sourceControlCloneRepository]: (input) =>
-          sourceControlRepositories.cloneRepository(input),
         [WS_METHODS.sourceControlSignInStart]: (input) => sourceControlSignIn.start(input),
         [WS_METHODS.sourceControlSignInWait]: (input) => sourceControlSignIn.wait(input),
         [WS_METHODS.sourceControlSignInCancel]: (input) => sourceControlSignIn.cancel(input),
         [WS_METHODS.sourceControlAppAccess]: (input) => sourceControlSignIn.access(input),
         [WS_METHODS.sourceControlStarred]: (input) => sourceControlSignIn.starred(input),
-        [WS_METHODS.sourceControlStar]: (input) => sourceControlSignIn.star(input),
         [WS_METHODS.projectCloneStart]: (input) =>
           projectCloneTracker.start(input, {
             createProject: (project) =>
@@ -2969,8 +2891,17 @@ export const layerWsRpc = (
                 }),
             ),
           ),
-        [WS_METHODS.projectsMutate]: (mutation) =>
-          startup.enqueueCommand(mutateProject(mutation)).pipe(
+        [WS_METHODS.projectsMutate]: Effect.fnUntraced(function* (mutation) {
+          if (
+            currentSession.subject === MOBILE_ACCESS_SUBJECT &&
+            !(yield* isMobileProjectMutationAllowed(mutation, projectService.getById))
+          ) {
+            return yield* new ProjectMutationError({
+              commandId: mutation.commandId,
+              message: "Path is outside shared mobile directories.",
+            });
+          }
+          return yield* startup.enqueueCommand(mutateProject(mutation)).pipe(
             Effect.mapError(
               (cause) =>
                 new ProjectMutationError({
@@ -2982,11 +2913,66 @@ export const layerWsRpc = (
                   cause,
                 }),
             ),
-          ),
+          );
+        }),
         [WS_METHODS.shellOpenInEditor]: (input) => externalLauncher.launchEditor(input),
         [WS_METHODS.filesystemGetMetadata]: (input) => workspaceFileSystem.getMetadata(input),
-        [WS_METHODS.filesystemBrowse]: (input) =>
-          workspaceEntries.browse(input).pipe(
+        [WS_METHODS.filesystemBrowse]: Effect.fnUntraced(function* (input) {
+          let browseInput = input;
+          if (currentSession.subject === MOBILE_ACCESS_SUBJECT) {
+            const path = yield* Path.Path;
+            const home = yield* HostProcess.HomeDirectory;
+            const expandTilde = (value: string) =>
+              value === "~"
+                ? home
+                : value.startsWith("~/") || value.startsWith("~\\")
+                  ? path.join(home, value.slice(2))
+                  : value;
+            const rawPartial = input.partialPath.trim();
+            const expandedPartial = expandTilde(rawPartial);
+            let resolvedTarget: string;
+            if (path.isAbsolute(expandedPartial)) {
+              resolvedTarget = path.resolve(expandedPartial);
+            } else {
+              const rawCwd = input.cwd?.trim();
+              if (!rawCwd) {
+                return yield* new FilesystemBrowseError({
+                  ...input,
+                  failure: "read_directory_failed",
+                });
+              }
+              const expandedCwd = expandTilde(rawCwd);
+              if (!path.isAbsolute(expandedCwd)) {
+                return yield* new FilesystemBrowseError({
+                  ...input,
+                  failure: "read_directory_failed",
+                });
+              }
+              resolvedTarget = path.resolve(expandedCwd, expandedPartial);
+            }
+            const endsWithSep = /[\\/]$/.test(rawPartial) || rawPartial === "~";
+            const parentPath = endsWithSep ? resolvedTarget : path.dirname(resolvedTarget);
+            if (!(yield* isAllowedMobileSharedTarget(parentPath, "directory"))) {
+              return yield* new FilesystemBrowseError({
+                ...input,
+                failure: "read_directory_failed",
+              });
+            }
+            const normalizedPartialPath =
+              endsWithSep && !resolvedTarget.endsWith(path.sep)
+                ? `${resolvedTarget}${path.sep}`
+                : resolvedTarget;
+            browseInput = { ...input, partialPath: normalizedPartialPath };
+          }
+          return yield* workspaceEntries.browse(browseInput).pipe(
+            Effect.map((result) =>
+              currentSession.subject === MOBILE_ACCESS_SUBJECT
+                ? {
+                    ...result,
+                    entries: result.entries.filter((entry) => isSafeMobileEntryName(entry.name)),
+                  }
+                : result,
+            ),
             Effect.mapError(
               (cause) =>
                 new FilesystemBrowseError({
@@ -2995,7 +2981,8 @@ export const layerWsRpc = (
                   cause,
                 }),
             ),
-          ),
+          );
+        }),
         [WS_METHODS.attachmentsCreateUploadUrl]: (input) => issueAttachmentUploadUrl(input),
         [WS_METHODS.attachmentsDelete]: (input) => deletePendingAttachment(input.attachmentId),
         [WS_METHODS.agentSessionsScan]: (input) =>
@@ -3006,6 +2993,14 @@ export const layerWsRpc = (
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
             const path = yield* Path.Path;
+            const assertMobileSharedFile = Effect.fnUntraced(function* (targetPath: string) {
+              if (currentSession.subject !== MOBILE_ACCESS_SUBJECT) return;
+              if (!(yield* isAllowedMobileSharedTarget(targetPath, "file"))) {
+                return yield* new AssetWorkspaceContextNotFoundError({
+                  resource: input.resource,
+                });
+              }
+            });
             if (
               input.resource._tag === "attachment" ||
               input.resource._tag === "native-app-icon" ||
@@ -3017,9 +3012,23 @@ export const layerWsRpc = (
                 path.isAbsolute(input.resource.path) &&
                 !isNetworkPath(input.resource.path))
             ) {
+              if (input.resource._tag === "media-file") {
+                yield* assertMobileSharedFile(path.resolve(input.resource.path));
+              }
               return yield* issueAssetUrl({ resource: input.resource });
             }
             if (input.resource._tag === "draft-workspace-file") {
+              if (currentSession.subject === MOBILE_ACCESS_SUBJECT) {
+                const home = yield* HostProcess.HomeDirectory;
+                const rawPath = input.resource.path;
+                const targetPath =
+                  rawPath.startsWith("~/") || rawPath.startsWith("~\\")
+                    ? path.resolve(home, rawPath.slice(2))
+                    : path.isAbsolute(rawPath)
+                      ? path.resolve(rawPath)
+                      : path.resolve(input.resource.cwd, rawPath);
+                yield* assertMobileSharedFile(targetPath);
+              }
               return yield* issueAssetUrl({
                 resource: input.resource,
                 workspaceRoot: input.resource.cwd,
@@ -3041,6 +3050,28 @@ export const layerWsRpc = (
                 return yield* new AssetWorkspaceContextNotFoundError({
                   resource: input.resource,
                 });
+              }
+              if (currentSession.subject === MOBILE_ACCESS_SUBJECT) {
+                if (project.value.faviconPath) {
+                  const home = yield* HostProcess.HomeDirectory;
+                  const rawFavicon = project.value.faviconPath.trim();
+                  const expandedFavicon =
+                    rawFavicon === "~"
+                      ? home
+                      : rawFavicon.startsWith("~/") || rawFavicon.startsWith("~\\")
+                        ? path.join(home, rawFavicon.slice(2))
+                        : rawFavicon;
+                  const targetFavicon = path.isAbsolute(expandedFavicon)
+                    ? path.resolve(expandedFavicon)
+                    : path.resolve(project.value.workspaceRoot, expandedFavicon);
+                  yield* assertMobileSharedFile(targetFavicon);
+                } else if (
+                  !(yield* isAllowedMobileSharedTarget(project.value.workspaceRoot, "directory"))
+                ) {
+                  return yield* new AssetWorkspaceContextNotFoundError({
+                    resource: input.resource,
+                  });
+                }
               }
               // Clone projects precede their files; clients retry asset URLs after clone completion.
               const clone = yield* projectCloneTracker.get(project.value.projectId);
@@ -3156,8 +3187,6 @@ export const layerWsRpc = (
             .preparePullRequestThread(input)
             .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
         [WS_METHODS.vcsListRefs]: (input) => gitWorkflow.listRefs(input),
-        [WS_METHODS.vcsCreateWorktree]: (input) =>
-          gitWorkflow.createWorktree(input).pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
           gitWorkflow.removeWorktree(input).pipe(
             Effect.tap(() => refreshGitStatus(input.cwd)),
@@ -3236,7 +3265,6 @@ export const layerWsRpc = (
         [WS_METHODS.subscribePreviewEvents]: (_input) => previewManager.events,
         [WS_METHODS.deviceConfigure]: (input) => deviceService.configure(input),
         [WS_METHODS.deviceTestHost]: (input) => deviceService.testHost(input),
-        [WS_METHODS.deviceEasAccount]: (input) => deviceService.easAccount(input),
         [WS_METHODS.deviceSimlockIdentity]: (input) => deviceService.simlockIdentity(input),
         [WS_METHODS.deviceList]: (input) =>
           input.inspectOnly && !input.updateTool
@@ -3463,70 +3491,6 @@ export const layerWsRpc = (
               return Stream.concat(rpcInitialItems(snapshotEvents), liveEvents);
             }),
           ),
-        [WS_METHODS.subscribeAuthAccess]: (_input) =>
-          Stream.unwrap(
-            Effect.gen(function* () {
-              const liveBuffer = yield* Queue.unbounded<
-                PairingGrantStore.BootstrapCredentialChange | SessionStore.SessionCredentialChange
-              >();
-              // Each store subscribes only when consumed, so start both before the snapshot read.
-              yield* Effect.forkScoped(
-                Stream.runForEach(bootstrapCredentials.streamChanges, (change) =>
-                  Queue.offer(liveBuffer, change),
-                ),
-                { startImmediately: true },
-              );
-              yield* Effect.forkScoped(
-                Stream.runForEach(sessions.streamChanges, (change) =>
-                  Queue.offer(liveBuffer, change),
-                ),
-                { startImmediately: true },
-              );
-              const initialSnapshot = yield* loadAuthAccessSnapshot();
-              const revisionRef = yield* Ref.make(1);
-
-              const liveEvents: Stream.Stream<AuthAccessStreamEvent, AuthAccessStreamError> =
-                Stream.fromQueue(liveBuffer).pipe(
-                  Stream.mapEffect((change) =>
-                    Ref.updateAndGet(revisionRef, (revision) => revision + 1).pipe(
-                      Effect.flatMap((revision) =>
-                        // Device trust has no incremental event older clients could decode.
-                        change.type === "connectDevicesChanged"
-                          ? loadAuthAccessSnapshot().pipe(
-                              Effect.map((payload): AuthAccessStreamEvent => ({
-                                version: 1,
-                                revision,
-                                type: "snapshot",
-                                payload,
-                              })),
-                            )
-                          : Effect.succeed(
-                              toAuthAccessStreamEvent(change, revision, currentSessionId),
-                            ),
-                      ),
-                    ),
-                  ),
-                );
-
-              return Stream.concat(
-                rpcInitialItems([
-                  {
-                    version: 1 as const,
-                    revision: 1,
-                    type: "snapshot" as const,
-                    payload: initialSnapshot,
-                  },
-                ]),
-                liveEvents,
-              );
-            }),
-          ),
-        [WS_METHODS.subscribeResourceTelemetry]: (_input) =>
-          Stream.unwrap(
-            Effect.map(resourceTelemetry.subscribe, ({ latest, changes }) =>
-              Stream.concat(Stream.make(latest), changes),
-            ),
-          ),
       });
       const splitHandlers: Pick<typeof handlers, SplitWsRpc["_tag"]> = handlers;
       const otherHandlers: Pick<typeof handlers, Exclude<ServerWsRpc, SplitWsRpc>["_tag"]> =
@@ -3556,6 +3520,8 @@ export const layer = Layer.unwrap(
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
     const sql = yield* SqlClient.SqlClient;
+    const activeWsConnections = yield* Ref.make(0);
+    const MAX_CONCURRENT_WS_CONNECTIONS = 64;
     return HttpRouter.add(
       "GET",
       "/ws",
@@ -3591,98 +3557,128 @@ export const layer = Layer.unwrap(
             "sec-websocket-extensions"
           ];
         }
-        const reportProfiles = yield* serverBrowser.profileReporter;
-        const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
-          const { protocol, httpEffect } = yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
-          yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
-            Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
-            Effect.provide(
-              Layer.merge(
-                RpcAuthorization.layer(session.scopes, session.subject),
-                rpcInstrumentationLayer,
-              ),
-            ),
-            Effect.forkScoped,
-          );
-          return httpEffect;
-        }).pipe(
-          Effect.provide(
-            layerWsRpc(session, serverBrowser, reportProfiles, readSettingsClient(url.value)).pipe(
-              Layer.provideMerge(RpcSerialization.layerJson),
-              // Handler-context reporters see only request defects, not server-wide defects.
-              Layer.provide(DefectReporter.layer),
-              Layer.provide(AcpRegistrySessions.layer),
-              Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
-              Layer.provide(ProviderMaintenanceRunner.layer),
-              Layer.provide(Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate)),
-              // Share server-lifetime PR caches so WS mutations invalidate every client's HTTP diffs.
-              Layer.provide(Layer.succeed(PullRequestService.PullRequestService, pullRequests)),
-              Layer.provide(Layer.succeed(IssueService.IssueService, issues)),
-              Layer.provide(Layer.succeed(ThreadIssueService.ThreadIssueService, threadIssues)),
-              Layer.provide(
-                Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
-              ),
-              Layer.provide(OtlpEndpointCheck.layer),
-              Layer.provide(
-                Layer.succeed(
-                  PullRequestReviewGuideService.PullRequestReviewGuideService,
-                  reviewGuides,
-                ),
-              ),
-              Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
-              Layer.provide(Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests)),
-              Layer.provide(
-                SourceControlDiscovery.layer.pipe(
-                  Layer.provide(
-                    SourceControlProviderRegistry.layer.pipe(
-                      Layer.provide(SourceControlBuiltInDrivers.layer),
-                      Layer.provideMerge(GitVcsDriver.layer),
-                      Layer.provide(
-                        VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
+        return yield* Effect.acquireUseRelease(
+          Ref.modify(activeWsConnections, (count) =>
+            count >= MAX_CONCURRENT_WS_CONNECTIONS ? [false, count] : [true, count + 1],
+          ),
+          (acquired) => {
+            if (!acquired) {
+              return Effect.succeed(HttpServerResponse.empty({ status: 503 }));
+            }
+            return Effect.gen(function* () {
+              const reportProfiles = yield* serverBrowser.profileReporter;
+              const rpcWebSocketHttpEffect = yield* Effect.gen(function* () {
+                const { protocol, httpEffect } =
+                  yield* RpcServer.makeProtocolWithHttpEffectWebsocket;
+                yield* RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
+                  Effect.provideService(RpcServer.Protocol, withOutputWindow(protocol)),
+                  Effect.provide(
+                    Layer.merge(
+                      RpcAuthorization.layer(session.scopes, session.subject),
+                      rpcInstrumentationLayer,
+                    ),
+                  ),
+                  Effect.forkScoped,
+                );
+                return httpEffect;
+              }).pipe(
+                Effect.provide(
+                  layerWsRpc(
+                    session,
+                    serverBrowser,
+                    reportProfiles,
+                    readSettingsClient(url.value),
+                  ).pipe(
+                    Layer.provideMerge(RpcSerialization.layerJson),
+                    // Handler-context reporters see only request defects, not server-wide defects.
+                    Layer.provide(DefectReporter.layer),
+                    Layer.provide(AcpRegistrySessions.layer),
+                    Layer.provide(Layer.succeed(SqlClient.SqlClient, sql)),
+                    Layer.provide(ProviderMaintenanceRunner.layer),
+                    Layer.provide(
+                      Layer.succeed(ServerSelfUpdate.ServerSelfUpdate, serverSelfUpdate),
+                    ),
+                    // Share server-lifetime PR caches so WS mutations invalidate every client's HTTP diffs.
+                    Layer.provide(
+                      Layer.succeed(PullRequestService.PullRequestService, pullRequests),
+                    ),
+                    Layer.provide(Layer.succeed(IssueService.IssueService, issues)),
+                    Layer.provide(
+                      Layer.succeed(ThreadIssueService.ThreadIssueService, threadIssues),
+                    ),
+                    Layer.provide(
+                      Layer.succeed(IssueTrackerConnections.IssueTrackerConnections, issueTrackers),
+                    ),
+                    Layer.provide(OtlpEndpointCheck.layer),
+                    Layer.provide(
+                      Layer.succeed(
+                        PullRequestReviewGuideService.PullRequestReviewGuideService,
+                        reviewGuides,
+                      ),
+                    ),
+                    Layer.provide(Layer.succeed(PeerLinks.PeerLinks, peerLinks)),
+                    Layer.provide(
+                      Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests),
+                    ),
+                    Layer.provide(
+                      SourceControlDiscovery.layer.pipe(
+                        Layer.provide(
+                          SourceControlProviderRegistry.layer.pipe(
+                            Layer.provide(SourceControlBuiltInDrivers.layer),
+                            Layer.provideMerge(GitVcsDriver.layer),
+                            Layer.provide(
+                              VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer)),
+                            ),
+                          ),
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ),
-          ),
-        );
-        const framedRpcWebSocketHttpEffect = url.value.searchParams.has(
-          SOCKET_FRAME_PARTS_QUERY_PARAM,
-        )
-          ? rpcWebSocketHttpEffect.pipe(
-              Effect.provideService(
-                HttpServerRequest.HttpServerRequest,
-                // The RPC server upgrades the request itself, so its socket is
-                // wrapped through the request it reads.
-                Object.create(request, {
-                  upgrade: { value: Effect.map(request.upgrade, splitLargeSocketFrames) },
-                }),
-              ),
-            )
-          : rpcWebSocketHttpEffect;
-        const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
-        const closed =
-          isMobileTransport(request.headers) && Option.isSome(mobile)
-            ? mobile.value.awaitDisabled
-            : Effect.never;
-        return yield* Effect.acquireUseRelease(
-          sessions.markConnected(session.sessionId),
-          () =>
-            Effect.raceFirst(
-              framedRpcWebSocketHttpEffect,
-              Effect.raceFirst(
-                sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint),
-                closed,
-              ).pipe(
-                Effect.as(HttpServerResponse.empty()),
-                Effect.catchTags({
-                  SessionCredentialVerificationError: (error) =>
-                    failEnvironmentInternal("internal_error", error),
-                }),
-              ),
-            ),
-          () => sessions.markDisconnected(session.sessionId),
+              );
+              const framedRpcWebSocketHttpEffect = url.value.searchParams.has(
+                SOCKET_FRAME_PARTS_QUERY_PARAM,
+              )
+                ? rpcWebSocketHttpEffect.pipe(
+                    Effect.provideService(
+                      HttpServerRequest.HttpServerRequest,
+                      // The RPC server upgrades the request itself, so its socket is
+                      // wrapped through the request it reads.
+                      Object.create(request, {
+                        upgrade: { value: Effect.map(request.upgrade, splitLargeSocketFrames) },
+                      }),
+                    ),
+                  )
+                : rpcWebSocketHttpEffect;
+              const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
+              const closed =
+                isMobileTransport(request.headers) && Option.isSome(mobile)
+                  ? mobile.value.awaitDisabled
+                  : Effect.never;
+              return yield* Effect.acquireUseRelease(
+                sessions.markConnected(session.sessionId),
+                () =>
+                  Effect.raceFirst(
+                    framedRpcWebSocketHttpEffect,
+                    Effect.raceFirst(
+                      sessions.awaitInvalidation(session.sessionId, session.proofKeyThumbprint),
+                      closed,
+                    ).pipe(
+                      Effect.as(HttpServerResponse.empty()),
+                      Effect.catchTags({
+                        SessionCredentialVerificationError: (error) =>
+                          failEnvironmentInternal("internal_error", error),
+                      }),
+                    ),
+                  ),
+                () => sessions.markDisconnected(session.sessionId),
+              );
+            });
+          },
+          (acquired) =>
+            acquired
+              ? Ref.update(activeWsConnections, (count) => Math.max(0, count - 1))
+              : Effect.void,
         );
       }).pipe(
         Effect.catchTags({

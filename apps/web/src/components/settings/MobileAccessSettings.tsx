@@ -373,8 +373,9 @@ function DesktopMobileAccessSettings({
       )}
       <p className="px-3 text-sm text-muted-foreground wrap-anywhere">
         <T>
-          With a proxy such as Clash TUN on either device, route 100.64.0.0/10 and *.ts.net directly
-          (DIRECT).
+          If your phone and computer are on the same LAN but the connection is slow, check proxy
+          rules such as Clash TUN. On Windows, place a DIRECT rule for tailscaled.exe before proxy
+          rules. On devices using a proxy, also route 100.64.0.0/10 and *.ts.net through DIRECT.
         </T>
       </p>
     </>

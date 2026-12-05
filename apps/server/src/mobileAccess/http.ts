@@ -9,12 +9,14 @@ import {
   MobileAccessCommand,
 } from "@coop-code/contracts";
 import { desktopMobileAccessToken } from "@coop-code/shared/desktopBootstrapToken";
+import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
 import * as Mac from "effect/crypto/Mac";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -38,6 +40,29 @@ function isBrowserBootstrap(path: string, method: string) {
     /^\/(?:favicon[^/]*|apple-touch-icon[^/]*|manifest\.webmanifest|sw\.js)$/u.test(path)
   );
 }
+
+const MAX_MOBILE_JSON_BODY_BYTES = 64 * 1024;
+const MAX_CONCURRENT_SHARED_FILE_READS = 6;
+
+const decodeMobileAccessCommand = Schema.decodeUnknownEffect(MobileAccessCommand);
+const decodeDelegationToggleBody = Schema.decodeUnknownEffect(
+  Schema.Struct({ enabled: Schema.Boolean }),
+  { onExcessProperty: "error" },
+);
+const decodeMobileFileRequest = Schema.decodeUnknownEffect(MobileFileRequest);
+
+const decodeMobileJsonBody = <A, E, R>(
+  request: HttpServerRequest.HttpServerRequest,
+  decode: (input: unknown) => Effect.Effect<A, E, R>,
+) =>
+  request.json.pipe(
+    Effect.provideService(
+      HttpServerRequest.MaxBodySize,
+      ByteSize.bytes(MAX_MOBILE_JSON_BODY_BYTES),
+    ),
+    Effect.flatMap(decode),
+    Effect.option,
+  );
 
 const PhoneGrant = Context.Service<true>("@coop-code/server/mobileAccess/PhoneGrant");
 
@@ -75,7 +100,8 @@ const gate = Layer.unwrap(
   }),
 );
 
-const utf8 = (text: string) => new TextEncoder().encode(text);
+const textEncoder = new TextEncoder();
+const utf8 = (text: string) => textEncoder.encode(text);
 const control = HttpRouter.add(
   "POST",
   MOBILE_ACCESS_CONTROL_PATH,
@@ -97,10 +123,7 @@ const control = HttpRouter.add(
     ) {
       return HttpServerResponse.empty({ status: 401 });
     }
-    const input = yield* request.json.pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(MobileAccessCommand)),
-      Effect.option,
-    );
+    const input = yield* decodeMobileJsonBody(request, decodeMobileAccessCommand);
     if (Option.isNone(input)) return HttpServerResponse.empty({ status: 400 });
     const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
     if (Option.isNone(mobile)) return HttpServerResponse.empty({ status: 503 });
@@ -119,14 +142,7 @@ const toggleDelegation = HttpRouter.add(
     const settings = yield* ServerSettings.ServerSettingsService;
     const request = yield* HttpServerRequest.HttpServerRequest;
     const headers = { "cache-control": "no-store" };
-    const body = yield* request.json.pipe(
-      Effect.flatMap(
-        Schema.decodeUnknownEffect(Schema.Struct({ enabled: Schema.Boolean }), {
-          onExcessProperty: "error",
-        }),
-      ),
-      Effect.option,
-    );
+    const body = yield* decodeMobileJsonBody(request, decodeDelegationToggleBody);
     if (Option.isNone(body)) return HttpServerResponse.empty({ status: 400 });
     return yield* Effect.gen(function* () {
       const current = yield* settings.getSettings;
@@ -143,42 +159,44 @@ const toggleDelegation = HttpRouter.add(
     }).pipe(Effect.orElseSucceed(() => HttpServerResponse.empty({ status: 400 })));
   }),
 );
-const browse = HttpRouter.add(
-  "POST",
-  MOBILE_FILES_PATH,
+const browse = Layer.unwrap(
   Effect.gen(function* () {
-    if (Option.isNone(yield* Effect.serviceOption(PhoneGrant)))
-      return HttpServerResponse.empty({ status: 403 });
-    const request = yield* HttpServerRequest.HttpServerRequest;
-    const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
-    if (Option.isNone(mobile)) return HttpServerResponse.empty({ status: 403 });
-    const config = yield* ServerConfig.ServerConfig;
-    const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
-    const body = yield* request.json.pipe(
-      Effect.flatMap(Schema.decodeUnknownEffect(MobileFileRequest)),
-      Effect.option,
+    const readPermits = yield* Semaphore.make(MAX_CONCURRENT_SHARED_FILE_READS);
+    return HttpRouter.add(
+      "POST",
+      MOBILE_FILES_PATH,
+      Effect.gen(function* () {
+        if (Option.isNone(yield* Effect.serviceOption(PhoneGrant)))
+          return HttpServerResponse.empty({ status: 403 });
+        const request = yield* HttpServerRequest.HttpServerRequest;
+        const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
+        if (Option.isNone(mobile)) return HttpServerResponse.empty({ status: 403 });
+        const config = yield* ServerConfig.ServerConfig;
+        const headers = { "cache-control": "no-store", "x-content-type-options": "nosniff" };
+        const body = yield* decodeMobileJsonBody(request, decodeMobileFileRequest);
+        if (Option.isNone(body)) return HttpServerResponse.empty({ status: 400 });
+        const result = yield* readPermits
+          .withPermits(1)(
+            browseSharedFiles(yield* mobile.value.fileAccess, body.value, config.stateDir),
+          )
+          .pipe(Effect.option);
+        if (Option.isNone(result)) return HttpServerResponse.empty({ status: 404 });
+        if (result.value.location)
+          return HttpServerResponse.jsonUnsafe(result.value.location, { headers });
+        if (result.value.size !== undefined)
+          return HttpServerResponse.jsonUnsafe(
+            { size: result.value.size, revision: result.value.revision },
+            { headers },
+          );
+        const mime = result.value.bytes && fileHeaderMimeType(result.value.bytes.subarray(0, 16));
+        return result.value.bytes
+          ? HttpServerResponse.uint8Array(result.value.bytes, {
+              headers,
+              contentType: mime?.startsWith("image/") ? mime : "application/octet-stream",
+            })
+          : HttpServerResponse.jsonUnsafe({ entries: result.value.entries }, { headers });
+      }),
     );
-    if (Option.isNone(body)) return HttpServerResponse.empty({ status: 400 });
-    const result = yield* browseSharedFiles(
-      yield* mobile.value.fileAccess,
-      body.value,
-      config.stateDir,
-    ).pipe(Effect.option);
-    if (Option.isNone(result)) return HttpServerResponse.empty({ status: 404 });
-    if (result.value.location)
-      return HttpServerResponse.jsonUnsafe(result.value.location, { headers });
-    if (result.value.size !== undefined)
-      return HttpServerResponse.jsonUnsafe(
-        { size: result.value.size, revision: result.value.revision },
-        { headers },
-      );
-    const mime = result.value.bytes && fileHeaderMimeType(result.value.bytes.subarray(0, 16));
-    return result.value.bytes
-      ? HttpServerResponse.uint8Array(result.value.bytes, {
-          headers,
-          contentType: mime?.startsWith("image/") ? mime : "application/octet-stream",
-        })
-      : HttpServerResponse.jsonUnsafe({ entries: result.value.entries }, { headers });
   }),
 );
 export const layer = Layer.mergeAll(control, toggleDelegation, browse).pipe(Layer.provide(gate));

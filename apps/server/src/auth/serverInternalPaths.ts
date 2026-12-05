@@ -13,17 +13,45 @@ export const makeIsServerInternalPath = Effect.gen(function* () {
   const path = yield* Path.Path;
   // Native realpath returns the on-disk letter case.
   const realPath = (value: string) =>
-    Effect.promise(() => NodeFSP.realpath(value).catch(() => path.resolve(value)));
+    Effect.promise(async () => {
+      try {
+        return await NodeFSP.realpath(value);
+      } catch {
+        const resolved = path.resolve(value);
+        const parent = path.dirname(resolved);
+        if (parent === resolved) return resolved;
+        try {
+          return path.join(await NodeFSP.realpath(parent), path.basename(resolved));
+        } catch {
+          return resolved;
+        }
+      }
+    });
   return Effect.fn("ServerInternalPaths.isServerInternalPath")(function* (filePath: string) {
-    const [file, stateDir, secretsDir] = yield* Effect.all(
-      [realPath(filePath), realPath(config.stateDir), realPath(config.secretsDir)],
-      { concurrency: "unbounded" },
-    );
-    return (
+    const [file, stateDir, secretsDir, logsDir, attachmentsDir, browserArtifactsDir] =
+      yield* Effect.all(
+        [
+          realPath(filePath),
+          realPath(config.stateDir),
+          realPath(config.secretsDir),
+          realPath(config.logsDir),
+          realPath(config.attachmentsDir),
+          realPath(config.browserArtifactsDir),
+        ],
+        { concurrency: "unbounded" },
+      );
+    if (
       isWithinRoot(path, file, secretsDir) ||
-      (path.dirname(file) === stateDir && path.basename(file).includes(".sqlite")) ||
-      // macOS does not resolve `/dev/fd/N` to the open file's path.
-      isWithinRoot(path, file, "/dev/fd")
-    );
+      isWithinRoot(path, file, logsDir) ||
+      // macOS does not resolve `/dev/fd/N`; Linux exposes open fds and process env under `/proc`.
+      isWithinRoot(path, file, "/dev/fd") ||
+      isWithinRoot(path, file, "/proc")
+    ) {
+      return true;
+    }
+    if (isWithinRoot(path, file, attachmentsDir) || isWithinRoot(path, file, browserArtifactsDir)) {
+      return false;
+    }
+    return file === stateDir || path.dirname(file) === stateDir;
   });
 });

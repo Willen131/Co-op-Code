@@ -4,6 +4,7 @@ import {
   AuthAccessWriteScope,
   AuthStandardClientScopes,
   AuthGrantScope,
+  EnvironmentAuthBodyLimit,
   EnvironmentAuthInvalidError,
   type EnvironmentAuthInvalidReason,
   EnvironmentConnectApprovalPendingError,
@@ -24,6 +25,8 @@ import {
 import type { AuthEnvironmentScope, DpopFailureReason } from "@coop-code/contracts";
 import { parseOAuthScope } from "@coop-code/shared/oauthScope";
 import { causeErrorTag } from "@coop-code/shared/observability";
+import * as ByteSize from "effect/ByteSize";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -211,6 +214,11 @@ const sessionCookieOptions = (request: HttpServerRequest.HttpServerRequest) => (
   secure: Option.exists(requestUrl(request), (url) => url.protocol === "https:"),
 });
 
+const mergeResponseCookies = (cookies: Cookies.Cookies) =>
+  HttpEffect.appendPreResponseHandler((_request, response) =>
+    Effect.succeed(HttpServerResponse.mergeCookies(response, cookies)),
+  );
+
 const appendSessionCookie = (
   request: HttpServerRequest.HttpServerRequest,
   cookieName: string,
@@ -224,12 +232,24 @@ const appendSessionCookie = (
     }),
   ).pipe(
     Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")),
-    Effect.flatMap((cookies) =>
-      HttpEffect.appendPreResponseHandler((_request, response) =>
-        Effect.succeed(HttpServerResponse.mergeCookies(response, cookies)),
-      ),
-    ),
+    Effect.flatMap(mergeResponseCookies),
   );
+
+const expireSessionCookies = Effect.fnUntraced(function* (
+  request: HttpServerRequest.HttpServerRequest,
+  cookieNames: ReadonlyArray<string | undefined>,
+  initial: Cookies.Cookies = Cookies.empty,
+) {
+  const options = sessionCookieOptions(request);
+  let cookies = initial;
+  for (const name of cookieNames) {
+    if (!name) continue;
+    cookies = yield* Effect.fromResult(Cookies.expireCookie(cookies, name, options)).pipe(
+      Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")),
+    );
+  }
+  return cookies;
+});
 
 export const requireEnvironmentScope = Effect.fn("environment.auth.requireScope")(function* (
   scope: AuthEnvironmentScope,
@@ -269,12 +289,75 @@ export const layerAuthenticatedAuth = Layer.effect(
   }),
 );
 
-export const layer = HttpApiBuilder.group(
+const MAX_UNAUTH_BODY_BYTES = 64 * 1024;
+
+export const layerAuthBodyLimit = Layer.succeed(EnvironmentAuthBodyLimit, (effect) =>
+  Effect.provideService(
+    effect,
+    HttpServerRequest.MaxBodySize,
+    ByteSize.bytes(MAX_UNAUTH_BODY_BYTES),
+  ),
+);
+
+const PAIRING_RATE_LIMIT_WINDOW_MS = 60_000;
+const PAIRING_RATE_LIMIT_MAX_ATTEMPTS = 30;
+
+export function makePairingRateLimiter() {
+  const buckets = new Map<string, Array<number>>();
+  return (key: string, nowMs: number): boolean => {
+    const cutoff = nowMs - PAIRING_RATE_LIMIT_WINDOW_MS;
+    const existing = buckets.get(key);
+    let recent: Array<number>;
+    if (existing !== undefined) {
+      let firstValid = 0;
+      while (firstValid < existing.length && existing[firstValid]! <= cutoff) {
+        firstValid += 1;
+      }
+      if (firstValid > 0) {
+        existing.splice(0, firstValid);
+      }
+      recent = existing;
+    } else {
+      recent = [];
+    }
+    if (recent.length >= PAIRING_RATE_LIMIT_MAX_ATTEMPTS) {
+      return false;
+    }
+    recent.push(nowMs);
+    if (existing !== undefined) {
+      buckets.delete(key);
+    }
+    buckets.set(key, recent);
+    if (buckets.size > 1024) {
+      for (const [k, list] of buckets) {
+        const lastTs = list[list.length - 1];
+        if (lastTs === undefined || lastTs <= cutoff) {
+          buckets.delete(k);
+        } else {
+          break;
+        }
+      }
+    }
+    return true;
+  };
+}
+
+const authGroupLayer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "auth",
   Effect.fnUntraced(function* (handlers) {
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
+    const allowPairingAttempt = makePairingRateLimiter();
+    const checkPairingRateLimit = Effect.fnUntraced(function* (
+      scope: "browser" | "token",
+      request: HttpServerRequest.HttpServerRequest,
+    ) {
+      const rateKey = `${scope}:${Option.getOrElse(request.remoteAddress, () => "local")}`;
+      if (!allowPairingAttempt(rateKey, yield* Clock.currentTimeMillis)) {
+        return yield* failEnvironmentAuthInvalid("invalid_credential");
+      }
+    });
 
     return handlers
       .handle(
@@ -316,6 +399,7 @@ export const layer = HttpApiBuilder.group(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const request = yield* HttpServerRequest.HttpServerRequest;
+            yield* checkPairingRateLimit("browser", request);
             const previousCredential = EnvironmentAuth.selectRequestCredential(
               request,
               sessions.cookieName,
@@ -350,18 +434,10 @@ export const layer = HttpApiBuilder.group(
               }),
             ).pipe(Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")));
             const sessionCookies = result.expireNormalCookie
-              ? yield* Effect.fromResult(
-                  Cookies.expireCookie(
-                    selectedCookie,
-                    sessions.cookieName,
-                    sessionCookieOptions(request),
-                  ),
-                ).pipe(Effect.catch(() => failEnvironmentInternal("browser_session_cookie_failed")))
+              ? yield* expireSessionCookies(request, [sessions.cookieName], selectedCookie)
               : selectedCookie;
 
-            yield* HttpEffect.appendPreResponseHandler((_request, response) =>
-              Effect.succeed(HttpServerResponse.mergeCookies(response, sessionCookies)),
-            );
+            yield* mergeResponseCookies(sessionCookies);
             yield* appendCredentialResponseHeaders;
             return result.response;
           },
@@ -382,6 +458,9 @@ export const layer = HttpApiBuilder.group(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.name);
             const request = yield* HttpServerRequest.HttpServerRequest;
+            if (args.payload.subject_token_type !== AuthAccessTokenType) {
+              yield* checkPairingRateLimit("token", request);
+            }
             const requestedScopes =
               args.payload.scope === undefined
                 ? undefined
@@ -560,13 +639,20 @@ export const layer = HttpApiBuilder.group(
         ),
       )
       .handle(
-        "revokeOtherClients",
-        Effect.fn("environment.auth.revokeOtherClients")(
+        "logout",
+        Effect.fn("environment.auth.logout")(
           function* (args) {
             yield* annotateEnvironmentRequest(args.endpoint.name);
-            const session = yield* requireEnvironmentScope(AuthAccessWriteScope);
-            const revokedCount = yield* serverAuth.revokeOtherClientSessions(session.sessionId);
-            return { revokedCount };
+            const request = yield* HttpServerRequest.HttpServerRequest;
+            const session = yield* EnvironmentAuthenticatedPrincipal;
+            const revoked = yield* serverAuth.revokeSession(session.sessionId);
+            const expiredCookies = yield* expireSessionCookies(request, [
+              sessions.cookieName,
+              sessions.legacyCookieName,
+            ]);
+            yield* mergeResponseCookies(expiredCookies);
+            yield* appendCredentialResponseHeaders;
+            return { revoked };
           },
           Effect.catchIf(EnvironmentAuth.isServerAuthInternalError, (error) =>
             failEnvironmentInternal("client_session_revoke_failed", error),
@@ -575,3 +661,5 @@ export const layer = HttpApiBuilder.group(
       );
   }),
 );
+
+export const layer = authGroupLayer.pipe(Layer.provide(layerAuthBodyLimit));

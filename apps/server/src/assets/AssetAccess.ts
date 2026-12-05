@@ -209,7 +209,7 @@ const AssetClaimsJson = Schema.fromJsonString(AssetClaimsSchema);
 const decodeAssetClaims = Schema.decodeUnknownOption(AssetClaimsJson);
 const encodeAssetClaims = Schema.encodeSync(AssetClaimsJson);
 
-export type ResolvedAsset =
+type ResolvedAsset =
   | {
       readonly kind: "file";
       readonly path: string;
@@ -278,6 +278,13 @@ const readToolOutputImage = Effect.fn("AssetAccess.readToolOutputImage")(functio
     : { mimeType: image.mimeType, bytes: Buffer.from(image.data, "base64") };
 });
 
+const MAX_PROJECT_FAVICON_BYTES = 10 * 1024 * 1024;
+const FAVICON_DIGEST_CACHE_MAX = 256;
+const faviconDigestCache = new Map<
+  string,
+  { readonly mtimeMs: number; readonly size: number; readonly revision: string }
+>();
+
 // Browsers cannot draw .icns; serve its embedded PNG.
 const projectFaviconAsset = Effect.fn("AssetAccess.projectFaviconAsset")(function* (
   filePath: string,
@@ -286,6 +293,12 @@ const projectFaviconAsset = Effect.fn("AssetAccess.projectFaviconAsset")(functio
     return { kind: "file", path: filePath } satisfies ResolvedAsset;
   }
   const fileSystem = yield* FileSystem.FileSystem;
+  const info = yield* ProjectFaviconResolver.optionOnNotFound(fileSystem.stat(filePath)).pipe(
+    Effect.orElseSucceed(() => Option.none()),
+  );
+  if (Option.isNone(info) || Number(info.value.size) > MAX_PROJECT_FAVICON_BYTES) {
+    return null;
+  }
   const bytes = yield* fileSystem.readFile(filePath).pipe(
     Effect.tapError((cause) =>
       Effect.logError("Failed to read project icon image.", { filePath, cause }),
@@ -829,8 +842,7 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
               expiresAt,
             };
       if (sourceFaviconPath && canonicalFaviconPath) {
-        const digest = yield* Digest.Digest;
-        const faviconBytes = yield* fileSystem.readFile(canonicalFaviconPath).pipe(
+        const faviconStat = yield* fileSystem.stat(canonicalFaviconPath).pipe(
           Effect.mapError(
             (cause) =>
               new AssetProjectFaviconInspectionError({
@@ -839,16 +851,56 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
               }),
           ),
         );
-        const revision = yield* digest.digest(Digest.sha256, faviconBytes).pipe(
-          Effect.map(Hex.encode),
-          Effect.mapError(
-            (cause) =>
-              new AssetProjectFaviconInspectionError({
-                resource: input.resource,
-                cause,
-              }),
-          ),
-        );
+        const faviconSize = Number(faviconStat.size);
+        if (faviconSize > MAX_PROJECT_FAVICON_BYTES) {
+          return yield* new AssetProjectFaviconNotFoundError({ resource: input.resource });
+        }
+        const mtimeMs = Option.isSome(faviconStat.mtime) ? faviconStat.mtime.value.getTime() : -1;
+        const cachedDigest =
+          mtimeMs >= 0 ? faviconDigestCache.get(canonicalFaviconPath) : undefined;
+        let revision: string;
+        if (
+          cachedDigest !== undefined &&
+          cachedDigest.mtimeMs === mtimeMs &&
+          cachedDigest.size === faviconSize
+        ) {
+          faviconDigestCache.delete(canonicalFaviconPath);
+          faviconDigestCache.set(canonicalFaviconPath, cachedDigest);
+          revision = cachedDigest.revision;
+        } else {
+          const digest = yield* Digest.Digest;
+          const faviconBytes = yield* fileSystem.readFile(canonicalFaviconPath).pipe(
+            Effect.mapError(
+              (cause) =>
+                new AssetProjectFaviconInspectionError({
+                  resource: input.resource,
+                  cause,
+                }),
+            ),
+          );
+          revision = yield* digest.digest(Digest.sha256, faviconBytes).pipe(
+            Effect.map(Hex.encode),
+            Effect.mapError(
+              (cause) =>
+                new AssetProjectFaviconInspectionError({
+                  resource: input.resource,
+                  cause,
+                }),
+            ),
+          );
+          if (mtimeMs >= 0) {
+            faviconDigestCache.delete(canonicalFaviconPath);
+            faviconDigestCache.set(canonicalFaviconPath, {
+              mtimeMs,
+              size: faviconSize,
+              revision,
+            });
+            if (faviconDigestCache.size > FAVICON_DIGEST_CACHE_MAX) {
+              const oldest = faviconDigestCache.keys().next().value;
+              if (oldest !== undefined) faviconDigestCache.delete(oldest);
+            }
+          }
+        }
         fileName = `${PROJECT_FAVICON_VERSION_PREFIX}${revision}-${path.basename(sourceFaviconPath)}`;
       } else {
         fileName = PROJECT_FAVICON_FALLBACK_MARKER;

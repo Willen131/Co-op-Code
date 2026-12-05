@@ -313,5 +313,21 @@ describe("ServerLoggerLive", () => {
         assert.notInclude(recorded, pairingToken);
       }),
     );
+
+    it.effect("redacts credentials inside Cause fields printed through consolePretty", () =>
+      Effect.gen(function* () {
+        const output = yield* printThroughConsole({
+          cause: Cause.fail(
+            new Error(
+              "request failed: /ws?wsTicket=secret-ticket&token=secret-token&code=secret-code",
+            ),
+          ),
+        });
+        assert.notInclude(output, "secret-ticket");
+        assert.notInclude(output, "secret-token");
+        assert.notInclude(output, "secret-code");
+        assert.include(output, "wsTicket=<redacted>&token=<redacted>&code=<redacted>");
+      }),
+    );
   });
 });

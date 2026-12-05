@@ -134,12 +134,40 @@ export const makeThreadLiveEventCoalescer = Effect.fn(
       ),
     );
 
+  const preCoalesceInputs = (
+    inputs: ReadonlyArray<ThreadLiveInput>,
+  ): ReadonlyArray<ThreadLiveInput> => {
+    if (inputs.length <= 1) return inputs;
+    const out: ThreadLiveInput[] = [];
+    let eventRun: ThreadLiveEvent[] = [];
+    const flushRun = () => {
+      if (eventRun.length === 0) return;
+      if (eventRun.length === 1) {
+        out.push(eventRun[0]!);
+      } else {
+        for (const item of coalesceLiveUpdatedEvents(eventRun)) out.push(item);
+      }
+      eventRun = [];
+    };
+    for (const input of inputs) {
+      if (input.kind === "event") {
+        eventRun.push(input);
+      } else {
+        flushRun();
+        out.push(input);
+      }
+    }
+    flushRun();
+    return out;
+  };
+
   // Keep each source batch together so a synchronization marker cannot pass
   // events already pulled from PubSub but still being coalesced.
   const offerAll = Effect.fnUntraced(function* (inputs: ReadonlyArray<ThreadLiveInput>) {
+    const coalescedInputs = preCoalesceInputs(inputs);
     yield* mutex.withPermits(1)(
       Effect.forEach(
-        inputs,
+        coalescedInputs,
         (input) =>
           Effect.gen(function* () {
             yield* budget.check;

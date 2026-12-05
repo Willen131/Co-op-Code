@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Pairing credentials are hashed with SHA-256 at rest.
+import * as NodeCrypto from "node:crypto";
 import * as Context from "effect/Context";
 import * as NodeSqliteClient from "@coop-code/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
@@ -92,12 +94,6 @@ export const GetActiveAuthPairingLinkByIdInput = Schema.Struct({
 });
 export type GetActiveAuthPairingLinkByIdInput = typeof GetActiveAuthPairingLinkByIdInput.Type;
 
-export const FindPendingConnectPairingLinkInput = Schema.Struct({
-  proofKeyThumbprint: Schema.String,
-  now: Schema.DateTimeUtcFromString,
-});
-export type FindPendingConnectPairingLinkInput = typeof FindPendingConnectPairingLinkInput.Type;
-
 /**
  * Unspent links bound to `proofKeyThumbprint`, or with `keepProofKeyThumbprint` every other bound
  * one. `includeUnbound` adds the links no key is bound to: pairing and approval codes.
@@ -156,10 +152,6 @@ export class AuthPairingLinkRepository extends Context.Service<
     readonly getActiveById: (
       input: GetActiveAuthPairingLinkByIdInput,
     ) => Effect.Effect<Option.Option<AuthPairingLinkRecord>, AuthPairingLinkRepositoryError>;
-    /** The device's open or denied request, so its retries do not stack up or re-prompt. */
-    readonly findPendingConnect: (
-      input: FindPendingConnectPairingLinkInput,
-    ) => Effect.Effect<Option.Option<AuthPairingLinkRecord>, AuthPairingLinkRepositoryError>;
     /** Keeps the first description a device gave, so it cannot be swapped while someone decides. */
     readonly recordConnectRequestClient: (
       input: RecordConnectRequestClientInput,
@@ -183,6 +175,12 @@ function toPersistenceSqlOrDecodeError(
           ...(correlation === undefined ? {} : { correlation }),
           cause,
         });
+}
+
+const PAIRING_CREDENTIAL_HASH_PREFIX = "sha256:";
+
+function hashPairingCredential(credential: string): string {
+  return `${PAIRING_CREDENTIAL_HASH_PREFIX}${NodeCrypto.createHash("sha256").update(credential).digest("hex")}`;
 }
 
 /** @public */
@@ -209,7 +207,7 @@ export const make = Effect.gen(function* () {
         )
         VALUES (
           ${input.id},
-          ${input.credential},
+          ${input.requiresConnectApproval ? input.credential : hashPairingCredential(input.credential)},
           ${input.method},
           ${JSON.stringify(input.scopes)},
           ${input.subject},
@@ -239,7 +237,7 @@ export const make = Effect.gen(function* () {
       sql`
         UPDATE auth_pairing_links
         SET consumed_at = ${consumedAt}
-        WHERE credential = ${credential}
+        WHERE (credential = ${hashPairingCredential(credential)} OR credential = ${credential})
           AND revoked_at IS NULL
           AND consumed_at IS NULL
           AND expires_at > ${now}
@@ -366,7 +364,7 @@ export const make = Effect.gen(function* () {
           ) AS "connectApproved",
           requested_client_json AS "requestedClient"
         FROM auth_pairing_links
-        WHERE credential = ${credential}
+        WHERE (credential = ${hashPairingCredential(credential)} OR credential = ${credential})
       `,
   });
 
@@ -402,24 +400,6 @@ export const make = Effect.gen(function* () {
           AND revoked_at IS NULL
           AND consumed_at IS NULL
           AND expires_at > ${now}
-      `,
-  });
-
-  const findPendingConnectPairingLinkRow = SqlSchema.findOneOption({
-    Request: FindPendingConnectPairingLinkInput,
-    Result: AuthPairingLinkRawDbRow,
-    execute: ({ proofKeyThumbprint, now }) =>
-      sql`
-        ${selectRow}
-        WHERE proof_key_thumbprint = ${proofKeyThumbprint}
-          AND requires_connect_approval = 1
-          -- A denied request stays the device's answer until it expires, so retries get a
-          -- dead credential back instead of prompting the approver again.
-          AND (revoked_at IS NULL OR connect_denied = 1)
-          AND consumed_at IS NULL
-          AND expires_at > ${now}
-        ORDER BY created_at DESC, id DESC
-        LIMIT 1
       `,
   });
 
@@ -461,18 +441,6 @@ export const make = Effect.gen(function* () {
         ),
       ),
       Effect.flatMap(decodeOptionalRow("AuthPairingLinkRepository.getActiveById:decodeRow")),
-    );
-
-  const findPendingConnect: AuthPairingLinkRepository["Service"]["findPendingConnect"] = (input) =>
-    findPendingConnectPairingLinkRow(input).pipe(
-      NodeSqliteClient.readOnly,
-      Effect.mapError(
-        toPersistenceSqlOrDecodeError(
-          "AuthPairingLinkRepository.findPendingConnect:query",
-          "AuthPairingLinkRepository.findPendingConnect:decodeRow",
-        ),
-      ),
-      Effect.flatMap(decodeOptionalRow("AuthPairingLinkRepository.findPendingConnect:decodeRow")),
     );
 
   const recordConnectRequestClient: AuthPairingLinkRepository["Service"]["recordConnectRequestClient"] =
@@ -630,7 +598,6 @@ export const make = Effect.gen(function* () {
     revoke,
     getByCredential,
     getActiveById,
-    findPendingConnect,
     recordConnectRequestClient,
     revokeUnspentByProofKey,
   } satisfies AuthPairingLinkRepository["Service"];

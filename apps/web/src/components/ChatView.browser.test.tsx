@@ -298,6 +298,17 @@ it("projects live task progress into the parent and opens the child's own checkl
   await expect.element(trigger).toHaveAttribute("aria-expanded", "false");
   await trigger.click();
   await expect.element(trigger.getByText("Task progress", { exact: true })).toBeVisible();
+  await vi.waitFor(() => expect(isThreadSubscribed(child.id)).toBe(true));
+  await emitThreadEvent(child.id, {
+    type: "turn-item.updated",
+    payload: {
+      ...assistantItem(child.id, childRun.id, "child-read", 5, ""),
+      type: "file_search",
+      status: "running",
+      pattern: "child-package.json",
+    },
+  });
+  await expect.element(card.getByText(/child-package.json/)).toBeVisible();
   await expect.element(trigger.getByText("Inspect workspace")).not.toBeInTheDocument();
   await expect.element(card.getByText("Run verification", { exact: true })).toBeVisible();
   await expect
@@ -352,6 +363,16 @@ it("projects live task progress into the parent and opens the child's own checkl
       steps: [{ id: "deps", text: "Compare dependency versions", status: "running" }],
     },
   });
+  await expect.element(card.getByText("Compare dependency versions")).toBeVisible();
+  await emitThreadEvent(parent.id, {
+    type: "subagent.updated",
+    payload: {
+      ...childAgent,
+      connectionRetry: { attempt: 3, maxAttempts: null, retryDelayMs: 12000 },
+    },
+  });
+  await expect.element(card.getByText("Connection interrupted. Retry 3 in 12s.")).toBeVisible();
+  await emitThreadEvent(parent.id, { type: "subagent.updated", payload: childAgent });
   await expect.element(card.getByText("Compare dependency versions")).toBeVisible();
   await childButton.click();
   await expect
@@ -439,6 +460,7 @@ it("shows a short recorded step result before opening the command", async () => 
   await screen.getByRole("button", { name: /Task progress/ }).click();
   await expect.element(screen.getByRole("button", { name: "Load earlier activity" })).toBeVisible();
   await expect.element(screen.getByText("Not started")).toBeVisible();
+  await screen.getByText(/Completed steps/).click();
   await expect.element(screen.getByText("3 checks passed")).toBeVisible();
   const snapshot = screen.getByRole("listitem").filter({ hasText: "Inspect snapshot" });
   await expect.element(snapshot.getByText("Activity · Command", { exact: true })).toBeVisible();
@@ -1132,6 +1154,55 @@ it("a mounted thread view lets go of the thread structures it has replaced", asy
   // The thread keeps its latest structure, and the timeline may remember the one before it.
   const kept = shown.slice(0, -2).flatMap((structure, round) => (structure.deref() ? [round] : []));
   expect(kept).toEqual([]);
+});
+
+it("keeps the chat column in place when wheeling over the composer", async () => {
+  await page.viewport(1440, 900);
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  const thread = threadWithHistory("composer-scroll", 60);
+  using _environment = installFakeEnvironment([thread]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  const composer = page.getByTestId("composer-editor");
+  await expect.element(composer).toBeVisible();
+  const editor = composer.element() as HTMLElement;
+  const column = editor.closest<HTMLElement>("[data-chat-column]")!;
+  // Reproduce content extending below the canvas without depending on a particular tool or panel.
+  const overflow = document.createElement("div");
+  overflow.style.cssText = "position:absolute;top:200%;height:1px;width:1px;pointer-events:none";
+  column.querySelector("[data-chat-canvas]")!.append(overflow);
+  const messages = column.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  const lastAnswer = page.getByText("Answer 59 for composer-scroll.");
+  await expect.element(lastAnswer).toBeVisible();
+  const bottom = messages.scrollTop;
+  await userEvent.wheel(lastAnswer, { delta: { y: -300 } });
+  await vi.waitFor(() => expect(messages.scrollTop).toBeLessThan(bottom));
+  const top = editor.getBoundingClientRect().top;
+  await userEvent.wheel(composer, { delta: { y: 600 } });
+  // Chromium can also scroll an overflow-hidden ancestor while bringing the caret into view.
+  column.scrollBy(0, 600);
+  expect(column.scrollTop).toBe(0);
+  expect(editor.getBoundingClientRect().top).toBe(top);
+
+  await composer.fill(Array.from({ length: 50 }, (_, i) => `Draft line ${i}`).join("\n"));
+  await vi.waitFor(() => expect(editor.scrollHeight).toBeGreaterThan(editor.clientHeight));
+  editor.scrollTop = 0;
+  await userEvent.wheel(composer, { delta: { y: 160 } });
+  await vi.waitFor(() => expect(editor.scrollTop).toBeGreaterThan(0));
+  expect(column.scrollTop).toBe(0);
 });
 
 it("a shortcut conditioned on rightPanelOpen sees the thread's open right panel", async () => {

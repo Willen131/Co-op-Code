@@ -47,7 +47,20 @@ function projectedItemKey(row: OrchestrationV2ProjectedTurnItem): string {
 function renumberVisible(
   rows: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
 ): OrchestrationV2ProjectedTurnItem[] {
-  return rows.map((row, position) => (row.position === position ? row : { ...row, position }));
+  let firstMismatch = -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i]!.position !== i) {
+      firstMismatch = i;
+      break;
+    }
+  }
+  if (firstMismatch === -1) return rows as OrchestrationV2ProjectedTurnItem[];
+  const next = rows.slice();
+  for (let i = firstMismatch; i < next.length; i += 1) {
+    const row = next[i]!;
+    if (row.position !== i) next[i] = { ...row, position: i };
+  }
+  return next;
 }
 
 // A page is a contiguous history range, so current rows before its first
@@ -58,27 +71,34 @@ function interleavePage(
   page: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
   pageKeys: ReadonlySet<string>,
 ): OrchestrationV2ProjectedTurnItem[] {
-  const currentIndex = new Map(current.map((row, index) => [projectedItemKey(row), index]));
+  const currentKeys = new Array<string>(current.length);
+  const currentIndex = new Map<string, number>();
+  for (let i = 0; i < current.length; i += 1) {
+    const key = projectedItemKey(current[i]!);
+    currentKeys[i] = key;
+    currentIndex.set(key, i);
+  }
   const merged: OrchestrationV2ProjectedTurnItem[] = [];
   let pending: OrchestrationV2ProjectedTurnItem[] = [];
   let next = 0;
   const emitCurrentThrough = (end: number) => {
     for (; next < end; next += 1) {
-      const row = current[next]!;
-      if (!pageKeys.has(projectedItemKey(row))) merged.push(row);
+      if (!pageKeys.has(currentKeys[next]!)) merged.push(current[next]!);
     }
   };
-  for (const row of page) {
+  for (let i = 0; i < page.length; i += 1) {
+    const row = page[i]!;
     const index = currentIndex.get(projectedItemKey(row));
     if (index === undefined) {
       pending.push(row);
       continue;
     }
     emitCurrentThrough(index + 1);
-    merged.push(...pending, row);
+    for (let p = 0; p < pending.length; p += 1) merged.push(pending[p]!);
+    merged.push(row);
     pending = [];
   }
-  merged.push(...pending);
+  for (let p = 0; p < pending.length; p += 1) merged.push(pending[p]!);
   emitCurrentThrough(current.length);
   return merged;
 }
@@ -99,10 +119,16 @@ export function mergeOlderHistoryIntoProjection(
   const anchor = projection.visibleTurnItems[start];
   const deferred = anchor?.item.deferredWork;
   if (work !== undefined && deferred === undefined) return projection;
-  const currentByKey = new Map(
-    projection.visibleTurnItems.map((row) => [projectedItemKey(row), row]),
-  );
-  const turnItemById = new Map(projection.turnItems.map((item) => [String(item.id), item]));
+  const currentByKey = new Map<string, OrchestrationV2ProjectedTurnItem>();
+  for (let i = 0; i < projection.visibleTurnItems.length; i += 1) {
+    const row = projection.visibleTurnItems[i]!;
+    currentByKey.set(projectedItemKey(row), row);
+  }
+  const turnItemById = new Map<string, OrchestrationV2ProjectedTurnItem["item"]>();
+  for (let i = 0; i < projection.turnItems.length; i += 1) {
+    const item = projection.turnItems[i]!;
+    turnItemById.set(String(item.id), item);
+  }
   const pageKeys = new Set<string>();
   const page: OrchestrationV2ProjectedTurnItem[] = [];
   for (const pageRow of olderItems) {

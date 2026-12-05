@@ -984,4 +984,37 @@ it.layer(NodeServices.layer)("prunePinnedRuntimes", (it) => {
         assert.deepEqual(removed, ["1.1.0"]);
       }),
   );
+
+  it.effect("rejects oversized checksums response without buffering past limit", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-pinned-oversize-" });
+      const oversizedChecksums = new Uint8Array(1 * 1024 * 1024 + 64);
+      const httpClient = HttpClient.make((request) =>
+        Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(oversizedChecksums, {
+              status: 200,
+              headers: { "content-length": String(oversizedChecksums.byteLength) },
+            }),
+          ),
+        ),
+      );
+      const error = yield* ensurePinnedRuntimeInstalled({
+        baseDir,
+        version: "9.9.9",
+        releaseBaseUrl: "https://downloads.test/releases",
+        platform: "linux",
+        arch: "x64",
+        fs,
+        path,
+        httpClient,
+        runner: { run: () => Effect.void as never },
+        validate: () => Effect.void,
+      }).pipe(Effect.flip);
+      assert.include(error.message, "byte limit");
+    }),
+  );
 });

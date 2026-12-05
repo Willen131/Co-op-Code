@@ -436,7 +436,7 @@ export const truncatedExpertTurn = (error: ExpertDelegationError) => truncatedTu
 
 export const glmFlashModel = "glm-5.3-flash";
 
-const effortTokens = { low: 3200, medium: 6000, high: 8192 } as const;
+const effortTokens = { low: 4096, medium: 8192, high: 16384 } as const;
 
 const outputCaps = new ExpertOutputCaps();
 

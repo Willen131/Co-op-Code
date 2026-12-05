@@ -114,5 +114,13 @@ jobs:
           '@
           $assets = @(Get-ChildItem -LiteralPath release -File -Filter '*.exe' | ForEach-Object FullName)
           $assets += (Resolve-Path -LiteralPath release/SHA256SUMS.txt).Path
+          if ($refs.Count -gt 0) {
+            gh release view $tag --json id *> $null
+            if ($LASTEXITCODE -eq 0) {
+              gh release upload $tag @assets --clobber
+              if ($LASTEXITCODE -ne 0) { throw 'Unable to replace Windows release assets.' }
+              exit 0
+            }
+          }
           gh release create $tag @assets @releaseArgs --notes $notes
           if ($LASTEXITCODE -ne 0) { throw 'Unable to publish the GitHub Release.' }

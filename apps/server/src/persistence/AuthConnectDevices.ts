@@ -10,12 +10,12 @@ import { AuthClientMetadata } from "@coop-code/contracts";
 
 import { type AuthPairingLinkRepositoryError, PersistenceSqlError } from "./Errors.ts";
 
-export const AuthConnectDeviceRecord = Schema.Struct({
+const AuthConnectDeviceRecord = Schema.Struct({
   proofKeyThumbprint: Schema.String,
   client: Schema.NullOr(Schema.fromJsonString(AuthClientMetadata)),
   approvedAt: Schema.DateTimeUtcFromString,
 });
-export type AuthConnectDeviceRecord = typeof AuthConnectDeviceRecord.Type;
+type AuthConnectDeviceRecord = typeof AuthConnectDeviceRecord.Type;
 
 const TrustInput = Schema.Struct({
   proofKeyThumbprint: Schema.String,

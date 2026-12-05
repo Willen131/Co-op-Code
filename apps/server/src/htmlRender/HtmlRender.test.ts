@@ -629,4 +629,66 @@ fs.createReadStream(null, { fd: 3 }).on("end", quit).on("data", (chunk) => {
       expect(datagrams).toEqual([]);
     }),
   );
+
+  it.effect(
+    "blocks out-of-workspace and server-internal images without leaking missingImages",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const config = yield* ServerConfig.ServerConfig;
+        const htmlRender = yield* HtmlRender.HtmlRender;
+        const workspaceDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "coop-html-ws-" });
+        const outsideDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "coop-html-out-" });
+        const insideImg = path.join(workspaceDir, "inside.png");
+        const outsideImg = path.join(outsideDir, "outside.png");
+        const missingOutsideImg = path.join(outsideDir, "missing.png");
+        const internalImg = path.join(config.secretsDir, "secret.png");
+
+        yield* fileSystem.makeDirectory(config.secretsDir, { recursive: true });
+        yield* fileSystem.writeFile(insideImg, PNG_BYTES);
+        yield* fileSystem.writeFile(outsideImg, PNG_BYTES);
+        yield* fileSystem.writeFile(internalImg, PNG_BYTES);
+
+        const prepared = yield* htmlRender.prepare(
+          `<img src="${insideImg}"><img src="${outsideImg}"><img src="${missingOutsideImg}"><img src="${internalImg}">`,
+          { allowHostPaths: false, allowedRoots: [workspaceDir] },
+        );
+
+        const pngUri = `data:image/png;base64,${Base64.encode(PNG_BYTES)}`;
+        expect(prepared).toContain(`<img src="${pngUri}">`);
+        expect(prepared).toContain(`<img src="${outsideImg}">`);
+        expect(prepared).toContain(`<img src="${missingOutsideImg}">`);
+        expect(prepared).toContain(`<img src="${internalImg}">`);
+
+        // Even with host paths allowed, server internal images are never inlined.
+        const internalPrepared = yield* htmlRender.prepare(`<img src="${internalImg}">`);
+        expect(internalPrepared).toContain(`<img src="${internalImg}">`);
+        expect(internalPrepared).not.toContain(pngUri);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.skipIf(!symlinksSupported)(
+    "blocks symlink escapes outside allowedRoots when inlining local images",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const htmlRender = yield* HtmlRender.HtmlRender;
+        const workspaceDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "coop-html-ws-" });
+        const outsideDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "coop-html-out-" });
+        const outsideImg = path.join(outsideDir, "secret.png");
+        const escapeLink = path.join(workspaceDir, "escape.png");
+        yield* fileSystem.writeFile(outsideImg, PNG_BYTES);
+        yield* fileSystem.symlink(outsideImg, escapeLink);
+
+        const prepared = yield* htmlRender.prepare(`<img src="${escapeLink}">`, {
+          allowHostPaths: false,
+          allowedRoots: [workspaceDir],
+        });
+
+        expect(prepared).toContain(`<img src="${escapeLink}">`);
+        expect(prepared).not.toContain("data:image/png;base64,");
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

@@ -20,6 +20,8 @@ import * as NodeSocket from "@effect/platform-node/NodeSocket";
 
 import { authenticateMediaRequest, failEnvironmentInternal } from "../auth/http.ts";
 import * as SessionStore from "../auth/SessionStore.ts";
+import * as MobileAccess from "../mobileAccess/MobileAccess.ts";
+import { isMobileTransport } from "../mobileAccess/request.ts";
 import * as DeviceService from "./DeviceService.ts";
 import { repeatStillFrame } from "./mjpegStillFrame.ts";
 
@@ -176,6 +178,9 @@ const proxyHttp = Effect.fn("DeviceHubProxy.proxyHttp")(function* (
   }
   // Long-lived MJPEG and AVCC responses must not be buffered by compression.
   headers["cache-control"] = "no-store, no-transform";
+  headers["x-content-type-options"] = "nosniff";
+  headers["referrer-policy"] = "no-referrer";
+  headers["content-security-policy"] = "sandbox";
   const body = headers["content-type"]?.startsWith("multipart/x-mixed-replace")
     ? repeatStillFrame(response.stream)
     : response.stream;
@@ -212,11 +217,19 @@ const handler = Effect.gen(function* () {
     controlsDevice ? AuthOrchestrationOperateScope : AuthOrchestrationReadScope,
   );
   const sessions = yield* SessionStore.SessionStore;
-  const invalidated = sessions.awaitInvalidation(session.sessionId).pipe(
-    Effect.catchTags({
-      SessionCredentialVerificationError: (error) =>
-        failEnvironmentInternal("internal_error", error).pipe(Effect.ignore),
-    }),
+  const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
+  const mobileDisabled =
+    isMobileTransport(request.headers) && Option.isSome(mobile)
+      ? mobile.value.awaitDisabled
+      : Effect.never;
+  const invalidated = Effect.raceFirst(
+    sessions.awaitInvalidation(session.sessionId).pipe(
+      Effect.catchTags({
+        SessionCredentialVerificationError: (error) =>
+          failEnvironmentInternal("internal_error", error).pipe(Effect.ignore),
+      }),
+    ),
+    mobileDisabled,
   );
   const devices = yield* DeviceService.DeviceService;
   const ready = yield* devices.currentReadiness(url.value.searchParams.get("hostId") ?? undefined);

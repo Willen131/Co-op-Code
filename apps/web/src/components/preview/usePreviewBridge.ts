@@ -57,6 +57,9 @@ export function usePreviewBridge(input: {
   const lastReportedKind = useRef<DesktopPreviewTabState["navStatus"]["kind"] | null>(null);
   const lastReportedTitle = useRef<string | null>(null);
   const lastDesktopNavStatus = useRef<DesktopPreviewTabState["navStatus"] | null>(null);
+  const lastRecordedFavicon = useRef<{ readonly dataUrl: string; readonly pageUrl: string } | null>(
+    null,
+  );
   const captureActivity = useRef<ReturnType<typeof createCaptureActivity> | null>(null);
   const handleStateChange = useEffectEvent(
     (changedTabId: string, state: DesktopPreviewTabState): void => {
@@ -67,7 +70,15 @@ export function usePreviewBridge(input: {
       lastDesktopNavStatus.current = state.navStatus;
       captureActivity.current?.update(state.capturing);
       applyPreviewDesktopState(stableThreadRef, tabId, projectDesktopState(state));
-      if (state.favicon) {
+      if (
+        state.favicon &&
+        (lastRecordedFavicon.current?.dataUrl !== state.favicon.dataUrl ||
+          lastRecordedFavicon.current?.pageUrl !== state.favicon.pageUrl)
+      ) {
+        lastRecordedFavicon.current = {
+          dataUrl: state.favicon.dataUrl,
+          pageUrl: state.favicon.pageUrl,
+        };
         recordFaviconForThread(stableThreadRef, state.favicon);
       }
       const reported = buildReportInput({
@@ -95,6 +106,7 @@ export function usePreviewBridge(input: {
     lastReportedKind.current = null;
     lastReportedTitle.current = null;
     lastDesktopNavStatus.current = null;
+    lastRecordedFavicon.current = null;
     const activity = createCaptureActivity(runtimeTabId);
     captureActivity.current = activity;
     const unsubscribe = previewBridge.onStateChange(handleStateChange);

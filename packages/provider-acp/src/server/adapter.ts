@@ -393,6 +393,10 @@ export interface AcpAdapterV2Flavor {
   ) => Effect.Effect<
     (result: EffectAcpSchema.PromptResponse) => Effect.Effect<AcpPromptOutcomeFailure | undefined>
   >;
+  readonly watchConnectionRetries?: (
+    processId: number,
+    report: (retry: OrchestrationV2ProviderRetry) => Effect.Effect<void>,
+  ) => Effect.Effect<void>;
   readonly requiresSignIn?: (cause: unknown) => boolean;
   /**
    * Runs before attachment paths, Coop instructions and native slash-command detection,
@@ -2525,6 +2529,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           readonly providerThreadId: ProviderThreadId;
         } | null>(null);
         const wakeBuffer = yield* Ref.make<Array<EffectAcpSchema.SessionNotification>>([]);
+        const appendWakeBuffer = (notification: EffectAcpSchema.SessionNotification) =>
+          Ref.update(wakeBuffer, (current) => {
+            current.push(notification);
+            return current;
+          });
         const noWakeReports = {
           reports: new Map<string, BackgroundWorkReport>(),
           offered: new Set<string>(),
@@ -2913,6 +2922,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         });
 
         const reportProviderRetry = Effect.fnUntraced(function* (notice: {
+          readonly retry?: OrchestrationV2ProviderRetry;
           readonly sessionId: string;
           readonly failure: OrchestrationV2ProviderFailure;
         }) {
@@ -2928,7 +2938,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const previous = context.providerRetry;
           context.providerRetry = {
             failure: notice.failure,
-            retry: {
+            retry: notice.retry ?? {
               attempt: (previous?.retry.attempt ?? 0) + 1,
               maxAttempts: null,
               retryDelayMs: null,
@@ -5381,7 +5391,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             !isInTurnHandledAgentChatter &&
             acpPostSettleWakeShouldBuffer(notification, backgroundWorkRunning)
           ) {
-            yield* Ref.update(wakeBuffer, (current) => [...current, notification]);
+            yield* appendWakeBuffer(notification);
             buffered = true;
           }
           if (!acpPostSettleContinuationOfferEvidence(notification, flavor)) {
@@ -5618,7 +5628,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 update.sessionUpdate === "usage_update" &&
                 (yield* Ref.get(wakeBuffer)).length > 0
               ) {
-                yield* Ref.update(wakeBuffer, (current) => [...current, notification]);
+                yield* appendWakeBuffer(notification);
               }
             } else if (context.nativeThreadId === notification.sessionId) {
               if (update.sessionUpdate === "usage_update") {
@@ -5716,7 +5726,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 update.sessionUpdate === "user_message_chunk" ||
                 (update.sessionUpdate === "state_update" && update.state === "running"))
             ) {
-              yield* Ref.update(wakeBuffer, (current) => [...current, notification]);
+              yield* appendWakeBuffer(notification);
               yield* offerContinuationRun(notification.sessionId);
               return;
             }
@@ -5981,7 +5991,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             flavor.isProviderWakeNotification?.(notification) === true
           ) {
             if (hasDeferredBackgroundWork(context)) {
-              yield* Ref.update(wakeBuffer, (current) => [...current, notification]);
+              yield* appendWakeBuffer(notification);
               return;
             }
             yield* finalizeTurn(context, context.promptSettledStatus ?? "completed");
@@ -8956,13 +8966,14 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         });
 
         /** Follows a turn's `session/prompt`; a prompt-steer's prompt supersedes the one before. */
-        const followPrompt = (
+        const followPrompt = Effect.fn("AcpAdapterV2.followPrompt")((
           context: ActiveAcpTurn,
           prompt: (
             superseded: () => boolean,
           ) => Effect.Effect<EffectAcpSchema.PromptResponse, EffectAcpErrors.AcpError>,
           settle: {
             readonly generation: number;
+            readonly processId: number | undefined;
             readonly checkPromptOutcome:
               | Effect.Success<ReturnType<NonNullable<AcpAdapterV2Flavor["watchPromptOutcome"]>>>
               | undefined;
@@ -8972,7 +8983,34 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) => {
           const sequence = ++context.promptSequence;
           const superseded = () => context.promptSequence !== sequence;
-          return prompt(superseded).pipe(
+          const observe = flavor.watchConnectionRetries;
+          const wire = prompt(superseded);
+          const monitored =
+            observe && settle.processId !== undefined
+              ? Effect.raceFirst(
+                  wire,
+                  observe(settle.processId, (retry) =>
+                    runRuntimeCallbackAtGeneration(
+                      settle.generation,
+                      Effect.suspend(() =>
+                        superseded() || context.finalized || context.interrupted
+                          ? Effect.void
+                          : reportProviderRetry({
+                              sessionId: context.nativeThreadId,
+                              retry,
+                              failure: makeProviderFailure({
+                                class: "provider_error",
+                                code: "CONNECTION_INTERRUPTED",
+                                message: "The connection was interrupted.",
+                                retryable: true,
+                              }),
+                            }),
+                      ),
+                    ).pipe(Effect.asVoid),
+                  ).pipe(Effect.andThen(Effect.never)),
+                )
+              : wire;
+          return monitored.pipe(
             // Settle the wire before the completion callback's permit so a settled-soft
             // Stop sees the native return. Capture usage only before finalize: a late
             // response must not flip a settled turn.
@@ -9141,7 +9179,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               ).pipe(Effect.asVoid),
             ),
           );
-        };
+        });
 
         const startTurnUnlocked = Effect.fn("AcpAdapterV2.startTurn")(
           function* (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) {
@@ -9504,7 +9542,13 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         stopReason: "end_turn",
                       } satisfies EffectAcpSchema.PromptResponse),
                     ),
-              { generation: promptGeneration, checkPromptOutcome, promptParts, compactSession },
+              {
+                processId: runtime.processId,
+                generation: promptGeneration,
+                checkPromptOutcome,
+                promptParts,
+                compactSession,
+              },
             ).pipe(Effect.forkIn(sessionScope));
           },
           (effect, turnInput) =>
@@ -9610,6 +9654,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                         superseded,
                       ),
                     {
+                      processId: runtime.processId,
                       generation,
                       checkPromptOutcome,
                       promptParts: null,

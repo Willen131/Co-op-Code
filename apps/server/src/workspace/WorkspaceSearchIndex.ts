@@ -461,6 +461,25 @@ const scanDirectory = Effect.fn("WorkspaceSearchIndex.scanDirectory")(function* 
 const isWithin = (entryPath: string, directory: string) =>
   directory === "" || entryPath.startsWith(`${directory}/`);
 
+const PARSED_IGNORE_FILE_CACHE_MAX = 256;
+const parsedIgnoreFileCache = new Map<string, IgnoreFile>();
+
+function parseIgnoreFileCached(contents: string): IgnoreFile {
+  const cached = parsedIgnoreFileCache.get(contents);
+  if (cached !== undefined) {
+    parsedIgnoreFileCache.delete(contents);
+    parsedIgnoreFileCache.set(contents, cached);
+    return cached;
+  }
+  const parsed = parseIgnoreFile(contents);
+  parsedIgnoreFileCache.set(contents, parsed);
+  if (parsedIgnoreFileCache.size > PARSED_IGNORE_FILE_CACHE_MAX) {
+    const oldest = parsedIgnoreFileCache.keys().next().value;
+    if (oldest !== undefined) parsedIgnoreFileCache.delete(oldest);
+  }
+  return parsed;
+}
+
 /**
  * fff reads `.ignore` files alongside git's rules, and like ripgrep the nearest one that matches
  * decides, ahead of any `.gitignore`. `ignoreFiles` is ordered deepest folder first.
@@ -656,7 +675,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       const contents = yield* fileSystem
         .readFileString(path.join(cwd, directory, ".ignore"))
         .pipe(Effect.option);
-      const file = Option.isSome(contents) ? parseIgnoreFile(contents.value) : undefined;
+      const file = Option.isSome(contents) ? parseIgnoreFileCached(contents.value) : undefined;
       ignoreFiles.set(directory, file);
       return file;
     });
@@ -998,21 +1017,46 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       .map((relativePath) => (repository ? `${repository}/${relativePath}` : relativePath));
   });
 
+  const scannedDirectoriesCache = new Map<string, ScannedDirectory>();
+  let dirtySymlinkDirectories: Set<string> | "all" = "all";
+
   const scanSymlinkEntries = Effect.fn("WorkspaceSearchIndex.scanSymlinkEntries")(function* () {
     const indexComplete = !(yield* isScanning);
     const directories = yield* listIndexedDirectories();
-    const scanned = yield* Effect.forEach(
-      ["", ...directories],
-      (directory) => scanDirectory(fileSystem, path, cwd, root, directory),
-      { concurrency: SYMLINK_SCAN_CONCURRENCY },
-    );
+    const currentDirs = new Set<string>(["", ...directories]);
+    const dirsToScan: string[] = [];
+    if (dirtySymlinkDirectories === "all" || scannedDirectoriesCache.size === 0) {
+      scannedDirectoriesCache.clear();
+      for (const dir of currentDirs) dirsToScan.push(dir);
+    } else {
+      for (const existing of scannedDirectoriesCache.keys()) {
+        if (!currentDirs.has(existing)) scannedDirectoriesCache.delete(existing);
+      }
+      for (const dir of currentDirs) {
+        if (!scannedDirectoriesCache.has(dir) || dirtySymlinkDirectories.has(dir)) {
+          dirsToScan.push(dir);
+        }
+      }
+    }
+    dirtySymlinkDirectories = new Set();
+    if (dirsToScan.length > 0) {
+      const freshlyScanned = yield* Effect.forEach(
+        dirsToScan,
+        (directory) => scanDirectory(fileSystem, path, cwd, root, directory),
+        { concurrency: SYMLINK_SCAN_CONCURRENCY },
+      );
+      for (const entry of freshlyScanned) {
+        scannedDirectoriesCache.set(entry.directory, entry);
+      }
+    }
+    const scanned = Array.from(scannedDirectoriesCache.values());
     const candidates = scanned.flatMap((directory) => directory.links);
     const linkPaths = new Set(scanned.flatMap((directory) => directory.linkPaths));
     if (candidates.length === 0) return { entries: candidates, linkPaths, indexComplete };
 
     const ignoreFiles = scanned
       .flatMap(({ directory, ignoreFile }) =>
-        ignoreFile === undefined ? [] : [{ directory, file: parseIgnoreFile(ignoreFile) }],
+        ignoreFile === undefined ? [] : [{ directory, file: parseIgnoreFileCached(ignoreFile) }],
       )
       .toSorted((left, right) => right.directory.length - left.directory.length);
     const decisions = new Map(
@@ -1059,7 +1103,20 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   let symlinkScanStale = false;
   let knownLinkPaths: ReadonlySet<string> = new Set();
   const invalidateSymlinkScan = () => {
+    dirtySymlinkDirectories = "all";
     symlinkScanStale = true;
+  };
+  const relativeParentDir = (absolutePath: string): string | null => {
+    for (const base of [cwd, root]) {
+      const rel = path.relative(base, absolutePath);
+      if (rel === "" || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
+        continue;
+      }
+      const posix = toPosixPath(rel, hostIsWindows);
+      const slash = posix.lastIndexOf("/");
+      return slash === -1 ? "" : posix.slice(0, slash);
+    }
+    return null;
   };
   const isKnownLink = (absolutePath: string) =>
     [cwd, root].some((base) =>
@@ -1067,13 +1124,33 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     );
   const onWatchBatch = (events: ReadonlyArray<WatchEvent>) => {
     // fff reports a link replaced in place as `modified`, so edits to known links count too.
-    const editsOnly = events.every(
-      (event) =>
-        event.kind === "modified" &&
-        !/(^|[\\/])\.(git)?ignore$/.test(event.path) &&
-        !isKnownLink(event.path),
-    );
-    if (!editsOnly) invalidateSymlinkScan();
+    let requiresFullScan = false;
+    const affectedDirs: string[] = [];
+    for (const event of events) {
+      const isIgnoreOrGit = /(^|[\\/])(\.(git)?ignore|\.git)([\\/]|$)/.test(event.path);
+      if (isIgnoreOrGit) {
+        requiresFullScan = true;
+        break;
+      }
+      if (event.kind === "modified" && !isKnownLink(event.path)) {
+        continue;
+      }
+      const parentDir = relativeParentDir(event.path);
+      if (parentDir === null) {
+        requiresFullScan = true;
+        break;
+      }
+      affectedDirs.push(parentDir);
+    }
+    if (requiresFullScan) {
+      invalidateSymlinkScan();
+      return;
+    }
+    if (affectedDirs.length === 0) return;
+    if (dirtySymlinkDirectories !== "all") {
+      for (const dir of affectedDirs) dirtySymlinkDirectories.add(dir);
+    }
+    symlinkScanStale = true;
   };
   // fff refuses subscriptions until its watcher is up, which can trail the initial scan, so
   // each read retries until one is in place. Subscribing waits on fff's picker lock, which its

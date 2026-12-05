@@ -1801,12 +1801,35 @@ describe("DesktopWindow", () => {
           if (!willAttachWebview) {
             return yield* Effect.die("will-attach-webview listener was not registered");
           }
-          const webPreferences: Electron.WebPreferences = {};
-          willAttachWebview({ preventDefault: () => {} }, webPreferences, {
+          const webPreferences: Electron.WebPreferences = {
+            preload: "/attacker/evil-preload.cjs",
+            webSecurity: false,
+            allowRunningInsecureContent: true,
+            webviewTag: true,
+          };
+          let prevented = false;
+          willAttachWebview({ preventDefault: () => (prevented = true) }, webPreferences, {
             partition: "persist:coop-code-preview-test",
+            src: "https://example.com/",
           });
 
+          assert.isFalse(prevented);
+          assert.isTrue(webPreferences.webSecurity);
+          assert.isFalse(webPreferences.allowRunningInsecureContent);
+          assert.isFalse(webPreferences.webviewTag);
+          assert.isTrue(webPreferences.preload?.endsWith("preview-pick-preload.cjs"));
           assert.deepEqual(webPreferences.additionalArguments, expected);
+
+          let blockedFileSrc = false;
+          willAttachWebview(
+            { preventDefault: () => (blockedFileSrc = true) },
+            {},
+            {
+              partition: "persist:coop-code-preview-test",
+              src: "file:///etc/passwd",
+            },
+          );
+          assert.isTrue(blockedFileSrc);
         }).pipe(Effect.provide(layer));
       }),
   );

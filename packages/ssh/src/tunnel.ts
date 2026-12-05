@@ -701,19 +701,11 @@ if [ -n "$LAUNCHER_ID" ]; then
   printf '%s\\n' "$LAUNCHER_ID" >"$STATE_DIR/launcher"
 fi
 pick_port() {
-  if [ "$COOP_CODE_ARCHIVE_MODE" = "1" ]; then
-    "$RUNNER_FILE" __ssh-helper pick-port "$PORT_FILE" "@@COOP_CODE_DEFAULT_REMOTE_PORT@@" "@@COOP_CODE_REMOTE_PORT_SCAN_WINDOW@@"
-    return
-  fi
   node - "$PORT_FILE" "@@COOP_CODE_DEFAULT_REMOTE_PORT@@" "@@COOP_CODE_REMOTE_PORT_SCAN_WINDOW@@" <<'NODE'
 @@COOP_CODE_PICK_PORT_SCRIPT@@
 NODE
 }
 wait_ready() {
-  if [ "$COOP_CODE_ARCHIVE_MODE" = "1" ]; then
-    "$RUNNER_FILE" __ssh-helper wait-ready "$REMOTE_PORT" "$1" "@@COOP_CODE_READY_PROBE_TIMEOUT_MS@@"
-    return
-  fi
   node - "$REMOTE_PORT" "$1" "@@COOP_CODE_READY_PROBE_TIMEOUT_MS@@" <<'NODE'
 @@COOP_CODE_WAIT_READY_SCRIPT@@
 NODE
@@ -736,8 +728,7 @@ server_running() {
 }
 # An older client replacing a same-or-newer server would run below the database's migrations.
 keeps_running_server() {
-  [ "$COOP_CODE_ARCHIVE_MODE" = "1" ] &&
-    "$RUNNER_FILE" __ssh-helper keep-server "$DEFAULT_RUNTIME_FILE" "$REMOTE_PID" >/dev/null 2>&1
+  return 1
 }
 @@COOP_CODE_MANAGED_SERVER_RUNNING_SCRIPT@@
 # Both are SQLite locks the OS drops with their holder: a server holds
@@ -745,10 +736,6 @@ keeps_running_server() {
 # before it starts a server, between two of them during its own update, until
 # it stops or idles behind another server.
 home_owned() {
-  if [ "$COOP_CODE_ARCHIVE_MODE" = "1" ]; then
-    "$RUNNER_FILE" __ssh-helper home-owned "$DEFAULT_SERVER_HOME" 2>/dev/null
-    return
-  fi
   node - "$DEFAULT_SERVER_HOME" 2>/dev/null <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
@@ -774,10 +761,6 @@ process.exitCode =
 NODE
 }
 resolve_default_runtime_port() {
-  if [ "$COOP_CODE_ARCHIVE_MODE" = "1" ]; then
-    "$RUNNER_FILE" __ssh-helper runtime-port "$DEFAULT_RUNTIME_FILE"
-    return
-  fi
   node - "$DEFAULT_RUNTIME_FILE" <<'NODE'
 const fs = require("node:fs");
 const runtimePath = process.argv[2] ?? "";
@@ -801,10 +784,6 @@ NODE
 }
 # This script ships with the SSH client; older clients do not honor this marker.
 update_remaining() {
-  if [ "$COOP_CODE_ARCHIVE_MODE" = "1" ]; then
-    "$RUNNER_FILE" __ssh-helper update-remaining "$DEFAULT_SERVER_HOME/runtime/@@COOP_CODE_UPDATE_MARKER_FILE@@"
-    return
-  fi
   node - "$DEFAULT_SERVER_HOME/runtime/@@COOP_CODE_UPDATE_MARKER_FILE@@" <<'NODE'
 const fs = require("node:fs");
 const path = process.argv[2];
