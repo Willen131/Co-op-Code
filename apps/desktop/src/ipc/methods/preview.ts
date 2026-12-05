@@ -22,7 +22,6 @@ import {
   DesktopPreviewImportCookiesInputSchema,
   DesktopPreviewCreateTabInputSchema,
   DesktopPreviewTabInputSchema,
-  DesktopPreviewTunnelAccessResolutionInputSchema,
   DesktopPortForwardInputSchema,
   DesktopPortForwardSchema,
   DesktopSharesLoopbackInputSchema,
@@ -376,16 +375,6 @@ const getPreviewConfig = DesktopIpc.makeIpcMethod({
   }),
 });
 
-const resolveTunnelAccess = DesktopIpc.makeIpcMethod({
-  channel: IpcChannels.PREVIEW_TUNNEL_ACCESS_RESOLVE_CHANNEL,
-  payload: DesktopPreviewTunnelAccessResolutionInputSchema,
-  result: Schema.Void,
-  handler: Effect.fn("desktop.ipc.preview.resolveTunnelAccess")(function* (input) {
-    const tunnel = yield* LoopbackTunnel.LoopbackTunnel;
-    yield* tunnel.resolveAccess(input);
-  }),
-});
-
 const forwardPort = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.PORT_FORWARD_START_CHANNEL,
   payload: DesktopPortForwardInputSchema,
@@ -569,7 +558,6 @@ export const methods = [
   clearCookies,
   clearCache,
   getPreviewConfig,
-  resolveTunnelAccess,
   forwardPort,
   stopPortForward,
   listPortForwards,

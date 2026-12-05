@@ -203,6 +203,27 @@ const make = Effect.gen(function* () {
     return (yield* readMobileServeRoute(mapping.origin, mapping.port)) === "none";
   });
 
+  const enable = Effect.fn("MobileAccess.enable")(function* (value: typeof Preferences.Type) {
+    const { detection, mapping } = yield* status(value.mapping);
+    if (!mapping) return yield* view(detection);
+    const adopted = detection.mapped && value.mapping?.port === mapping.port;
+    if (detection.mapped && !adopted && value.mapping) {
+      if (!(yield* removeOwnedRoute(value.mapping))) return yield* view(detection, "cleanupFailed");
+    }
+    const installed = yield* Effect.gen(function* () {
+      if (!adopted) yield* ensureTailscaleServe({ localPort: mapping.port });
+      const verified = yield* readMobileServeRoute(mapping.origin, mapping.port);
+      if (verified !== "ours") return false;
+      yield* save({ ...value, enabled: true, mapping });
+      return true;
+    }).pipe(Effect.orElseSucceed(() => false));
+    if (!installed) {
+      if (!adopted) yield* removeOwnedRoute(mapping).pipe(Effect.ignore);
+      return yield* view(detection, "serveFailed");
+    }
+    return yield* view({ ...detection, mapped: true });
+  });
+
   const disable = Effect.fn("MobileAccess.disable")(function* (value: typeof Preferences.Type) {
     if (!value.enabled && !value.mapping) return yield* view();
     const disabled = { ...value, enabled: false };
@@ -245,27 +266,8 @@ const make = Effect.gen(function* () {
           const { detection } = yield* status(value.mapping);
           return yield* view(detection);
         }
-        case "enable": {
-          const { detection, mapping } = yield* status(value.mapping);
-          if (!mapping) return yield* view(detection);
-          const adopted = detection.mapped && value.mapping?.port === mapping.port;
-          if (detection.mapped && !adopted && value.mapping) {
-            if (!(yield* removeOwnedRoute(value.mapping)))
-              return yield* view(detection, "cleanupFailed");
-          }
-          const installed = yield* Effect.gen(function* () {
-            if (!adopted) yield* ensureTailscaleServe({ localPort: mapping.port });
-            const verified = yield* readMobileServeRoute(mapping.origin, mapping.port);
-            if (verified !== "ours") return false;
-            yield* save({ ...value, enabled: true, mapping });
-            return true;
-          }).pipe(Effect.orElseSucceed(() => false));
-          if (!installed) {
-            if (!adopted) yield* removeOwnedRoute(mapping).pipe(Effect.ignore);
-            return yield* view(detection, "serveFailed");
-          }
-          return yield* view({ ...detection, mapped: true });
-        }
+        case "enable":
+          return yield* enable(value);
         case "disable":
           return yield* disable(value);
         case "shutdown":

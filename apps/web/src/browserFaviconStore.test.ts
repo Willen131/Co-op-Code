@@ -19,7 +19,6 @@ vi.mock("~/state/session", () => ({
 
 import { DraftId, useComposerDraftStore } from "./composerDraftStore";
 import {
-  lookupFavicon,
   lookupFaviconForThread,
   recordFaviconForProject,
   recordFaviconForThread,
@@ -68,16 +67,30 @@ describe("browser favicon store", () => {
 
   it("finds a persisted environment icon after shell hydration without a live connection", () => {
     recordFaviconForProject(projectRef, favicon("http://192.168.64.2:3000/app", 5), "192.168.64.2");
-    const byKey = useBrowserFaviconStore.getState().byKey;
-    expect(lookupFavicon(byKey, null, "http://localhost:3000/app", null)).toBeNull();
-    expect(lookupFavicon(byKey, projectRef, "http://localhost:3000/app", null)).toBe(PNG);
-    expect(lookupFavicon(byKey, projectRef, "http://192.168.64.2:3000/app", null)).toBe(PNG);
-    expect(lookupFavicon(byKey, projectRef, "http://192.168.64.3:3000/app", null)).toBeNull();
-    expect(lookupFavicon(byKey, projectRef, "https://192.168.64.2:3000/app", null)).toBeNull();
-    expect(lookupFavicon(byKey, projectRef, "http://192.168.64.2:3001/app", null)).toBeNull();
+    const state = useBrowserFaviconStore.getState();
+    const threadKey = scopedThreadKey(threadRef);
     expect(
-      lookupFavicon(
-        byKey,
+      lookupFaviconForThread(state, threadKey, null, "http://localhost:3000/app", null),
+    ).toBeNull();
+    expect(
+      lookupFaviconForThread(state, threadKey, projectRef, "http://localhost:3000/app", null),
+    ).toBe(PNG);
+    expect(
+      lookupFaviconForThread(state, threadKey, projectRef, "http://192.168.64.2:3000/app", null),
+    ).toBe(PNG);
+    expect(
+      lookupFaviconForThread(state, threadKey, projectRef, "http://192.168.64.3:3000/app", null),
+    ).toBeNull();
+    expect(
+      lookupFaviconForThread(state, threadKey, projectRef, "https://192.168.64.2:3000/app", null),
+    ).toBeNull();
+    expect(
+      lookupFaviconForThread(state, threadKey, projectRef, "http://192.168.64.2:3001/app", null),
+    ).toBeNull();
+    expect(
+      lookupFaviconForThread(
+        state,
+        threadKey,
         scopeProjectRef(environmentId, ProjectId.make("project-2")),
         "http://192.168.64.2:3000/app",
         null,

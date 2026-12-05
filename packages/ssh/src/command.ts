@@ -16,6 +16,7 @@ import { SshCommandError, SshInvalidTargetError } from "./errors.ts";
 
 const DEFAULT_SSH_COMMAND_TIMEOUT_MS = 60_000;
 const MAX_SSH_ERROR_OUTPUT_LENGTH = 4_000;
+const MAX_SSH_PROCESS_OUTPUT_BYTES = 10 * 1024 * 1024;
 
 /**
  * ssh is a real executable everywhere (`ssh.exe` on Windows), so it is always
@@ -41,6 +42,8 @@ export interface RunSshCommandOptions extends SshAuthOptions {
   readonly timeoutMs?: number;
   /** Keep the end of long failed-command stdout, where the final cause usually is. */
   readonly keepErrorOutputTail?: boolean;
+  /** Cap buffered stdout/stderr bytes per stream; defaults to MAX_SSH_PROCESS_OUTPUT_BYTES. */
+  readonly maxOutputBytes?: number;
 }
 
 function parseSshConfigOutput(stdout: string): Map<string, string> {
@@ -149,20 +152,44 @@ interface SshCommandOutput {
   stderr: string;
 }
 
-// Appends as chunks arrive so a timeout can still report what was printed.
+// Appends as chunks arrive so a timeout can still report what was printed, capped to bound memory.
 const collectProcessOutput = <E>(
   stream: Stream.Stream<Uint8Array, E>,
   output: SshCommandOutput,
   key: keyof SshCommandOutput,
+  maxBytes = MAX_SSH_PROCESS_OUTPUT_BYTES,
 ): Effect.Effect<void, E> =>
-  stream.pipe(
-    Stream.decodeText(),
-    Stream.runForEach((chunk) =>
-      Effect.sync(() => {
-        output[key] += chunk;
-      }),
-    ),
-  );
+  Effect.suspend(() => {
+    const decoder = new TextDecoder();
+    let collectedBytes = 0;
+    let truncated = false;
+    return stream.pipe(
+      Stream.runForEach((chunk) =>
+        Effect.sync(() => {
+          if (truncated) return;
+          const remaining = maxBytes - collectedBytes;
+          if (chunk.byteLength <= remaining) {
+            collectedBytes += chunk.byteLength;
+            output[key] += decoder.decode(chunk, { stream: true });
+            return;
+          }
+          if (remaining > 0) {
+            collectedBytes += remaining;
+            output[key] += decoder.decode(chunk.subarray(0, remaining), { stream: false });
+          }
+          truncated = true;
+          output[key] += "\n[output truncated]";
+        }),
+      ),
+      Effect.andThen(
+        Effect.sync(() => {
+          if (!truncated) {
+            output[key] += decoder.decode();
+          }
+        }),
+      ),
+    );
+  });
 
 function redactSshErrorOutput(output: string, keepTail = false): string {
   const redacted = output.replace(
@@ -315,10 +342,11 @@ const runSshCommandInScope = Effect.fn("ssh/command.runSshCommand.inScope")(func
       ),
     );
 
+  const maxOutputBytes = input.maxOutputBytes ?? MAX_SSH_PROCESS_OUTPUT_BYTES;
   const [, , exitCode] = yield* Effect.all(
     [
-      collectProcessOutput(child.stdout, output, "stdout"),
-      collectProcessOutput(child.stderr, output, "stderr"),
+      collectProcessOutput(child.stdout, output, "stdout", maxOutputBytes),
+      collectProcessOutput(child.stderr, output, "stderr", maxOutputBytes),
       child.exitCode.pipe(Effect.map(Number)),
     ],
     { concurrency: "unbounded" },

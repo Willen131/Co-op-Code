@@ -10,7 +10,6 @@ import {
   type AgentSessionProjectCandidate,
   type AuthEnvironmentScope,
   type AuthSessionState,
-  type EnvironmentCloudLinkStateResult,
   type ServerProvider,
 } from "@coop-code/contracts";
 import { AsyncResult, Atom } from "effect/reactivity";
@@ -328,7 +327,7 @@ function setup() {
   state.waitForProject.mockReset().mockImplementation(waitForRecordedProject);
   state.cloud = false;
   state.auth = { isLoaded: true, isSignedIn: false, userId: null };
-  state.linkState = Atom.make<EnvironmentCloudLinkStateResult | null>(null).pipe(Atom.keepAlive);
+  state.linkState = Atom.make<unknown>(null).pipe(Atom.keepAlive);
   state.linkError = null;
   state.refreshLinkState.mockReset();
   state.scanError = null;

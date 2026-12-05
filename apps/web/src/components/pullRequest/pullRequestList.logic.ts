@@ -1,7 +1,6 @@
 import { sourceControlClients } from "@coop-code/client-runtime/source-control-clients";
 import { msg } from "gt-react";
 
-import { resolvePullRequestAuthorFilter } from "@coop-code/contracts";
 import type {
   EnvironmentId,
   PullRequestListEntry,
@@ -15,7 +14,6 @@ import type {
   PullRequestInvolvement,
   PullRequestLabel,
   PullRequestListCursors,
-  PullRequestListFilters,
   PullRequestListState,
   PullRequestState,
   PullRequestSummary,
@@ -156,10 +154,7 @@ export function pullRequestLabelChoices(
   return [...loaded, ...added];
 }
 
-export function pullRequestEntryViewer(
-  entry: ScopedEntry,
-  viewers: PullRequestViewers,
-): string | null {
+function pullRequestEntryViewer(entry: ScopedEntry, viewers: PullRequestViewers): string | null {
   return normalize(viewers[pullRequestViewerKey(entry)] ?? viewers[entry.host]);
 }
 
@@ -188,27 +183,6 @@ export function filterPullRequestsByInvolvement<Entry extends ScopedEntry>(
     return entries.filter((entry) => isAuthoredByViewer(entry, viewers));
   }
   return entries;
-}
-
-export function matchesPullRequestFilters(
-  entry: PullRequestListEntry,
-  filters: PullRequestListFilters,
-  viewer?: string | null,
-): boolean {
-  const labels = entry.labels.map((label) => label.name.trim().toLowerCase());
-  const holds = (label: string) => labels.includes(label.trim().toLowerCase());
-  return (
-    (filters.draft === undefined || entry.isDraft === (filters.draft === "only")) &&
-    (filters.review === undefined ||
-      (filters.review === "none"
-        ? entry.reviewDecision === undefined
-        : entry.reviewDecision === filters.review)) &&
-    (filters.labels === undefined || filters.labels.every((group) => group.some(holds))) &&
-    (filters.excludedLabels === undefined || !filters.excludedLabels.some(holds)) &&
-    (filters.author === undefined ||
-      entry.author?.login.toLowerCase() ===
-        resolvePullRequestAuthorFilter(filters.author, viewer).toLowerCase())
-  );
 }
 
 export function groupPullRequestsByInvolvement<Entry extends ScopedEntry>(
@@ -613,10 +587,7 @@ export function rankPullRequestsByMergeReadiness<Entry extends PullRequestListEn
   });
 }
 
-export function comparePullRequestsByRecency(
-  left: PullRequestListEntry,
-  right: PullRequestListEntry,
-) {
+function comparePullRequestsByRecency(left: PullRequestListEntry, right: PullRequestListEntry) {
   const leftUpdated = toSortableTimestamp(left.updatedAt);
   const rightUpdated = toSortableTimestamp(right.updatedAt);
   const measured = Number(leftUpdated === null) - Number(rightUpdated === null);

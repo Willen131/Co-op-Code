@@ -11,6 +11,8 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -873,25 +875,70 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           pairing.credential,
           requestMetadata,
         );
-        const upgrade = (headers: Record<string, string>) =>
+        const upgrade = (
+          headers: Record<string, string>,
+          remoteAddress: Option.Option<string> = Option.some("127.0.0.1"),
+        ) =>
           serverAuth.authenticateWebSocketUpgrade(
-            {
-              url: "/ws",
-              cookies: { [sessions.cookieName]: exchanged.sessionToken },
-              headers: { host: "192.168.1.50:3773", ...headers },
-            } as never,
+            HttpServerRequest.fromWeb(
+              new Request("http://192.168.1.50:3773/ws", {
+                headers: {
+                  host: "192.168.1.50:3773",
+                  cookie: `${sessions.cookieName}=${exchanged.sessionToken}`,
+                  ...headers,
+                },
+              }),
+            ).modify({ remoteAddress }),
             "rpc",
           );
 
         yield* upgrade({ origin: "http://192.168.1.50:3773" });
+        // Tailscale Serve with X-Forwarded-Host + X-Forwarded-Proto from loopback
         yield* upgrade({
           origin: "https://box.tail1234.ts.net",
           "x-forwarded-host": "box.tail1234.ts.net",
+          "x-forwarded-proto": "https",
+        });
+        // Tailscale Serve with Host: <name>.ts.net + X-Forwarded-Proto: https (no X-Forwarded-Host)
+        yield* upgrade({
+          host: "box.tail1234.ts.net",
+          origin: "https://box.tail1234.ts.net",
+          "x-forwarded-proto": "https",
         });
         yield* upgrade({ origin: "coop-code://app" });
         yield* upgrade({ origin: "http://localhost:5733" });
         yield* upgrade({});
 
+        // HTTP downgrade over HTTPS proxy is blocked
+        const downgrade = yield* Effect.flip(
+          upgrade({
+            host: "box.tail1234.ts.net",
+            origin: "http://box.tail1234.ts.net",
+            "x-forwarded-proto": "https",
+          }),
+        );
+        expect(downgrade._tag).toBe("ServerAuthInvalidCredentialError");
+        // Spoofed multi-value X-Forwarded-Host uses the last (proxy-appended) value
+        const spoofedMultiHost = yield* Effect.flip(
+          upgrade({
+            origin: "https://evil.example",
+            "x-forwarded-host": "evil.example, box.tail1234.ts.net",
+            "x-forwarded-proto": "https",
+          }),
+        );
+        expect(spoofedMultiHost._tag).toBe("ServerAuthInvalidCredentialError");
+        // Non-loopback peer cannot spoof X-Forwarded-Host / X-Forwarded-Proto
+        const spoofedNonLoopback = yield* Effect.flip(
+          upgrade(
+            {
+              origin: "https://box.tail1234.ts.net",
+              "x-forwarded-host": "box.tail1234.ts.net",
+              "x-forwarded-proto": "https",
+            },
+            Option.some("192.168.1.99"),
+          ),
+        );
+        expect(spoofedNonLoopback._tag).toBe("ServerAuthInvalidCredentialError");
         const otherPort = yield* Effect.flip(upgrade({ origin: "http://192.168.1.50:8080" }));
         expect(otherPort._tag).toBe("ServerAuthInvalidCredentialError");
         const opaque = yield* Effect.flip(upgrade({ origin: "null" }));

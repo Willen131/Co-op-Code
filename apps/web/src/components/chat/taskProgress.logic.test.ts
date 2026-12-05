@@ -3,6 +3,8 @@ import {
   NodeId,
   PlanId,
   ProviderTurnId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -132,6 +134,117 @@ describe("task progress", () => {
     nodes: items.map((item) => node(item.nodeId)),
     turnItems: items,
   };
+
+  it("carries the plan through recovery and keeps an independent prompt separate", () => {
+    const resume = {
+      ...run,
+      id: RunId.make("resume"),
+      userMessageId: MessageId.make("resume-prompt"),
+      restartContinuationOfRunId: runId,
+    };
+    const next = {
+      ...run,
+      id: RunId.make("independent"),
+      userMessageId: MessageId.make("new-prompt"),
+    };
+    const index = indexTaskProgress(
+      { ...source, turnItems: [plan2], runs: [run, resume, next] },
+      "showAll",
+    );
+    expect(index.forRun(resume.id, "waiting", null)?.steps).toEqual(plan2.steps);
+    expect(index.forMessage(messageId, resume.id)).toBeNull();
+    expect(index.forMessage(resume.userMessageId, next.id)?.steps).toEqual(plan2.steps);
+    expect(index.forRun(next.id, "running", null)).toBeNull();
+  });
+
+  it("restores a delegated wake's checklist and replaces it when the agent updates the plan", () => {
+    const wake = { ...run, id: RunId.make("wake"), userMessageId: MessageId.make("wake-message") };
+    const messages = [
+      {
+        id: wake.userMessageId,
+        threadId,
+        runId: wake.id,
+        nodeId: null,
+        role: "user" as const,
+        createdBy: "system" as const,
+        creationSource: "server" as const,
+        text: "",
+        attachments: [],
+        streaming: false,
+        createdAt: at(70),
+        updatedAt: at(70),
+        delegatedCompletion: { parentRunId: run.id, generation: 1, taskIds: [] },
+      },
+    ];
+    const resumed = { ...source, runs: [run, wake], messages, turnItems: [plan1] };
+    expect(indexTaskProgress(resumed, "showAll").forRun(wake.id, "running", null)?.steps).toEqual(
+      plan1.steps,
+    );
+    const updated = { ...resumed, turnItems: [plan1, { ...plan2, runId: wake.id }] };
+    expect(indexTaskProgress(updated, "showAll").forRun(wake.id, "running", null)?.steps).toEqual(
+      plan2.steps,
+    );
+  });
+
+  it("labels an unfinished plan as previous on a new manual delegation and drops it on a fresh start", () => {
+    const next = {
+      ...run,
+      id: RunId.make("manual"),
+      userMessageId: MessageId.make("manual-prompt"),
+    };
+    const child = {
+      id: NodeId.make("delegate"),
+      threadId,
+      runId: next.id,
+      parentNodeId: root,
+      origin: "app_owned" as const,
+      createdBy: "agent" as const,
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: null,
+      childThreadId: ThreadId.make("child"),
+      nativeTaskRef: null,
+      prompt: "Verify",
+      title: "Verify",
+      model: null,
+      status: "running" as const,
+      result: null,
+      startedAt: at(70),
+      completedAt: null,
+      updatedAt: at(70),
+    };
+    const manual = { ...source, runs: [run, next], turnItems: [plan2], subagents: [child] };
+    expect(indexTaskProgress(manual, "showAll").forRun(next.id, "completed", null)).toMatchObject({
+      previousPlan: true,
+      steps: plan2.steps,
+      subagents: [child],
+    });
+    const fresh = { ...manual, runs: [run, { ...next, freshContext: true }] };
+    expect(indexTaskProgress(fresh, "showAll").forRun(next.id, "running", null)?.steps).toEqual([]);
+  });
+
+  it("shows the child's live phase even before it emits a plan or tool", () => {
+    const index = indexTaskProgress({ ...source, turnItems: [] }, "showAll", false, true);
+    expect(index.forRun(runId, "running", null)?.phase).toBe("waiting");
+    expect(index.forRun(runId, "completed", null)).toBeNull();
+    for (const type of ["reasoning", "assistant_message"] as const) {
+      const item = {
+        ...base("stream", 2),
+        type,
+        status: "running" as const,
+        messageId,
+        streaming: true,
+        completedAt: null,
+      };
+      expect(
+        indexTaskProgress({ ...source, turnItems: [item] }, "hideAll", false, true).forRun(
+          runId,
+          "running",
+          null,
+        )?.phase,
+      ).toBe(type);
+    }
+  });
 
   it("restores the historical card by its prompt and attributes work at its start across snapshots", () => {
     const progress = indexTaskProgress(source, "showAll").forMessage(

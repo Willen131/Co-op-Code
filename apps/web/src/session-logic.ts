@@ -304,6 +304,20 @@ function projectedWorkEntryTone(item: OrchestrationV2TurnItem): WorkLogEntry["to
   }
 }
 
+export function connectionRetryLabel(
+  retry: NonNullable<Extract<OrchestrationV2TurnItem, { type: "error" }>["retry"]>,
+  resolve: MessageResolver,
+) {
+  return retry.retryDelayMs === null
+    ? resolve(msg("Retrying provider ({progress})", { progress: String(retry.attempt) }))
+    : resolve(
+        msg("Connection interrupted. Retry {attempt} in {seconds}s.", {
+          attempt: retry.attempt,
+          seconds: (retry.retryDelayMs / 1000).toFixed(1).replace(/\.0$/, ""),
+        }),
+      );
+}
+
 export function providerErrorPresentation(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
   resolve: MessageResolver = m,
@@ -316,6 +330,9 @@ export function providerErrorPresentation(
           : item.title?.trim() || resolve(msg("Provider error")),
       detail: item.failure.message,
     };
+  }
+  if (item.status === "running" && item.failure.code === "CONNECTION_INTERRUPTED") {
+    return { label: connectionRetryLabel(item.retry, resolve), detail: "" };
   }
   const progress =
     item.retry.maxAttempts === null

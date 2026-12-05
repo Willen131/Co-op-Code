@@ -357,3 +357,12 @@ it("rejects unsupported Duo routes", async () => {
   expect(response.status).toBe(404);
   expect(requests).toEqual([]);
 });
+
+it("adds nosniff, no-referrer, and sandbox CSP headers to proxied HTTP responses", async () => {
+  const { handler } = fixture([AuthOrchestrationReadScope]);
+  const response = await handler(new Request("http://coop.test/api/device-hub/api/devices"));
+  expect(response.status).toBe(200);
+  expect(response.headers.get("x-content-type-options")).toBe("nosniff");
+  expect(response.headers.get("referrer-policy")).toBe("no-referrer");
+  expect(response.headers.get("content-security-policy")).toBe("sandbox");
+});

@@ -2278,4 +2278,54 @@ describe("acpRegistryManagedBinaryDirectories", () => {
       expect(missing).toEqual([]);
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, PlatformCrypto.layer))),
   );
+
+  it("rejects symlinks, hardlinks, and oversized extracted archives before unpacking", () => {
+    expect(
+      AcpRegistrySupport.validateArchiveListing(
+        [
+          "drwxr-xr-x root/root         0 2026-01-01 00:00 bin/",
+          "-rwxr-xr-x root/root      1024 2026-01-01 00:00 bin/agent",
+        ].join("\n"),
+        "tar",
+        4096,
+      ),
+    ).toBe(true);
+
+    expect(
+      AcpRegistrySupport.validateArchiveListing(
+        "lrwxrwxrwx root/root         0 2026-01-01 00:00 bin/escape -> /etc/passwd",
+        "tar",
+        4096,
+      ),
+    ).toBe(false);
+
+    expect(
+      AcpRegistrySupport.validateArchiveListing(
+        "hrwxr-xr-x root/root         0 2026-01-01 00:00 bin/hard link to /etc/passwd",
+        "tar",
+        4096,
+      ),
+    ).toBe(false);
+
+    expect(
+      AcpRegistrySupport.validateArchiveListing(
+        "-rwxr-xr-x root/root      8192 2026-01-01 00:00 bin/bomb",
+        "tar",
+        4096,
+      ),
+    ).toBe(false);
+
+    expect(
+      AcpRegistrySupport.validateArchiveListing(
+        [
+          "Archive:  agent.zip",
+          "Zip file size: 200 bytes, number of entries: 1",
+          "lrwxrwxrwx  3.0 unx        11 tx stor 26-Jan-01 00:00 bin/escape",
+          "1 file, 11 bytes uncompressed, 11 bytes compressed:  0.0%",
+        ].join("\n"),
+        "zip",
+        4096,
+      ),
+    ).toBe(false);
+  });
 });

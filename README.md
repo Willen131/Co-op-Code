@@ -10,6 +10,11 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 - **多智能体支持**。Code 模式统一管理项目、智能体会话、终端和 Git 改动。
 - **独立的 Chat 浏览器**。在桌面端打开 AI 网站，重启应用后可继续使用已登录的会话。
 
+## v0.1.16 更新
+
+- 任务清单可接续重试并显示子会话活动；Antigravity 断流重试时会显示次数和等待时间。
+- 已配对手机可刷新配额、选择电脑上的项目目录。优化工作区索引、会话历史和流式 Markdown 渲染。
+
 ## v0.1.15 更新
 
 - 手机上的会话文件链接现在按电脑设置的共享范围打开。新版 Android 客户端可预览和分段保存大文件，并显示保存进度。
@@ -35,10 +40,10 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 
 | 平台 | 版本 | 下载 |
 | --- | --- | --- |
-| Windows x64 电脑端 | **0.1.15** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.15/Co-op-Code-0.1.15-x64.exe) |
+| Windows x64 电脑端 | **0.1.16** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.16/Co-op-Code-0.1.16-x64.exe) |
 | Android 手机端 | **1.3.1** | [下载 Android 安装包（APK）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.15/Co-op-Code-Mobile-1.3.1.apk) |
 
-两个安装包均收录在 [v0.1.15 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.15)。在 PowerShell 中运行 `Get-FileHash .\文件名 -Algorithm SHA256`，将文件名替换为下载的 EXE 或 APK，再与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.15/SHA256SUMS.txt) 核对。
+Windows 安装包与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.16/SHA256SUMS.txt) 位于 [v0.1.16 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.16)。Android 安装包和对应校验值见 [v0.1.15 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.15)。
 
 Windows 安装包由本项目自行构建，未使用商业代码签名证书。首次打开时，若 Windows SmartScreen 提示且你已核对下载来源和校验值，可点击「更多信息 → 仍要运行」。Code 模式所用的智能体需要在本机单独安装和配置。
 

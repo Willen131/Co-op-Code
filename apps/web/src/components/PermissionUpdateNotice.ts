@@ -20,7 +20,10 @@ const legacyPermissionEnvironmentsAtom = Atom.make((get) =>
   get(environmentSummaries.identitiesAtom).filter(({ environmentId }) => {
     const session = get(environmentSession.sessionStateAtom(environmentId));
     return (
-      session._tag === "Success" && !session.waiting && sessionHasLegacyPermissions(session.value)
+      session._tag === "Success" &&
+      !session.waiting &&
+      session.value.mobileAccess !== true &&
+      sessionHasLegacyPermissions(session.value)
     );
   }),
 ).pipe(Atom.withLabel("web-legacy-permission-environments"));

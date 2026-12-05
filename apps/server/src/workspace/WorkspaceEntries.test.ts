@@ -14,6 +14,7 @@ import { vi } from "vite-plus/test";
 import * as ServerConfig from "../config.ts";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 
@@ -22,11 +23,24 @@ vi.mock("node:fs/promises", async (importOriginal) => {
   return { ...actual, readdir: vi.fn(actual.readdir) };
 });
 
+const UNKNOWN_WORKSPACE_PREFIX = "coop-unknown-workspace-";
+const layerKnownWorkspacesTest = Layer.mock(KnownWorkspaces.KnownWorkspaces)({
+  assertContains: (cwd) =>
+    cwd.includes(UNKNOWN_WORKSPACE_PREFIX)
+      ? Effect.fail(new KnownWorkspaces.UnknownWorkspaceError({ cwd }))
+      : Effect.void,
+});
+
 const layerTest = Layer.empty.pipe(
-  Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
+  Layer.provideMerge(
+    WorkspaceEntries.layer.pipe(
+      Layer.provide(WorkspacePaths.layer),
+      Layer.provide(layerKnownWorkspacesTest),
+    ),
+  ),
   Layer.provideMerge(WorkspacePaths.layer),
   Layer.provideMerge(VcsProcess.layer),
-  Layer.provide(
+  Layer.provideMerge(
     ServerConfig.ServerConfig.layerTest(process.cwd(), {
       prefix: "coop-workspace-entries-test-",
     }),
@@ -1163,6 +1177,40 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
           _tag: "WorkspaceEntriesReadDirectoryError",
           pathMissing: false,
         });
+      }),
+    );
+
+    it.effect("rejects unknown workspaces, UNC paths, and server internal directories", () =>
+      Effect.gen(function* () {
+        const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const unknownCwd = yield* makeTempDir({ prefix: UNKNOWN_WORKSPACE_PREFIX });
+        yield* fs.makeDirectory(config.secretsDir, { recursive: true });
+
+        for (const cwd of [unknownCwd, "\\\\attacker\\share", config.secretsDir, config.logsDir]) {
+          expect(yield* workspaceEntries.list({ cwd }).pipe(Effect.flip)).toBeInstanceOf(
+            WorkspaceEntries.WorkspaceEntriesReadDirectoryError,
+          );
+          expect(
+            yield* workspaceEntries.listIgnoredFiles({ cwd }).pipe(Effect.flip),
+          ).toBeInstanceOf(WorkspaceEntries.WorkspaceEntriesReadDirectoryError);
+          expect(
+            yield* workspaceEntries.search({ cwd, query: "a", limit: 10 }).pipe(Effect.flip),
+          ).toBeInstanceOf(WorkspaceEntries.WorkspaceEntriesReadDirectoryError);
+          expect(
+            yield* workspaceEntries
+              .searchContents({
+                cwd,
+                query: "a",
+                limit: 10,
+                caseSensitive: false,
+                wholeWord: false,
+                useRegex: false,
+              })
+              .pipe(Effect.flip),
+          ).toBeInstanceOf(WorkspaceEntries.WorkspaceEntriesReadDirectoryError);
+        }
       }),
     );
   });

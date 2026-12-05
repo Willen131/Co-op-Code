@@ -22,6 +22,14 @@ describe("phone request boundary", () => {
   it("accepts the expected private TLS identity and rejects a different peer, host or login", () => {
     expect(classifyMobileRequest(request)).toBe("mobile");
     expect(classifyMobileRequest({ ...request, peer: "100.100.0.4" })).toBe("denied");
+    expect(
+      classifyMobileRequest({
+        ...request,
+        headers: { host: "127.0.0.1:3773" },
+        peer: undefined,
+        mapping: null,
+      }),
+    ).toBe("denied");
     for (const override of [
       { "tailscale-user-login": "guest@example.com" },
       { "tailscale-user-login": undefined },

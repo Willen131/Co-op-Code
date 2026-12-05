@@ -105,7 +105,7 @@ export function lowerExpertOutputLimit(body: string, sent: number): number | und
     /\d/u.test(constraint.slice(high.index))
   )
     return;
-  return [4096, 2048, 1024].find((step) => step < sent);
+  return [8192, 4096, 2048, 1024].find((step) => step < sent);
 }
 
 export function expertOutputCacheKey(kind: TextGeneratorKind, base: URL, model: string) {

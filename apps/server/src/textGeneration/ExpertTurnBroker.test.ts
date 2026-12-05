@@ -1963,7 +1963,7 @@ describe("ExpertTurnBroker", () => {
       }
       if (repeatedStop) {
         const bodies = truncated.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
-        expect(bodies.map((body) => body.max_tokens)).toEqual([3200, 3200]);
+        expect(bodies.map((body) => body.max_tokens)).toEqual([4096, 4096]);
         expect(bodies.map((body) => body.response_format)).toEqual([
           undefined,
           glm ? { type: "json_object" } : undefined,

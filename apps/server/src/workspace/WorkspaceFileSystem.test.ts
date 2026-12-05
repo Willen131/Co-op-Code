@@ -57,15 +57,20 @@ const layerKnownWorkspacesTest = Layer.mock(KnownWorkspaces.KnownWorkspaces)({
       : Effect.void,
 });
 
+const layerWorkspaceEntries = WorkspaceEntries.layer.pipe(
+  Layer.provide(WorkspacePaths.layer),
+  Layer.provide(layerKnownWorkspacesTest),
+);
+
 const layerProject = WorkspaceFileSystem.layer.pipe(
   Layer.provide(layerKnownWorkspacesTest),
   Layer.provide(WorkspacePaths.layer),
-  Layer.provide(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
+  Layer.provide(layerWorkspaceEntries),
 );
 
 const layerTest = Layer.empty.pipe(
   Layer.provideMerge(layerProject),
-  Layer.provideMerge(WorkspaceEntries.layer.pipe(Layer.provide(WorkspacePaths.layer))),
+  Layer.provideMerge(layerWorkspaceEntries),
   Layer.provideMerge(WorkspacePaths.layer),
   Layer.provideMerge(VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer))),
   Layer.provideMerge(
@@ -392,7 +397,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
             config.stateDir,
           ],
         });
-        expect(metadata.entries).toEqual([null, null, { kind: "directory" }]);
+        expect(metadata.entries).toEqual([null, null, null]);
       }),
     );
 
@@ -961,6 +966,61 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
           yield* workspaceFileSystem.writeFile({ cwd, relativePath, contents: "ok\n" });
           expect(yield* fileSystem.readFileString(path.join(cwd, relativePath))).toBe("ok\n");
         }
+      }),
+    );
+
+    it.effect("blocks writes to server internal files while allowing baseDir/scratch", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const config = yield* ServerConfig.ServerConfig;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+
+        yield* fileSystem.makeDirectory(config.secretsDir, { recursive: true });
+        yield* fileSystem.makeDirectory(config.logsDir, { recursive: true });
+        const scratchDir = path.join(config.baseDir, "scratch");
+        yield* fileSystem.makeDirectory(scratchDir, { recursive: true });
+
+        for (const [cwd, relativePath] of [
+          [config.stateDir, "settings.json"],
+          [config.secretsDir, "token.json"],
+          [config.logsDir, "server.trace.ndjson"],
+        ] as const) {
+          const error = yield* workspaceFileSystem
+            .writeFile({ cwd, relativePath, contents: "blocked" })
+            .pipe(Effect.flip);
+          expect(error).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+        }
+
+        yield* workspaceFileSystem.writeFile({
+          cwd: scratchDir,
+          relativePath: "draft.md",
+          contents: "hello scratch\n",
+        });
+        const readResult = yield* workspaceFileSystem.readFile({
+          cwd: scratchDir,
+          relativePath: "draft.md",
+        });
+        expect(readResult.contents).toBe("hello scratch\n");
+      }),
+    );
+
+    it.effect("rejects UNC read when workspace cwd is not a known workspace", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.make.pipe(
+          Effect.provide(Layer.merge(layerKnownWorkspacesTest, NodePath.layerWin32)),
+        );
+        const realpath = vi.mocked(NodeFSP.realpath).mockClear();
+
+        const error = yield* workspaceFileSystem
+          .readFile({
+            cwd: `\\\\attacker.test\\${UNKNOWN_WORKSPACE_PREFIX}share`,
+            relativePath: `\\\\attacker.test\\${UNKNOWN_WORKSPACE_PREFIX}share\\secret.txt`,
+          })
+          .pipe(Effect.flip);
+
+        expect(error).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+        expect(realpath).not.toHaveBeenCalled();
       }),
     );
   });

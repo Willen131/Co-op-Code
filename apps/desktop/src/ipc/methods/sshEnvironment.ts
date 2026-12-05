@@ -7,7 +7,6 @@ import {
 import { fetchRemoteEnvironmentDescriptor } from "@coop-code/client-runtime/environment";
 import {
   EnvironmentAuthInvalidError,
-  DesktopDiscoveredSshHostSchema,
   DesktopSshBearerBootstrapInputSchema,
   DesktopSshBearerRequestInputSchema,
   DesktopSshEnvironmentEnsureInputSchema,
@@ -107,26 +106,6 @@ const withLoopbackSshApi =
           }),
       ),
     );
-
-export const discoverSshHosts = DesktopIpc.makeIpcMethod({
-  channel: IpcChannels.DISCOVER_SSH_HOSTS_CHANNEL,
-  payload: Schema.Void,
-  result: Schema.Array(DesktopDiscoveredSshHostSchema),
-  handler: Effect.fn("desktop.ipc.sshEnvironment.discoverHosts")(function* () {
-    const sshEnvironment = yield* DesktopSshEnvironment.DesktopSshEnvironment;
-    return yield* sshEnvironment.discoverHosts();
-  }),
-});
-
-export const resolveSshHost = DesktopIpc.makeIpcMethod({
-  channel: IpcChannels.RESOLVE_SSH_HOST_CHANNEL,
-  payload: Schema.String,
-  result: DesktopSshEnvironmentTargetSchema,
-  handler: Effect.fn("desktop.ipc.sshEnvironment.resolveHost")(function* (alias) {
-    const sshEnvironment = yield* DesktopSshEnvironment.DesktopSshEnvironment;
-    return yield* sshEnvironment.resolveHost(alias);
-  }),
-});
 
 export const ensureSshEnvironment = DesktopIpc.makeIpcMethod({
   channel: IpcChannels.ENSURE_SSH_ENVIRONMENT_CHANNEL,

@@ -157,6 +157,49 @@ function compactPartialHunkOffsets(file: FileDiffMetadata): FileDiffMetadata {
   };
 }
 
+const RENDERABLE_PATCH_CACHE_MAX = 32;
+const renderablePatchCache = new Map<string, Map<string, RenderablePatch>>();
+const renderablePatchLru: Array<{ optionsKey: string; patch: string }> = [];
+
+function getCachedRenderablePatch(
+  optionsKey: string,
+  patch: string,
+  allowRaw: boolean,
+): RenderablePatch | undefined {
+  const bucket = renderablePatchCache.get(optionsKey);
+  if (!bucket) return undefined;
+  const hit = bucket.get(patch);
+  if (!hit) return undefined;
+  if (hit.kind === "raw" && !allowRaw) return undefined;
+  return hit;
+}
+
+function setCachedRenderablePatch(
+  optionsKey: string,
+  patch: string,
+  result: RenderablePatch,
+): void {
+  let bucket = renderablePatchCache.get(optionsKey);
+  if (!bucket) {
+    bucket = new Map();
+    renderablePatchCache.set(optionsKey, bucket);
+  }
+  if (!bucket.has(patch)) {
+    renderablePatchLru.push({ optionsKey, patch });
+    if (renderablePatchLru.length > RENDERABLE_PATCH_CACHE_MAX) {
+      const oldest = renderablePatchLru.shift();
+      if (oldest) {
+        const oldBucket = renderablePatchCache.get(oldest.optionsKey);
+        oldBucket?.delete(oldest.patch);
+        if (oldBucket && oldBucket.size === 0) {
+          renderablePatchCache.delete(oldest.optionsKey);
+        }
+      }
+    }
+  }
+  bucket.set(patch, result);
+}
+
 export function getRenderablePatch(
   patch: string | undefined,
   cacheScope = "diff-panel",
@@ -164,6 +207,11 @@ export function getRenderablePatch(
   resolve: MessageResolver = m,
 ): RenderablePatch | null {
   if (!patch?.trim()) return null;
+
+  const optionsKey = `${cacheScope}\0${options.ignoreWhitespace ? 1 : 0}\0${options.compactPartialHunkOffsets ? 1 : 0}`;
+  const isDefaultResolver = resolve === m;
+  const cached = getCachedRenderablePatch(optionsKey, patch, isDefaultResolver);
+  if (cached) return cached;
 
   try {
     const parsedPatches = parsePatchFiles(patch, {
@@ -175,20 +223,26 @@ export function getRenderablePatch(
       return options.compactPartialHunkOffsets ? compactPartialHunkOffsets(filtered) : filtered;
     });
     if (files.length > 0) {
-      return { kind: "files", files, sourceFiles };
+      const result: RenderablePatch = { kind: "files", files, sourceFiles };
+      setCachedRenderablePatch(optionsKey, patch, result);
+      return result;
     }
 
-    return {
+    const rawResult: RenderablePatch = {
       kind: "raw",
       text: patch,
       reason: resolve(msg("Unsupported diff format. Showing raw patch.")),
     };
+    if (isDefaultResolver) setCachedRenderablePatch(optionsKey, patch, rawResult);
+    return rawResult;
   } catch {
-    return {
+    const errorResult: RenderablePatch = {
       kind: "raw",
       text: patch,
       reason: resolve(msg("Failed to parse patch. Showing raw patch.")),
     };
+    if (isDefaultResolver) setCachedRenderablePatch(optionsKey, patch, errorResult);
+    return errorResult;
   }
 }
 

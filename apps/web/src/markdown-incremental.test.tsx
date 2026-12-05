@@ -3,7 +3,9 @@ import type { Root } from "mdast";
 import { renderToStaticMarkup } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { Plugin } from "unified";
+import remarkParse from "remark-parse";
+import { unified, type Plugin } from "unified";
+import { VFile } from "vfile";
 import { describe, expect, it } from "vite-plus/test";
 
 import { remarkCodexDirectives } from "@coop-code/shared/codexMarkdownDirectives";
@@ -133,5 +135,33 @@ describe("incremental Markdown parsing", () => {
         expect(render(start + tail, incremental)).toEqual(render(start + tail));
       }
     }
+  });
+
+  it("reuses the incremental prefix cache across frames on a frozen processor", () => {
+    const parsedSources: string[] = [];
+    const observeParsing: Plugin<[], Root> = function () {
+      const original = this.parser;
+      if (original) {
+        this.parser = (text, file) => {
+          parsedSources.push(text);
+          return original(text, file);
+        };
+      }
+    };
+    const processor = unified()
+      .use(remarkParse)
+      .use(observeParsing)
+      .use(createIncrementalMarkdownPlugin())
+      .freeze();
+
+    const frame1 = prefix + "frame 1";
+    const frame2 = prefix + "frame 1 and 2";
+    const frame3 = prefix + "frame 1 and 2 and 3";
+    for (const text of [frame1, frame2, frame3]) {
+      const file = new VFile(text);
+      processor.runSync(processor.parse(file), file);
+    }
+
+    expect(parsedSources).toEqual([frame1, "frame 1 and 2", "frame 1 and 2 and 3"]);
   });
 });

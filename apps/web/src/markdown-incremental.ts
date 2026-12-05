@@ -30,6 +30,33 @@ function shiftPositions(node: Root | RootContent, offset: number, lines: number)
   }
 }
 
+function cloneMdastValue<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    const out = new Array(value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      out[i] = cloneMdastValue(value[i]);
+    }
+    return out as unknown as T;
+  }
+  const source = value as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const key in source) {
+    if (Object.hasOwn(source, key)) {
+      out[key] = cloneMdastValue(source[key]);
+    }
+  }
+  return out as T;
+}
+
+function cloneMdastNodes(nodes: ReadonlyArray<RootContent>): RootContent[] {
+  const out = new Array<RootContent>(nodes.length);
+  for (let i = 0; i < nodes.length; i += 1) {
+    out[i] = cloneMdastValue(nodes[i]!);
+  }
+  return out;
+}
+
 // Cache completed fences followed by blank lines; document-wide definitions require a full parse.
 function createIncrementalMarkdownParser(parse: Parser): Parser {
   let cached: ParsedPrefix | undefined;
@@ -46,7 +73,7 @@ function createIncrementalMarkdownParser(parse: Parser): Parser {
       shiftPositions(root, prefix.offset, prefix.line - 1);
       if (root.position) root.position.start = { line: 1, column: 1, offset: 0 };
       // Remark mutates nodes; give each render a clone of the pristine cache.
-      root.children.unshift(...structuredClone(prefix.children));
+      root.children.unshift(...cloneMdastNodes(prefix.children));
     } else {
       root = parse(source, file);
       if (hasDefinitions(root)) return root;
@@ -67,11 +94,18 @@ function createIncrementalMarkdownParser(parse: Parser): Parser {
       const separator = /^\n[ \t]*\n/.exec(source.slice(end))?.[0];
       if (!closing.test(lastLine) || !separator) continue;
       const offset = end + separator.length;
+      const cachedChildren =
+        prefix && index + 1 >= prefix.children.length
+          ? [
+              ...prefix.children,
+              ...cloneMdastNodes(root.children.slice(prefix.children.length, index + 1)),
+            ]
+          : cloneMdastNodes(root.children.slice(0, index + 1));
       cached = {
         source: source.slice(0, offset),
         offset,
         line: node.position!.end.line + 2,
-        children: structuredClone(root.children.slice(0, index + 1)),
+        children: cachedChildren,
       };
       break;
     }
@@ -87,12 +121,22 @@ export function createIncrementalMarkdownPlugin(): Plugin<[], Root> {
     if (!original) return;
     parser ??= createIncrementalMarkdownParser((source, file) => original(source, file) as Root);
     const parseDocument = parser;
-    // ReactMarkdown parses recovery text second; only the first parse may access the document cache.
+    // ReactMarkdown and list recovery parse nested text second; only the outer document parse uses the cache.
     let documentParsed = false;
     this.parser = (source, file) => {
-      if (documentParsed) return original(source, file);
+      if (documentParsed || source.startsWith("coop-markdown-inline-prefix:")) {
+        return original(source, file);
+      }
       documentParsed = true;
-      return parseDocument(source, file);
+      try {
+        return parseDocument(source, file);
+      } catch (error) {
+        documentParsed = false;
+        throw error;
+      }
+    };
+    return () => {
+      documentParsed = false;
     };
   };
 }

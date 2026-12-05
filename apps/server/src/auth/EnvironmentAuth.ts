@@ -347,15 +347,6 @@ export const serverAuthDpopFailureReason = (
 ): DpopFailureReasonType | undefined =>
   error._tag === "ServerAuthInvalidCredentialError" ? error.dpopFailureReason : undefined;
 
-export class ServerAuthInvalidScopeError extends Schema.TaggedError<ServerAuthInvalidScopeError>()(
-  "ServerAuthInvalidScopeError",
-  {},
-) {
-  override get message(): string {
-    return "The requested authentication scope is invalid.";
-  }
-}
-
 export class ServerAuthScopeNotGrantedError extends Schema.TaggedError<ServerAuthScopeNotGrantedError>()(
   "ServerAuthScopeNotGrantedError",
   {},
@@ -365,16 +356,12 @@ export class ServerAuthScopeNotGrantedError extends Schema.TaggedError<ServerAut
   }
 }
 
-export const ServerAuthInvalidRequestError = Schema.Union([
-  ServerAuthInvalidScopeError,
-  ServerAuthScopeNotGrantedError,
-]);
+export const ServerAuthInvalidRequestError = Schema.Union([ServerAuthScopeNotGrantedError]);
 export type ServerAuthInvalidRequestError = typeof ServerAuthInvalidRequestError.Type;
 export const isServerAuthInvalidRequestError = Schema.is(ServerAuthInvalidRequestError);
 export const serverAuthInvalidRequestReason = (
-  error: ServerAuthInvalidRequestError,
-): "invalid_scope" | "scope_not_granted" =>
-  error._tag === "ServerAuthInvalidScopeError" ? "invalid_scope" : "scope_not_granted";
+  _error: ServerAuthInvalidRequestError,
+): "scope_not_granted" => "scope_not_granted";
 
 /** The credential is fine, but the host has not approved this Coop Connect device yet. */
 export class ServerAuthConnectApprovalPendingError extends Schema.TaggedError<ServerAuthConnectApprovalPendingError>()(
@@ -464,17 +451,6 @@ export class EnvironmentAuth extends Context.Service<
       IssuedPairingLink,
       ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
     >;
-    readonly approveConnectDevice: (
-      pairingLinkId: string,
-    ) => Effect.Effect<boolean, ServerAuthInternalError>;
-    /** Pairing link ids of waiting devices that show this code; more than one is ambiguous. */
-    readonly connectRequestsShowingCode: (
-      verificationCode: string,
-    ) => Effect.Effect<ReadonlyArray<string>, ServerAuthInternalError>;
-    /** Trusted devices that show this code; more than one is ambiguous. */
-    readonly connectDevicesShowingCode: (
-      verificationCode: string,
-    ) => Effect.Effect<ReadonlyArray<AuthConnectDevice>, ServerAuthInternalError>;
     readonly listConnectDevices: () => Effect.Effect<
       ReadonlyArray<AuthConnectDevice>,
       ServerAuthInternalError
@@ -681,13 +657,13 @@ type RequestCredentialSource = NonNullable<ReturnType<typeof selectRequestCreden
 export const isBrowserCookieCredential = (source: RequestCredentialSource | "dev-cookie") =>
   source === "cookie" || source === "legacy-cookie" || source === "dev-cookie";
 
-function firstHeaderValue(value: string | undefined): string | undefined {
-  const first = value?.split(",")[0]?.trim().toLowerCase();
-  return first && first.length > 0 ? first : undefined;
+function lastHeaderValue(value: string | undefined): string | undefined {
+  const last = value?.split(",").at(-1)?.trim().toLowerCase();
+  return last && last.length > 0 ? last : undefined;
 }
 
 // Missing Origin allows same-origin reads and non-browser clients; otherwise require
-// same-origin Sec-Fetch-Site, this server's host (including X-Forwarded-Host), or a trusted app origin.
+// same-origin Sec-Fetch-Site, this server's scheme+host (trusting forwarded headers only from loopback), or a trusted app origin.
 function isBrowserOriginAllowed(
   request: HttpServerRequest.HttpServerRequest,
   trustedOrigins: ReadonlySet<string>,
@@ -696,17 +672,39 @@ function isBrowserOriginAllowed(
   if (origin === undefined) return true;
   if (request.headers["sec-fetch-site"] === "same-origin") return true;
   if (trustedOrigins.has(origin)) return true;
-  let originHost: string;
+  let parsedOrigin: URL;
   try {
-    originHost = new URL(origin).host.toLowerCase();
+    parsedOrigin = new URL(origin);
   } catch {
     return false;
   }
-  if (originHost === "") return false;
-  return (
-    originHost === firstHeaderValue(request.headers.host) ||
-    originHost === firstHeaderValue(request.headers["x-forwarded-host"])
-  );
+  const originHost = parsedOrigin.host.toLowerCase();
+  const originProtocol = parsedOrigin.protocol.toLowerCase();
+  if (originHost === "" || (originProtocol !== "http:" && originProtocol !== "https:")) {
+    return false;
+  }
+  const rawPeer = request.remoteAddress ? Option.getOrUndefined(request.remoteAddress) : undefined;
+  const peer = rawPeer?.startsWith("::ffff:") ? rawPeer.slice(7) : rawPeer;
+  const isLoopbackPeer = peer !== undefined && isLocalLoopbackHost(peer);
+  const directProtocol = request.protocol === "https" ? "https:" : "http:";
+  const directHost = request.headers.host?.trim().toLowerCase();
+
+  if (isLoopbackPeer) {
+    const forwardedProto = lastHeaderValue(request.headers["x-forwarded-proto"]);
+    const expectedProtocol =
+      forwardedProto === "http" || forwardedProto === "https"
+        ? `${forwardedProto}:`
+        : directProtocol;
+    const forwardedHost = lastHeaderValue(request.headers["x-forwarded-host"]);
+    const expectedHost = forwardedHost ?? directHost;
+    return (
+      expectedHost !== undefined &&
+      originProtocol === expectedProtocol &&
+      originHost === expectedHost
+    );
+  }
+
+  return directHost !== undefined && originProtocol === directProtocol && originHost === directHost;
 }
 
 /** @public */
@@ -796,10 +794,7 @@ export const make = Effect.gen(function* () {
     }
     return authenticateToken(credential.token).pipe(
       Effect.flatMap((session) => {
-        if (
-          (session.subject === MOBILE_ACCESS_SUBJECT) !==
-          (config.desktopMobileAccess === true && isMobileTransport(request.headers))
-        ) {
+        if (!matchesMobileTransport(session, request)) {
           return Effect.fail(new ServerAuthInvalidCredentialError({}));
         }
         if (
@@ -840,11 +835,18 @@ export const make = Effect.gen(function* () {
     );
   };
 
+  const isMobileRequest = (request: HttpServerRequest.HttpServerRequest): boolean =>
+    config.desktopMobileAccess === true && isMobileTransport(request.headers);
+
+  const matchesMobileTransport = (
+    session: { readonly subject: string },
+    request: HttpServerRequest.HttpServerRequest,
+  ): boolean => (session.subject === MOBILE_ACCESS_SUBJECT) === isMobileRequest(request);
+
   const getSessionState: EnvironmentAuth["Service"]["getSessionState"] = (request) => {
-    const auth =
-      config.desktopMobileAccess === true && isMobileTransport(request.headers)
-        ? { ...descriptor, bootstrapMethods: ["one-time-token"] as const }
-        : descriptor;
+    const auth = isMobileRequest(request)
+      ? { ...descriptor, bootstrapMethods: ["one-time-token"] as const }
+      : descriptor;
     return authenticateRequest(request).pipe(
       Effect.map(
         (session) =>
@@ -1194,28 +1196,6 @@ export const make = Effect.gen(function* () {
           .recordConnectRequestClient(pairingLinkId, client)
           .pipe(Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })));
 
-  const approveConnectDevice: EnvironmentAuth["Service"]["approveConnectDevice"] = (
-    pairingLinkId,
-  ) =>
-    bootstrapCredentials.approveConnectRequest(pairingLinkId).pipe(
-      Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })),
-      Effect.withSpan("EnvironmentAuth.approveConnectDevice"),
-    );
-
-  const connectRequestsShowingCode: EnvironmentAuth["Service"]["connectRequestsShowingCode"] =
-    Effect.fn("EnvironmentAuth.connectRequestsShowingCode")(function* (verificationCode) {
-      const wanted = normalizeVerificationCode(verificationCode);
-      const links = yield* bootstrapCredentials
-        .listActive()
-        .pipe(Effect.mapError((cause) => new ServerAuthPairingLinksListError({ cause })));
-      return links.flatMap((link) =>
-        link.connectDeviceRequest !== undefined &&
-        normalizeVerificationCode(link.connectDeviceRequest.verificationCode) === wanted
-          ? [link.id]
-          : [],
-      );
-    });
-
   const listConnectDevices: EnvironmentAuth["Service"]["listConnectDevices"] = () =>
     bootstrapCredentials.listConnectDevices().pipe(
       Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })),
@@ -1235,14 +1215,6 @@ export const make = Effect.gen(function* () {
       return removed || revokedSessions > 0;
     }).pipe(connectTrustLock.withPermits(1));
   });
-
-  const connectDevicesShowingCode: EnvironmentAuth["Service"]["connectDevicesShowingCode"] =
-    Effect.fn("EnvironmentAuth.connectDevicesShowingCode")(function* (verificationCode) {
-      const wanted = normalizeVerificationCode(verificationCode);
-      return (yield* listConnectDevices()).filter(
-        (device) => normalizeVerificationCode(device.verificationCode) === wanted,
-      );
-    });
 
   const issueSession: EnvironmentAuth["Service"]["issueSession"] = (input) =>
     sessions
@@ -1459,10 +1431,7 @@ export const make = Effect.gen(function* () {
               diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
             });
           }
-          if (
-            (session.subject === MOBILE_ACCESS_SUBJECT) !==
-            (config.desktopMobileAccess === true && isMobileTransport(request.headers))
-          ) {
+          if (!matchesMobileTransport(session, request)) {
             return yield* new ServerAuthInvalidCredentialError({});
           }
           if (session.proofKeyThumbprint) {
@@ -1617,11 +1586,8 @@ export const make = Effect.gen(function* () {
     exchangeBootstrapCredentialForAccessToken,
     renewAccessToken,
     createPairingLink,
-    approveConnectDevice,
-    connectRequestsShowingCode,
     listConnectDevices,
     revokeConnectDevice,
-    connectDevicesShowingCode,
     issuePairingCredential,
     issueStartupPairingCredential,
     listPairingLinks,
@@ -1644,8 +1610,6 @@ export const make = Effect.gen(function* () {
 });
 
 const isMcpClientAccess = Schema.is(AuthMcpClientAccess);
-
-const normalizeVerificationCode = (code: string) => code.toUpperCase().replace(/[^0-9A-Z]/g, "");
 
 /** The level an approval code's subject names, or undefined for any other code. */
 const mcpApprovalLevel = (subject: string): AuthMcpClientAccess | undefined => {

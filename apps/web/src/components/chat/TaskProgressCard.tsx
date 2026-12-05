@@ -37,14 +37,16 @@ import {
 } from "lucide-react";
 import { memo, type ReactNode, useState } from "react";
 import { cn } from "~/lib/utils";
+import { connectionRetryLabel } from "../../session-logic";
 import { useQuietThreadProjection } from "../../state/entities";
 import { useTurnItemDetail } from "../../state/queries";
 import { orchestrationEnvironment } from "../../state/orchestration";
+import { useClientSettings } from "../../hooks/useSettings";
 import { useEnvironmentQuery } from "../../state/query";
 import { InlineButton } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import {
-  currentTaskSteps,
+  useTaskProgress,
   isTaskInProgress,
   taskActivityStatus,
   type Activity,
@@ -107,7 +109,7 @@ function DelegatedProgressRow({
 }: {
   readonly title: ReactNode;
   readonly status: TaskProgressStatus;
-  readonly detail: string | null;
+  readonly detail: ReactNode;
   readonly waitingForApproval?: boolean;
 }) {
   const gt = useGT();
@@ -121,7 +123,9 @@ function DelegatedProgressRow({
         </div>
         {detail && (
           <p className="mt-0.5 line-clamp-2 [overflow-wrap:anywhere]">
-            {containsActivityCredential(detail) ? gt("Sensitive activity") : detail}
+            {typeof detail === "string" && containsActivityCredential(detail)
+              ? gt("Sensitive activity")
+              : detail}
           </p>
         )}
       </div>
@@ -141,6 +145,7 @@ function ChildProgress({
   readonly onOpenThread: OpenThread;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const childId = child.remoteChild?.threadId ?? child.childThreadId;
   const childEnvironment = child.remoteChild?.environmentId ?? environmentId;
   const childProjection = useQuietThreadProjection(
@@ -156,12 +161,21 @@ function ChildProgress({
   const waitingForApproval = childProjection
     ? derivePendingThreadRequests(childProjection).approvals.length > 0
     : false;
+  const visibility = useClientSettings((settings) => settings.toolCallVisibility);
+  const { taskProgress: progress } = useTaskProgress(
+    childProjection ?? null,
+    visibility,
+    child.origin === "provider_native",
+    run?.runId ?? null,
+    status,
+    null,
+  );
   const step =
-    childProjection && isTaskInProgress(status)
-      ? currentTaskSteps(childProjection.plans, run?.runId ?? null).find(
-          (entry) => entry.status === "running",
-        )?.text
-      : undefined;
+    !progress?.previousPlan && progress?.steps.find((entry) => entry.status === "running")?.text;
+  const currentActivity =
+    progress?.activity && (!progress.phase || progress.activity.status === "running") ? (
+      <ActivitySummary item={progress.activity} current />
+    ) : null;
   const title = formatSubagentDisplayTitle(
     child.title && !containsActivityCredential(child.title) ? child.title : gt("Subagent"),
   );
@@ -182,9 +196,26 @@ function ChildProgress({
       }
       status={status}
       waitingForApproval={waitingForApproval}
-      detail={step ?? child.progress ?? null}
+      detail={
+        isTaskInProgress(child.status) && child.connectionRetry
+          ? connectionRetryLabel(child.connectionRetry, m)
+          : step ||
+            currentActivity ||
+            child.progress ||
+            (progress?.phase ? <ChildPhase phase={progress.phase} /> : null) ||
+            (isTaskInProgress(status) ? gt("Waiting for activity") : null)
+      }
     />
   );
+}
+
+function ChildPhase({ phase }: { readonly phase: NonNullable<TaskProgress["phase"]> }) {
+  const gt = useGT();
+  return phase === "reasoning"
+    ? gt("Thinking")
+    : phase === "assistant_message"
+      ? gt("Writing a response")
+      : gt("Waiting for activity");
 }
 
 function ExpertTitle({ title }: { readonly title: string | null }) {
@@ -580,18 +611,31 @@ function TaskProgressSteps({
   readonly activeStepStatus: TaskProgressStatus;
   readonly environmentId: EnvironmentId;
 }) {
+  const gt = useGT();
+  const renderStep = (step: TaskProgress["steps"][number]) => (
+    <ProgressStep
+      key={step.id}
+      step={step}
+      status={step.status === "running" ? activeStepStatus : step.status}
+      activities={progress.stepActivities.get(step.id) ?? []}
+      environmentId={environmentId}
+    />
+  );
+  const done = progress.steps.filter((step) => step.status === "completed");
   return (
-    <ol className="space-y-1.5">
-      {progress.steps.map((step) => (
-        <ProgressStep
-          key={step.id}
-          step={step}
-          status={step.status === "running" ? activeStepStatus : step.status}
-          activities={progress.stepActivities.get(step.id) ?? []}
-          environmentId={environmentId}
-        />
-      ))}
-    </ol>
+    <>
+      {done.length > 0 && (
+        <details className="text-muted-foreground">
+          <summary className="cursor-pointer">
+            {gt("Completed steps")} · {done.length}
+          </summary>
+          <ol className="mt-1.5 space-y-1.5">{done.map(renderStep)}</ol>
+        </details>
+      )}
+      <ol className="space-y-1.5">
+        {progress.steps.filter((step) => step.status !== "completed").map(renderStep)}
+      </ol>
+    </>
   );
 }
 
@@ -611,16 +655,20 @@ export const TaskProgressCard = memo(function TaskProgressCard({
   const headlineStep =
     activeStep ?? steps.find((step) => step.status === "pending") ?? steps.at(-1);
   const completed = steps.filter((step) => step.status === "completed").length;
-  const activeStepStatus = waitingForApproval
-    ? "waiting"
-    : status === "completed"
-      ? "interrupted"
-      : (status ?? "pending");
+  const activeStepStatus = progress.previousPlan
+    ? "idle"
+    : waitingForApproval
+      ? "waiting"
+      : status === "completed"
+        ? subagents.some((child) => isTaskInProgress(child.status))
+          ? "waiting"
+          : "idle"
+        : (status ?? "pending");
   const hasDelegations = subagents.length > 0 || experts.length > 0;
   const hasDetails = steps.length > 0 || hasDelegations;
   const showStatus =
     waitingForApproval || (status !== null && status !== "running" && status !== "completed");
-  if (!hasDetails && !progress.activity && !waitingForApproval) return null;
+  if (!hasDetails && !progress.activity && !progress.phase && !waitingForApproval) return null;
   const activeExpert = experts.find((expert) => expert.id === progress.activity?.id);
   const delegation = subagents.find((child) => isTaskInProgress(child.status)) ?? subagents[0];
   const expertTitleCounts = new Map<string | null, number>();
@@ -634,8 +682,18 @@ export const TaskProgressCard = memo(function TaskProgressCard({
       (containsActivityCredential(headlineStep.text)
         ? gt("Sensitive activity")
         : headlineStep.text);
+  if (progress.previousPlan)
+    headline = open ? (
+      gt("Previous plan")
+    ) : (
+      <>
+        {gt("Previous plan")} · {headline}
+      </>
+    );
   if (!headline) {
     if (activeExpert) headline = <ExpertTitle title={activeExpert.title} />;
+    else if (progress.phase && progress.activity?.status !== "running")
+      headline = <ChildPhase phase={progress.phase} />;
     else if (progress.activity) headline = <ActivitySummary item={progress.activity} current />;
     else if (delegation)
       headline = formatSubagentDisplayTitle(
@@ -644,7 +702,36 @@ export const TaskProgressCard = memo(function TaskProgressCard({
           : gt("Subagent"),
       );
     else if (experts[0]) headline = <ExpertTitle title={experts[0].title} />;
+    else headline = gt("Waiting for approval");
   }
+  const isPastAttempt = (task: { readonly status: TaskProgressStatus }) =>
+    task.status === "failed" || task.status === "interrupted" || task.status === "cancelled";
+  const pastChildren = subagents.filter(isPastAttempt);
+  const pastExperts = experts.filter(isPastAttempt);
+  const attempts = pastChildren.length + pastExperts.length;
+  const renderChild = (child: OrchestrationV2Subagent) => (
+    <ChildProgress
+      key={child.id}
+      child={child}
+      environmentId={environmentId}
+      onOpenThread={onOpenThread}
+    />
+  );
+  const renderExpert = (expert: TaskProgress["experts"][number], index: number) => (
+    <DelegatedProgressRow
+      key={expert.id}
+      title={<ExpertTitle title={expert.title} />}
+      status={expert.status}
+      detail={[
+        (expertTitleCounts.get(expert.title) ?? 0) > 1 &&
+          gt("Task {number}", { number: index + 1 }),
+        expert.model !== expert.title && expert.model,
+        expert.activity,
+      ]
+        .filter(Boolean)
+        .join(" · ")}
+    />
+  );
   const header = (
     <>
       <ListChecksIcon aria-hidden className="size-4 shrink-0" />
@@ -655,6 +742,14 @@ export const TaskProgressCard = memo(function TaskProgressCard({
           · {gt("Completed {completed}/{total}", { completed, total: steps.length })}
         </span>
       )}
+      {!open &&
+        headlineStep &&
+        delegation &&
+        isTaskInProgress(delegation.status) &&
+        delegation.title &&
+        !containsActivityCredential(delegation.title) && (
+          <span className="min-w-0 truncate">{formatSubagentDisplayTitle(delegation.title)}</span>
+        )}
       {showStatus && <ProgressStatus status={status} waitingForApproval={waitingForApproval} />}
     </>
   );
@@ -682,6 +777,7 @@ export const TaskProgressCard = memo(function TaskProgressCard({
           {hasDetails && (
             <CollapsiblePanel animate={false}>
               <div className="space-y-3 border-t border-border/65 px-3 py-2.5">
+                {steps.length > 0 && progress.phase && <ChildPhase phase={progress.phase} />}
                 {open && steps.length > 0 && (
                   <TaskProgressSteps
                     progress={progress}
@@ -696,30 +792,24 @@ export const TaskProgressCard = memo(function TaskProgressCard({
                   <div className="space-y-1.5">
                     <p className="font-medium text-foreground">{gt("Delegated tasks")}</p>
                     <ul className="space-y-2">
-                      {subagents.map((child) => (
-                        <ChildProgress
-                          key={child.id}
-                          child={child}
-                          environmentId={environmentId}
-                          onOpenThread={onOpenThread}
-                        />
-                      ))}
-                      {experts.map((expert, index) => (
-                        <DelegatedProgressRow
-                          key={expert.id}
-                          title={<ExpertTitle title={expert.title} />}
-                          status={expert.status}
-                          detail={[
-                            (expertTitleCounts.get(expert.title) ?? 0) > 1 &&
-                              gt("Task {number}", { number: index + 1 }),
-                            expert.model !== expert.title && expert.model,
-                            expert.activity,
-                          ]
-                            .filter(Boolean)
-                            .join(" · ")}
-                        />
-                      ))}
+                      {subagents.filter((child) => !isPastAttempt(child)).map(renderChild)}
+                      {experts.map((expert, index) =>
+                        isPastAttempt(expert) ? null : renderExpert(expert, index),
+                      )}
                     </ul>
+                    {attempts > 0 && (
+                      <details>
+                        <summary className="cursor-pointer">
+                          {gt("Attempts")} · {attempts}
+                        </summary>
+                        <ul className="mt-2 space-y-2">
+                          {pastChildren.map(renderChild)}
+                          {experts.map((expert, index) =>
+                            isPastAttempt(expert) ? renderExpert(expert, index) : null,
+                          )}
+                        </ul>
+                      </details>
+                    )}
                   </div>
                 )}
               </div>

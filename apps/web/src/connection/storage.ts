@@ -46,7 +46,7 @@ import { m } from "../i18n/messages";
 import { projectFaviconCache } from "../assets/projectFaviconCache";
 
 const DATABASE_NAME = "coop:connection-runtime";
-const DATABASE_VERSION = 5;
+const DATABASE_VERSION = 6;
 const CATALOG_STORE_NAME = "catalog";
 const SHELL_STORE_NAME = "shell";
 const THREAD_STORE_NAME = "thread";
@@ -63,6 +63,20 @@ const QUERY_MAX_AGE_MS = 30 * 24 * 60 * 60_000;
 // lives in the database, so tabs sharing it share one count.
 const QUERY_PRUNE_BATCH_ROWS = 32;
 const QUERY_PRUNE_BATCH_BYTES = 1024 * 1024;
+const THREAD_LRU_LIMITS = {
+  maxRows: 128,
+  maxBytes: 32 * 1024 * 1024,
+  maxPayloadBytes: 4 * 1024 * 1024,
+  pruneBatchRows: 16,
+  pruneBatchBytes: 1024 * 1024,
+} as const;
+const VCS_REFS_LRU_LIMITS = {
+  maxRows: 128,
+  maxBytes: 8 * 1024 * 1024,
+  maxPayloadBytes: 1024 * 1024,
+  pruneBatchRows: 16,
+  pruneBatchBytes: 256 * 1024,
+} as const;
 const CATALOG_KEY = "document";
 const StoredShellSnapshot = StoredOrchestrationShellSnapshot;
 const StoredShellSnapshotJson = Schema.fromJsonString(StoredShellSnapshot);
@@ -163,14 +177,28 @@ const openDatabase = Effect.fn("web.connectionStorage.openDatabase")(function* (
         if (!request.result.objectStoreNames.contains(SHELL_STORE_NAME)) {
           request.result.createObjectStore(SHELL_STORE_NAME);
         }
-        if (!request.result.objectStoreNames.contains(THREAD_STORE_NAME)) {
-          request.result.createObjectStore(THREAD_STORE_NAME);
+        const threadStore = request.result.objectStoreNames.contains(THREAD_STORE_NAME)
+          ? request.transaction!.objectStore(THREAD_STORE_NAME)
+          : request.result.createObjectStore(THREAD_STORE_NAME);
+        if (!threadStore.indexNames.contains(QUERY_UPDATED_INDEX_NAME)) {
+          threadStore.createIndex(QUERY_UPDATED_INDEX_NAME, [
+            "environmentId",
+            "updatedAt",
+            "bytes",
+          ]);
         }
         if (!request.result.objectStoreNames.contains(SERVER_CONFIG_STORE_NAME)) {
           request.result.createObjectStore(SERVER_CONFIG_STORE_NAME);
         }
-        if (!request.result.objectStoreNames.contains(VCS_REFS_STORE_NAME)) {
-          request.result.createObjectStore(VCS_REFS_STORE_NAME);
+        const vcsRefsStore = request.result.objectStoreNames.contains(VCS_REFS_STORE_NAME)
+          ? request.transaction!.objectStore(VCS_REFS_STORE_NAME)
+          : request.result.createObjectStore(VCS_REFS_STORE_NAME);
+        if (!vcsRefsStore.indexNames.contains(QUERY_UPDATED_INDEX_NAME)) {
+          vcsRefsStore.createIndex(QUERY_UPDATED_INDEX_NAME, [
+            "environmentId",
+            "updatedAt",
+            "bytes",
+          ]);
         }
         if (!request.result.objectStoreNames.contains(QUERY_STORE_NAME)) {
           request.result
@@ -445,6 +473,112 @@ function saveQueryOnConnection(
       resume(Effect.fail(catalogError("write", cause)));
     }
   }).pipe(Effect.withSpan("web.connectionStorage.saveQuery"));
+}
+
+interface BoundedStoreLimits {
+  readonly maxRows: number;
+  readonly maxBytes: number;
+  readonly maxPayloadBytes: number;
+  readonly pruneBatchRows: number;
+  readonly pruneBatchBytes: number;
+}
+
+function extractStoredPayload(raw: unknown): string | null {
+  if (typeof raw === "string") return raw;
+  return isStoredQuery(raw) ? raw.payload : null;
+}
+
+function saveBoundedValueOnConnection(
+  database: IDBDatabase,
+  storeName: string,
+  environmentId: EnvironmentId,
+  cacheKey: string,
+  payload: string,
+  updatedAt: number,
+  limits: BoundedStoreLimits,
+) {
+  return Effect.callback<void, ConnectionTransientError>((resume) => {
+    try {
+      const bytes = new TextEncoder().encode(payload).length;
+      const transaction = database.transaction(storeName, "readwrite");
+      transaction.addEventListener("abort", () => {
+        resume(
+          Effect.fail(
+            catalogError("write", transaction.error ?? m(msg("Unknown IndexedDB write error"))),
+          ),
+        );
+      });
+      transaction.addEventListener("complete", () => {
+        resume(Effect.void);
+      });
+      const store = transaction.objectStore(storeName);
+      if (bytes > limits.maxPayloadBytes) {
+        store.delete(cacheKey);
+        return;
+      }
+      store.put({ environmentId, payload, updatedAt, bytes }, cacheKey);
+      if (!store.indexNames.contains(QUERY_UPDATED_INDEX_NAME)) return;
+      const batchKey = queryBatchKey(environmentId);
+      const batchRequest = store.get(batchKey);
+      batchRequest.addEventListener("success", () => {
+        const batch: unknown = batchRequest.result;
+        const rows = (isQueryBatch(batch) ? batch.rows : 0) + 1;
+        const written = (isQueryBatch(batch) ? batch.bytes : 0) + bytes;
+        if (
+          isQueryBatch(batch) &&
+          rows < limits.pruneBatchRows &&
+          written < limits.pruneBatchBytes
+        ) {
+          store.put({ rows, bytes: written }, batchKey);
+          return;
+        }
+        store.put({ rows: 0, bytes: 0 }, batchKey);
+        const request = store
+          .index(QUERY_UPDATED_INDEX_NAME)
+          .openKeyCursor(IDBKeyRange.bound([environmentId], [environmentId, []]), "prev");
+        let kept = 0;
+        let totalBytes = 0;
+        request.addEventListener("success", () => {
+          const cursor = request.result;
+          if (cursor === null) return;
+          const [, , rowBytes] = cursor.key as [string, number, number];
+          kept += 1;
+          totalBytes += rowBytes;
+          if (
+            kept > limits.maxRows - limits.pruneBatchRows ||
+            totalBytes > limits.maxBytes - limits.pruneBatchBytes
+          ) {
+            store.delete(cursor.primaryKey);
+          }
+          cursor.continue();
+        });
+      });
+    } catch (cause) {
+      resume(Effect.fail(catalogError("write", cause)));
+    }
+  }).pipe(Effect.withSpan("web.connectionStorage.saveBoundedValue"));
+}
+
+function saveBoundedDatabaseValue(
+  database: DatabaseHandle,
+  storeName: string,
+  environmentId: EnvironmentId,
+  cacheKey: string,
+  payload: string,
+  updatedAt: number,
+  limits: BoundedStoreLimits,
+) {
+  return withDatabase(database, (opened) =>
+    saveBoundedValueOnConnection(
+      opened,
+      storeName,
+      environmentId,
+      cacheKey,
+      payload,
+      updatedAt,
+      limits,
+    ),
+  );
 }
 
 function readDatabaseValue(database: DatabaseHandle, storeName: string, key: IDBValidKey) {
@@ -955,11 +1089,12 @@ export const layer = Layer.effectContext(
             threadCacheKey(environmentId, threadId),
           ).pipe(
             Effect.flatMap((raw) => {
-              if (typeof raw !== "string") {
+              const payload = extractStoredPayload(raw);
+              if (payload === null) {
                 return Effect.succeedNone;
               }
               return decodeOrDiscardOrchestrationCache(
-                decodeStoredThreadSnapshot(raw).pipe(
+                decodeStoredThreadSnapshot(payload).pipe(
                   Effect.mapError((cause) => persistenceError("load-thread", cause)),
                   Effect.map((stored) =>
                     stored.environmentId === environmentId && stored.threadId === threadId
@@ -989,9 +1124,19 @@ export const layer = Layer.effectContext(
           }).pipe(Effect.mapError((cause) => persistenceError("save-thread", cause)));
           if (!isLatest()) return;
           // An older copy of a thread now too large to keep would paint stale on reopen.
+          const updatedAt = yield* Clock.currentTimeMillis;
           yield* Option.match(encoded, {
             onNone: () => removeDatabaseValue(database, THREAD_STORE_NAME, key),
-            onSome: (payload) => writeDatabaseValue(database, THREAD_STORE_NAME, key, payload),
+            onSome: (payload) =>
+              saveBoundedDatabaseValue(
+                database,
+                THREAD_STORE_NAME,
+                environmentId,
+                key,
+                payload,
+                updatedAt,
+                THREAD_LRU_LIMITS,
+              ),
           });
         },
         Effect.mapError((cause) =>
@@ -1008,10 +1153,11 @@ export const layer = Layer.effectContext(
             vcsRefsCacheKey(environmentId, cwd),
           ).pipe(
             Effect.flatMap((raw) => {
-              if (typeof raw !== "string") {
+              const payload = extractStoredPayload(raw);
+              if (payload === null) {
                 return Effect.succeedNone;
               }
-              return decodeStoredVcsRefs(raw).pipe(
+              return decodeStoredVcsRefs(payload).pipe(
                 Effect.mapError((cause) => persistenceError("load-vcs-refs", cause)),
                 Effect.map((stored) =>
                   stored.environmentId === environmentId && stored.cwd === cwd
@@ -1036,11 +1182,15 @@ export const layer = Layer.effectContext(
             cwd,
             refs,
           }).pipe(Effect.mapError((cause) => persistenceError("save-vcs-refs", cause)));
-          yield* writeDatabaseValue(
+          const updatedAt = yield* Clock.currentTimeMillis;
+          yield* saveBoundedDatabaseValue(
             database,
             VCS_REFS_STORE_NAME,
+            environmentId,
             vcsRefsCacheKey(environmentId, cwd),
             encoded,
+            updatedAt,
+            VCS_REFS_LRU_LIMITS,
           );
         },
         Effect.mapError((cause) =>

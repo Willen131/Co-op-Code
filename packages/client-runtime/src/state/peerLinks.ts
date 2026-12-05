@@ -16,23 +16,6 @@ export function createPeerLinkEnvironmentAtoms<R, E>(
   });
   return {
     list,
-    link: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:peer-links:link",
-      tag: WS_METHODS.peerLinksLink,
-      onSuccess: ({ environmentId }, registry) =>
-        Effect.sync(() => registry.refresh(list({ environmentId, input: {} }))),
-    }),
-    // Leaves the list alone: a batch refreshes it once, when it ends (`runLinkBatch`).
-    linkInBatch: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:peer-links:link-in-batch",
-      tag: WS_METHODS.peerLinksLink,
-    }),
-    unlink: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:peer-links:unlink",
-      tag: WS_METHODS.peerLinksUnlink,
-      onSuccess: ({ environmentId }, registry) =>
-        Effect.sync(() => registry.refresh(list({ environmentId, input: {} }))),
-    }),
     // An agent's link card. One answer per card at a time.
     answerRequest: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:peer-links:answer-request",

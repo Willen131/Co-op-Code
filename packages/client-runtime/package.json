@@ -31,10 +31,6 @@
       "types": "./src/workspaceBasenameLookup.ts",
       "default": "./src/workspaceBasenameLookup.ts"
     },
-    "./saved-views": {
-      "types": "./src/savedViews.ts",
-      "default": "./src/savedViews.ts"
-    },
     "./composerThreadItems": {
       "types": "./src/composerThreadItems.ts",
       "default": "./src/composerThreadItems.ts"
@@ -102,10 +98,6 @@
     "./secret-request": {
       "types": "./src/secretRequest.ts",
       "default": "./src/secretRequest.ts"
-    },
-    "./link-batch": {
-      "types": "./src/linkBatch.ts",
-      "default": "./src/linkBatch.ts"
     },
     "./link-request": {
       "types": "./src/linkRequest.ts",
@@ -194,10 +186,6 @@
     "./relay": {
       "types": "./src/relay/index.ts",
       "default": "./src/relay/index.ts"
-    },
-    "./state/auth": {
-      "types": "./src/state/auth.ts",
-      "default": "./src/state/auth.ts"
     },
     "./state/assets": {
       "types": "./src/state/assets.ts",
@@ -594,10 +582,6 @@
     "./issue-presentation": {
       "types": "./src/issuePresentation.ts",
       "default": "./src/issuePresentation.ts"
-    },
-    "./issue-list": {
-      "types": "./src/issueList.ts",
-      "default": "./src/issueList.ts"
     },
     "./pull-request-query": {
       "types": "./src/pullRequestQuery.ts",

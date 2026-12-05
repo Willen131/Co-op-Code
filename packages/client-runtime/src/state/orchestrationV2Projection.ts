@@ -58,9 +58,11 @@ function upsertEntity<T extends { readonly id: unknown }>(
   items: ReadonlyArray<T>,
   item: T,
 ): ReadonlyArray<T> {
-  const index = items.findIndex((candidate) => candidate.id === item.id);
+  let index = items.length - 1;
+  while (index >= 0 && items[index]!.id !== item.id) index -= 1;
   if (index === -1) return [...items, item];
-  const next = [...items];
+  if (items[index] === item) return items;
+  const next = items.slice();
   next[index] = item;
   return next;
 }
@@ -79,15 +81,39 @@ function removeVisibleItem(
   rows: OrchestrationV2ThreadProjection["visibleTurnItems"],
   sourceItemId: OrchestrationV2TurnItem["id"],
 ): OrchestrationV2ThreadProjection["visibleTurnItems"] {
-  const index = rows.findIndex((row) => row.sourceItemId === sourceItemId);
+  let index = rows.length - 1;
+  while (index >= 0 && rows[index]!.sourceItemId !== sourceItemId) index -= 1;
   if (index === -1) return rows;
-  return renumberVisibleItems([...rows.slice(0, index), ...rows.slice(index + 1)]);
+  const next = new Array<(typeof rows)[number]>(rows.length - 1);
+  for (let i = 0; i < index; i += 1) {
+    const row = rows[i]!;
+    next[i] = row.position === i ? row : { ...row, position: i };
+  }
+  for (let i = index + 1; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    const position = i - 1;
+    next[position] = row.position === position ? row : { ...row, position };
+  }
+  return next;
 }
 
 function renumberVisibleItems(
   rows: OrchestrationV2ThreadProjection["visibleTurnItems"],
 ): OrchestrationV2ThreadProjection["visibleTurnItems"] {
-  return rows.map((row, position) => (row.position === position ? row : { ...row, position }));
+  let firstMismatch = -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    if (rows[i]!.position !== i) {
+      firstMismatch = i;
+      break;
+    }
+  }
+  if (firstMismatch === -1) return rows;
+  const next = rows.slice();
+  for (let i = firstMismatch; i < next.length; i += 1) {
+    const row = next[i]!;
+    if (row.position !== i) next[i] = { ...row, position: i };
+  }
+  return next;
 }
 
 function shouldShowLocalTurnItem(
@@ -230,6 +256,24 @@ function upsertVisibleTurnItem(
   ) {
     return rows;
   }
+  // Fast path: streaming appends arrive in ordinal order at the tail.
+  if (index === -1) {
+    let lastLocal: (typeof rows)[number] | undefined;
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      if (rows[i]!.visibility === "local") {
+        lastLocal = rows[i]!;
+        break;
+      }
+    }
+    if (
+      lastLocal === undefined ||
+      lastLocal.item.ordinal < item.ordinal ||
+      (lastLocal.item.ordinal === item.ordinal &&
+        String(lastLocal.item.id).localeCompare(String(item.id)) <= 0)
+    ) {
+      return [...rows, { ...next, position: rows.length }];
+    }
+  }
   // The item goes before the first later local row, as if its old row were
   // removed first. Inserts, reorders, and inherited-to-local changes need
   // this ordering pass; replacements above preserve every other row.
@@ -253,7 +297,8 @@ function upsertVisibleTurnItem(
     if (source !== index) updated.push(rows[source]!);
   }
   if (insertion === rows.length) updated.push(next);
-  for (let position = 0; position < updated.length; position += 1) {
+  const renumberStart = index === -1 ? insertion : Math.min(insertion, index);
+  for (let position = renumberStart; position < updated.length; position += 1) {
     const row = updated[position]!;
     if (row.position !== position) updated[position] = { ...row, position };
   }
@@ -368,7 +413,7 @@ export function applyOrchestrationV2ProjectionEvent(
           base.subagents,
           restoreSubagentBodies(
             event.payload,
-            base.subagents.find((subagent) => subagent.id === event.payload.id),
+            base.subagents.findLast((subagent) => subagent.id === event.payload.id),
           ),
         ),
       };
@@ -395,22 +440,18 @@ export function applyOrchestrationV2ProjectionEvent(
             : base.thread,
         providerThreads: upsertEntity(base.providerThreads, event.payload),
       };
-    case "provider-turn.updated":
+    case "provider-turn.updated": {
+      const tokenUsage =
+        event.payload.tokenUsage ??
+        base.providerTurns.findLast((turn) => turn.id === event.payload.id)?.tokenUsage;
       return {
         ...base,
         providerTurns: upsertEntity(base.providerTurns, {
           ...event.payload,
-          ...((event.payload.tokenUsage ??
-            base.providerTurns.find((turn) => turn.id === event.payload.id)?.tokenUsage) ===
-          undefined
-            ? {}
-            : {
-                tokenUsage:
-                  event.payload.tokenUsage ??
-                  base.providerTurns.find((turn) => turn.id === event.payload.id)?.tokenUsage,
-              }),
+          ...(tokenUsage === undefined ? {} : { tokenUsage }),
         }),
       };
+    }
     case "runtime-request.updated":
       return { ...base, runtimeRequests: upsertEntity(base.runtimeRequests, event.payload) };
     case "message.updated":

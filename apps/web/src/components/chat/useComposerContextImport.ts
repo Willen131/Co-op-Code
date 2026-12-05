@@ -237,6 +237,7 @@ export function useComposerContextImport(input: {
       return;
     }
     if (record.kind === "image") {
+      const previewUrl = URL.createObjectURL(file);
       const accepted = addComposerDraftImages(
         attachmentDraftTarget,
         [
@@ -246,7 +247,7 @@ export function useComposerContextImport(input: {
             name: record.name,
             mimeType: file.type,
             sizeBytes: file.size,
-            previewUrl: URL.createObjectURL(file),
+            previewUrl,
             file,
             ...(record.source ? { source: record.source } : {}),
           },
@@ -258,8 +259,10 @@ export function useComposerContextImport(input: {
             ) ?? false,
         },
       );
-      if (!accepted.includes(localId))
+      if (!accepted.includes(localId)) {
+        URL.revokeObjectURL(previewUrl);
         fail(m(msg("The draft rejected this attachment (duplicate or attachment limit reached).")));
+      }
     } else {
       const accepted = addComposerFilesToDraft([
         {

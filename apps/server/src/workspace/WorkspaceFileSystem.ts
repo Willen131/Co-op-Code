@@ -264,14 +264,22 @@ export const make = Effect.gen(function* () {
       requestedPath.startsWith("~/") || requestedPath.startsWith("~\\")
         ? expandHomePath(requestedPath, yield* HostProcess.HomeDirectory)
         : yield* toHostPath(requestedPath);
-    if (
-      isNetworkPath(hostPath) &&
-      !KnownWorkspaces.isWithinRoot(path, path.resolve(hostPath), path.resolve(input.cwd))
-    ) {
-      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
-        workspaceRoot: input.cwd,
-        relativePath: input.relativePath,
-      });
+    if (isNetworkPath(hostPath)) {
+      if (!KnownWorkspaces.isWithinRoot(path, path.resolve(hostPath), path.resolve(input.cwd))) {
+        return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+        });
+      }
+      yield* knownWorkspaces.assertContains(input.cwd).pipe(
+        Effect.mapError(
+          () =>
+            new WorkspacePaths.WorkspacePathOutsideRootError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+            }),
+        ),
+      );
     }
     if (path.isAbsolute(hostPath)) {
       // Native realpath hands Windows a `\\?\` path as written, `..` included,
@@ -590,6 +598,15 @@ export const make = Effect.gen(function* () {
     yield* knownWorkspaces.assertContains(input.cwd);
     const target = yield* resolveWriteTarget(input);
     const realTargetPath = target.realTargetPath;
+    if (
+      (yield* isServerInternalPath(realTargetPath)) ||
+      (yield* isServerInternalPath(path.dirname(realTargetPath)))
+    ) {
+      return yield* new WorkspacePaths.WorkspacePathOutsideRootError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+      });
+    }
     const replacesFile = yield* fileSystem
       .exists(realTargetPath)
       .pipe(Effect.orElseSucceed(() => false));

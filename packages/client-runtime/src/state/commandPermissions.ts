@@ -1,5 +1,6 @@
 import {
   clientRpcRequiredScopes,
+  pairedPhoneRpcScope,
   sessionGrantsScope,
   type EnvironmentId,
   type AuthSessionState,
@@ -18,6 +19,11 @@ function makeCommandPermissions<R, E>(
 ) {
   const sessions = createEnvironmentSessionAtoms(runtime);
   const requiredScopes = (input?: unknown) => clientRpcRequiredScopes(method, input);
+  const mobileScope = pairedPhoneRpcScope(method);
+  const sessionScopes = (
+    scopes: readonly AuthEnvironmentScope[],
+    session: AuthSessionState | null,
+  ) => (session?.mobileAccess && mobileScope ? [mobileScope] : scopes);
   const atomsByEnvironment = Atom.family((environmentId: EnvironmentId | null) =>
     Atom.family((scopeKey: string) =>
       Atom.make((get) => {
@@ -29,7 +35,7 @@ function makeCommandPermissions<R, E>(
         return (
           result._tag !== "Failure" &&
           session !== null &&
-          scopes.every((scope) => sessionGrantsScope(session, scope))
+          sessionScopes(scopes, session).every((scope) => sessionGrantsScope(session, scope))
         );
       }),
     ),
@@ -54,7 +60,7 @@ function makeCommandPermissions<R, E>(
             Effect.timeoutOption(6_000),
             Effect.orElseSucceed(() => Option.none<AuthSessionState>()),
           );
-          const missing = scopes.find(
+          const missing = sessionScopes(scopes, Option.getOrNull(session)).find(
             (scope) => Option.isNone(session) || !sessionGrantsScope(session.value, scope),
           );
           if (missing !== undefined) return yield* scopeRequiredError(missing);

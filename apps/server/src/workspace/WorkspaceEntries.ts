@@ -24,11 +24,17 @@ import type {
   ProjectSearchEntriesResult,
 } from "@coop-code/contracts";
 import * as HostProcess from "@coop-code/shared/HostProcess";
-import { isExplicitRelativePath, isWindowsAbsolutePath } from "@coop-code/shared/path";
+import {
+  isExplicitRelativePath,
+  isNetworkPath,
+  isWindowsAbsolutePath,
+} from "@coop-code/shared/path";
 import { normalizeSearchQuery } from "@coop-code/shared/searchRanking";
 
 import { expandHomePath } from "@coop-code/provider-core/server/pathExpansion";
+import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
 
@@ -158,6 +164,8 @@ const resolveBrowseTarget = Effect.fn("WorkspaceEntries.resolveBrowseTarget")(fu
 export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
+  const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
+  const isServerInternalPath = yield* makeIsServerInternalPath;
   const workspaceSearchIndexes = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
   const vcsProcess = yield* VcsProcess.VcsProcess;
 
@@ -166,6 +174,27 @@ export const make = Effect.gen(function* () {
   ): Effect.fn.Return<string, WorkspaceEntriesError> {
     return yield* workspacePaths.normalizeWorkspaceRoot(cwd);
   });
+
+  const assertAllowedWorkspaceRoot = Effect.fn("WorkspaceEntries.assertAllowedWorkspaceRoot")(
+    function* (cwd: string): Effect.fn.Return<string, WorkspaceEntriesError> {
+      const toReadError = (cause: unknown) =>
+        new WorkspaceEntriesReadDirectoryError({
+          cwd,
+          partialPath: "",
+          parentPath: cwd,
+          cause,
+        });
+      if (isNetworkPath(cwd)) {
+        return yield* toReadError(new Error("Untrusted network workspace paths are not allowed."));
+      }
+      yield* knownWorkspaces.assertContains(cwd).pipe(Effect.mapError(toReadError));
+      const normalizedCwd = yield* normalizeWorkspaceRoot(cwd);
+      if (yield* isServerInternalPath(normalizedCwd)) {
+        return yield* toReadError(new Error("Server internal directories cannot be accessed."));
+      }
+      return normalizedCwd;
+    },
+  );
 
   // Refreshing goes through `get`, which restarts the map's idle timer, so idleness is measured
   // from the last search, not the last refresh.
@@ -274,7 +303,7 @@ export const make = Effect.gen(function* () {
 
   const search: WorkspaceEntries["Service"]["search"] = Effect.fn("WorkspaceEntries.search")(
     function* (input) {
-      const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+      const normalizedCwd = yield* assertAllowedWorkspaceRoot(input.cwd);
       const normalizedQuery = normalizeSearchQuery(input.query, {
         trimLeadingPattern: /^[@./]+/,
       });
@@ -299,6 +328,17 @@ export const make = Effect.gen(function* () {
     },
   );
 
+  const WORKTREE_ROOTS_CACHE_TTL_MS = 5_000;
+  const WORKTREE_ROOTS_CACHE_MAX_ENTRIES = 64;
+  const worktreeRootsCache = new Map<
+    string,
+    {
+      readonly expiresAt: number;
+      readonly realCwd: string;
+      readonly roots: ReadonlyArray<string>;
+    }
+  >();
+
   // The index skips gitignored folders, where agents often put worktrees (`.worktrees/x`).
   // A path relative to such a worktree is found only when it names an existing file exactly.
   const findNestedWorktreeFiles = Effect.fn("WorkspaceEntries.findNestedWorktreeFiles")(function* (
@@ -321,39 +361,60 @@ export const make = Effect.gen(function* () {
     ) {
       return [];
     }
-    const listWorktrees = (args: ReadonlyArray<string>) =>
-      vcsProcess
-        .run({
-          operation: "WorkspaceEntries.listWorktrees",
-          command: "git",
-          args: ["worktree", "list", "--porcelain", ...args],
-          cwd,
-          allowNonZeroExit: true,
-          timeoutMs: 5_000,
-        })
-        .pipe(
-          Effect.map((result) => (result.exitCode === 0 ? result.stdout : undefined)),
-          Effect.orElseSucceed(() => undefined),
-        );
-    // Only NUL framing keeps a newline in a worktree path. Pre-2.36 Git rejects `-z`.
-    const listed =
-      (yield* listWorktrees(["-z"])) ?? (yield* listWorktrees([]))?.replaceAll("\n", "\0");
-    if (listed === undefined) return [];
-    const realCwd = yield* Effect.promise(() => NodeFSP.realpath(cwd).catch(() => cwd));
-    const worktreeRoots = listed.split("\0\0").flatMap((record) => {
-      const fields = record.split("\0");
-      const worktree = fields.find((field) => field.startsWith("worktree "));
-      // A `prunable` record's directory is gone; another checkout may now sit there.
-      if (worktree === undefined || fields.some((field) => field.startsWith("prunable"))) return [];
-      const root = worktree.slice("worktree ".length);
-      const relativeRoot = path.relative(realCwd, root);
-      return relativeRoot === "" ||
-        relativeRoot === ".." ||
-        relativeRoot.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(relativeRoot)
-        ? []
-        : [relativeRoot.split(path.sep).join("/")];
-    });
+    const now = yield* Clock.currentTimeMillis;
+    const cached = worktreeRootsCache.get(cwd);
+    let realCwd: string;
+    let worktreeRoots: ReadonlyArray<string>;
+    if (cached !== undefined && now < cached.expiresAt) {
+      realCwd = cached.realCwd;
+      worktreeRoots = cached.roots;
+    } else {
+      const listWorktrees = (args: ReadonlyArray<string>) =>
+        vcsProcess
+          .run({
+            operation: "WorkspaceEntries.listWorktrees",
+            command: "git",
+            args: ["worktree", "list", "--porcelain", ...args],
+            cwd,
+            allowNonZeroExit: true,
+            timeoutMs: 5_000,
+          })
+          .pipe(
+            Effect.map((result) => (result.exitCode === 0 ? result.stdout : undefined)),
+            Effect.orElseSucceed(() => undefined),
+          );
+      // Only NUL framing keeps a newline in a worktree path. Pre-2.36 Git rejects `-z`.
+      const listed =
+        (yield* listWorktrees(["-z"])) ?? (yield* listWorktrees([]))?.replaceAll("\n", "\0");
+      if (listed === undefined) return [];
+      realCwd = yield* Effect.promise(() => NodeFSP.realpath(cwd).catch(() => cwd));
+      worktreeRoots = listed.split("\0\0").flatMap((record) => {
+        const fields = record.split("\0");
+        const worktree = fields.find((field) => field.startsWith("worktree "));
+        // A `prunable` record's directory is gone; another checkout may now sit there.
+        if (worktree === undefined || fields.some((field) => field.startsWith("prunable")))
+          return [];
+        const root = worktree.slice("worktree ".length);
+        const relativeRoot = path.relative(realCwd, root);
+        return relativeRoot === "" ||
+          relativeRoot === ".." ||
+          relativeRoot.startsWith(`..${path.sep}`) ||
+          path.isAbsolute(relativeRoot)
+          ? []
+          : [relativeRoot.split(path.sep).join("/")];
+      });
+      worktreeRootsCache.delete(cwd);
+      worktreeRootsCache.set(cwd, {
+        expiresAt: now + WORKTREE_ROOTS_CACHE_TTL_MS,
+        realCwd,
+        roots: worktreeRoots,
+      });
+      if (worktreeRootsCache.size > WORKTREE_ROOTS_CACHE_MAX_ENTRIES) {
+        const oldest = worktreeRootsCache.keys().next().value;
+        if (oldest !== undefined) worktreeRootsCache.delete(oldest);
+      }
+    }
+    if (worktreeRoots.length === 0) return [];
     const matches = yield* Effect.promise(() =>
       Promise.all(
         worktreeRoots.map(async (relativeRoot) => {
@@ -371,7 +432,7 @@ export const make = Effect.gen(function* () {
   const searchContents: WorkspaceEntries["Service"]["searchContents"] = Effect.fn(
     "WorkspaceEntries.searchContents",
   )(function* (input) {
-    const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+    const normalizedCwd = yield* assertAllowedWorkspaceRoot(input.cwd);
     const indexKey = WorkspaceSearchIndex.workspaceSearchIndexKey(normalizedCwd, "content");
     markSearched(indexKey, yield* Clock.currentTimeMillis);
     return yield* Effect.gen(function* () {
@@ -382,7 +443,7 @@ export const make = Effect.gen(function* () {
 
   const list: WorkspaceEntries["Service"]["list"] = Effect.fn("WorkspaceEntries.list")(
     function* (input) {
-      const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+      const normalizedCwd = yield* assertAllowedWorkspaceRoot(input.cwd);
       if (input.directoryPath !== undefined) {
         const directoryPath = input.directoryPath;
         const toError = (cause: unknown) =>
@@ -500,6 +561,19 @@ export const make = Effect.gen(function* () {
           },
           catch: toError,
         });
+        if (
+          yield* isServerInternalPath(
+            target.relativePath ? path.join(normalizedCwd, target.relativePath) : normalizedCwd,
+          )
+        ) {
+          return yield* toError(new Error("Server internal directories cannot be accessed."));
+        }
+        const filteredEntries: Array<ProjectEntry> = [];
+        for (const entry of entries) {
+          if (!(yield* isServerInternalPath(path.join(normalizedCwd, entry.path)))) {
+            filteredEntries.push(entry);
+          }
+        }
         let gitRoot = "";
         let gitPrefix = "";
         // stdin avoids argument limits; ignore classification is optional without git/repositories.
@@ -526,27 +600,29 @@ export const make = Effect.gen(function* () {
         // Check ignored folders once to avoid child index lookups; exit 0 guarantees no tracked descendants.
         // Symlinks and pathspec magic still need per-child checks.
         if (
-          entries.length > IGNORE_CHECK_CHUNK_SIZE &&
+          filteredEntries.length > IGNORE_CHECK_CHUNK_SIZE &&
           directoryGitPath !== "" &&
           !throughSymlink &&
           !/^:|[*?[\\]/.test(directoryGitPath) &&
           (yield* checkIgnore([target.relativePath]))?.exitCode === 0
         ) {
           return {
-            entries: entries.map((entry) => ({ ...entry, ignored: true })),
+            entries: filteredEntries.map((entry) => ({ ...entry, ignored: true })),
             truncated: false,
           };
         }
         const ignored = new Set<string>();
-        for (let offset = 0; offset < entries.length; offset += IGNORE_CHECK_CHUNK_SIZE) {
+        for (let offset = 0; offset < filteredEntries.length; offset += IGNORE_CHECK_CHUNK_SIZE) {
           const result = yield* checkIgnore(
-            entries.slice(offset, offset + IGNORE_CHECK_CHUNK_SIZE).map((entry) => entry.path),
+            filteredEntries
+              .slice(offset, offset + IGNORE_CHECK_CHUNK_SIZE)
+              .map((entry) => entry.path),
           );
           if (!result || (result.exitCode !== 0 && result.exitCode !== 1)) break;
           for (const ignoredPath of result.stdout.split("\0")) ignored.add(gitPrefix + ignoredPath);
         }
         return {
-          entries: entries.map((entry) =>
+          entries: filteredEntries.map((entry) =>
             ignored.has(entry.path) ? { ...entry, ignored: true } : entry,
           ),
           truncated: false,
@@ -564,7 +640,7 @@ export const make = Effect.gen(function* () {
   const listIgnoredFiles: WorkspaceEntries["Service"]["listIgnoredFiles"] = Effect.fn(
     "WorkspaceEntries.listIgnoredFiles",
   )(function* (input) {
-    const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+    const normalizedCwd = yield* assertAllowedWorkspaceRoot(input.cwd);
     // `--directory` reports a folder holding nothing but ignored files as one
     // `name/` entry, which is how `node_modules` and build output drop out.
     const result = yield* vcsProcess
@@ -608,8 +684,14 @@ export const make = Effect.gen(function* () {
         }),
       ),
     );
+    const allowedFiles: Array<{ readonly path: string; readonly byteLength: number }> = [];
+    for (const file of files) {
+      if (file !== null && !(yield* isServerInternalPath(path.join(normalizedCwd, file.path)))) {
+        allowedFiles.push(file);
+      }
+    }
     return {
-      files: files.filter((file) => file !== null),
+      files: allowedFiles,
       truncated: paths.length > IGNORED_FILES_LIMIT,
     };
   });

@@ -1,7 +1,14 @@
 import * as Mime from "effect/http/Mime";
 import { EnvironmentHttpApi } from "@coop-code/contracts";
 import { isDevProxiedPath } from "@coop-code/shared/devProxy";
-import { isLoopbackHostname } from "@coop-code/shared/hostClassification";
+import {
+  isLocalLoopbackHost,
+  isLoopbackHostname,
+  isPrivateNetworkHost,
+  isTailnetHost,
+  isWildcardHost,
+  normalizeHostname,
+} from "@coop-code/shared/hostClassification";
 import { injectMcpAppCookieBootstrap, injectMcpAppThemeBootstrap } from "@coop-code/shared/mcpApp";
 import { FILE_PREVIEW_SCROLL_SCRIPT } from "@coop-code/shared/htmlRender";
 import * as ByteSize from "effect/ByteSize";
@@ -38,7 +45,6 @@ import {
 } from "./httpCors.ts";
 import { requestUrl } from "./requestUrl.ts";
 
-const OTLP_TRACES_PROXY_PATH = "/api/observability/v1/traces";
 const SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 // Opaque origin blocks cookies, storage and API access while allowing scripts.
 // Agent HTML can open without a click, so disallow blocking modals.
@@ -84,6 +90,7 @@ export function assetResponseHeaders(
   const inlineMimeType = options?.mimeType?.split(";", 1)[0]?.trim();
   return {
     "Cache-Control": "private, max-age=3600",
+    "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
     ...(options?.download
       ? {
@@ -253,18 +260,78 @@ export const layerHttpCompression = HttpRouter.middleware(HttpMiddleware.compres
   global: true,
 });
 
+function parseHostHeaderHostname(rawHost: string): string | null {
+  const trimmed = rawHost.trim();
+  if (trimmed.length === 0 || /[\s/\\@]/.test(trimmed)) return null;
+  try {
+    return normalizeHostname(new URL(`http://${trimmed}`).hostname);
+  } catch {
+    return null;
+  }
+}
+
+export function isAllowedRequestHost(
+  rawHost: string | undefined,
+  config: Pick<
+    ServerConfig.ServerConfig["Service"],
+    "host" | "devUrl" | "devAllowedOrigins" | "tailscaleServeEnabled"
+  >,
+): boolean {
+  if (rawHost === undefined) return false;
+  const hostname = parseHostHeaderHostname(rawHost);
+  if (hostname === null || hostname.length === 0) return false;
+  if (isLocalLoopbackHost(hostname) || hostname.endsWith(".localhost")) return true;
+  if (isTailnetHost(hostname)) return true;
+  if (config.host) {
+    if (isWildcardHost(config.host)) {
+      if (isPrivateNetworkHost(hostname)) return true;
+    } else if (hostname === normalizeHostname(config.host)) {
+      return true;
+    }
+  }
+  if (config.devUrl && hostname === normalizeHostname(config.devUrl.hostname)) {
+    return true;
+  }
+  for (const origin of config.devAllowedOrigins) {
+    try {
+      if (hostname === normalizeHostname(new URL(origin).hostname)) return true;
+    } catch {
+      continue;
+    }
+  }
+  return false;
+}
+
+export const layerHostHeaderGuard = Layer.unwrap(
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    return HttpRouter.middleware(
+      (httpEffect) =>
+        Effect.gen(function* () {
+          if (config.mode === "desktop" && config.desktopMobileAccess === true) {
+            return yield* httpEffect;
+          }
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          if (!isAllowedRequestHost(request.headers.host, config)) {
+            return HttpServerResponse.text("Forbidden", { status: 403 });
+          }
+          return yield* httpEffect;
+        }),
+      { global: true },
+    );
+  }),
+);
+
 export const layerBrowserApiCors = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
     const devOrigin = config.devUrl?.origin;
-    // Credentialed dev requests need explicit Vite/Electron origins; packaged desktop uses the default wildcard.
+    // Restrict production CORS to explicit desktop renderer origins instead of wildcard '*'.
     const cors = HttpMiddleware.cors({
-      ...(devOrigin
-        ? {
-            allowedOrigins: [devOrigin, ...DESKTOP_RENDERER_ORIGINS, ...config.devAllowedOrigins],
-            credentials: true,
-          }
-        : {}),
+      allowedOrigins: devOrigin
+        ? [devOrigin, ...DESKTOP_RENDERER_ORIGINS, ...config.devAllowedOrigins]
+        : [...DESKTOP_RENDERER_ORIGINS],
+      ...(devOrigin ? { credentials: true } : {}),
       allowedMethods: browserApiCorsAllowedMethods,
       allowedHeaders: browserApiCorsAllowedHeaders,
       maxAge: 600,
@@ -298,7 +365,14 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
       "descriptor",
       Effect.fn("environment.metadata.descriptor")(function* (args) {
         yield* annotateEnvironmentRequest(args.endpoint.name);
-        return yield* serverEnvironment.getDescriptor;
+        const descriptor = yield* serverEnvironment.getDescriptor;
+        // Omit host filesystem install paths from the unauthenticated descriptor;
+        // authenticated WS `server.getConfig` still returns `serverInstallation`.
+        const { serverInstallation: _omitted, ...publicCapabilities } = descriptor.capabilities;
+        return {
+          ...descriptor,
+          capabilities: publicCapabilities,
+        };
       }),
     );
   }),
@@ -320,8 +394,8 @@ const isSignedUrlRequest = (request: HttpServerRequest.HttpServerRequest) => {
 };
 
 // HttpRouter.serve builds routes privately; provide the server-wide TracerDisabledWhen to the served layer.
-const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)(
-  (request) => requestPath(request) === OTLP_TRACES_PROXY_PATH || isSignedUrlRequest(request),
+const layerUntracedRequests = Layer.succeed(HttpMiddleware.TracerDisabledWhen)((request) =>
+  isSignedUrlRequest(request),
 );
 
 export const layerUnloggedSignedRequests = HttpRouter.middleware(
@@ -509,8 +583,12 @@ const streamStaticFile = (file: FileSystem.File, size: bigint) =>
 
 // The app can approve agents and start threads in one click, so no other site may frame it.
 const SPA_FRAME_HEADERS = {
-  "Content-Security-Policy": "frame-ancestors 'none'",
+  "Content-Security-Policy": "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
   "X-Frame-Options": "DENY",
+};
+const STATIC_SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
 };
 
 const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
@@ -613,6 +691,7 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     };
     const headers: Record<string, string> = {
       "Cache-Control": cacheControl,
+      ...STATIC_SECURITY_HEADERS,
       ...(isHtml ? SPA_FRAME_HEADERS : {}),
       ...validators(fileInfo),
     };
@@ -650,6 +729,7 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
       return HttpServerResponse.uint8Array(bytes, {
         headers: {
           "Cache-Control": cacheControl,
+          ...STATIC_SECURITY_HEADERS,
           ...(isHtml ? SPA_FRAME_HEADERS : {}),
           ...validators({ ...info, size: ByteSize.bytes(bytes.byteLength) }),
         },

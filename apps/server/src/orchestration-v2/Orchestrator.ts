@@ -15144,6 +15144,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...task,
         providerThreadId: childRun.providerThreadId,
         status: terminalStatus,
+        connectionRetry: undefined,
         result: result.text,
         completedAt: now,
         updatedAt: now,
@@ -16626,6 +16627,66 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             Effect.logWarning("Failed to deliver deferred steering", { cause }),
           ),
           (effect, stored) => threadReactions.run(stored.event.threadId, effect),
+        ),
+      ),
+      Effect.forkScoped,
+    );
+
+  yield* eventSink
+    .stream({ afterSequence: terminalEventsAfterSequence, eventType: "turn-item.updated" })
+    .pipe(
+      Stream.filter(
+        (stored) =>
+          stored.event.type === "turn-item.updated" &&
+          stored.event.payload.type === "error" &&
+          stored.event.payload.failure.code === "CONNECTION_INTERRUPTED" &&
+          stored.event.payload.retry !== undefined,
+      ),
+      Stream.runForEach((stored) =>
+        threadReactions.run(
+          stored.event.threadId,
+          Effect.gen(function* () {
+            const { event } = stored;
+            if (event.type !== "turn-item.updated" || event.payload.type !== "error") return;
+            const item = event.payload;
+            if (!item.runId) return;
+            const child = yield* projectionStore.getThread(event.threadId);
+            const parent = child.lineage.parentThreadId;
+            if (
+              !parent ||
+              child.lineage.relationshipToParent !== "subagent" ||
+              child.forkedFrom?.type !== "node"
+            )
+              return;
+            const run = yield* projectionStore.getRun(event.threadId, item.runId);
+            if (!run || item.nodeId !== run.rootNodeId) return;
+            const taskId = run.delegatedTaskId ?? child.forkedFrom.nodeId;
+            yield* threadDispatch.withLock(
+              parent,
+              Effect.gen(function* () {
+                const records = yield* projectionStore.getThreadRecords(parent, ["subagents"], {
+                  subagentIds: [taskId],
+                });
+                const task = records.subagents[0];
+                if (!task || task.childThreadId !== event.threadId || task.result !== null) return;
+                const connectionRetry = item.status === "running" ? item.retry : undefined;
+                if (!connectionRetry && !task.connectionRetry) return;
+                yield* writeSystemEvents([
+                  {
+                    type: "subagent.updated",
+                    threadId: parent,
+                    nodeId: task.id,
+                    occurredAt: event.occurredAt,
+                    payload: { ...task, connectionRetry, updatedAt: event.occurredAt },
+                  },
+                ]);
+              }),
+            );
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to project a delegated connection retry", { cause }),
+            ),
+          ),
         ),
       ),
       Effect.forkScoped,

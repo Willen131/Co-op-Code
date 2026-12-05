@@ -38,10 +38,33 @@ export class TurnItemPositionStoreV2 extends Context.Service<
   TurnItemPositionStoreV2Shape
 >()("@coop-code/server/orchestration-v2/TurnItemPositionStore/TurnItemPositionStoreV2") {}
 
+const POSITION_CACHE_MAX = 8_192;
+const RUN_ORDINAL_CACHE_MAX = 4_096;
+
+function lruGet<V>(cache: Map<string, V>, key: string): V | undefined {
+  const value = cache.get(key);
+  if (value !== undefined) {
+    cache.delete(key);
+    cache.set(key, value);
+  }
+  return value;
+}
+
+function lruSet<V>(cache: Map<string, V>, key: string, value: V, maxSize: number): void {
+  cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > maxSize) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+}
+
 export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlClient> = Layer.effect(
   TurnItemPositionStoreV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const positionCache = new Map<string, number>();
+    const runOrdinalCache = new Map<string, number>();
 
     const allocate: TurnItemPositionStoreV2Shape["allocate"] =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -54,24 +77,52 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
           placement = "append",
           keepExisting = false,
         }) {
-          const existing = yield* sql<{ readonly ordinal: number }>`
-          SELECT ordinal
-          FROM orchestration_v2_turn_item_positions
-          WHERE thread_id = ${threadId} AND turn_item_id = ${turnItemId}
-          LIMIT 1
-        `;
-          const runRows =
-            runId === null || suppliedRunOrdinal !== undefined
-              ? []
-              : yield* sql<{ readonly ordinal: number }>`
+          const positionKey = `${threadId}\u0000${turnItemId}`;
+          const runKey = runId === null ? null : `${threadId}\u0000${runId}`;
+          let runOrdinal: number | null;
+          if (suppliedRunOrdinal !== undefined) {
+            runOrdinal = suppliedRunOrdinal;
+            if (runKey !== null)
+              lruSet(runOrdinalCache, runKey, suppliedRunOrdinal, RUN_ORDINAL_CACHE_MAX);
+          } else if (runKey === null) {
+            runOrdinal = null;
+          } else {
+            const cachedRunOrdinal = lruGet(runOrdinalCache, runKey);
+            if (cachedRunOrdinal !== undefined) {
+              runOrdinal = cachedRunOrdinal;
+            } else {
+              const runRows = yield* sql<{ readonly ordinal: number }>`
                 SELECT ordinal
                 FROM orchestration_v2_projection_runs
                 WHERE thread_id = ${threadId} AND run_id = ${runId}
                 LIMIT 1
               `;
-          const runOrdinal = suppliedRunOrdinal ?? runRows[0]?.ordinal ?? null;
+              runOrdinal = runRows[0]?.ordinal ?? null;
+              if (runOrdinal !== null) {
+                lruSet(runOrdinalCache, runKey, runOrdinal, RUN_ORDINAL_CACHE_MAX);
+              }
+            }
+          }
           const lowerBound = runOrdinal === null ? 0 : runOrdinal * 1_000_000;
           const upperBound = runOrdinal === null ? 999_999 : lowerBound + 999_999;
+          const cachedPosition = lruGet(positionCache, positionKey);
+          if (
+            cachedPosition !== undefined &&
+            (keepExisting ||
+              runOrdinal === null ||
+              (cachedPosition >= lowerBound && cachedPosition <= upperBound))
+          ) {
+            return cachedPosition;
+          }
+          const existing =
+            cachedPosition !== undefined
+              ? [{ ordinal: cachedPosition }]
+              : yield* sql<{ readonly ordinal: number }>`
+          SELECT ordinal
+          FROM orchestration_v2_turn_item_positions
+          WHERE thread_id = ${threadId} AND turn_item_id = ${turnItemId}
+          LIMIT 1
+        `;
           const current = existing[0]?.ordinal;
           if (current !== undefined) {
             // A steer that missed its turn starts the next run; it moves into that run's range.
@@ -80,6 +131,7 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
               runOrdinal === null ||
               (current >= lowerBound && current <= upperBound)
             ) {
+              lruSet(positionCache, positionKey, current, POSITION_CACHE_MAX);
               return current;
             }
             yield* sql`
@@ -125,6 +177,7 @@ export const layer: Layer.Layer<TurnItemPositionStoreV2, never, SqlClient.SqlCli
               cause: "Position allocation returned no row.",
             });
           }
+          lruSet(positionCache, positionKey, ordinal, POSITION_CACHE_MAX);
           return ordinal;
         },
         (effect, { threadId, turnItemId }) =>

@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
-import { AuthFilesystemReadScope, AuthOrchestrationReadScope } from "@coop-code/contracts";
+import {
+  AuthFilesystemReadScope,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+} from "@coop-code/contracts";
 
 import {
   createBrowseNavigationCoordinator,
@@ -55,6 +59,30 @@ describe("filesystem read access", () => {
         sessionError: null,
       }),
     ).toEqual({ canReadFiles: false, isPending: false, error: null });
+  });
+
+  it("allows a phone to browse project directories while keeping file reads scoped", () => {
+    const input = {
+      isCatalogReady: true,
+      connection: { phase: "connected", error: null },
+      sessionError: null,
+      session: {
+        authenticated: true,
+        mobileAccess: true,
+        permissions: [AuthOrchestrationOperateScope],
+      },
+    } as const;
+    expect(resolveFilesystemReadAccess({ ...input, directoryPicker: true }).canReadFiles).toBe(
+      true,
+    );
+    expect(resolveFilesystemReadAccess(input).canReadFiles).toBe(false);
+    expect(
+      resolveFilesystemReadAccess({
+        ...input,
+        directoryPicker: true,
+        session: { ...input.session, mobileAccess: false },
+      }).canReadFiles,
+    ).toBe(false);
   });
 
   it("falls back to the orchestration grant on a server that predates filesystem:read", () => {

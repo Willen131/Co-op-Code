@@ -194,7 +194,12 @@ export const isLocalEditorFileUrl = (url: URL): boolean =>
   url.host === "file" &&
   url.username.length === 0 &&
   url.password.length === 0 &&
-  url.pathname.length > 1;
+  url.search.length === 0 &&
+  url.hash.length === 0 &&
+  url.pathname.length > 1 &&
+  !url.pathname.startsWith("//") &&
+  !url.pathname.startsWith("/\\") &&
+  !url.pathname.toLowerCase().startsWith("/%5c");
 
 export const buildRemoteOpenUrl = (input: {
   readonly editor: EditorId;

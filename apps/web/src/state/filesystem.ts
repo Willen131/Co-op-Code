@@ -15,6 +15,7 @@ export const filesystemEnvironment = createFilesystemEnvironmentAtoms(connection
 export function useFilesystemReadAccess(
   environmentId: EnvironmentId | null,
   resolve: MessageResolver = m,
+  purpose: "read-files" | "browse-directories" = "read-files",
 ) {
   const session = useEnvironmentQuery(
     environmentId === null ? null : environmentSession.sessionStateAtom(environmentId),
@@ -26,6 +27,7 @@ export function useFilesystemReadAccess(
       isCatalogReady: environment.isReady,
       connection: environment.presentation?.connection ?? null,
       session: session.data,
+      directoryPicker: purpose === "browse-directories",
       sessionError: session.error,
     },
     resolve,

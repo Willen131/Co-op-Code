@@ -416,7 +416,8 @@ describe("observability", () => {
             },
           }),
         });
-        const url = "/ws?wsTicket=ticket-secret&dpop=proof-secret&clientSurface=web";
+        const url =
+          "/ws?wsTicket=ticket-secret&dpop=proof-secret&token=tok-secret&pairingUrl=https://pair.example&code=oauth-code&state=oauth-state&challenge=pkce-challenge&clientSurface=web";
 
         yield* Effect.annotateCurrentSpan({
           "url.full": `http://127.0.0.1:3773${url}`,
@@ -448,8 +449,16 @@ describe("observability", () => {
         for (const text of [written, ...exported]) {
           assert.notInclude(text, "ticket-secret");
           assert.notInclude(text, "proof-secret");
+          assert.notInclude(text, "tok-secret");
+          assert.notInclude(text, "https://pair.example");
+          assert.notInclude(text, "oauth-code");
+          assert.notInclude(text, "oauth-state");
+          assert.notInclude(text, "pkce-challenge");
         }
-        assert.include(written, "wsTicket=<redacted>&dpop=<redacted>&clientSurface=web");
+        assert.include(
+          written,
+          "wsTicket=<redacted>&dpop=<redacted>&token=<redacted>&pairingUrl=<redacted>&code=<redacted>&state=<redacted>&challenge=<redacted>&clientSurface=web",
+        );
         assert.include(exported.join("\n"), "effect.cause");
       }),
     );

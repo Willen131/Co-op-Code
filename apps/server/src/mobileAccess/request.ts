@@ -2,6 +2,17 @@ import { isLocalLoopbackHost } from "@coop-code/shared/hostClassification";
 
 type Headers = Readonly<Record<string, string | undefined>>;
 
+let cachedMappingOrigin: string | undefined;
+let cachedMappingHost: string | undefined;
+
+function mappingHost(origin: string): string {
+  if (origin !== cachedMappingOrigin) {
+    cachedMappingHost = new URL(origin).host;
+    cachedMappingOrigin = origin;
+  }
+  return cachedMappingHost!;
+}
+
 export function isMobileTransport(headers: Headers): boolean {
   return headers["tailscale-user-login"] !== undefined;
 }
@@ -14,7 +25,8 @@ export function classifyMobileRequest(input: {
 }): "local" | "mobile" | "denied" {
   const { headers, peer, method, mapping } = input;
   const host = headers.host?.toLowerCase();
-  if (peer !== undefined && !isLocalLoopbackHost(peer.replace(/^::ffff:/u, ""))) return "denied";
+  if (peer === undefined || !isLocalLoopbackHost(peer.startsWith("::ffff:") ? peer.slice(7) : peer))
+    return "denied";
   if (
     host &&
     /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/u.test(host) &&
@@ -26,8 +38,7 @@ export function classifyMobileRequest(input: {
     return "local";
   if (
     !mapping ||
-    peer === undefined ||
-    host !== new URL(mapping.origin).host ||
+    host !== mappingHost(mapping.origin) ||
     headers["tailscale-funnel-request"] !== undefined ||
     headers["x-forwarded-proto"] !== "https" ||
     headers["tailscale-user-login"]?.toLowerCase() !== mapping.login ||

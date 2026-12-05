@@ -370,19 +370,25 @@ export class ThreadSearch extends Context.Service<
 const OLDER_SETTLED_TITLE_ROWS = 15;
 const OLDER_SETTLED_MESSAGE_ROWS = 5;
 
-// Only the fields the palette scorer reads, so an interactive search does not decode payloads.
-const OlderSettledTitleRow = Schema.Struct({
-  id: ThreadId,
-  title: Schema.String,
-  branch: Schema.NullOr(Schema.String),
-  pullRequests: Schema.NullOr(Schema.fromJsonString(Schema.Array(ThreadPullRequestLink))),
-  linkedPullRequest: Schema.NullOr(Schema.fromJsonString(ThreadLinkedPullRequest)),
-  branchPullRequest: Schema.NullOr(Schema.fromJsonString(ThreadLinkedPullRequest)),
-  opens: Schema.NullOr(Schema.String),
-  createdAt: IsoDateTime,
-  projectTitle: Schema.String,
-  latestUserMessageAt: Schema.NullOr(IsoDateTime),
-});
+const decodePullRequestsJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Array(ThreadPullRequestLink)),
+);
+const decodeLinkedPullRequestJson = Schema.decodeUnknownOption(
+  Schema.fromJsonString(ThreadLinkedPullRequest),
+);
+
+interface RawOlderSettledTitleRow {
+  readonly id: string;
+  readonly title: string;
+  readonly branch: string | null;
+  readonly pullRequests: string | null;
+  readonly linkedPullRequest: string | null;
+  readonly branchPullRequest: string | null;
+  readonly opens: string | null;
+  readonly createdAt: string;
+  readonly projectTitle: string;
+  readonly latestUserMessageAt: string | null;
+}
 
 /** @public */
 export const make = Effect.gen(function* () {
@@ -428,13 +434,12 @@ export const make = Effect.gen(function* () {
     `,
   });
 
-  const olderSettledTitleCandidates = SqlSchema.findAll({
-    Request: Schema.Struct({
-      before: Schema.String,
-      projectIds: Schema.NullOr(TokenList),
-    }),
-    Result: OlderSettledTitleRow,
-    execute: ({ before, projectIds }) => sql`
+  const olderSettledTitleCandidates = (input: {
+    readonly before: string;
+    readonly projectIds: ReadonlyArray<ProjectId> | null;
+  }) => {
+    const projectIdsJson = input.projectIds === null ? null : JSON.stringify(input.projectIds);
+    return sql<RawOlderSettledTitleRow>`
       SELECT
         threads.thread_id AS id,
         json_extract(threads.payload_json, '$.title') AS title,
@@ -456,11 +461,11 @@ export const make = Effect.gen(function* () {
           IS NOT 'subagent'
         AND json_extract(threads.payload_json, '$.lineage.sideChat') IS NOT 1
         AND json_extract(threads.payload_json, '$.settledOverride') = 'settled'
-        AND json_extract(threads.payload_json, '$.settledAt') < ${before}
-        AND (${projectIds} IS NULL
-          OR threads.project_id IN (SELECT value FROM json_each(${projectIds})))
-    `,
-  });
+        AND json_extract(threads.payload_json, '$.settledAt') < ${input.before}
+        AND (${projectIdsJson} IS NULL
+          OR threads.project_id IN (SELECT value FROM json_each(${projectIdsJson})))
+    `;
+  };
 
   const olderSettledIds = SqlSchema.findAll({
     Request: Schema.Struct({
@@ -673,27 +678,44 @@ export const make = Effect.gen(function* () {
     const candidates = yield* read(
       olderSettledTitleCandidates({ before, projectIds: projectIds ?? null }),
     );
-    const subjectOf = (row: typeof OlderSettledTitleRow.Type): ThreadSearchSubject => ({
-      id: row.id,
-      title: row.title,
-      branch: row.branch,
-      projectTitle: row.projectTitle,
-      environmentLabel: environmentLabel ?? null,
-      pullRequests: threadSearchPullRequests({
-        pullRequests: row.pullRequests ?? undefined,
-        linkedPullRequest: row.linkedPullRequest,
-        branchPullRequest: row.branchPullRequest,
-      }),
-      // Like the clients: what the user last wrote, else when the thread began.
-      activityAt: Date.parse(row.latestUserMessageAt ?? row.createdAt),
-      opens: Option.getOrNull(decodeThreadOpens(row.opens)),
-    });
+    const subjectOf = (row: RawOlderSettledTitleRow): ThreadSearchSubject => {
+      const pullRequests =
+        row.pullRequests === null || row.pullRequests === "[]"
+          ? undefined
+          : Option.getOrUndefined(decodePullRequestsJson(row.pullRequests));
+      const linkedPullRequest =
+        row.linkedPullRequest === null
+          ? null
+          : Option.getOrNull(decodeLinkedPullRequestJson(row.linkedPullRequest));
+      const branchPullRequest =
+        row.branchPullRequest === null
+          ? null
+          : Option.getOrNull(decodeLinkedPullRequestJson(row.branchPullRequest));
+      return {
+        id: ThreadId.make(row.id),
+        title: row.title,
+        branch: row.branch,
+        projectTitle: row.projectTitle,
+        environmentLabel: environmentLabel ?? null,
+        pullRequests:
+          pullRequests === undefined && linkedPullRequest === null && branchPullRequest === null
+            ? []
+            : threadSearchPullRequests({
+                pullRequests,
+                linkedPullRequest,
+                branchPullRequest,
+              }),
+        // Like the clients: what the user last wrote, else when the thread began.
+        activityAt: Date.parse(row.latestUserMessageAt ?? row.createdAt),
+        opens: row.opens === null ? null : Option.getOrNull(decodeThreadOpens(row.opens)),
+      };
+    };
     // Picks on, as in the command palette: a thread picked for this query must make the cut.
     const titleIds = rankSearchItems(candidates, (row, options) =>
       scoreThreadSearch(normalizedQuery, subjectOf(row), now, { ...options, picks: true }),
     )
       .slice(0, OLDER_SETTLED_TITLE_ROWS)
-      .map(({ item }) => item.id);
+      .map(({ item }) => ThreadId.make(item.id));
     const shown = new Set(titleIds);
     const messageCandidates = [...new Set(messageThreadIds)].filter((id) => !shown.has(id));
     const older =

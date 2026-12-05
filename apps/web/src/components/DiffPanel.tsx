@@ -523,12 +523,14 @@ export default function DiffPanel({
     selectedGitSource.files?.length
       ? selectedGitSource
       : null;
+  const patchInput = lazySource ? undefined : selectedPatch;
+  const ignoreWhitespaceOption = toolCallSelection ? diffIgnoreWhitespace : false;
   const renderablePatch = getRenderablePatch(
-    lazySource ? undefined : selectedPatch,
+    patchInput,
     `diff-panel:${resolvedTheme}`,
     {
       compactPartialHunkOffsets: isGitSelection,
-      ...(toolCallSelection ? { ignoreWhitespace: diffIgnoreWhitespace } : {}),
+      ...(toolCallSelection ? { ignoreWhitespace: ignoreWhitespaceOption } : {}),
     },
     messages,
   );

@@ -1,6 +1,7 @@
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import {
   AuthSessionId,
+  EnvironmentAuthBodyLimit,
   EnvironmentAuthenticatedAuth,
   EnvironmentAuthenticatedPrincipal,
   EnvironmentHttpApi,
@@ -116,9 +117,10 @@ export async function installEnvironmentHttpTest(scenario: EnvironmentHttpTestSc
             )
             .handle("revokePairingLink", () => unexpectedEndpoint("auth.revokePairingLink"))
             .handle("revokeClient", () => unexpectedEndpoint("auth.revokeClient"))
-            .handle("revokeOtherClients", () => unexpectedEndpoint("auth.revokeOtherClients")),
+            .handle("logout", () => unexpectedEndpoint("auth.logout")),
         ),
       ]),
+      Effect.provideService(EnvironmentAuthBodyLimit, (effect) => effect),
       Effect.provideService(EnvironmentAuthenticatedAuth, authenticatedAuth),
       Effect.scoped,
     ),

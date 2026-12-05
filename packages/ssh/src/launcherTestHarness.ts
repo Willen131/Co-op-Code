@@ -14,7 +14,7 @@ import { ChildProcessSpawner } from "effect/process";
 import { launchOrReuseRemoteServer, type RemoteCoopRunnerOptions } from "./tunnel.ts";
 
 // Capture exactly the script sent over SSH, then run it with fake remote commands.
-export const captureLauncherFor = Effect.fn("test.captureLauncher")(function* (
+const captureLauncherFor = Effect.fn("test.captureLauncher")(function* (
   runner: RemoteCoopRunnerOptions,
 ) {
   let script = "";
@@ -178,37 +178,6 @@ PATH=/usr/bin:/bin exec ps "$@"`,
       const runner = script.split("cat >\"$RUNNER_NEXT\" <<'SH'\n")[1]?.split("\nSH\n")[0];
       if (!runner) throw new Error("runner missing");
       NodeFS.writeFileSync(NodePath.join(state, "run-coop.sh"), runner + "\n");
-    }
-    if (options.archive) {
-      executable("node", 'printf "unexpected host node invocation\\n" >&2; exit 1');
-      const version = NodePath.join(home, ".coop-code/runtime/versions/1.2.3");
-      NodeFS.mkdirSync(version, { recursive: true });
-      NodeFS.writeFileSync(NodePath.join(version, ".install-complete"), "1.2.3");
-      NodeFS.writeFileSync(
-        NodePath.join(home, "helper.ts"),
-        `
-import * as Effect from "effect/Effect";
-import * as NodeServices from "@effect/platform-node/NodeServices";
-import { Command } from "effect/cli";
-import { sshHelperCommand } from ${JSON.stringify(NodePath.join(root, "apps/server/src/cli/sshHelper.ts"))};
-await Effect.runPromise(Command.runWith(sshHelperCommand, { version: "1.2.3" })(process.argv.slice(2)).pipe(Effect.provide(NodeServices.layer)));
-`,
-      );
-      NodeFS.writeFileSync(
-        NodePath.join(version, "coop-code"),
-        `#!/bin/sh
-set -eu
-if [ "$1" = --version ]; then printf 1.2.3; exit; fi
-[ "$1" = __ssh-helper ]
-case "$2" in
-  update-remaining) printf 'marker %s\\n' "$(cat "$HOME/clock")" >> "$HOME/events"; exec "$TEST_REAL_NODE" --require "$HOME/clock.cjs" "$HOME/helper.ts" "$2" "$3" ;;
-  home-owned) exec "$TEST_REAL_NODE" "$HOME/helper.ts" "$2" "$3" ;;
-  runtime-port | pick-port | wait-ready) exec "$HOME/bin/test-node" - "$3" ;;
-  *) exit 1 ;;
-esac
-`,
-        { mode: 0o755 },
-      );
     }
     using _serving = options.serviceServing
       ? holdLock(NodePath.join(runtime, "service-serving.lock"))

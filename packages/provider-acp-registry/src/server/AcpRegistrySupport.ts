@@ -593,12 +593,54 @@ function normalizeRegistryCommandPath(command: string): ReadonlyArray<string> | 
   return segments;
 }
 
-function validateArchiveEntries(output: string): boolean {
-  return output
-    .split(/\r?\n/u)
-    .map((entry) => entry.trim())
-    .filter((entry) => entry.length > 0)
-    .every((entry) => entry === "./" || normalizeRegistryCommandPath(entry) !== undefined);
+const MAX_EXTRACTED_ARCHIVE_BYTES = 512 * 1024 * 1024;
+const GNU_TAR_LISTING_LINE =
+  /^([d-])\S+\s+\S+\s+(\d+)\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+(.+)$/u;
+const BSD_TAR_LISTING_LINE =
+  /^([d-])\S+\s+\d+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\d+\s+(?:\d{2}:\d{2}|\d{4})\s+(.+)$/u;
+const ZIPINFO_LISTING_LINE = /^([d-])\S+\s+\S+\s+\S+\s+(\d+)\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/u;
+
+export function validateArchiveListing(
+  output: string,
+  format: "tar" | "zip",
+  maxBytes = MAX_EXTRACTED_ARCHIVE_BYTES,
+): boolean {
+  let totalBytes = 0;
+  let entryCount = 0;
+  for (const rawLine of output.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    if (
+      format === "zip" &&
+      (line.startsWith("Archive:") ||
+        line.startsWith("Zip file size:") ||
+        /^\d+ files?,/u.test(line))
+    ) {
+      continue;
+    }
+    const match =
+      format === "zip"
+        ? ZIPINFO_LISTING_LINE.exec(line)
+        : (GNU_TAR_LISTING_LINE.exec(line) ?? BSD_TAR_LISTING_LINE.exec(line));
+    if (match === null) return false;
+    const size = Number(match[2]);
+    const entry = match[3]!.trim();
+    if (
+      !Number.isFinite(size) ||
+      size < 0 ||
+      entry.includes(" -> ") ||
+      entry.includes(" link to ")
+    ) {
+      return false;
+    }
+    if (entry !== "./" && normalizeRegistryCommandPath(entry) === undefined) {
+      return false;
+    }
+    totalBytes += size;
+    if (totalBytes > maxBytes) return false;
+    entryCount += 1;
+  }
+  return entryCount > 0;
 }
 
 type ArchiveKind = "raw" | "tar_bz2" | "tar_gz" | "zip";
@@ -1654,21 +1696,21 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             : "tar";
         const listArgs =
           kind === "tar_gz"
-            ? ["-tzf", archivePath]
+            ? ["-tvzf", archivePath]
             : kind === "tar_bz2"
-              ? ["-tjf", archivePath]
+              ? ["-tvjf", archivePath]
               : platform === "win32"
-                ? ["-tf", archivePath]
+                ? ["-tvf", archivePath]
                 : undefined;
         const listingOptions = { maxStdoutBytes: MAX_ARCHIVE_LISTING_BYTES };
         const entries =
           listArgs === undefined
-            ? yield* runCommand("unzip", ["-Z1", archivePath], listingOptions)
+            ? yield* runCommand("unzip", ["-Z", archivePath], listingOptions)
             : yield* runCommand(tarCommand, listArgs, listingOptions);
-        if (!validateArchiveEntries(entries)) {
+        if (!validateArchiveListing(entries, listArgs === undefined ? "zip" : "tar")) {
           return yield* new AcpRegistryError({
             reason: "archive_invalid",
-            detail: `ACP Registry agent ${agent.id} archive contains an unsafe path.`,
+            detail: `ACP Registry agent ${agent.id} archive contains an unsafe entry or exceeds the extraction size limit.`,
           });
         }
         if (kind === "zip" && platform !== "win32") {

@@ -12,7 +12,8 @@ import {
 } from "./threadHistoryPaging.ts";
 import {
   capProjectionCheckpointFilesForWire,
-  projectThreadProjectionForWire,
+  projectContextHandoffForWire,
+  projectTurnItemForWire,
 } from "./WireProjection.ts";
 
 export const THREAD_RESUME_MAX_REPLAY_EVENTS = 128;
@@ -72,9 +73,22 @@ export function buildBoundedThreadStreamSnapshot(input: {
   readonly dedupeBodies?: boolean;
   readonly compactIds?: boolean;
 }): ThreadSnapshotStreamItem {
+  const projectedById = new Map<string, OrchestrationV2ThreadProjection["turnItems"][number]>();
+  const projectItem = (item: OrchestrationV2ThreadProjection["turnItems"][number]) => {
+    const key = `${item.threadId}:${item.id}`;
+    const existing = projectedById.get(key);
+    if (existing !== undefined) return existing;
+    const projected = projectTurnItemForWire(item);
+    projectedById.set(key, projected);
+    return projected;
+  };
   const bounded = buildBoundedThreadProjection({
     snapshotSequence: input.snapshotSequence,
-    projection: projectThreadProjectionForWire(input.projection),
+    projection: {
+      ...input.projection,
+      contextHandoffs: input.projection.contextHandoffs.map(projectContextHandoffForWire),
+    },
+    projectItem,
   });
   return {
     kind: "snapshot",

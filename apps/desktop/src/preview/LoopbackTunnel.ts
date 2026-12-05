@@ -28,7 +28,8 @@ import * as Semaphore from "effect/Semaphore";
 import * as Socket from "effect/socket/Socket";
 
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
-import { PREVIEW_TUNNEL_ACCESS_REQUEST_CHANNEL } from "../ipc/channels.ts";
+
+const INTERNAL_TUNNEL_ACCESS_REQUEST_EVENT = "preview-tunnel-access-request";
 
 const ACCESS_TIMEOUT = "15 seconds";
 const PROBE_TIMEOUT = "3 seconds";
@@ -339,7 +340,7 @@ const make = Effect.gen(function* () {
     const requestId = `preview-tunnel-${requestCount++}`;
     const answer = yield* Deferred.make<string | null>();
     pending.set(requestId, answer);
-    window.value.webContents.send(PREVIEW_TUNNEL_ACCESS_REQUEST_CHANNEL, {
+    window.value.webContents.send(INTERNAL_TUNNEL_ACCESS_REQUEST_EVENT, {
       requestId,
       environmentId,
     } as DesktopPreviewTunnelAccessRequest);

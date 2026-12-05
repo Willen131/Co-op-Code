@@ -966,6 +966,13 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
 });
 export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChild.Type;
 
+export const OrchestrationV2ProviderRetry = Schema.Struct({
+  attempt: PositiveInt,
+  maxAttempts: Schema.NullOr(PositiveInt),
+  retryDelayMs: Schema.NullOr(NonNegativeInt),
+});
+export type OrchestrationV2ProviderRetry = typeof OrchestrationV2ProviderRetry.Type;
+
 export const OrchestrationV2Subagent = Schema.Struct({
   id: NodeId,
   threadId: ThreadId,
@@ -999,6 +1006,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
     "interrupted",
   ]),
   progress: Schema.optional(Schema.String),
+  connectionRetry: Schema.optional(OrchestrationV2ProviderRetry),
   workflow: Schema.optional(OrchestrationV2SubagentWorkflow),
   result: Schema.NullOr(Schema.String),
   startedAt: Schema.NullOr(Schema.DateTimeUtc),
@@ -1623,13 +1631,6 @@ export const OrchestrationV2ProviderFailure = Schema.Struct({
   resetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
 });
 export type OrchestrationV2ProviderFailure = typeof OrchestrationV2ProviderFailure.Type;
-
-export const OrchestrationV2ProviderRetry = Schema.Struct({
-  attempt: PositiveInt,
-  maxAttempts: Schema.NullOr(PositiveInt),
-  retryDelayMs: Schema.NullOr(NonNegativeInt),
-});
-export type OrchestrationV2ProviderRetry = typeof OrchestrationV2ProviderRetry.Type;
 
 export const OrchestrationV2UserMessageInputIntent = Schema.Literals([
   "turn_start",

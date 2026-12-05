@@ -21,6 +21,10 @@ were affected.
 ## Task progress
 
 Open **Task progress** to see the agent’s checklist and which step it is working on.
+Retries and delegated-task notifications keep the checklist with the continuing work.
+A manual follow-up can show an unfinished **Previous plan** for reference. Expand
+**Completed steps** or **Attempts** to inspect earlier work. A running child can show
+its current step, tool activity, or response phase before it publishes a checklist.
 Expand a step to inspect the commands, files, and tool results recorded while it was active.
 Use **Load earlier activity** on a long thread to see another page of work.
 The count follows the steps the agent marked complete. When the agent hasn’t provided a checklist,

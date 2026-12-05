@@ -181,6 +181,28 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
           expect(restrictedCookies).toHaveLength(1);
           expect(restrictedCookies[0]).toMatch(/^coop_session_/);
           expect(restrictedCookies[0]).not.toContain("coop_dev_session_");
+
+          const sessionCookie = restrictedCookies[0]!.split(";", 1)[0]!;
+          const logoutResponse = await environmentA.handler(
+            new Request("http://127.0.0.1/api/auth/logout", {
+              method: "POST",
+              headers: {
+                host: "127.0.0.1",
+                origin: "http://127.0.0.1",
+                cookie: sessionCookie,
+              },
+            }),
+            requestContext,
+          );
+          expect(logoutResponse.status).toBe(200);
+          expect(await logoutResponse.json()).toEqual({ revoked: true });
+          const afterLogout = await environmentA.handler(
+            new Request("http://127.0.0.1/api/auth/session", {
+              headers: { host: "127.0.0.1", cookie: sessionCookie },
+            }),
+            requestContext,
+          );
+          expect(await afterLogout.json()).toMatchObject({ authenticated: false });
         }),
       ([environmentA, environmentB]) =>
         Effect.promise(() => Promise.all([environmentA.dispose(), environmentB.dispose()])),
@@ -275,6 +297,39 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
           expect(badProof.status).toBe(401);
           expect(badProof.headers.get("www-authenticate")).toBe("DPoP");
           expect(written).toEqual([]);
+        }),
+      (environment) => Effect.promise(() => environment.dispose()),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.live("rejects oversized bodies on /api/auth/browser-session", () =>
+  Effect.gen(function* () {
+    const random = yield* SecureRandom.SecureRandom;
+    const unusedSecretStore = ServerSecretStore.ServerSecretStore.of({
+      get: () => Effect.succeedNone,
+      set: () => Effect.void,
+      create: () => Effect.void,
+      getOrCreateRandom: () => Effect.die("Not used by these routes."),
+      remove: () => Effect.void,
+    });
+    const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
+      Context.add(ServerSecretStore.ServerSecretStore, unusedSecretStore),
+    );
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(() => HttpRouter.toWebHandler(layerRoutes, { disableLogger: true })),
+      (environment) =>
+        Effect.promise(async () => {
+          const oversized = await environment.handler(
+            postJson("/api/auth/browser-session", { credential: "x".repeat(70_000) }),
+            requestContext,
+          );
+          expect([400, 413]).toContain(oversized.status);
+          const normal = await environment.handler(
+            postJson("/api/auth/browser-session", { credential: DEV_TOKEN }),
+            requestContext,
+          );
+          expect(normal.status).toBe(200);
         }),
       (environment) => Effect.promise(() => environment.dispose()),
     );

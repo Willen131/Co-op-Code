@@ -260,6 +260,31 @@ export function planAttachmentClaim(input: {
   };
 }
 
+const PENDING_PREFIX = `${PENDING_ATTACHMENT_THREAD_SEGMENT}-`;
+
+function isPendingOrPartialAttachmentEntry(entry: string): {
+  readonly eligible: boolean;
+  readonly isPartial: boolean;
+} {
+  const isPartial = entry.endsWith(".part");
+  if (isPartial) {
+    return { eligible: true, isPartial: true };
+  }
+  if (!entry.toLowerCase().startsWith(PENDING_PREFIX)) {
+    return { eligible: false, isPartial: false };
+  }
+  const attachmentId = parseAttachmentIdFromRelativePath(
+    entry.endsWith(".txt") && entry.slice(0, -4).includes(".") ? entry.slice(0, -4) : entry,
+  );
+  if (
+    !attachmentId ||
+    parseThreadSegmentFromAttachmentId(attachmentId) !== PENDING_ATTACHMENT_THREAD_SEGMENT
+  ) {
+    return { eligible: false, isPartial: false };
+  }
+  return { eligible: true, isPartial: false };
+}
+
 export function sweepStalePendingAttachments(input: {
   readonly attachmentsDir: string;
   readonly nowMs: number;
@@ -273,18 +298,8 @@ export function sweepStalePendingAttachments(input: {
 
   let deleted = 0;
   for (const entry of entries) {
-    const isPartial = entry.endsWith(".part");
-    if (!isPartial) {
-      const attachmentId = parseAttachmentIdFromRelativePath(
-        entry.endsWith(".txt") && entry.slice(0, -4).includes(".") ? entry.slice(0, -4) : entry,
-      );
-      if (
-        !attachmentId ||
-        parseThreadSegmentFromAttachmentId(attachmentId) !== PENDING_ATTACHMENT_THREAD_SEGMENT
-      ) {
-        continue;
-      }
-    }
+    const { eligible, isPartial } = isPendingOrPartialAttachmentEntry(entry);
+    if (!eligible) continue;
 
     const resolved = resolveAttachmentRelativePath({
       attachmentsDir: input.attachmentsDir,

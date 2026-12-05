@@ -2,6 +2,7 @@ import {
   AuthFilesystemReadScope,
   type FilesystemBrowseEntry,
   WS_METHODS,
+  AuthOrchestrationOperateScope,
   sessionGrantsScope,
   type SessionGrantInput,
 } from "@coop-code/contracts";
@@ -36,7 +37,8 @@ export function resolveFilesystemReadAccess(
       EnvironmentConnectionPresentation,
       "phase" | "error" | "i18nError"
     > | null;
-    readonly session: SessionGrantInput | null;
+    readonly session: (SessionGrantInput & { readonly mobileAccess?: boolean | undefined }) | null;
+    readonly directoryPicker?: boolean;
     readonly sessionError: string | null;
   },
   resolve: MFunctionType = mFallback,
@@ -62,7 +64,12 @@ export function resolveFilesystemReadAccess(
     };
   }
   return {
-    canReadFiles: sessionGrantsScope(input.session, AuthFilesystemReadScope),
+    canReadFiles: sessionGrantsScope(
+      input.session,
+      input.directoryPicker && input.session.mobileAccess
+        ? AuthOrchestrationOperateScope
+        : AuthFilesystemReadScope,
+    ),
     isPending: false,
     error: null,
   };

@@ -5712,6 +5712,28 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
   );
   // Reloaded at each turn and steer so downloaded manifest updates apply without a release.
   let modelCatalog = yield* loadModelCatalog;
+  const CLAUDE_BOUNDED_CACHE_MAX = 512;
+  const boundedMapSet = <K, V>(
+    map: Map<K, V>,
+    key: K,
+    value: V,
+    max = CLAUDE_BOUNDED_CACHE_MAX,
+  ) => {
+    map.delete(key);
+    map.set(key, value);
+    if (map.size > max) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) map.delete(oldest);
+    }
+  };
+  const boundedSetAdd = <V>(set: Set<V>, value: V, max = CLAUDE_BOUNDED_CACHE_MAX) => {
+    set.delete(value);
+    set.add(value);
+    if (set.size > max) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+  };
   // Results report the window Claude Code compacts against; outside the catalog it is the only source.
   const reportedContextWindows = new Map<string, number>();
   const claudeContextWindow = (modelSelection: ModelSelection): number | null =>
@@ -6647,7 +6669,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             .renameSession(title)
             .pipe(Effect.timeout("10 seconds"), Effect.isSuccess);
           if (renamed) {
-            appliedSessionTitles.set(nativeThreadId, title);
+            boundedMapSet(appliedSessionTitles, nativeThreadId, title);
           } else {
             appliedSessionTitles.delete(nativeThreadId);
           }
@@ -6857,7 +6879,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             input.message.parent_tool_use_id === null &&
             input.message.message.model !== "<synthetic>"
           ) {
-            goalCheckedTurns.add(input.context.providerTurnId);
+            boundedSetAdd(goalCheckedTurns, input.context.providerTurnId);
           }
           const next = nextClaudeGoal(current, input.message);
           if (next === undefined || providerGoalsEqual(current, next)) return;
@@ -11608,7 +11630,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const title = context.nativeSessionTitle;
             context.nativeSessionTitle = null;
             // The native session already has this title; the next turn must not send it back.
-            appliedSessionTitles.set(liveQuery.nativeThreadId, title);
+            boundedMapSet(appliedSessionTitles, liveQuery.nativeThreadId, title);
             if (title !== context.input.appThread.title) {
               yield* emitProviderEvent({
                 type: "app_thread.created",
@@ -13204,7 +13226,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           // A new session's spawn applied this turn's title. A resume keeps the session's stored
           // title, so the last applied one stays authoritative until a turn compares again.
           if (!shouldResume) {
-            appliedSessionTitles.set(nativeThreadId, turnInput.appThread.title);
+            boundedMapSet(appliedSessionTitles, nativeThreadId, turnInput.appThread.title);
           }
           yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
             status: "active",
@@ -13298,7 +13320,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                       message.modelUsage,
                     )) {
                       if (reportedContextWindows.get(model) === window) continue;
-                      reportedContextWindows.set(model, window);
+                      boundedMapSet(reportedContextWindows, model, window);
                       resultsReportingNewContextWindow.add(message);
                     }
                   }
@@ -13317,7 +13339,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 if (exit._tag === "Failure") {
                   context.exitCause = exit.cause;
                   if (isClaudeConversationNotFound(exit.cause)) {
-                    missingNativeThreads.add(context.nativeThreadId);
+                    boundedSetAdd(missingNativeThreads, context.nativeThreadId);
                   }
                 }
                 const heldContext = yield* Ref.get(activeTurn);
@@ -13422,7 +13444,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (!appliedSessionTitles.has(nativeThreadId)) {
               const recordedTitle = turnInput.providerThread.nativeMetadata?.title;
               if (recordedTitle !== undefined && recordedTitle !== null) {
-                appliedSessionTitles.set(nativeThreadId, recordedTitle);
+                boundedMapSet(appliedSessionTitles, nativeThreadId, recordedTitle);
               }
             }
             const [skills, queryPolicy] = yield* Effect.all(
@@ -13583,11 +13605,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 context.queryPolicy.permissionMode !== "bypassPermissions" &&
                 !announcedBypassDowngrades.has(turnInput.threadId)
               ) {
-                announcedBypassDowngrades.add(turnInput.threadId);
-                if (announcedBypassDowngrades.size > 1000) {
-                  const oldest = announcedBypassDowngrades.values().next().value;
-                  if (oldest !== undefined) announcedBypassDowngrades.delete(oldest);
-                }
+                boundedSetAdd(announcedBypassDowngrades, turnInput.threadId);
                 const nativeItemId = `bypass-policy-downgrade:${context.providerTurnId}`;
                 const notice =
                   "Co-op Code could not confirm Claude bypass permissions here, so Full access is running with approval checks.";
@@ -14287,7 +14305,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               const createdAt = yield* DateTime.now;
               const nativeThreadId = yield* queryRunner.allocateSessionId;
               if (threadInput.title !== undefined) {
-                appliedSessionTitles.set(nativeThreadId, threadInput.title);
+                boundedMapSet(appliedSessionTitles, nativeThreadId, threadInput.title);
               }
               const providerThread = makeProviderThread({
                 idAllocator,
@@ -14324,7 +14342,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               if (nativeThreadId !== undefined && nativeThreadId !== null) {
                 const recordedTitle = threadInput.providerThread.nativeMetadata?.title;
                 if (recordedTitle !== undefined && recordedTitle !== null) {
-                  appliedSessionTitles.set(nativeThreadId, recordedTitle);
+                  boundedMapSet(appliedSessionTitles, nativeThreadId, recordedTitle);
                 }
               }
               if (
@@ -14546,7 +14564,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 detail: "No running workflow task belongs to this provider thread",
               });
             }
-            workflowStopRequestedAt.set(taskId, DateTime.toEpochMillis(yield* DateTime.now));
+            boundedMapSet(
+              workflowStopRequestedAt,
+              taskId,
+              DateTime.toEpochMillis(yield* DateTime.now),
+            );
             yield* liveQuery.query.stopTask(taskId).pipe(
               Effect.mapError(
                 (cause) =>

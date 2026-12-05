@@ -1,6 +1,6 @@
 import {
   EnvironmentId,
-  type RelayClientInstallProgressEvent,
+  ProviderInstanceId,
   type ServerConfig,
   type ServerLifecycleStreamEvent,
   WS_METHODS,
@@ -38,13 +38,13 @@ const TARGET = new PrimaryConnectionTarget({
   wsBaseUrl: "wss://environment.example.test",
 });
 
-const INSTALL_CHECKING: RelayClientInstallProgressEvent = {
-  type: "progress",
-  stage: "checking",
+const HANDOFF_WAITING = {
+  handoffId: "handoff-1",
+  status: "waiting" as const,
 };
-const INSTALL_DOWNLOADING: RelayClientInstallProgressEvent = {
-  type: "progress",
-  stage: "downloading",
+const HANDOFF_COMPLETED = {
+  handoffId: "handoff-1",
+  status: "completed" as const,
 };
 
 const decodeNumber = Schema.decodeUnknownEffect(Schema.Number);
@@ -87,18 +87,28 @@ const makeHarness = Effect.fn("TestEnvironmentRpc.makeHarness")(function* () {
 describe("environment RPC", () => {
   it.effect("binds finite streaming commands to one active session", () =>
     Effect.gen(function* () {
-      const firstEvents = yield* Queue.unbounded<RelayClientInstallProgressEvent>();
-      const secondEvents = yield* Queue.unbounded<RelayClientInstallProgressEvent>();
+      const firstEvents = yield* Queue.unbounded<
+        typeof HANDOFF_WAITING | typeof HANDOFF_COMPLETED
+      >();
+      const secondEvents = yield* Queue.unbounded<
+        typeof HANDOFF_WAITING | typeof HANDOFF_COMPLETED
+      >();
       const firstClient = {
-        [WS_METHODS.cloudInstallRelayClient]: () => Stream.fromQueue(firstEvents),
+        [WS_METHODS.chatGptHandoffSubscribe]: () => Stream.fromQueue(firstEvents),
       } as unknown as WsRpcProtocolClient;
       const secondClient = {
-        [WS_METHODS.cloudInstallRelayClient]: () => Stream.fromQueue(secondEvents),
+        [WS_METHODS.chatGptHandoffSubscribe]: () => Stream.fromQueue(secondEvents),
       } as unknown as WsRpcProtocolClient;
       const { activeSession, supervisor } = yield* makeHarness();
 
       yield* SubscriptionRef.set(activeSession, Option.some(session(firstClient)));
-      const resultFiber = yield* runStream(WS_METHODS.cloudInstallRelayClient, {}).pipe(
+      const resultFiber = yield* runStream(WS_METHODS.chatGptHandoffSubscribe, {
+        instanceId: ProviderInstanceId.make("codex"),
+        environmentId: TARGET.environmentId,
+        attemptId: "attempt-1",
+        returnUrl: "https://example.test",
+        profile: null,
+      }).pipe(
         Stream.take(2),
         Stream.runCollect,
         Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
@@ -106,12 +116,12 @@ describe("environment RPC", () => {
       );
       yield* Effect.yieldNow;
 
-      yield* Queue.offer(firstEvents, INSTALL_CHECKING);
+      yield* Queue.offer(firstEvents, HANDOFF_WAITING);
       yield* SubscriptionRef.set(activeSession, Option.some(session(secondClient)));
-      yield* Queue.offer(secondEvents, INSTALL_DOWNLOADING);
-      yield* Queue.offer(firstEvents, INSTALL_DOWNLOADING);
+      yield* Queue.offer(secondEvents, HANDOFF_COMPLETED);
+      yield* Queue.offer(firstEvents, HANDOFF_COMPLETED);
 
-      expect(yield* Fiber.join(resultFiber)).toEqual([INSTALL_CHECKING, INSTALL_DOWNLOADING]);
+      expect(yield* Fiber.join(resultFiber)).toEqual([HANDOFF_WAITING, HANDOFF_COMPLETED]);
     }),
   );
 

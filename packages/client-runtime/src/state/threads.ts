@@ -196,7 +196,10 @@ interface ThreadResumeSnapshot {
 interface ThreadResumeCache {
   snapshot: ThreadResumeSnapshot | undefined;
   owner: object | undefined;
+  active?: boolean;
 }
+
+const DEFAULT_MAX_BACKGROUND_THREAD_RESUMES = 24;
 
 function matchesThreadSnapshot(
   current: ThreadResumeSnapshot,
@@ -266,7 +269,15 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       ? undefined
       : candidate;
   const owner = {};
-  if (resumeCache) resumeCache.owner = owner;
+  if (resumeCache) {
+    resumeCache.owner = owner;
+    resumeCache.active = true;
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        if (resumeCache.owner === owner) resumeCache.active = false;
+      }),
+    );
+  }
   const loaded =
     retained === undefined
       ? yield* cache.loadThread(environmentId, threadId).pipe(
@@ -1199,13 +1210,42 @@ export function createEnvironmentThreadStateAtoms<R, E>(
     | R,
     E
   >,
+  options?: { readonly maxBackgroundResumes?: number },
 ) {
+  const maxBackgroundResumes = Math.max(
+    0,
+    options?.maxBackgroundResumes ?? DEFAULT_MAX_BACKGROUND_THREAD_RESUMES,
+  );
+  const resumeLru = new Map<string, ThreadResumeCache>();
+  const evictBackgroundResumes = () => {
+    let backgroundCount = 0;
+    for (const cache of resumeLru.values()) {
+      if (!cache.active && cache.snapshot !== undefined) backgroundCount += 1;
+    }
+    if (backgroundCount <= maxBackgroundResumes) return;
+    for (const [entryKey, cache] of resumeLru) {
+      if (backgroundCount <= maxBackgroundResumes) break;
+      if (cache.active) continue;
+      if (cache.snapshot !== undefined) {
+        cache.snapshot = undefined;
+        backgroundCount -= 1;
+      }
+      resumeLru.delete(entryKey);
+    }
+  };
+  const touchResume = (key: string, cache: ThreadResumeCache) => {
+    resumeLru.delete(key);
+    resumeLru.set(key, cache);
+    evictBackgroundResumes();
+  };
+
   // Cache definitions must outlive collectible live-atom definitions. The
   // registry retains these nodes without retaining environment or RPC scopes.
   const resumeFamily = Atom.family((key: string) =>
     Atom.make((): ThreadResumeCache => ({
       snapshot: undefined,
       owner: undefined,
+      active: false,
     })).pipe(
       Atom.setIdleTTL(THREAD_SNAPSHOT_IDLE_TTL_MS),
       Atom.withLabel(`environment-thread-resume:${key}`),
@@ -1219,6 +1259,7 @@ export function createEnvironmentThreadStateAtoms<R, E>(
         (get) => {
           get.mount(resumeAtom);
           const resume = get.once(resumeAtom);
+          touchResume(key, resume);
           const live = threadStateChanges(environmentId, threadId, resume);
           return resume.snapshot === undefined
             ? live

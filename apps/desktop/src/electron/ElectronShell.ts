@@ -39,15 +39,23 @@ const isRemoteEditorUrl = (url: URL) =>
   REMOTE_EDITOR_PROTOCOLS.has(url.protocol) &&
   url.username.length === 0 &&
   url.password.length === 0 &&
+  url.hash.length === 0 &&
   (url.protocol === "zed:"
-    ? url.host === "ssh" && ZED_SSH_PATHNAME.test(url.pathname)
+    ? url.host === "ssh" &&
+      url.search.length === 0 &&
+      ZED_SSH_PATHNAME.test(url.pathname) &&
+      !url.pathname.includes("//") &&
+      !url.pathname.includes("\\")
     : url.protocol === "jetbrains:"
       ? url.host === "gateway" &&
         url.pathname === "/ssh/environment" &&
-        (url.searchParams.get("h") ?? "").length > 0
+        (url.searchParams.get("h") ?? "").length > 0 &&
+        ![...url.searchParams.values()].some((value) => /[\u0000-\u001f\u007f]/.test(value))
       : url.host === "vscode-remote" &&
+        url.search.length === 0 &&
         url.pathname.startsWith("/ssh-remote+") &&
-        url.pathname.length > "/ssh-remote+".length);
+        url.pathname.length > "/ssh-remote+".length &&
+        !url.pathname.includes("\\"));
 
 export function parseSafeExternalUrl(rawUrl: unknown): Option.Option<string> {
   if (typeof rawUrl !== "string") {

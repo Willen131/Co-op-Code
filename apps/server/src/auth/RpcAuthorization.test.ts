@@ -1,6 +1,5 @@
 import {
   MOBILE_ACCESS_SUBJECT,
-  AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
   AuthProvidersManageScope,
@@ -106,7 +105,12 @@ it("requires operate permission for tool updates even alongside a read-only chec
 });
 
 describe("RPC scope middleware", () => {
-  const tested = [WS_METHODS.serverProbe, WS_METHODS.serverRetryResourceTelemetry] as const;
+  const tested = [
+    WS_METHODS.serverProbe,
+    WS_METHODS.serverPrepareTriage,
+    WS_METHODS.agentSessionsScan,
+    WS_METHODS.agentSessionsImport,
+  ] as const;
   const group = WsRpcGroup.omit(
     ...[...WsRpcGroup.requests.keys()].filter(
       (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
@@ -114,34 +118,42 @@ describe("RPC scope middleware", () => {
     ),
   );
 
-  it.effect.each([
-    { scopes: [AuthOrchestrationReadScope], missing: AuthEnvironmentMaintainScope },
-    {
-      scopes: [AuthOrchestrationReadScope, AuthEnvironmentMaintainScope],
-      missing: AuthDiagnosticsReadScope,
-    },
-  ])("rejects telemetry retry without $missing before its handler runs", ({ scopes, missing }) =>
+  it.effect("explicitly denies triage and agent session scan/import for paired phones", () =>
     Effect.gen(function* () {
       const handled: Array<string> = [];
       const client = yield* RpcTest.makeClient(group).pipe(
         Effect.provide(
           Layer.mergeAll(
             group.toLayerHandler(WS_METHODS.serverProbe, () => Effect.succeed({})),
-            group.toLayerHandler(WS_METHODS.serverRetryResourceTelemetry, () =>
-              Effect.sync(() => handled.push("retry")).pipe(Effect.andThen(Effect.never)),
+            group.toLayerHandler(WS_METHODS.serverPrepareTriage, () =>
+              Effect.sync(() => handled.push("triage")).pipe(Effect.andThen(Effect.never)),
             ),
-            RpcAuthorization.layer(scopes),
+            group.toLayerHandler(WS_METHODS.agentSessionsScan, () =>
+              Effect.sync(() => handled.push("scan")).pipe(Effect.andThen(Effect.never)),
+            ),
+            group.toLayerHandler(WS_METHODS.agentSessionsImport, () =>
+              Effect.sync(() => handled.push("import")).pipe(Effect.andThen(Effect.never)),
+            ),
+            RpcAuthorization.layer(
+              [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              MOBILE_ACCESS_SUBJECT,
+            ),
           ),
         ),
       );
 
       expect(yield* client[WS_METHODS.serverProbe]({})).toEqual({});
       expect(
-        yield* client[WS_METHODS.serverRetryResourceTelemetry]({}).pipe(Effect.flip),
-      ).toMatchObject({
+        yield* client[WS_METHODS.serverPrepareTriage]({ client: {} }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      expect(yield* client[WS_METHODS.agentSessionsScan]({}).pipe(Effect.flip)).toMatchObject({
         _tag: "EnvironmentAuthorizationError",
-        requiredPermission: missing,
       });
+      expect(
+        yield* client[WS_METHODS.agentSessionsImport]({ projectId: ProjectId.make("p1") }).pipe(
+          Effect.flip,
+        ),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
       expect(handled).toEqual([]);
     }),
   );
@@ -171,6 +183,85 @@ it.effect(
       expect(yield* other[method]({}).pipe(Effect.flip)).toMatchObject({
         requiredPermission: AuthDiagnosticsReadScope,
       });
+    }),
+);
+
+it.effect(
+  "lets paired phones query balances and pick project folders without management or file access",
+  () =>
+    Effect.gen(function* () {
+      const w = WS_METHODS;
+      const methods = [
+        w.serverRefreshUsageMonitor,
+        w.filesystemBrowse,
+        w.serverClearUsageMonitor,
+        w.serverSetUsageMonitorCredential,
+        w.filesystemGetMetadata,
+        w.shellOpenInEditor,
+      ] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+            !(methods as readonly string[]).includes(tag),
+        ),
+      );
+      const tiers: string[] = [];
+      const handlers = Layer.mergeAll(
+        group.toLayerHandler(w.serverRefreshUsageMonitor, ({ tier }) =>
+          Effect.sync(() => {
+            tiers.push(tier);
+          }),
+        ),
+        group.toLayerHandler(w.filesystemBrowse, () =>
+          Effect.succeed({ parentPath: "/other", entries: [] }),
+        ),
+        group.toLayerHandler(w.serverSetUsageMonitorCredential, () => Effect.void),
+        group.toLayerHandler(w.serverClearUsageMonitor, () => Effect.void),
+        group.toLayerHandler(w.filesystemGetMetadata, () => Effect.succeed({ entries: [] })),
+        group.toLayerHandler(w.shellOpenInEditor, () => Effect.void),
+      );
+      const connect = (subject: string) =>
+        RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(
+              handlers,
+              RpcAuthorization.layer(
+                [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                subject,
+              ),
+            ),
+          ),
+        );
+      const phone = yield* connect(MOBILE_ACCESS_SUBJECT);
+      for (const tier of ["api", "subscription"] as const)
+        yield* phone[w.serverRefreshUsageMonitor]({ tier });
+      expect(tiers).toEqual(["api", "subscription"]);
+      expect((yield* phone[w.filesystemBrowse]({ partialPath: "/other/" })).parentPath).toBe(
+        "/other",
+      );
+      expect(
+        yield* phone[w.serverSetUsageMonitorCredential]({ provider: "anthropic", key: null }).pipe(
+          Effect.flip,
+        ),
+      ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
+      expect(yield* phone[w.serverClearUsageMonitor]({}).pipe(Effect.flip)).toMatchObject({
+        requiredPermission: AuthProvidersManageScope,
+      });
+      expect(
+        yield* phone[w.filesystemGetMetadata]({ paths: ["/other/file"] }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
+      expect(
+        yield* phone[w.shellOpenInEditor]({ cwd: "/other", editor: "file-manager" }).pipe(
+          Effect.flip,
+        ),
+      ).toMatchObject({ requiredPermission: AuthTerminalOperateScope });
+      const other = yield* connect("operator");
+      expect(
+        yield* other[w.serverRefreshUsageMonitor]({ tier: "api" }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthProvidersManageScope });
+      expect(
+        yield* other[w.filesystemBrowse]({ partialPath: "/other/" }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthFilesystemReadScope });
     }),
 );
 
@@ -643,7 +734,6 @@ it.effect("denies manual cleanup before the handler without settings permission"
     expect(handled).toBe(false);
   }),
 );
-
 it.effect("requires provider management to send /logout through chat", () =>
   Effect.gen(function* () {
     const group = WsRpcGroup.omit(
