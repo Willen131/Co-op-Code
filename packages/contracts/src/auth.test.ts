@@ -6,6 +6,7 @@ import {
   AuthEnvironmentScope,
   authScopeRequiredResponse,
   AuthGrantScopes,
+  AuthRelayConfigureScope,
   AuthStandardClientScopes,
   authScopeResponse,
   AuthSessionState,
@@ -21,6 +22,10 @@ describe("authorization grants", () => {
 
     expect(() => decodeAuthGrantScopes(["review:write"])).toThrow();
     expect(AuthStandardClientScopes).not.toContain("review:write");
+    expect(authScopeRequiredResponse(AuthRelayConfigureScope)).toEqual({
+      requiredScope: "relay:write",
+      requiredPermission: "relay:configure",
+    });
   });
 
   // Keep the pre-granular vocabulary frozen to expose compatibility regressions.

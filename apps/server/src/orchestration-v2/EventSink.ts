@@ -777,7 +777,16 @@ const layerBase: Layer.Layer<
           FROM orchestration_v2_projection_provider_threads
           WHERE provider_thread_id = ${input.expected.id}
           LIMIT 1
-        `,
+        `.pipe(
+          Effect.flatMap(
+            Effect.forEach(({ payload_json }) =>
+              ProjectionStore.decodeProviderThreadPayload(payload_json).pipe(
+                Effect.flatMap(ProjectionStore.encodeProviderThreadPayload),
+                Effect.map((canonical) => ({ payload_json: canonical })),
+              ),
+            ),
+          ),
+        ),
         expectedJson,
         input.events,
       );

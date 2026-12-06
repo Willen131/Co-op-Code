@@ -96,11 +96,12 @@ export function PairingRouteSurface({
 
       <form className="mt-6 space-y-4" onSubmit={(event) => void handleSubmit(event)}>
         <div className="space-y-2">
-          <label className="text-sm font-medium" htmlFor="pairing-token">
+          <label className="block text-sm font-medium" htmlFor="pairing-token">
             <T>Pairing token</T>
           </label>
           <Input
             id="pairing-token"
+            font="mono"
             autoCapitalize="none"
             autoComplete="off"
             autoCorrect="off"
@@ -115,7 +116,9 @@ export function PairingRouteSurface({
 
         {errorMessage ? (
           <Alert variant="error">
-            <AlertDescription>{errorMessage}</AlertDescription>
+            <AlertDescription>
+              <span className="wrap-anywhere">{errorMessage}</span>
+            </AlertDescription>
           </Alert>
         ) : null}
 
@@ -134,7 +137,7 @@ export function PairingRouteSurface({
         </div>
       </form>
 
-      <div className="mt-6 rounded-lg border border-border/70 bg-background/55 px-3 py-3 text-xs leading-relaxed text-muted-foreground">
+      <div className="mt-6 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">
         {describeSupportedMethods(auth.bootstrapMethods, messages)}
       </div>
     </StandalonePage>
@@ -231,11 +234,17 @@ export function HostedPairingRouteSurface() {
               ? gt("Pairing failed")
               : gt("Pairing backend")
         }
-        description={message}
+        description={
+          <span
+            className={status === "error" ? "wrap-anywhere text-error-foreground" : "wrap-anywhere"}
+          >
+            {message}
+          </span>
+        }
       />
 
       {request ? (
-        <div className="mt-5 rounded-lg border border-border/70 bg-background/55 px-3 py-3 text-xs leading-relaxed text-muted-foreground">
+        <div className="mt-5 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs leading-relaxed wrap-anywhere text-muted-foreground">
           <T>
             Host:{" "}
             <span className="font-mono text-foreground/80">

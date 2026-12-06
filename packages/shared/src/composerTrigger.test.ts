@@ -136,6 +136,43 @@ describe("detectComposerTrigger", () => {
       query: text.slice(1),
     });
   });
+
+  it.each([
+    ["*", "", 0],
+    ["*audit", "audit", 0],
+    ["请用 *安全体检", "安全体检", 3],
+    ["line1\n*fast-review", "fast-review", 6],
+  ])("detects preset trigger for %j", (text, query, rangeStart) => {
+    expect(detectComposerTrigger(text, text.length)).toEqual({
+      kind: "preset",
+      query,
+      rangeStart,
+      rangeEnd: text.length,
+    });
+  });
+
+  it.each([
+    ["**", 2],
+    ["**bold", 6],
+    ["**bold**", 8],
+    ["*italic*", 8],
+    ["*italic*", 4],
+    ["*italic words*", 4],
+    ["* * *", 5],
+    ["`example *audit here`", 15],
+    ["~~~text\n*audit", 14],
+    ["* list item", 11],
+    ["* list item", 1],
+    ["2*3", 3],
+    ["a*b", 3],
+    ["2 *", 3],
+    ["2 * 3", 5],
+    ["3.14 *", 6],
+    ["(10) * 5", 8],
+    ["*100", 4],
+  ])("excludes markdown bold/list and multiplication for %j at %i", (text, cursor) => {
+    expect(detectComposerTrigger(text, cursor)).toBeNull();
+  });
 });
 
 describe("serializeComposerFileLink", () => {

@@ -59,6 +59,7 @@ import {
 import {
   AuthOrchestrationOperateScope,
   type ContextMenuSource,
+  hasSilentOnPassThreadTag,
   ProjectId,
   type ScopedThreadRef,
   type ThreadId,
@@ -191,12 +192,15 @@ import {
   deleteSelectedThreadEntries,
   filterSidebarProjectScopeItems,
   firstValidTimestampMs,
+  hasPendingSidebarRuntimeRequest,
+  isSilentOnPassLiveFocusSuppressed,
   isSidebarNestedLinkClick,
   isTrailingDoubleClick,
   orderItemsByPreferredIds,
   planSidebarThreadDrop,
   reduceSidebarProjectScopeMenuState,
   resolveAdjacentThreadId,
+  resolveSidebarRowStatus,
   resolveSidebarSweepKeys,
   resolveSidebarDropTarget,
   resolveSidebarDropVerb,
@@ -256,7 +260,26 @@ import {
 } from "./ui/combobox";
 import { SidebarContent, SidebarGroup, useSidebar } from "./ui/sidebar";
 import { SidebarChromeFooter, SidebarChromeHeader } from "./sidebar/SidebarChrome";
-import { SidebarHeaderIconButton, SidebarThreadHeader } from "./sidebar/SidebarThreadHeader";
+import { SidebarHeaderIconButton } from "./sidebar/SidebarThreadHeader";
+import { SidebarTopControls } from "./sidebar/SidebarTopControls";
+import { SidebarFusionContent } from "./sidebar/SidebarFusionContent";
+import {
+  buildSidebarViewModel,
+  resolveThreadLiveAttention,
+} from "./sidebar/threadSidebarFusion.logic";
+import {
+  readSidebarFolderExpanded,
+  readSidebarLayoutMode,
+  writeSidebarFolderExpanded,
+  writeSidebarLayoutMode,
+} from "./sidebar/threadSidebarFusion.storage";
+import type {
+  SidebarFolderGroupViewModel,
+  SidebarFusionInputFolder,
+  SidebarFusionInputThread,
+  SidebarLayoutMode,
+  SidebarThreadViewModel,
+} from "./sidebar/threadSidebarFusion.types";
 import { TooltipProvider } from "./ui/tooltip";
 import {
   composerDraftHasUserContent,
@@ -267,6 +290,7 @@ import {
 } from "../composerDraftStore";
 import { useShownThreadRouteTarget } from "../hooks/useShownThreadRouteTarget";
 import {
+  isSidebarForkRow,
   SidebarSearchResultRow,
   SortableThreadRow,
   type SidebarProviderEntry,
@@ -681,6 +705,7 @@ function partitionSidebarThreads(input: SidebarThreadPartitionInput) {
   const working: EnvironmentThreadShell[] = [];
   const inbox = (thread: EnvironmentThreadShell, manuallyMoved = false) =>
     workingShelfEnabled &&
+    !isSilentOnPassLiveFocusSuppressed(thread, resolveSidebarRowStatus(thread)) &&
     (manuallyMoved ? isThreadWorking(thread) : inboxObservation.isWorking(thread))
       ? working
       : active;
@@ -1071,6 +1096,25 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const [optimisticDrop, setOptimisticDrop] = useState<SidebarOptimisticDrop | null>(null);
   const threadSearchInputRef = useRef<HTMLInputElement>(null);
   const [threadSearchQuery, setThreadSearchQuery] = useState("");
+  const [sidebarLayoutMode, setSidebarLayoutMode] =
+    useState<SidebarLayoutMode>(readSidebarLayoutMode);
+  const [fusionFolderExpanded, setFusionFolderExpanded] =
+    useState<Record<string, boolean>>(readSidebarFolderExpanded);
+  const [fusionArchivedExpanded, setFusionArchivedExpanded] = useState<Record<string, boolean>>({});
+  const handleSidebarLayoutModeChange = useStableCallback((mode: SidebarLayoutMode) => {
+    setSidebarLayoutMode(mode);
+    writeSidebarLayoutMode(mode);
+  });
+  const handleToggleFusionFolder = useStableCallback((folderId: string) => {
+    setFusionFolderExpanded((prev) => {
+      const next = { ...prev, [folderId]: !(prev[folderId] ?? true) };
+      writeSidebarFolderExpanded(next);
+      return next;
+    });
+  });
+  const handleToggleFusionFolderArchived = useStableCallback((folderId: string) => {
+    setFusionArchivedExpanded((prev) => ({ ...prev, [folderId]: !prev[folderId] }));
+  });
   const [searchHighlightKey, setSearchHighlightKey] = useState<string | null>(null);
   const connectedEnvironmentIds = useConnectedEnvironmentIds();
   const queuePendingFileDrop = useSidebarPendingFileDropStore((s) => s.queuePendingFileDrop);
@@ -2994,6 +3038,151 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
   const newThreadShortcutLabel =
     shortcutLabelForCommand(keybindings, "chat.new") ??
     shortcutLabelForCommand(keybindings, "chat.newLocal");
+
+  const fusionProjectGroupById = new Map(
+    projectGroups.map((group) => [group.projectKey, group] as const),
+  );
+  const fusionFolderGroupByPhysicalKey = new Map<string, SidebarProjectSnapshot>();
+  for (const group of projectGroups) {
+    for (const ref of group.memberProjectRefs) {
+      fusionFolderGroupByPhysicalKey.set(`${ref.environmentId}:${ref.projectId}`, group);
+    }
+  }
+  const fusionInputFolders: SidebarFusionInputFolder[] = (
+    scopedProjectGroups.length > 0 ? scopedProjectGroups : scopeGroups
+  ).map((group) => ({
+    id: group.projectKey,
+    name: group.displayName,
+    path: group.workspaceRoot,
+    isPinned: group.pinned,
+    keepEmpty: scopedProjectGroups.length > 0 || (group.pinned && !group.archived),
+  }));
+  const forkRowKeys = new Set<string>();
+  const fusionInputThreads: SidebarFusionInputThread[] = searchableThreads.map((thread) => {
+    const threadKey = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
+    if (sidebarLayoutMode === "project_tree" && isSidebarForkRow(thread)) {
+      forkRowKeys.add(threadKey);
+    }
+    const physicalKey = `${thread.environmentId}:${thread.projectId}` as const;
+    const project = projectByKey.get(physicalKey) ?? null;
+    const folderGroup = fusionFolderGroupByPhysicalKey.get(physicalKey) ?? null;
+    const isDraftFolder =
+      project === null ||
+      isScratchProject(project, serverConfigs.get(thread.environmentId)?.scratchWorkspaceRoot);
+    const providerEntry = providerEntriesByEnvironment
+      .get(thread.environmentId)
+      ?.get(thread.providerInstanceId);
+    const updatedAtMs = firstValidTimestampMs(thread.updatedAt, thread.createdAt);
+    const rowStatus = resolveSidebarRowStatus(thread);
+    const hasPendingRuntimeRequest = hasPendingSidebarRuntimeRequest(thread);
+    const silentUnmuted =
+      hasSilentOnPassThreadTag(thread.source.tags) &&
+      !isSilentOnPassLiveFocusSuppressed(thread, rowStatus);
+    return {
+      id: threadKey,
+      threadRef: scopeThreadRef(thread.environmentId, thread.id),
+      rawTitle: thread.title,
+      folderId: isDraftFolder ? null : (folderGroup?.projectKey ?? physicalKey),
+      folderName: isDraftFolder
+        ? null
+        : (folderGroup?.displayName ?? projectDisplayNameByKey.get(physicalKey) ?? null),
+      folderPath: isDraftFolder
+        ? null
+        : (folderGroup?.workspaceRoot ?? project?.workspaceRoot ?? null),
+      isDraftFolder,
+      gitBranch: thread.branch,
+      agentLabel: providerEntry?.displayName ?? providerEntry?.driverKind,
+      liveState: resolveThreadLiveAttention(rowStatus, thread.source.tags),
+      tags: thread.source.tags,
+      hasPendingRuntimeRequest,
+      isArchived:
+        thread.archivedAt !== null || (!silentUnmuted && settledThreadKeys.has(threadKey)),
+      isPinned: thread.pinnedAt !== null,
+      updatedAt: updatedAtMs,
+      relativeTimeText: updatedAtMs > 0 ? new Date(updatedAtMs).toLocaleString() : "",
+    };
+  });
+  const extraMatchedThreadIds =
+    rankedServerMatches.length > 0
+      ? new Set(
+          rankedServerMatches.map((match) =>
+            scopedThreadKey(scopeThreadRef(match.environmentId, match.threadId)),
+          ),
+        )
+      : undefined;
+  const fusionViewModel = buildSidebarViewModel({
+    mode: sidebarLayoutMode,
+    threads: fusionInputThreads,
+    folders: fusionInputFolders,
+    searchQuery: threadSearchQuery,
+    extraMatchedThreadIds,
+    draftFolderName: gt("Drafts"),
+    activeThreadId: routeRowThreadKey,
+  });
+  const isFusionFolderExpanded = (folder: SidebarFolderGroupViewModel, index: number) => {
+    if (folder.searchExpanded) return true;
+    const stored = fusionFolderExpanded[folder.id];
+    if (stored !== undefined) return stored;
+    const hasRouteThread =
+      routeRowThreadKey !== null &&
+      (folder.activeThreads.some((t) => t.id === routeRowThreadKey) ||
+        folder.archivedThreads.some((t) => t.id === routeRowThreadKey));
+    return index < 3 || folder.isPinned || hasRouteThread;
+  };
+  const isFusionFolderArchivedExpanded = (folder: SidebarFolderGroupViewModel) =>
+    folder.searchArchivedExpanded || Boolean(fusionArchivedExpanded[folder.id]);
+  const handleFusionNewThreadInFolder = useStableCallback((folder: SidebarFolderGroupViewModel) => {
+    if (folder.isDraft) {
+      handleNewThreadClick();
+      return;
+    }
+    const group = fusionProjectGroupById.get(folder.id);
+    if (group) startThreadInProjectFolder(group);
+  });
+  const handleFusionFolderContextMenu = useStableCallback(
+    (
+      folder: SidebarFolderGroupViewModel,
+      position: { x: number; y: number },
+      source: ContextMenuSource,
+    ) => {
+      const group = fusionProjectGroupById.get(folder.id);
+      if (group) handleProjectFolderContextMenu(group, position, source);
+    },
+  );
+  const handleFusionSelectThread = useStableCallback(
+    (event: ReactMouseEvent, thread: SidebarThreadViewModel) => {
+      handleThreadClick(event, thread.threadRef);
+    },
+  );
+  const handleFusionToggleArchive = useStableCallback((thread: SidebarThreadViewModel) => {
+    if (thread.isArchived) {
+      attemptUnsettle(thread.threadRef);
+    } else {
+      attemptSettle(thread.threadRef);
+    }
+  });
+  const handleFusionThreadContextMenu = useStableCallback(
+    (
+      thread: SidebarThreadViewModel,
+      position: { x: number; y: number },
+      source: ContextMenuSource,
+    ) => {
+      handleThreadContextMenu(thread.threadRef, position, source);
+    },
+  );
+  const handleFusionStartRename = useStableCallback(
+    (event: ReactMouseEvent, thread: SidebarThreadViewModel) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      startThreadRename(thread.threadRef, thread.rawTitle);
+    },
+  );
+  const handleFusionCommitRename = useStableCallback(
+    (thread: SidebarThreadViewModel, title: string) => {
+      commitThreadRename(thread.threadRef, title);
+    },
+  );
+  const attachFusionTreeRef = (node: HTMLDivElement | null) =>
+    node ? attachSidebarTree(node) : undefined;
   return (
     <SidebarFolderDrop>
       <SidebarChromeHeader isElectron={isElectron} />
@@ -3002,7 +3191,9 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         className="min-h-full"
         fixedHeader={
           <SidebarGroup className="z-[1]">
-            <SidebarThreadHeader
+            <SidebarTopControls
+              layoutMode={sidebarLayoutMode}
+              onLayoutModeChange={handleSidebarLayoutModeChange}
               hasProjects={projectGroups.length > 0}
               projectScope={
                 <Combobox
@@ -3233,7 +3424,41 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
         }
       >
         <SidebarGroup className="flex-1" role="presentation">
-          {isSearchingThreads ? (
+          {sidebarLayoutMode === "project_tree" ? (
+            <SidebarFusionContent
+              viewModel={fusionViewModel}
+              forkRowKeys={forkRowKeys}
+              jumpLabels={showJumpHints ? jumpLabelByKey : null}
+              onStartRename={handleFusionStartRename}
+              activeThreadId={routeRowThreadKey}
+              renamingThreadKey={renamingThreadKey}
+              renamingTitle={renamingOriginalTitle}
+              isFolderExpanded={isFusionFolderExpanded}
+              isFolderArchivedExpanded={isFusionFolderArchivedExpanded}
+              onToggleFolder={handleToggleFusionFolder}
+              onToggleFolderArchived={handleToggleFusionFolderArchived}
+              onNewThreadInFolder={handleFusionNewThreadInFolder}
+              onFolderContextMenu={handleFusionFolderContextMenu}
+              onSelectThread={handleFusionSelectThread}
+              onToggleArchive={handleFusionToggleArchive}
+              onThreadContextMenu={handleFusionThreadContextMenu}
+              onCommitRename={handleFusionCommitRename}
+              onCancelRename={cancelThreadRename}
+              revealActiveRow={revealActiveRow}
+              attachTreeRef={attachFusionTreeRef}
+              draftBlock={
+                <SidebarDraftBlock
+                  projectByKey={projectByKey}
+                  projectDisplayNameByKey={projectDisplayNameByKey}
+                  scopedProjectKeys={scopedProjectKeys}
+                  routeDraftId={routeDraftIdForRows}
+                  onNavigateToDraft={navigateToDraft}
+                  onDraftContextMenu={handleDraftContextMenu}
+                />
+              }
+            />
+          ) : null}
+          {sidebarLayoutMode === "status_stream" && isSearchingThreads ? (
             threadSearchResults.length > 0 ? (
               <TooltipProvider
                 key="sidebar-thread-search-tooltips-150"
@@ -3317,7 +3542,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
             )
           ) : null}
           {/* A scope can hide every active thread; say so even when its project still has settled ones. */}
-          {!isSearchingThreads &&
+          {sidebarLayoutMode === "status_stream" &&
+          !isSearchingThreads &&
           !hasProjectFolders &&
           visibleDraftSessionCount === 0 &&
           pinnedThreads.length +
@@ -3369,7 +3595,7 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
               )}
             </div>
           ) : null}
-          {!isSearchingThreads ? (
+          {sidebarLayoutMode === "status_stream" && !isSearchingThreads ? (
             <TooltipProvider
               key="sidebar-thread-tooltips-150"
               delay={150}

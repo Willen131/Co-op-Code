@@ -670,6 +670,35 @@ function summaryActionPriority(action: ToolGroupAction | CoopMcpToolSummaryActio
   }
 }
 
+const INTERNAL_COOP_TOOL_SOURCES = new Set([
+  "coop-code",
+  "coop_code",
+  "coopcode",
+  "coop-code-direct",
+  "coop_code_direct",
+  "coopcodedirect",
+  "coop code direct",
+  "coop code",
+  "co-op code",
+  "co-op code direct",
+]);
+
+function normalizeToolSourceToken(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:mcp\s*:\s*|mcp__)/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isInternalCoopToolSource(source: ToolActivitySource): boolean {
+  return (
+    INTERNAL_COOP_TOOL_SOURCES.has(normalizeToolSourceToken(source.key)) ||
+    INTERNAL_COOP_TOOL_SOURCES.has(normalizeToolSourceToken(source.name))
+  );
+}
+
 export function summarizeToolGroup(
   entries: ReadonlyArray<WorkLogPresentationEntry>,
   resolve: MFunctionType = mFallback,
@@ -702,8 +731,12 @@ export function summarizeToolGroup(
       workEntryToolName(entry),
       coopToolSummaryCall(entry).input,
     );
-    if (entry.toolSource && coopAction === null) {
-      sources.set(entry.toolSource.key, entry.toolSource);
+    const externalSource =
+      entry.toolSource && !isInternalCoopToolSource(entry.toolSource)
+        ? entry.toolSource
+        : undefined;
+    if (externalSource && coopAction === null) {
+      sources.set(externalSource.key, externalSource);
       continue;
     }
     const action = toolGroupAction(entry);
@@ -751,6 +784,7 @@ export function summarizeToolGroup(
   const sourcedCount = entries.filter(
     (entry) =>
       entry.toolSource !== undefined &&
+      !isInternalCoopToolSource(entry.toolSource) &&
       resolveCoopMcpToolDefinition(workEntryToolName(entry)) === null,
   ).length;
   const remainingCount =

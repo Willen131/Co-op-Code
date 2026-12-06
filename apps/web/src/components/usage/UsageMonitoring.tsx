@@ -67,7 +67,7 @@ function UsageSnapshotRow({ snapshot }: { snapshot: UsageSnapshot }) {
       )
     : null;
   return (
-    <div className="space-y-2 rounded-md border p-3">
+    <div className="min-w-0 space-y-3 rounded-xl border border-border/70 bg-muted/20 p-3 wrap-anywhere">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-medium">{m(USAGE_PROVIDER_NAMES[snapshot.provider])}</span>
         <span className="text-xs text-muted-foreground">{snapshot.source}</span>
@@ -96,7 +96,7 @@ function UsageSnapshotRow({ snapshot }: { snapshot: UsageSnapshot }) {
         );
       })}
       {snapshot.accounts.map(({ id, label, checkedAt, windows, status }) => (
-        <div key={id} className="space-y-2">
+        <div key={id} className="space-y-2 border-t border-border/60 pt-2">
           {snapshot.accounts.length > 1 && <p className="text-sm">{label}</p>}
           {status === "ok" ? (
             windows.map((window) => (
@@ -182,7 +182,10 @@ function UsageMonitorSection({
             <UsageSnapshotRow key={snapshot.provider} snapshot={snapshot} />
           ))}
           {links.map(([id, dashboard]) => (
-            <div key={id} className="space-y-2 rounded-md border p-3">
+            <div
+              key={id}
+              className="min-w-0 space-y-3 rounded-xl border border-border/70 bg-muted/20 p-3 wrap-anywhere"
+            >
               <p className="font-medium">{dashboard.label}</p>
               <p className="text-xs text-muted-foreground">
                 {gt("Dashboard link · {host}", { host: new URL(dashboard.url).hostname })}
@@ -224,7 +227,7 @@ export function UsageMonitoring({
 
   if (snapshots._tag !== "Success") {
     return snapshots._tag === "Failure" ? (
-      <p className="mt-6 text-sm text-muted-foreground">
+      <p className="mt-6 rounded-xl border border-error/30 bg-error-surface p-3 text-sm text-error-foreground">
         {gt("Usage monitoring is unavailable on this environment.")}
       </p>
     ) : (
@@ -235,7 +238,7 @@ export function UsageMonitoring({
   }
   return (
     <section className="space-y-5 py-5">
-      {label && <h2 className="font-medium">{label}</h2>}
+      {label && <h2 className="font-medium wrap-anywhere">{label}</h2>}
       {(["api", "subscription"] as const).map((tier) => (
         <UsageMonitorSection
           key={tier}

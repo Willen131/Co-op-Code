@@ -369,7 +369,14 @@ describe("bounded binary previews", () => {
         await expect
           .element(page.getByRole("option", { name: "zzInventory (1 row)" }))
           .toBeVisible();
-        await userEvent.keyboard("{ArrowDown}{Enter}");
+        await expect
+          .element(page.getByRole("option", { name: "sqliteData (1 row)" }))
+          .toHaveFocus();
+        await userEvent.keyboard("{ArrowDown}");
+        await expect
+          .element(page.getByRole("option", { name: "zzInventory (1 row)" }))
+          .toHaveFocus();
+        await userEvent.keyboard("{Enter}");
         await vi.waitFor(() =>
           expect([...screen.container.querySelectorAll("td")].map((x) => x.textContent)).toEqual([
             "42",

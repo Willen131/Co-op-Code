@@ -3,6 +3,8 @@ import { defineProviderClient } from "@coop-code/provider-core/client";
 
 import { AcpRegistrySettings } from "./settings.ts";
 
+export * from "./presets.ts";
+
 export const acpRegistryClient = defineProviderClient({
   driverKind: ProviderDriverKind.make("acpRegistry"),
   label: "ACP Registry",

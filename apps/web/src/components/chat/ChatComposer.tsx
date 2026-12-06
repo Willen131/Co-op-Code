@@ -52,6 +52,7 @@ import type { EnvironmentConnectionPresentation } from "@coop-code/client-runtim
 import { settlePromise, squashAtomCommandFailure } from "@coop-code/client-runtime/state/runtime";
 import * as Schema from "effect/Schema";
 import { formatComposerModelMention } from "@coop-code/client-runtime/composer-model-mentions";
+import { formatComposerPresetMention } from "@coop-code/shared/composerInlineTokens";
 import { isPasteAsTextShortcut } from "@coop-code/client-runtime/text-paste";
 import { scopedThreadKey, scopeThreadRef } from "@coop-code/client-runtime/environment";
 import { serializeComposerFileLink } from "@coop-code/shared/composerTrigger";
@@ -88,6 +89,8 @@ import {
   replaceTextRange,
 } from "../../composer-logic";
 import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
+import { useEnvironmentAgentPresets } from "../../state/projectMemories";
+import { expandComposerPresetDelegationPrompt } from "./composerPresetMentions";
 import { deriveComposerSendState, getAntigravitySendBlockReason } from "../ChatView.logic";
 import { threadHasStarted } from "../../lib/chatThreadActions";
 import {
@@ -1127,6 +1130,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     composerPreviewAnnotations.length === 0 &&
     composerReviewComments.length === 0;
   const linkedEnvironments = useLinkedEnvironments(environmentId);
+  const agentPresets = useEnvironmentAgentPresets(environmentId);
   const {
     items: composerMenuItems,
     isLoading: isComposerMenuLoading,
@@ -1151,6 +1155,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     workspaceSkillsScanning,
     questionAttachmentTarget,
     modelMentions: { instanceEntries: providerInstanceEntries, modelOptionsByInstance },
+    agentPresets,
   });
 
   const composerMenuOpen = Boolean(composerTrigger);
@@ -2110,6 +2115,23 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       }
       return;
     }
+    if (item.type === "preset") {
+      if (trigger.kind !== "preset") return;
+      if (!composerMenuItemsRef.current.some((candidate) => candidate.id === item.id)) return;
+      const replacement = `${formatComposerPresetMention(item.preset.id)} `;
+      const replacementRangeEnd = extendReplacementRangeForTrailingSpace(
+        snapshot.value,
+        trigger.rangeEnd,
+        replacement,
+      );
+      const applied = applyPromptReplacement(trigger.rangeStart, replacementRangeEnd, replacement, {
+        expectedText: snapshot.value.slice(trigger.rangeStart, replacementRangeEnd),
+      });
+      if (applied) {
+        setComposerHighlightedItemId(null);
+      }
+      return;
+    }
     if (item.type === "environment") {
       if (trigger.kind !== "path") return;
       const record = environmentContextRecord(item.environmentId, item.label);
@@ -2217,12 +2239,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       onResume();
       return true;
     }
+    const rawPrompt = promptRef.current;
+    const expandedPrompt =
+      submissionTarget === "provider-turn" && !isEditingQueuedMessage
+        ? expandComposerPresetDelegationPrompt(rawPrompt, agentPresets)
+        : rawPrompt;
     const submission = submitComposerDraft({
-      prompt: promptRef.current,
+      prompt: expandedPrompt,
       submissionTarget,
       event,
       onSend: (sendEvent) => {
         providerInputRejectedRef.current = false;
+        if (expandedPrompt !== rawPrompt) {
+          promptRef.current = expandedPrompt;
+          setComposerDraftPrompt(composerDraftTarget, expandedPrompt);
+        }
         onSend(
           sendEvent,
           dispatchMode ??
@@ -2234,6 +2265,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             }),
           submissionIntent,
         );
+        if (providerInputRejectedRef.current && expandedPrompt !== rawPrompt) {
+          promptRef.current = rawPrompt;
+          setComposerDraftPrompt(composerDraftTarget, rawPrompt);
+        }
         return !providerInputRejectedRef.current;
       },
     });
@@ -3504,7 +3539,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   type="button"
                   data-chat-composer-transition-prompt="true"
                   className={cn(
-                    "min-w-0 flex-1 truncate bg-transparent p-0 text-left text-sm focus:outline-none",
+                    "composer-inline-references min-w-0 flex-1 truncate bg-transparent p-0 text-left text-sm focus:outline-none",
                     prompt.trim() ? "text-foreground" : "text-placeholder",
                   )}
                   onPointerDown={(event) => event.preventDefault()}
@@ -3514,6 +3549,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   {prompt.trim() ? (
                     <CollapsedComposerPromptPreview
                       prompt={prompt}
+                      presets={agentPresets}
                       skills={selectedProviderSkills}
                       contextRecords={composerContextRecords}
                       theme={resolvedTheme}
@@ -3537,7 +3573,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                   <button
                     type="button"
                     data-chat-composer-transition-actions="true"
-                    className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground hover:bg-message-action-hover disabled:opacity-64"
+                    className="flex size-8 shrink-0 items-center justify-center rounded-full bg-message-action text-message-action-foreground enabled:hover:bg-message-action-hover focus-visible:outline-2 focus-visible:outline-ring disabled:bg-foreground/12 disabled:text-muted-foreground"
                     disabled={collapsedComposerPrimaryActionDisabled}
                     aria-label={collapsedComposerPrimaryActionLabel}
                     onPointerDown={(event) => event.preventDefault()}
@@ -3685,7 +3721,11 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     buildContextClipboardFragment={buildContextClipboardFragmentStable}
                     importContextFragment={importContextFragmentStable}
                     skills={selectedProviderSkills}
-                    className={cn(showMobilePendingAnswerActions && "max-sm:pb-12")}
+                    presets={agentPresets}
+                    className={cn(
+                      "wrap-anywhere scroll-py-1",
+                      showMobilePendingAnswerActions && "max-sm:pb-12",
+                    )}
                     onChange={onPromptChangeStable}
                     onCommandKeyDown={onComposerCommandKeyStable}
                     onPageScrollKeyDown={onPageScrollKeyDown}
@@ -3711,10 +3751,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                             ? gt("Choose a project above to start a thread")
                             : showProviderUnavailable
                               ? gt("Enable a provider in Settings to send a message")
-                              : (offeredPromptSuggestion ??
-                                (routeKind === "draft"
-                                  ? gt("Describe a task or ask a question. & choose a model")
-                                  : m(DEFAULT_COMPOSER_PLACEHOLDER)))
+                              : (offeredPromptSuggestion ?? m(DEFAULT_COMPOSER_PLACEHOLDER))
                     }
                     placeholderSuffix={
                       offeredPromptSuggestion !== null ? (

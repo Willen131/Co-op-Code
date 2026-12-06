@@ -139,41 +139,69 @@ it("draws an agent's reasoning as bars and keeps its mode out of the levels", as
   await expect.element(page.getByRole("menuitemradio")).not.toBeInTheDocument();
 });
 
-it("changes the active model's reasoning option with the bars control", async () => {
+it("changes the active model's reasoning option with the Codex reasoning popover", async () => {
+  const ultraModels: ReadonlyArray<ServerProviderModel> = models.map((entry) => ({
+    ...entry,
+    capabilities: createModelCapabilities({
+      optionDescriptors:
+        entry.capabilities?.optionDescriptors?.map((descriptor) =>
+          descriptor.id === "thought_level" && descriptor.type === "select"
+            ? {
+                ...descriptor,
+                options: [...descriptor.options, { id: "ultra", label: "Ultra" }],
+              }
+            : descriptor,
+        ) ?? [],
+    }),
+  }));
   function Bars() {
     const [options, setOptions] = useState<ReadonlyArray<ProviderOptionSelection>>([]);
-    const input = traitsInput(options, (next) => setOptions(next ?? []));
+    const input: TraitsSelectionInput = {
+      ...traitsInput(options, (next) => setOptions(next ?? [])),
+      models: ultraModels,
+    };
     const effort = describeComposerEffort(input, "bars", "sm", undefined, true);
+    const labelEffort = describeComposerEffort(input, "label", "sm", undefined, false, true);
     return (
-      effort.slider && (
-        <ComposerEffortSlider input={input} descriptor={effort.slider} size="sm" disabled={false} />
-      )
+      <>
+        {effort.slider && (
+          <ComposerEffortSlider
+            input={input}
+            descriptor={effort.slider}
+            size="sm"
+            disabled={false}
+          />
+        )}
+        <p role="status">{labelEffort.suffix}</p>
+      </>
     );
   }
   await using screen = await render(<Bars />, { router: false }); // Only composer controls are involved.
   await userEvent.click(screen.getByRole("button", { name: "Thinking: Medium" }));
   const slider = page.getByRole("slider", { name: "Thinking" });
   await expect.element(slider).toHaveAttribute("aria-valuetext", "Medium");
-  const fast = page.getByRole("button", { name: "Fast", exact: true });
-  await userEvent.hover(fast);
-  const tip = page.getByRole("tooltip");
-  await expect.element(tip.getByText("Fast", { exact: true })).toBeVisible();
-  await expect.element(tip.getByText("Higher usage", { exact: true })).toBeVisible();
+  expect(document.querySelector("[data-codex-reasoning-popover] canvas")).not.toBeNull();
+
+  const fast = page.getByRole("button", { name: "Toggle fast mode" });
   await userEvent.click(fast);
   await expect.element(fast).toHaveAttribute("aria-pressed", "true");
-  expect(document.querySelector(".effort-particle-lane")).not.toBeNull();
-  await userEvent.keyboard("{Escape}");
-  await userEvent.click(screen.getByRole("button", { name: "Thinking: Medium" }));
-  await expect.element(fast).toHaveAttribute("aria-pressed", "true");
-  expect(document.querySelector(".effort-particle-lane")).not.toBeNull();
-  await userEvent.click(fast);
-  await expect.element(fast).toHaveAttribute("aria-pressed", "false");
-  expect(document.querySelector(".effort-particle-lane")).toBeNull();
-  (slider.element() as HTMLInputElement).focus();
-  await userEvent.keyboard("{ArrowRight}");
-  await expect.element(slider).toHaveAttribute("aria-valuetext", "High");
-  await userEvent.click(page.getByRole("button", { name: "Reset to default" }));
+  await expect.element(fast).toHaveAttribute("data-fast-state", "standard");
+
+  (slider.element() as HTMLElement).focus();
+  await userEvent.keyboard("{ArrowRight}{ArrowRight}");
+  await expect.element(slider).toHaveAttribute("aria-valuetext", "Ultra");
+  await expect.element(fast).toHaveAttribute("data-fast-state", "ultra");
+  await expect.element(page.getByText("Uses quota faster")).toBeVisible();
+  expect(
+    screen
+      .getByRole("status")
+      .element()
+      .querySelector('[data-composer-effort-tail][data-ultra="true"]'),
+  ).not.toBeNull();
+
+  await userEvent.click(page.getByRole("button", { name: "Reset reasoning effort" }));
   await expect.element(slider).toHaveAttribute("aria-valuetext", "Medium");
+  await expect.element(fast).toHaveAttribute("aria-pressed", "false");
   await userEvent.keyboard("{Escape}");
   await expect.element(screen.getByRole("button", { name: "Thinking: Medium" })).toBeVisible();
 });

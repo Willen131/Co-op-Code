@@ -104,7 +104,6 @@ import {
   defaultScheduledTaskProjectId,
   matchesScheduledTaskScope,
   scheduleFromDraft,
-  scheduleLabel,
   scheduledTaskDefaultModel,
   weekdayShortLabel,
   taskToDraft,
@@ -113,6 +112,17 @@ import {
   type ScheduleMode,
   type WorkspaceMode,
 } from "./scheduledTasksSettings.logic";
+import { useEnvironmentAgentPresets } from "../../state/projectMemories";
+import {
+  NONE_PRESET_SELECT_VALUE,
+  applySilentOrLocalCommitToggle,
+  formatScheduledTaskRowSchedule,
+  normalizeTaskForBaseDraft,
+  selectablePresetsForScheduledTask,
+  taskToPresetDraftFields,
+  validateScheduledTaskPresetBinding,
+  type ScheduledTaskPresetDraftFields,
+} from "./ScheduledTasksSettings.preset.logic";
 import { Label } from "../ui/label";
 import { Menu, MenuTrigger, MenuPopup, MenuItem, MenuSeparator } from "../ui/menu";
 import { ToggleGroup, Toggle } from "../ui/toggle-group";
@@ -796,6 +806,7 @@ function ScheduledTaskRow({
   const [busy, setBusy] = useState(false);
   const [deliveriesOpen, setDeliveriesOpen] = useState(false);
   const isWebhook = task.schedule.type === "webhook";
+  const isLocalEvent = task.schedule.type === "local_event";
   const toggle = useAtomCommand(serverEnvironment.setScheduledTaskEnabled, {
     label: "scheduled task enabled",
   });
@@ -839,13 +850,15 @@ function ScheduledTaskRow({
       status={
         <div className="flex flex-wrap items-center gap-2">
           <span>
-            {scheduleLabel(task.schedule, timeZone, task.nextRunAt, messages, locale)} ·{" "}
+            {formatScheduledTaskRowSchedule(task, timeZone, messages, locale)} ·{" "}
             {task.blockedByPolicy !== undefined ? (
               task.blockedByPolicy
             ) : !task.enabled ? (
               gt("Paused")
             ) : isWebhook ? (
               gt("Listening")
+            ) : isLocalEvent ? (
+              gt("Watching commits")
             ) : task.nextRunAt ? (
               <T>
                 Next run <ScheduledRelativeLabel value={task.nextRunAt} />
@@ -854,6 +867,12 @@ function ScheduledTaskRow({
               gt("Not scheduled")
             )}
           </span>
+          {task.presetId ? <Badge variant="outline">{task.presetId}</Badge> : null}
+          {task.silentOnPass ? (
+            <Badge variant="info">
+              <T>Silent on pass</T>
+            </Badge>
+          ) : null}
           {task.lastRunStatus !== "never" ? (
             <Badge variant={statusVariant(task.lastRunStatus)}>
               {messages(RUN_STATUS_LABELS[task.lastRunStatus])}
@@ -1487,12 +1506,19 @@ function ScheduledTaskEditorForm({
   );
   const [draft, setDraft] = useState<DraftState>(() =>
     task
-      ? taskToDraft(task)
+      ? taskToDraft(normalizeTaskForBaseDraft(task))
       : {
           ...EMPTY_DRAFT,
           projectId: defaultScheduledTaskProjectId(scopedProjects, scope),
         },
   );
+  const agentPresets = useEnvironmentAgentPresets(environmentId);
+  const [presetDraft, setPresetDraft] = useState<ScheduledTaskPresetDraftFields>(() =>
+    taskToPresetDraftFields(task),
+  );
+  const presetValidation = validateScheduledTaskPresetBinding(presetDraft, agentPresets);
+  const requiresReadOnlyPreset = presetDraft.isLocalGitCommit || presetDraft.silentOnPass;
+  const availablePresets = selectablePresetsForScheduledTask(agentPresets, requiresReadOnlyPreset);
   // Pinned first. The chosen project stays listed after it is archived.
   const projects = scopedProjects
     .filter(
@@ -1594,12 +1620,25 @@ function ScheduledTaskEditorForm({
       );
       return;
     }
+    if (!presetValidation.valid) {
+      reportFailure(
+        gt("Read-only preset required"),
+        gt("Select a read-only agent preset before saving a Git commit or silent-on-pass check."),
+      );
+      return;
+    }
     const parsedFilters = parseWebhookFilterDrafts(draft.filters, m);
-    if (draft.scheduleMode === "webhook" && "error" in parsedFilters) {
+    if (
+      !presetDraft.isLocalGitCommit &&
+      draft.scheduleMode === "webhook" &&
+      "error" in parsedFilters
+    ) {
       reportFailure(gt("Invalid filter"), parsedFilters.error);
       return;
     }
-    const schedule = scheduleFromDraft(draft);
+    const schedule = presetDraft.isLocalGitCommit
+      ? ({ type: "local_event", event: "git.commit" } as const)
+      : scheduleFromDraft(draft);
     if (schedule === null) {
       for (const error of scheduleDraftErrors(draft)) reportFailure(error.title, error.description);
       return;
@@ -1669,6 +1708,12 @@ function ScheduledTaskEditorForm({
         clampManagedRuntimeMode(environment?.serverConfig?.managedPolicy, draft.runtimeMode) ??
         draft.runtimeMode,
       interactionMode: draft.interactionMode,
+      presetId: presetDraft.presetId.trim() ? presetDraft.presetId.trim() : null,
+      localEventKind: presetDraft.isLocalGitCommit ? "git.commit" : null,
+      silentOnPass: presetDraft.silentOnPass,
+      ...(presetDraft.isLocalGitCommit
+        ? { idleDelaySeconds: presetValidation.idleDelaySeconds }
+        : {}),
       creationSource: "web",
     };
     // Lock before React renders, and keep successful creates locked until the form closes.
@@ -1723,6 +1768,7 @@ function ScheduledTaskEditorForm({
                   startFromOrigin: true,
                   existingWorktreePath: "",
                 }));
+                setPresetDraft((current) => ({ ...current, presetId: "" }));
               }}
             >
               <SelectTrigger id="scheduled-task-environment" size="sm">
@@ -1939,6 +1985,112 @@ function ScheduledTaskEditorForm({
             </div>
           </Field>
 
+          <div className="space-y-3 rounded-md border p-3.5">
+            <Field
+              label={gt("Agent preset")}
+              hint={requiresReadOnlyPreset ? gt("read-only required") : gt("optional")}
+              htmlFor="scheduled-task-preset"
+            >
+              <Select
+                value={presetDraft.presetId || NONE_PRESET_SELECT_VALUE}
+                onValueChange={(raw) => {
+                  const nextPresetId = !raw || raw === NONE_PRESET_SELECT_VALUE ? "" : raw;
+                  setPresetDraft((current) => ({ ...current, presetId: nextPresetId }));
+                  const matched = agentPresets.find((item) => item.id === nextPresetId);
+                  if (matched) {
+                    setDraft((current) => ({
+                      ...current,
+                      modelKey: `${matched.modelSelection.instanceId}:${matched.modelSelection.model}`,
+                      baseModelSelection: matched.modelSelection,
+                      ...(matched.readOnly && current.editingId === null
+                        ? { workspaceMode: "root" }
+                        : {}),
+                    }));
+                  }
+                }}
+              >
+                <SelectTrigger size="sm" id="scheduled-task-preset">
+                  <SelectValue>
+                    {presetDraft.presetId
+                      ? (agentPresets.find((item) => item.id === presetDraft.presetId)?.name ??
+                        presetDraft.presetId)
+                      : gt("None")}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  {!requiresReadOnlyPreset ? (
+                    <SelectItem value={NONE_PRESET_SELECT_VALUE}>
+                      <T>None</T>
+                    </SelectItem>
+                  ) : null}
+                  {availablePresets.map((preset) => (
+                    <SelectItem key={preset.id} value={preset.id} label={preset.name}>
+                      <span className="flex items-center gap-2">
+                        <span className="truncate">{preset.name}</span>
+                        {preset.readOnly ? (
+                          <Badge variant="info" size="sm">
+                            <T>Read-only</T>
+                          </Badge>
+                        ) : null}
+                      </span>
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </Field>
+
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0 space-y-0.5">
+                <Label htmlFor="scheduled-task-silent-on-pass">
+                  <T>Silent on pass</T>
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  <T>
+                    Suppress notifications and inbox clutter when the check reports no issues.
+                    Requires a read-only preset.
+                  </T>
+                </p>
+              </div>
+              <Switch
+                id="scheduled-task-silent-on-pass"
+                checked={presetDraft.silentOnPass}
+                onCheckedChange={(silentOnPass) =>
+                  setPresetDraft((current) =>
+                    applySilentOrLocalCommitToggle(current, { silentOnPass }, agentPresets),
+                  )
+                }
+              />
+            </div>
+
+            {!presetValidation.valid && presetValidation.requiresReadOnlyPreset ? (
+              <div
+                role="alert"
+                className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground"
+              >
+                {presetValidation.error === "no_readonly_presets" ? (
+                  <span>
+                    <T>
+                      Local Git commit triggers and silent-on-pass checks require a read-only
+                      preset, and none exist yet.{" "}
+                    </T>
+                    <Link
+                      to="/settings/presets"
+                      onClick={onClose}
+                      className="font-medium underline"
+                    >
+                      <T>Create a read-only preset</T>
+                    </Link>
+                  </span>
+                ) : (
+                  <T>
+                    Choose a preset with Read-only lock enabled to save a Git commit or
+                    silent-on-pass check.
+                  </T>
+                )}
+              </div>
+            ) : null}
+          </div>
+
           <div className="space-y-3">
             {task?.schedule.type === "interval" &&
             task.schedule.everyMs < MIN_SCHEDULED_TASK_INTERVAL_MS ? (
@@ -1956,15 +2108,26 @@ function ScheduledTaskEditorForm({
               </Label>
               <ToggleGroup
                 aria-label={gt("Schedule type")}
-                value={[draft.scheduleMode]}
+                value={[presetDraft.isLocalGitCommit ? "local_event" : draft.scheduleMode]}
                 onValueChange={(values) => {
-                  const mode = values[0] as ScheduleMode | undefined;
+                  const mode = values[0] as ScheduleMode | "local_event" | undefined;
+                  if (mode === "local_event") {
+                    setPresetDraft((current) =>
+                      applySilentOrLocalCommitToggle(
+                        current,
+                        { isLocalGitCommit: true },
+                        agentPresets,
+                      ),
+                    );
+                    return;
+                  }
                   if (
                     mode === "fixed" ||
                     mode === "once" ||
                     mode === "interval" ||
                     mode === "webhook"
-                  )
+                  ) {
+                    setPresetDraft((current) => ({ ...current, isLocalGitCommit: false }));
                     setDraft((current) => {
                       const suggested =
                         mode === "once" && !current.runAt
@@ -1986,12 +2149,13 @@ function ScheduledTaskEditorForm({
                             : current.prompt,
                       };
                     });
+                  }
                 }}
               >
                 <Toggle value="fixed">
                   <T>At a time</T>
                 </Toggle>
-                {offersOnce || draft.scheduleMode === "once" ? (
+                {offersOnce || (!presetDraft.isLocalGitCommit && draft.scheduleMode === "once") ? (
                   <Toggle value="once">
                     <T>Once</T>
                   </Toggle>
@@ -1999,9 +2163,15 @@ function ScheduledTaskEditorForm({
                 <Toggle value="interval">
                   <T>Every interval</T>
                 </Toggle>
+                <Toggle value="local_event">
+                  <T>On Git commit</T>
+                </Toggle>
                 <Toggle
                   value="webhook"
-                  disabled={webhookDenial !== undefined && draft.scheduleMode !== "webhook"}
+                  disabled={
+                    webhookDenial !== undefined &&
+                    (presetDraft.isLocalGitCommit || draft.scheduleMode !== "webhook")
+                  }
                 >
                   <T>On webhook</T>
                 </Toggle>
@@ -2019,9 +2189,41 @@ function ScheduledTaskEditorForm({
               </ManagedNotice>
             ) : null}
             {/* A disabled task still saves, so keep its fields reachable for fixing. */}
-            {draft.scheduleMode === "webhook" &&
-            webhookDenial !== undefined &&
-            draft.enabled ? null : draft.scheduleMode === "webhook" ? (
+            {presetDraft.isLocalGitCommit ? (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Label htmlFor="scheduled-task-idle-delay">
+                    <T>Idle quiet delay</T>
+                  </Label>
+                  <div className="w-24">
+                    <Input
+                      type="number"
+                      id="scheduled-task-idle-delay"
+                      nativeInput
+                      min={0}
+                      max={3600}
+                      value={presetDraft.idleDelaySeconds}
+                      onChange={(event) =>
+                        setPresetDraft((current) => ({
+                          ...current,
+                          idleDelaySeconds: event.target.value,
+                        }))
+                      }
+                    />
+                  </div>
+                  <span className="text-xs text-muted-foreground">
+                    <T>seconds after commit (0–3600)</T>
+                  </span>
+                </div>
+                {!presetValidation.valid && presetValidation.error === "invalid_idle_delay" ? (
+                  <p className="text-xs text-destructive">
+                    <T>Enter an integer idle delay between 0 and 3600 seconds.</T>
+                  </p>
+                ) : null}
+              </div>
+            ) : draft.scheduleMode === "webhook" &&
+              webhookDenial !== undefined &&
+              draft.enabled ? null : draft.scheduleMode === "webhook" ? (
               <div className="space-y-4">
                 <WebhookEndpointField environmentId={environmentId} task={liveTask} />
                 <p className="text-xs text-muted-foreground">
@@ -2329,7 +2531,11 @@ function ScheduledTaskEditorForm({
             !connected ||
             !tasksQuery.data ||
             automaticBaseRefLoading ||
-            (draft.enabled && draft.scheduleMode === "webhook" && webhookDenial !== undefined)
+            !presetValidation.valid ||
+            (draft.enabled &&
+              !presetDraft.isLocalGitCommit &&
+              draft.scheduleMode === "webhook" &&
+              webhookDenial !== undefined)
           }
           onClick={() => void submit()}
         >

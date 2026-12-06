@@ -17,7 +17,12 @@ import {
   SelectValue,
 } from "~/components/ui/select";
 
-import { FileSurfaceAction, FileSurfaceLoading, FileSurfaceNotice } from "./fileSurfaceChrome";
+import {
+  FILE_PREVIEW_CARD_CLASS,
+  FileSurfaceAction,
+  FileSurfaceLoading,
+  FileSurfaceNotice,
+} from "./fileSurfaceChrome";
 import { OFFICE_PREVIEW_MAX_BYTES, type OfficeWorkerResult } from "./officePreviewProtocol";
 import { previewFailureText } from "./previewFailureMessages";
 
@@ -164,10 +169,7 @@ function ExtendedOfficeViewer(props: {
   const selectPage = setPage;
   if (error)
     return (
-      <div
-        role="alert"
-        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-6 text-center"
-      >
+      <div role="alert" className={FILE_PREVIEW_CARD_CLASS}>
         <p className="text-sm font-medium">
           <T>No preview for this file</T>
         </p>

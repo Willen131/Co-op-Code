@@ -115,6 +115,9 @@ function isUsageWindowDays(value: number): value is UsagePagePreferences["window
 
 const providerLabel = (provider: UsageProviderKind) => PROVIDER_PRESENTATION[provider].label;
 
+const totalsGridClass =
+  "grid grid-cols-2 gap-x-4 gap-y-4 rounded-xl border border-border/70 bg-muted/30 p-4 md:grid-cols-5";
+
 function usageLoading(
   showingKept: boolean,
   selectedEnvironments: Parameters<typeof usageLoadingState>[0],
@@ -471,7 +474,7 @@ export function UsagePage() {
         <ScrollArea className="min-h-0 flex-1">
           <WorkspacePageContainer width="wide">
             {selectedEnvironments.length === 0 ? (
-              <p className="text-sm text-muted-foreground">
+              <p className="rounded-xl border border-dashed border-border bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
                 {environments.length === 0
                   ? gt("Connect an environment to see usage.")
                   : gt("Select an environment to see usage.")}
@@ -485,7 +488,15 @@ export function UsagePage() {
                     {...(selectedEnvironments.length > 1 ? { label: environment.label } : {})}
                   />
                 ) : (
-                  <p key={environment.environmentId} className="text-sm text-muted-foreground">
+                  <p
+                    key={environment.environmentId}
+                    className={cn(
+                      "text-sm wrap-anywhere",
+                      environment.error !== null
+                        ? "text-error-foreground"
+                        : "text-muted-foreground",
+                    )}
+                  >
                     {environment.error ?? gt("Loading…")}
                   </p>
                 ),
@@ -493,9 +504,16 @@ export function UsagePage() {
             ) : shown === null ? (
               <UsageSkeleton />
             ) : !canReadUsage ? (
-              <div className="space-y-2 py-12 text-center text-sm text-muted-foreground">
+              <div className="space-y-2 text-sm wrap-anywhere">
                 {selectedEnvironments.map((environment) => (
-                  <p key={environment.environmentId}>
+                  <p
+                    key={environment.environmentId}
+                    className={
+                      environment.error !== null
+                        ? "rounded-xl border border-error/30 bg-error-surface p-3 text-error-foreground"
+                        : "text-muted-foreground"
+                    }
+                  >
                     {selectedEnvironments.length > 1
                       ? gt("{environment}: {error}", {
                           environment: environment.label,
@@ -627,7 +645,7 @@ function UsageOverview({
   return (
     <div aria-busy={loadingPartial} className="flex flex-col gap-6">
       {sourceMessages.map((message) => (
-        <p key={message} className="mb-4 text-sm text-muted-foreground">
+        <p key={message} className="text-sm leading-relaxed wrap-anywhere text-muted-foreground">
           {message}
         </p>
       ))}
@@ -783,7 +801,7 @@ function UsageOverview({
         <h2 className="text-sm font-medium text-foreground">
           <T>Totals</T>
         </h2>
-        <dl className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
+        <dl className={totalsGridClass}>
           <Metric
             loading={loadingPartial}
             label={gt("Processed tokens")}
@@ -913,11 +931,11 @@ function UsageOverview({
                           type="button"
                           onClick={() => onSelectModel(key)}
                           className={cn(
-                            "flex items-center gap-2 text-left text-foreground outline-none after:absolute after:inset-0",
+                            "flex max-w-full items-center gap-2 text-start wrap-anywhere text-foreground outline-none after:absolute after:inset-0",
                             !hasBar && "py-1",
                           )}
                         >
-                          <ProviderMark provider={model.provider} className="size-3.5" />
+                          <ProviderMark provider={model.provider} className="size-3.5 shrink-0" />
                           {model.model}
                         </button>
                         {hasBar ? (
@@ -1106,9 +1124,9 @@ function UsageCoverageNotice({
   }
 
   return (
-    <div className="flex flex-col gap-1 border-t border-border px-2 py-2 text-xs text-muted-foreground">
+    <div className="flex flex-col gap-1 border-t border-border px-2 py-2 text-xs leading-relaxed wrap-anywhere text-muted-foreground">
       {failed.map((environment) => (
-        <span key={environment.label}>
+        <span key={environment.label} className="text-error-foreground">
           {gt("{environment}: {error}", {
             environment: environment.label,
             error: environment.error,
@@ -1230,13 +1248,13 @@ function UsageEnvironmentFilter({
                 onSelectionChange(next.size === environments.length ? null : next);
               }}
             >
-              <span className="flex min-w-0 items-center gap-3">
-                <span className="min-w-0 flex-1 truncate">{environment.label}</span>
+              <span className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
+                <span className="min-w-0 wrap-anywhere">{environment.label}</span>
                 {showUsageStatus ? (
                   <span
                     className={cn(
-                      "shrink-0 text-xs text-muted-foreground",
-                      environment.error !== null && "text-destructive",
+                      "text-xs wrap-anywhere text-muted-foreground",
+                      environment.error !== null && "text-error-foreground",
                     )}
                   >
                     {status}
@@ -1366,7 +1384,7 @@ function UsageSkeleton() {
 
         <div className="flex flex-col gap-3">
           <Skeleton className="h-5 w-24" />
-          <div className="flex flex-col gap-1">
+          <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-muted/20 p-3">
             <Skeleton className="ml-16 h-56" />
             <Skeleton className="ml-16 h-4" />
           </div>
@@ -1411,7 +1429,7 @@ function UsageSkeleton() {
 
 function MetricSkeletons({ labels }: { readonly labels: readonly string[] }) {
   return (
-    <div className="grid grid-cols-2 gap-x-6 gap-y-4 py-1 md:grid-cols-5">
+    <div className={totalsGridClass}>
       {labels.map((label) => (
         <div key={label} className="flex flex-col gap-0.5">
           <span className="text-xs text-muted-foreground">{label}</span>

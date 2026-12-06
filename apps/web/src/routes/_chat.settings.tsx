@@ -137,7 +137,9 @@ function SettingsContentLayout() {
   const location = useLocation();
   const { search, environment } = useSettingsScope();
   const contentScopeKey =
-    location.pathname === "/settings/providers"
+    location.pathname === "/settings/providers" ||
+    location.pathname === "/settings/presets" ||
+    location.pathname === "/settings/memories"
       ? environment?.environmentId
       : JSON.stringify(search);
   const [restoreSignal, setRestoreSignal] = useState(0);
@@ -179,6 +181,8 @@ function SettingsRouteLayout() {
       search={rawSearch}
       singleEnvironment={
         pathname === "/settings/providers" ||
+        pathname === "/settings/presets" ||
+        pathname === "/settings/memories" ||
         pathname === "/settings/secrets" ||
         pathname === "/settings/usage-monitor" ||
         pathname === "/settings/api-delegation"

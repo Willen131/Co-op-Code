@@ -17,8 +17,9 @@ import {
   OpenRouterIcon,
 } from "../Icons";
 
+import type { ProviderIcon } from "@coop-code/provider-core/client";
 import { cn } from "~/lib/utils";
-import { providerClients } from "../settings/providerDriverMeta";
+import { getCuratedAcpPreset, providerClients } from "../settings/providerDriverMeta";
 import { ProviderPackageIcon } from "./ProviderPackageIcon";
 import {
   AcpRegistryAgentIcon,
@@ -74,16 +75,24 @@ export function providerTextColor(driverKind: ProviderDriverKind): {
   return className ? { className } : {};
 }
 
+export function resolveProviderInstanceBundledAcpIcon(input: {
+  readonly driverKind: ProviderDriverKind;
+  readonly agentId?: string | undefined;
+}): ProviderIcon | null {
+  if (input.driverKind !== "acpRegistry") return null;
+  return getCuratedAcpPreset(input.agentId)?.icon ?? null;
+}
+
 export function resolveProviderInstanceAcpRegistryIconUrl(input: {
   readonly driverKind: ProviderDriverKind;
   readonly agentId?: string | undefined;
   readonly iconUrl?: string | undefined;
 }): string | null {
   if (input.driverKind !== "acpRegistry") return null;
-  return (
-    resolveOfficialAcpRegistryIconUrl(input.iconUrl ?? null) ??
-    officialAcpRegistryIconUrlForAgentId(input.agentId?.trim() || null)
-  );
+  const explicitUrl = resolveOfficialAcpRegistryIconUrl(input.iconUrl ?? null);
+  if (explicitUrl !== null) return explicitUrl;
+  if (getCuratedAcpPreset(input.agentId)?.supplemental) return null;
+  return officialAcpRegistryIconUrlForAgentId(input.agentId?.trim() || null);
 }
 
 export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
@@ -120,6 +129,10 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
     agentId: props.acpRegistryAgentId,
     iconUrl: props.acpRegistryIconUrl,
   });
+  const bundledAcpIcon = resolveProviderInstanceBundledAcpIcon({
+    driverKind: props.driverKind,
+    agentId: props.acpRegistryAgentId,
+  });
 
   return (
     <span
@@ -131,11 +144,19 @@ export const ProviderInstanceIcon = memo(function ProviderInstanceIcon(props: {
       data-provider-accent-color={accentColor}
     >
       {isAcpRegistry ? (
-        <AcpRegistryAgentIcon
-          className={cn("size-5 rounded-none bg-transparent", iconClassName)}
-          fallbackClassName="size-full"
-          icon={acpRegistryIconUrl}
-        />
+        bundledAcpIcon && acpRegistryIconUrl === null ? (
+          <ProviderPackageIcon
+            icon={bundledAcpIcon}
+            className={cn("size-5 shrink-0", iconClassName)}
+            aria-hidden
+          />
+        ) : (
+          <AcpRegistryAgentIcon
+            className={cn("size-5 rounded-none bg-transparent", iconClassName)}
+            fallbackClassName="size-full"
+            icon={acpRegistryIconUrl}
+          />
+        )
       ) : isCustomEndpoint ? (
         // The tile is a size container: below ~18px it keeps one letter and drops the mark.
         <span

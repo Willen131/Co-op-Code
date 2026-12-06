@@ -94,6 +94,7 @@ it.each([1280, 390])("keeps category navigation named at %ipx wide", async (widt
   for (const name of [
     "General & appearance",
     "Agents & models",
+    "Presets & memories",
     "Chat browser",
     "Code & workspace",
     "Tools & debugging",

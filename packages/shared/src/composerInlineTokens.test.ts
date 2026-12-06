@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { collectComposerInlineTokens, composerMathRanges } from "./composerInlineTokens.ts";
+import {
+  collectComposerInlineTokens,
+  composerMathRanges,
+  formatComposerPresetMention,
+} from "./composerInlineTokens.ts";
 import { serializeComposerFileLink } from "./composerTrigger.ts";
 
 describe("collectComposerInlineTokens", () => {
@@ -217,6 +221,28 @@ describe("collectComposerInlineTokens", () => {
     const link = serializeComposerFileLink("app/routes/posts.$postId.tsx");
     expect(composerMathRanges(`${link} sets $x_i$`).map((formula) => formula.source)).toEqual([
       "$x_i$",
+    ]);
+  });
+
+  it("collects canonical preset mentions and standalone *preset tokens while ignoring markdown", () => {
+    const examples = "`example preset:review here`\n\n~~~text\n*review here\n~~~\n*review\nwords*";
+    expect(collectComposerInlineTokens(examples)).toEqual([]);
+    const text = `Use ${formatComposerPresetMention("sec-audit")} or *代码体检 next, not **bold** or *italic words* here`;
+    expect(collectComposerInlineTokens(text)).toEqual([
+      {
+        type: "preset",
+        value: "sec-audit",
+        source: "preset:sec-audit",
+        start: 4,
+        end: 20,
+      },
+      {
+        type: "preset",
+        value: "代码体检",
+        source: "*代码体检",
+        start: 24,
+        end: 29,
+      },
     ]);
   });
 });

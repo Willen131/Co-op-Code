@@ -30,6 +30,11 @@ export type ComposerPromptSegment =
       source: string;
     }
   | {
+      type: "preset";
+      presetId: string;
+      source: string;
+    }
+  | {
       type: "citation";
       citation: AssistantCitation;
       source: string;
@@ -159,6 +164,12 @@ function splitPromptTextIntoComposerSegments(text: string): ComposerPromptSegmen
         type: "model",
         instanceId: match.instanceId,
         model: match.model,
+        source: match.source,
+      });
+    } else if (match.type === "preset") {
+      segments.push({
+        type: "preset",
+        presetId: match.value,
         source: match.source,
       });
     } else {

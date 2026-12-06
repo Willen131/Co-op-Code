@@ -375,7 +375,7 @@ export function UsagePriceOverrides({
             </p>
           ) : (
             <>
-              <div className="min-w-0 overflow-hidden rounded-lg border border-border">
+              <div className="min-w-0 overflow-hidden rounded-xl border border-border">
                 <Table className="min-w-180 table-fixed" aria-label={gt("Custom model prices")}>
                   <colgroup>
                     <col className="w-[22%]" />
@@ -458,7 +458,7 @@ export function UsagePriceOverrides({
                               ) : (
                                 <span
                                   className={cn(
-                                    "block break-all",
+                                    "block wrap-anywhere",
                                     row.removed && "text-muted-foreground line-through",
                                   )}
                                 >
@@ -468,7 +468,10 @@ export function UsagePriceOverrides({
                               {error !== undefined &&
                               (row.model.trim() !== "" ||
                                 Object.values(row.values).some((value) => value !== "")) ? (
-                                <p role="alert" className="mt-1 text-xs text-destructive">
+                                <p
+                                  role="alert"
+                                  className="mt-1 text-xs leading-relaxed wrap-anywhere text-error-foreground"
+                                >
                                   {error}
                                 </p>
                               ) : null}
@@ -607,7 +610,7 @@ export function UsagePriceOverrides({
                     <option key={model} value={model} />
                   ))}
               </datalist>
-              <p className="text-xs text-muted-foreground">
+              <p className="text-xs leading-relaxed text-muted-foreground">
                 {gt(
                   "Blank cache rates use the input price. Enter 0 for free tokens. A mapped model’s usage counts as the model it maps to.",
                 )}
@@ -618,16 +621,22 @@ export function UsagePriceOverrides({
             </>
           )}
           {attempt ? (
-            <div role="status" className="grid gap-1 text-xs">
+            <div
+              role="status"
+              className="grid gap-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs wrap-anywhere"
+            >
               {attempt.destinations.map((destination) => {
                 const result = attempt.results.get(destination.environmentId);
                 return (
-                  <div key={destination.environmentId} className="flex justify-between gap-3">
-                    <span className="truncate text-muted-foreground">{destination.label}</span>
+                  <div
+                    key={destination.environmentId}
+                    className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1"
+                  >
+                    <span className="text-foreground">{destination.label}</span>
                     <span
                       className={
                         result?.status === "failed"
-                          ? "text-right text-destructive"
+                          ? "text-error-foreground"
                           : "text-muted-foreground"
                       }
                     >
@@ -644,7 +653,7 @@ export function UsagePriceOverrides({
           ) : null}
         </DialogPanel>
         <DialogFooter variant="bare" className="items-center sm:justify-between">
-          <span className="text-xs text-muted-foreground">
+          <span className="min-w-0 text-xs wrap-anywhere text-muted-foreground">
             {hasChanges
               ? gt("Changes apply to {destination}", { destination: destinationLabel })
               : ""}

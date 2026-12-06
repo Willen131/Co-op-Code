@@ -1,6 +1,8 @@
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Etag from "effect/http/Etag";
 import * as HttpPlatform from "effect/http/HttpPlatform";
@@ -42,7 +44,13 @@ it("dispatches a local request with the original bytes and a token-free path", a
       Layer.provide(Etag.layerWeak),
       Layer.provide(NodeServices.layer),
     ),
-    { disableLogger: true },
+    {
+      disableLogger: true,
+      middleware: (app) =>
+        Effect.updateService(app, HttpServerRequest.HttpServerRequest, (request) =>
+          request.modify({ peerAddress: Option.some("127.0.0.1") }),
+        ),
+    },
   );
   try {
     expect((await handler(post("/api/hooks/id/token", "payload"))).status).toBe(404);

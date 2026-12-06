@@ -1,0 +1,199 @@
+:root {
+  --task-plan-bg: #f6f5f1;
+  --task-plan-border: rgba(0, 0, 0, 0.08);
+  --task-plan-divider: rgba(0, 0, 0, 0.07);
+  --task-plan-hover: rgba(0, 0, 0, 0.03);
+  --task-plan-header: #2c2b28;
+  --task-plan-muted: #6e6c64;
+  --task-plan-detail: #73716a;
+  --task-plan-done-fill: #6e6c65;
+  --task-plan-done-check: #f6f5f1;
+  --task-plan-title-done: #6e6c65;
+  --task-plan-track: rgba(0, 0, 0, 0.12);
+  --task-plan-active-arc: #1f1e1d;
+  --task-plan-title-active: #1f1e1d;
+  --task-plan-pending-stroke: #8a8880;
+  --task-plan-title-pending: #3d3b36;
+  --task-plan-failed-stroke: #c45552;
+  --task-plan-title-failed: #b84442;
+}
+
+.dark {
+  --task-plan-bg: #191918;
+  --task-plan-border: rgba(255, 255, 255, 0.075);
+  --task-plan-divider: rgba(255, 255, 255, 0.075);
+  --task-plan-hover: rgba(255, 255, 255, 0.035);
+  --task-plan-header: #ecebe6;
+  --task-plan-muted: #8e8c84;
+  --task-plan-detail: #828079;
+  --task-plan-done-fill: #9c9a92;
+  --task-plan-done-check: #191918;
+  --task-plan-title-done: #a8a69e;
+  --task-plan-track: rgba(255, 255, 255, 0.14);
+  --task-plan-active-arc: #e5e4de;
+  --task-plan-title-active: #ecebe6;
+  --task-plan-pending-stroke: #7c7a72;
+  --task-plan-title-pending: #d4d2ca;
+  --task-plan-failed-stroke: #d97775;
+  --task-plan-title-failed: #e5a09e;
+}
+
+[data-task-plan-card] {
+  border-radius: 12px;
+  border: 1px solid var(--task-plan-border);
+  background-color: var(--task-plan-bg);
+  color: var(--task-plan-muted);
+  font-size: 12px;
+}
+
+[data-task-plan-header] {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 18px;
+}
+
+[data-task-plan-header-trigger] {
+  border-radius: 12px;
+  transition: background-color 120ms ease;
+}
+
+[data-task-plan-header-trigger]:hover {
+  background-color: var(--task-plan-hover);
+}
+
+[data-task-plan-header-title] {
+  color: var(--task-plan-header);
+  font-weight: 500;
+}
+
+[data-task-plan-body] {
+  padding: 14px 18px;
+  border-top: 1px solid var(--task-plan-divider);
+}
+
+[data-task-plan-list] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+[data-task-plan-icon] {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+[data-task-plan-header] [data-task-plan-icon] {
+  margin-top: 0;
+}
+
+[data-task-plan-step-trigger] {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+  border-radius: 6px;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  transition: background-color 120ms ease;
+}
+
+[data-task-plan-step-trigger]:hover {
+  background-color: var(--task-plan-hover);
+}
+
+[data-task-plan-step-row] {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+[data-task-plan-step-title] {
+  min-width: 0;
+  flex: 1;
+  text-align: start;
+  font-size: 14px;
+  line-height: 1.45;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+[data-task-plan-step-title][data-status="completed"] {
+  color: var(--task-plan-title-done);
+  text-decoration: none;
+}
+
+[data-task-plan-step-title][data-status="in_progress"] {
+  color: var(--task-plan-title-active);
+  font-weight: 500;
+}
+
+[data-task-plan-step-title][data-status="pending"] {
+  color: var(--task-plan-title-pending);
+}
+
+[data-task-plan-step-title][data-status="failed"] {
+  color: var(--task-plan-title-failed);
+}
+
+[data-task-plan-step-meta] {
+  flex-shrink: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  margin-top: 2px;
+  color: var(--task-plan-muted);
+}
+
+[data-task-plan-step-sub] {
+  padding-inline-start: 26px;
+  margin-top: 2px;
+}
+
+[data-task-plan-step-detail] {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--task-plan-detail);
+}
+
+@keyframes task-plan-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes task-plan-check-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.82);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+[data-task-plan-spinner-arc] {
+  transform-origin: 8px 8px;
+  animation: task-plan-spin 0.9s linear infinite;
+}
+
+[data-task-plan-check-path] {
+  transform-origin: 8px 8px;
+  animation: task-plan-check-pop 150ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-task-plan-spinner-arc],
+  [data-task-plan-check-path] {
+    animation: none;
+  }
+}

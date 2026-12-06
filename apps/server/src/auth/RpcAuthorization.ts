@@ -111,6 +111,7 @@ export const RPC_REQUIRED_SCOPES = {
   [WS_METHODS.serverRefreshUsageRates]: AuthDiagnosticsReadScope,
   [WS_METHODS.serverReportClientActivity]: AuthOrchestrationReadScope,
   [WS_METHODS.scheduledTasksSubscribe]: AuthOrchestrationReadScope,
+  [WS_METHODS.projectMemoriesGet]: AuthOrchestrationReadScope,
   [WS_METHODS.secretsAnswerRequest]: AuthOrchestrationOperateScope,
   // Delivery logs hold request bodies, so they need the same scope as the URL.
   [WS_METHODS.scheduledTasksListWebhookDeliveries]: AuthOrchestrationOperateScope,
@@ -318,18 +319,24 @@ const MOBILE_DENIED_RPC_METHODS: ReadonlySet<string> = new Set([
   WS_METHODS.serverPrepareTriage,
   WS_METHODS.agentSessionsScan,
   WS_METHODS.agentSessionsImport,
+  WS_METHODS.projectMemoriesSave,
+  WS_METHODS.projectMemoriesPromoteToGlobal,
+  WS_METHODS.projectMemoriesExtractFromThread,
 ]);
 
 export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>, subject?: string) => {
   const scopeSet = new Set(scopes);
   return Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     if (subject === MOBILE_ACCESS_SUBJECT && MOBILE_DENIED_RPC_METHODS.has(rpc._tag)) {
-      return Effect.fail(rpcAuthorizationError(AuthTerminalOperateScope));
+      return Effect.fail(
+        rpcAuthorizationError(pairedPhoneRpcScope(rpc._tag) ?? AuthTerminalOperateScope),
+      );
     }
     const mobileScope =
       subject === MOBILE_ACCESS_SUBJECT ? pairedPhoneRpcScope(rpc._tag) : undefined;
     if (mobileScope !== undefined) {
-      return scopeSet.has(mobileScope) ? effect : Effect.fail(rpcAuthorizationError(mobileScope));
+      if (!scopeSet.has(mobileScope)) return Effect.fail(rpcAuthorizationError(mobileScope));
+      if (mobileScope !== AuthSettingsWriteScope) return effect;
     }
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     for (let i = 0; i < requiredScopes.length; i += 1) {

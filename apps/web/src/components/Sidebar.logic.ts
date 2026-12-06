@@ -23,6 +23,7 @@ import {
   scoreThreadSearch,
 } from "@coop-code/shared/paletteSearch";
 import {
+  hasSilentOnPassThreadTag,
   type ContextMenuItem,
   type EnvironmentId,
   type ResolvedKeybindingsConfig,
@@ -987,14 +988,51 @@ export function resolveWindowTitleThreadStatus(
   }
 }
 
+export interface SidebarSilentFocusInput {
+  readonly tags?: ReadonlyArray<string> | undefined;
+  readonly source?:
+    | {
+        readonly tags?: ReadonlyArray<string> | undefined;
+        readonly pendingRuntimeRequest?: unknown;
+      }
+    | undefined;
+  readonly hasPendingRuntimeRequest?: boolean | undefined;
+  readonly hasPendingApprovals?: boolean | undefined;
+  readonly hasPendingUserInput?: boolean | undefined;
+  readonly pendingSubagentRequest?: SidebarThreadSummary["pendingSubagentRequest"];
+}
+
+export function hasPendingSidebarRuntimeRequest(input: SidebarSilentFocusInput): boolean {
+  if (input.hasPendingRuntimeRequest !== undefined) return input.hasPendingRuntimeRequest;
+  return (
+    input.source?.pendingRuntimeRequest != null ||
+    Boolean(input.hasPendingApprovals) ||
+    Boolean(input.hasPendingUserInput) ||
+    input.pendingSubagentRequest != null
+  );
+}
+
+export function isSilentOnPassLiveFocusSuppressed(
+  input: SidebarSilentFocusInput,
+  status: SidebarThreadStatus,
+): boolean {
+  const tags = input.tags ?? input.source?.tags;
+  if (!hasSilentOnPassThreadTag(tags)) return false;
+  if (hasPendingSidebarRuntimeRequest(input)) return false;
+  return status !== "failed" && status !== "limited";
+}
+
 /**
  * The dot on a closed boring-sidebar folder: the most urgent state among its
  * hidden threads. Waiting threads stay quiet, like their rows.
  */
 export function resolveSidebarFolderDot(
-  threads: ReadonlyArray<ThreadStatusInput & SidebarThreadStatusInput>,
+  threads: ReadonlyArray<ThreadStatusInput & SidebarThreadStatusInput & SidebarSilentFocusInput>,
 ): "attention" | "failed" | "unread" | "working" | null {
-  const statuses = new Set(threads.map(resolveSidebarRowStatus));
+  const visible = threads.filter(
+    (thread) => !isSilentOnPassLiveFocusSuppressed(thread, resolveSidebarRowStatus(thread)),
+  );
+  const statuses = new Set(visible.map(resolveSidebarRowStatus));
   if (
     statuses.has("input") ||
     statuses.has("approval") ||
@@ -1005,7 +1043,7 @@ export function resolveSidebarFolderDot(
   }
   if (statuses.has("failed")) return "failed";
   // Rows show Done only for ready threads, so the dot follows the same rule.
-  const hasUnread = threads.some(
+  const hasUnread = visible.some(
     (thread) => resolveSidebarRowStatus(thread) === "ready" && hasUnseenCompletion(thread),
   );
   if (hasUnread) return "unread";

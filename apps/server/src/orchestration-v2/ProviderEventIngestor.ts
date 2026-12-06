@@ -1,4 +1,5 @@
 import {
+  hasReadOnlyThreadTag,
   NodeId,
   CommandId,
   OrchestrationV2DomainEvent,
@@ -22,6 +23,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlError from "effect/sql/SqlError";
 
@@ -35,7 +37,12 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
 import { makeProviderFailureTurnItem } from "@coop-code/provider-core/server/failure";
+import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import { isBlockedReadOnlyToolRequest } from "./ReadOnlyGuard.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+
+const READ_ONLY_DECLINE_FEEDBACK =
+  "Blocked by Co-op Code read-only lock: file modifications and non-allowlisted commands are forbidden.";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
@@ -587,15 +594,61 @@ export const layer: Layer.Layer<
                   nodeId: input.event.turnItem.nodeId,
                 }),
               ];
-            case "runtime_request.updated":
+            case "runtime_request.updated": {
+              const targetThreadId = input.event.threadId ?? input.threadId;
+              const request = input.event.runtimeRequest;
+              let payload = request;
+              if (request.status === "pending") {
+                const thread = yield* projections
+                  .getThread(targetThreadId)
+                  .pipe(Effect.catchCause(() => Effect.undefined));
+                if (thread !== undefined && hasReadOnlyThreadTag(thread.tags)) {
+                  const relatedItems = yield* projections
+                    .getThreadRecords(targetThreadId, ["turnItems"], {
+                      nodeIds: [request.nodeId],
+                    })
+                    .pipe(
+                      Effect.map((records) => records.turnItems),
+                      Effect.catchCause(() => Effect.succeed([])),
+                    );
+                  const cmdItem = relatedItems.find((item) => item.type === "command_execution");
+                  const approvalItem = relatedItems.find(
+                    (item) => item.type === "approval_request" && item.requestId === request.id,
+                  );
+                  const dynItem = relatedItems.find((item) => item.type === "dynamic_tool");
+                  if (
+                    isBlockedReadOnlyToolRequest({
+                      kind: request.kind,
+                      command: cmdItem?.type === "command_execution" ? cmdItem.input : undefined,
+                      prompt:
+                        approvalItem?.type === "approval_request" ? approvalItem.prompt : undefined,
+                      toolName:
+                        dynItem?.type === "dynamic_tool" ? dynItem.toolName : approvalItem?.title,
+                    })
+                  ) {
+                    const resolvedAt = yield* DateTime.now;
+                    payload = {
+                      ...request,
+                      status: "resolved",
+                      decision: "decline",
+                      ...(request.responseCapability.type === "live" &&
+                      request.responseCapability.supportsFeedback === true
+                        ? { feedback: READ_ONLY_DECLINE_FEEDBACK }
+                        : {}),
+                      resolvedAt,
+                    };
+                  }
+                }
+              }
               return [
                 yield* makeDomainEvent(input, {
                   type: "runtime-request.updated",
                   ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                  payload: input.event.runtimeRequest,
-                  nodeId: input.event.runtimeRequest.nodeId,
+                  payload,
+                  nodeId: request.nodeId,
                 }),
               ];
+            }
             case "plan.updated": {
               const occurredAt = yield* DateTime.now;
               const plan = input.event.plan;
@@ -787,6 +840,47 @@ export const layer: Layer.Layer<
           },
           (effect, input) =>
             effect.pipe(
+              Effect.tap((storedEvents) =>
+                Effect.gen(function* () {
+                  const event = input.event;
+                  if (
+                    storedEvents.length === 0 ||
+                    event.type !== "runtime_request.updated" ||
+                    event.runtimeRequest.status !== "pending"
+                  ) {
+                    return;
+                  }
+                  const runtimeRequest = event.runtimeRequest;
+                  const capability = runtimeRequest.responseCapability;
+                  if (capability.type !== "live") return;
+                  const autoDeclined = storedEvents.some(
+                    (stored) =>
+                      stored.event.type === "runtime-request.updated" &&
+                      stored.event.payload.id === runtimeRequest.id &&
+                      stored.event.payload.status === "resolved" &&
+                      stored.event.payload.decision === "decline",
+                  );
+                  if (!autoDeclined) return;
+                  const managerOpt = yield* Effect.serviceOption(
+                    ProviderSessionManager.ProviderSessionManagerV2,
+                  );
+                  if (Option.isNone(managerOpt)) return;
+                  const session = yield* managerOpt.value.get(capability.providerSessionId);
+                  if (Option.isNone(session)) return;
+                  yield* session.value
+                    .respondToRuntimeRequest({
+                      requestId: runtimeRequest.id,
+                      decision: "decline",
+                      ...(capability.supportsFeedback === true
+                        ? { feedback: READ_ONLY_DECLINE_FEEDBACK }
+                        : {}),
+                    })
+                    .pipe(
+                      Effect.ignoreCause({ log: true }),
+                      Effect.forkIn(scope, { startImmediately: true }),
+                    );
+                }).pipe(Effect.ignoreCause({ log: true })),
+              ),
               Effect.tap((storedEvents) =>
                 Effect.gen(function* () {
                   if (

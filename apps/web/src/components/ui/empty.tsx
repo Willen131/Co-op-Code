@@ -27,10 +27,18 @@ function Empty({
   );
 }
 
-function EmptyHeader({ className, ...props }: React.ComponentProps<"div">) {
+function EmptyHeader({
+  className,
+  variant = "default",
+  ...props
+}: React.ComponentProps<"div"> & { variant?: "default" | "panel" }) {
   return (
     <div
-      className={cn("flex max-w-sm flex-col items-center text-center", className)}
+      className={cn(
+        "flex max-w-sm flex-col items-center text-center",
+        variant === "panel" && "rounded-xl border border-border bg-card px-6 py-5",
+        className,
+      )}
       data-slot="empty-header"
       {...props}
     />

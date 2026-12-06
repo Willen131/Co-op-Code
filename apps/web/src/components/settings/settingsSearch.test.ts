@@ -373,13 +373,40 @@ describe("movedSettingsPath", () => {
     expect(movedSettingsPath("/settings/beta", "boring-sidebar-multiline")).toBe(
       "/settings/general",
     );
+    expect(movedSettingsPath("/settings/providers", "agent-presets")).toBe("/settings/presets");
+    expect(movedSettingsPath("/settings/projects", "project-memories")).toBe("/settings/memories");
+    expect(movedSettingsPath("/settings/presets-and-memories", "")).toBe("/settings/presets");
+    expect(movedSettingsPath("/settings/presets-and-memories", "project-memories")).toBe(
+      "/settings/memories",
+    );
   });
 
   it("leaves current pages alone", () => {
     expect(movedSettingsPath("/settings/general", "time-format")).toBeNull();
     expect(movedSettingsPath("/settings/projects", "project-defaults")).toBeNull();
+    expect(movedSettingsPath("/settings/providers", "providers")).toBeNull();
+    expect(movedSettingsPath("/settings/presets", "agent-presets")).toBeNull();
+    expect(movedSettingsPath("/settings/memories", "project-memories")).toBeNull();
     expect(movedSettingsPath("/settings/connections", "remote-environments")).toBeNull();
     expect(movedSettingsPath("/settings/appearance", "theme")).toBeNull();
     expect(movedSettingsPath("/settings/chat-browser", "chat-ai-sites")).toBeNull();
+  });
+
+  it("groups Presets & memories right below Agents & models and indexes updates & global memory", () => {
+    const labels = SETTINGS_CATEGORIES.map((category) => category.label);
+    const agentsIdx = labels.indexOf("Agents & models");
+    expect(agentsIdx).toBeGreaterThanOrEqual(0);
+    expect(labels[agentsIdx + 1]).toBe("Presets & memories");
+    const presetsAndMemories = SETTINGS_CATEGORIES[agentsIdx + 1]!;
+    expect(presetsAndMemories.paths).toEqual(["/settings/presets", "/settings/memories"]);
+    expect(SETTINGS_CATEGORIES[agentsIdx]!.paths).not.toContain("/settings/presets");
+    expect(
+      SETTINGS_CATEGORIES.find((category) => category.label === "Code & workspace")?.paths,
+    ).not.toContain("/settings/memories");
+
+    expect(searchSettings("github release upgrade").map((item) => item.id)).toContain(
+      "check-for-updates",
+    );
+    expect(searchSettings("_global.md 64kb").map((item) => item.id)).toContain("project-memories");
   });
 });

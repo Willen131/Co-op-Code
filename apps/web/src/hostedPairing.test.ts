@@ -11,18 +11,14 @@ describe("hostedPairing", () => {
     vi.unstubAllEnvs();
   });
 
-  it("reads hosted pairing host and query token parameters", () => {
+  it("ignores hosted pairing requests in the offline client", () => {
     const url = new URL("https://app.upstream.invalid/pair?host=100.64.1.2:3773&token=ABCD1234");
 
-    expect(readHostedPairingRequest(url)).toEqual({
-      host: "100.64.1.2:3773",
-      token: "ABCD1234",
-      label: "",
-    });
-    expect(hasHostedPairingRequest(url)).toBe(true);
+    expect(readHostedPairingRequest(url)).toBeNull();
+    expect(hasHostedPairingRequest(url)).toBe(false);
   });
 
-  it("prefers hash tokens so generated hosted links do not put credentials in search params", () => {
+  it("builds loopback pairing links with credentials in the hash", () => {
     vi.stubEnv("VITE_HOSTED_APP_URL", "https://preview.upstream.invalid");
 
     const url = new URL(
@@ -33,7 +29,7 @@ describe("hostedPairing", () => {
       }),
     );
 
-    expect(url.origin).toBe("https://preview.upstream.invalid");
+    expect(url.origin).toBe("http://127.0.0.1:3773");
     expect(url.pathname).toBe("/pair");
     expect(url.searchParams.get("host")).toBe("https://backend.example.com:3773");
     expect(url.searchParams.get("label")).toBe("Workstation");

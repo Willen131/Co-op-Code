@@ -1,0 +1,252 @@
+:root {
+  --activity-label-size: 13px;
+  --cmd-mono-font:
+    "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, "Sarasa Mono SC",
+    "Microsoft YaHei UI", monospace;
+  --cmd-card-bg: #f4f5f6;
+  --cmd-card-border: rgba(31, 30, 29, 0.09);
+  --cmd-card-border-error: rgba(196, 85, 82, 0.36);
+  --cmd-card-shadow: 0 1px 2px rgba(20, 30, 50, 0.04);
+  --cmd-well-bg: #eceef1;
+  --cmd-well-border: rgba(31, 30, 29, 0.07);
+  --cmd-header-text: #6e6c64;
+  --cmd-header-hover: #2d2c29;
+  --cmd-header-open: #3d3b36;
+  --cmd-prompt-color: #8a8880;
+  --cmd-stdout-text: #57554f;
+  --cmd-stderr-text: #b84442;
+  --cmd-footer-text: #8a8880;
+  --cmd-tok-cmd: #1d63b8;
+  --cmd-tok-flag: #5c5950;
+  --cmd-tok-str: #4f7755;
+  --cmd-tok-var: #a8561b;
+  --cmd-tok-type: #6d47c7;
+  --cmd-tok-op: #6f6d65;
+  --cmd-tok-comment: #85837a;
+  --cmd-tok-plain: #2c2b28;
+  --diff-pill-add-bg: rgba(46, 160, 67, 0.12);
+  --diff-pill-add-fg: #247838;
+  --diff-pill-del-bg: rgba(218, 54, 51, 0.12);
+  --diff-pill-del-fg: #b33230;
+  --diff-line-add-bg: rgba(46, 160, 67, 0.11);
+  --diff-line-del-bg: rgba(218, 54, 51, 0.11);
+  --diff-line-hunk-fg: #6d47c7;
+  --cmd-trigger-error: #b84442;
+  --cmd-trigger-warn: #a86b18;
+  --cmd-err-well-bg: #fbeeee;
+  --cmd-err-well-border: rgba(196, 85, 82, 0.25);
+  --cmd-err-well-fg: #a13533;
+  --thinking-body-fg: #66645c;
+  --thinking-rail-border: rgba(31, 30, 29, 0.12);
+  --cmd-body-prose: #383631;
+  --cmd-line-num: #98968e;
+  --cmd-badge-bg: rgba(31, 30, 29, 0.055);
+  --cmd-badge-border: rgba(31, 30, 29, 0.09);
+}
+
+.dark {
+  --cmd-card-bg: #1b1d20;
+  --cmd-card-border: rgba(255, 255, 255, 0.075);
+  --cmd-card-border-error: rgba(229, 140, 138, 0.32);
+  --cmd-card-shadow: none;
+  --cmd-well-bg: #141619;
+  --cmd-well-border: rgba(255, 255, 255, 0.055);
+  --cmd-header-text: #8e8c84;
+  --cmd-header-hover: #cccac2;
+  --cmd-header-open: #b8b6ae;
+  --cmd-prompt-color: #6e6d68;
+  --cmd-stdout-text: #9c9a94;
+  --cmd-stderr-text: #e58c8a;
+  --cmd-footer-text: #6e6d68;
+  --cmd-tok-cmd: #6cb6ff;
+  --cmd-tok-flag: #b8b5ab;
+  --cmd-tok-str: #a5d677;
+  --cmd-tok-var: #e5a97c;
+  --cmd-tok-type: #c4b5fd;
+  --cmd-tok-op: #7c7a72;
+  --cmd-tok-comment: #68665f;
+  --cmd-tok-plain: #d6d4cc;
+  --diff-pill-add-bg: rgba(165, 214, 119, 0.13);
+  --diff-pill-add-fg: #a5d677;
+  --diff-pill-del-bg: rgba(229, 140, 138, 0.13);
+  --diff-pill-del-fg: #e58c8a;
+  --diff-line-add-bg: rgba(165, 214, 119, 0.1);
+  --diff-line-del-bg: rgba(229, 140, 138, 0.1);
+  --diff-line-hunk-fg: #c4b5fd;
+  --cmd-trigger-error: #d98886;
+  --cmd-trigger-warn: #e5a97c;
+  --cmd-err-well-bg: #201515;
+  --cmd-err-well-border: rgba(229, 140, 138, 0.2);
+  --cmd-err-well-fg: #e5a09e;
+  --thinking-body-fg: #929088;
+  --thinking-rail-border: rgba(255, 255, 255, 0.08);
+  --cmd-body-prose: #c8c6be;
+  --cmd-line-num: #585650;
+  --cmd-badge-bg: rgba(255, 255, 255, 0.045);
+  --cmd-badge-border: rgba(255, 255, 255, 0.08);
+}
+
+[data-claude-mono],
+[data-claude-well-code],
+[data-claude-stdout],
+[data-claude-diff-line] {
+  font-family: var(--cmd-mono-font);
+}
+
+[data-claude-trigger] {
+  color: var(--cmd-header-text);
+  transition: color 120ms ease-out;
+}
+
+[data-claude-trigger][data-expanded="true"] {
+  color: var(--cmd-header-open);
+}
+
+:where([role="button"]:is(:hover, :focus-visible))
+  > div
+  > [data-claude-trigger]:not([data-failed], [data-warning]) {
+  color: var(--foreground);
+}
+
+[data-claude-trigger][data-failed="true"],
+[data-claude-trigger][data-failed="true"]:hover,
+[data-claude-trigger][data-failed="true"][data-expanded="true"] {
+  color: var(--cmd-trigger-error);
+}
+
+[data-claude-trigger][data-warning="true"],
+[data-claude-trigger][data-warning="true"]:hover {
+  color: var(--cmd-trigger-warn);
+}
+
+[data-claude-error-well] {
+  background-color: var(--cmd-err-well-bg);
+  border: 1px solid var(--cmd-err-well-border);
+  border-radius: 8px;
+  padding: 10px 14px;
+  color: var(--cmd-err-well-fg);
+}
+
+[data-claude-thinking-body] {
+  color: var(--thinking-body-fg);
+  font-size: var(--activity-label-size);
+  font-weight: 400;
+  line-height: 13px;
+  border-inline-start: 2px solid var(--thinking-rail-border);
+}
+
+[data-claude-badge] {
+  font-variant-numeric: tabular-nums;
+  background-color: var(--cmd-badge-bg);
+  border: 1px solid var(--cmd-badge-border);
+  color: var(--cmd-header-open);
+}
+
+[data-claude-thinking-body] > .chat-markdown {
+  font-size: inherit;
+  line-height: inherit;
+}
+
+[data-claude-card] {
+  background-color: var(--cmd-card-bg);
+  border: 1px solid var(--cmd-card-border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  box-shadow: var(--cmd-card-shadow);
+}
+
+[data-claude-card][data-error="true"] {
+  border-color: var(--cmd-card-border-error);
+}
+
+[data-claude-well] {
+  background-color: var(--cmd-well-bg);
+  border: 1px solid var(--cmd-well-border);
+  border-radius: 8px;
+  padding: 10px 14px;
+}
+
+[data-claude-well-code] {
+  font-size: 12.5px;
+  line-height: 1.62;
+}
+
+[data-claude-stdout] {
+  font-size: 12px;
+  line-height: 1.55;
+  max-height: 240px;
+}
+
+[data-claude-diff-well] {
+  max-height: 260px;
+}
+
+[data-claude-action] {
+  color: var(--cmd-header-text);
+  transition:
+    color 150ms ease,
+    background-color 150ms ease;
+}
+
+[data-claude-action]:hover {
+  color: var(--cmd-header-hover);
+  background-color: rgba(128, 126, 118, 0.12);
+}
+
+[data-claude-tok="cmd"] {
+  color: var(--cmd-tok-cmd);
+}
+[data-claude-tok="flag"] {
+  color: var(--cmd-tok-flag);
+}
+[data-claude-tok="str"] {
+  color: var(--cmd-tok-str);
+}
+[data-claude-tok="var"] {
+  color: var(--cmd-tok-var);
+}
+[data-claude-tok="type"] {
+  color: var(--cmd-tok-type);
+}
+[data-claude-tok="op"] {
+  color: var(--cmd-tok-op);
+}
+[data-claude-tok="comment"] {
+  color: var(--cmd-tok-comment);
+}
+[data-claude-tok="plain"] {
+  color: var(--cmd-tok-plain);
+}
+
+[data-claude-pill="add"] {
+  background-color: var(--diff-pill-add-bg);
+  color: var(--diff-pill-add-fg);
+}
+
+[data-claude-pill="del"] {
+  background-color: var(--diff-pill-del-bg);
+  color: var(--diff-pill-del-fg);
+}
+
+[data-claude-diff-line] {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--cmd-stdout-text);
+}
+
+[data-claude-diff-line="add"] {
+  background-color: var(--diff-line-add-bg);
+  color: var(--diff-pill-add-fg);
+}
+
+[data-claude-diff-line="del"] {
+  background-color: var(--diff-line-del-bg);
+  color: var(--diff-pill-del-fg);
+}
+
+[data-claude-diff-line="hunk"] {
+  color: var(--diff-line-hunk-fg);
+}
+[data-claude-diff-line="meta"] {
+  color: var(--cmd-footer-text);
+}

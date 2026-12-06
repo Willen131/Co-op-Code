@@ -1,10 +1,17 @@
-import type { ProviderInteractionMode } from "@coop-code/contracts";
+import {
+  type AgentPreset,
+  DEFAULT_MEMORY_MAX_BYTES,
+  type ProviderInteractionMode,
+  truncateUtf8LinesToMaxBytes,
+  truncateUtf8ToMaxBytes,
+  utf8ByteLength,
+} from "@coop-code/contracts";
 
 // Codex truncates entries over 4,000 bytes; keep each section self-contained and below that limit.
 export const COOP_CODE_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
   `## Co-op Code orchestration
 
-Ordinary coding tasks need no Co-op Code tools. For work with several verifiable milestones, use your native progress tool if available (Codex \`update_plan\`, Claude \`TodoWrite\` or \`TaskCreate\`/\`TaskUpdate\`). Record the main steps before starting, including work you delegate. Update the active step as work advances and mark it complete when verified. Skip the checklist for short tasks.
+Ordinary coding tasks need no Co-op Code tools. For any task with 3+ steps (code edits, file checks, troubleshooting, builds/tests, or explicit step-by-step requests, including local work without \`api_delegate\` or delegated work), create an ordered 3–7 step checklist before the first substantive tool call, with step 1 set to \`in_progress\`. Prefer your native plan tool (\`TodoWrite\`, \`TaskCreate\`/\`TaskUpdate\`, or \`update_plan\`); otherwise call \`task_plan\`. Skip the checklist for 1–2 step Q&A. Write each step as a concrete action + target (e.g., "List AWS-related processes", "Inspect system crash logs"); avoid vague labels like "Step 1", "Edit code", or "Summarize". Immediately mark each finished step \`completed\` and advance the next to \`in_progress\` (use \`mode: "merge"\` with \`task_plan\` for lightweight updates). Ensure all finished steps are \`completed\` before your final reply.
 
 - Subagents: use your native tool when the child uses your provider, a model it offers and no settings beyond yours (Claude \`Agent\`, \`run_in_background:false\`; Codex \`spawn_agent\`, then wait). Use \`delegate_task\` for another provider's model, user-asked settings, a separate checkout (\`isolation:"worktree"\`), or \`delegate_task\` by name. A native type on another provider's model counts too. Background agent: \`delegate_task\`, never a background \`Agent\`. Workflow only when asked.
 - Call \`orchestrator_capabilities\` once per thread, before the first \`delegate_task\`. Again only after an error or a user-named provider change. Settings go in \`target.options\`. Provider or model unavailable: say so. Never switch unasked or fall back to native tools, Workflow or CLIs. Never make a child's checkout in the shell or in \`task\`.
@@ -67,6 +74,80 @@ const COOP_CODE_ACP_PLAN_MODE_INSTRUCTIONS = `## Co-op Code interaction mode: Pl
 
 Investigate with read-only actions and do not edit files or otherwise execute the implementation. Resolve discoverable facts before asking questions. When the requirements are decision complete, return a concrete implementation plan and do not start implementing it. Treat this mode as active until Co-op Code supplies a different interaction-mode instruction.`;
 
+const CODEX_ENTRY_SAFE_MAX_BYTES = 3_950;
+
+export const COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS = `## Co-op Code read-only lock
+
+This thread is locked in strict read-only mode. Inspect files and run read-only checks only; never create, edit, move, or delete files, stage or commit Git changes, or execute mutating shell commands.`;
+
+export interface CoopOrchestrationDynamicContext {
+  readonly availablePresets?: ReadonlyArray<AgentPreset>;
+  readonly globalMemoryMarkdown?: string;
+  readonly projectMemoryMarkdown?: string;
+  readonly memoryMaxBytes?: number;
+}
+
+export function formatAvailablePresetsCatalogSection(
+  availablePresets: ReadonlyArray<AgentPreset> | undefined,
+): string | undefined {
+  if (!availablePresets || availablePresets.length === 0) return undefined;
+  const lines = availablePresets.map(
+    (preset) =>
+      `- ${preset.name} (presetId: ${preset.id}, model: ${preset.modelSelection.instanceId}/${preset.modelSelection.model}, mode: ${preset.readOnly ? "read-only" : "read-write"}, maxTokens: ${preset.maxContextTokens ?? "model-window"})`,
+  );
+  const section = [
+    "## Available Agent Presets",
+    ...lines,
+    "Relay rule 1: If a delegated child returns `relayNeeded: true` with `relayIndex < 3` and remaining work shrank, call `delegate_task` with the same `presetId`, `continueFromThreadId` set to `childThreadId`, and `relayIndex + 1`.",
+    "Relay rule 2: Stop relaying and hand back to the user once `relayIndex` reaches 3 or two consecutive batons make zero progress.",
+  ].join("\n");
+  return utf8ByteLength(section) <= CODEX_ENTRY_SAFE_MAX_BYTES
+    ? section
+    : truncateUtf8ToMaxBytes(section, CODEX_ENTRY_SAFE_MAX_BYTES);
+}
+
+export function formatGlobalMemorySection(
+  globalMemoryMarkdown: string | undefined,
+  memoryMaxBytes?: number,
+): string | undefined {
+  const trimmed = globalMemoryMarkdown?.trim();
+  if (!trimmed) return undefined;
+  const body = truncateUtf8LinesToMaxBytes(trimmed, memoryMaxBytes ?? DEFAULT_MEMORY_MAX_BYTES);
+  if (!body) return undefined;
+  return `## Global Memory\n\n${body}`;
+}
+
+export function formatProjectMemorySection(
+  projectMemoryMarkdown: string | undefined,
+  memoryMaxBytes?: number,
+): string | undefined {
+  const trimmed = projectMemoryMarkdown?.trim();
+  if (!trimmed) return undefined;
+  const body = truncateUtf8LinesToMaxBytes(trimmed, memoryMaxBytes ?? DEFAULT_MEMORY_MAX_BYTES);
+  if (!body) return undefined;
+  return `## Project Memory\n\n${body}`;
+}
+
+function dynamicOrchestrationSections(
+  context: CoopOrchestrationDynamicContext | undefined,
+): ReadonlyArray<string> {
+  if (!context) return [];
+  const presets = formatAvailablePresetsCatalogSection(context.availablePresets);
+  const globalMemory = formatGlobalMemorySection(
+    context.globalMemoryMarkdown,
+    context.memoryMaxBytes,
+  );
+  const projectMemory = formatProjectMemorySection(
+    context.projectMemoryMarkdown,
+    context.memoryMaxBytes,
+  );
+  return [
+    ...(presets ? [presets] : []),
+    ...(globalMemory ? [globalMemory] : []),
+    ...(projectMemory ? [projectMemory] : []),
+  ];
+}
+
 export interface CoopAcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasCoopMcp: boolean;
@@ -74,17 +155,21 @@ export interface CoopAcpInstructionState {
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
-export function coopAcpPromptWithInstructions(input: {
-  readonly prompt: string;
-  readonly state: CoopAcpInstructionState;
-  readonly previousState?: CoopAcpInstructionState;
-}): string {
+export function coopAcpPromptWithInstructions(
+  input: CoopOrchestrationDynamicContext & {
+    readonly prompt: string;
+    readonly state: CoopAcpInstructionState;
+    readonly previousState?: CoopAcpInstructionState;
+  },
+): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
+  const dynamicSections = dynamicOrchestrationSections(input);
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasCoopMcp === input.state.hasCoopMcp &&
-    input.previousState.hasDeviceTools === input.state.hasDeviceTools
+    input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
+    (input.previousState !== undefined || dynamicSections.length === 0)
   ) {
     return input.prompt;
   }
@@ -97,35 +182,49 @@ export function coopAcpPromptWithInstructions(input: {
           COOP_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
           ...(input.state.hasDeviceTools ? [COOP_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
           COOP_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
+          ...dynamicSections,
           COOP_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
         ]
-      : []),
+      : dynamicSections),
   ];
   return `<coop_code_instructions>\n${instructions.join("\n\n")}\n</coop_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
-const orchestrationInstructions = (hasDeviceTools: boolean) =>
-  hasDeviceTools
+const orchestrationInstructions = (
+  hasDeviceTools: boolean,
+  context?: CoopOrchestrationDynamicContext,
+) => {
+  const dynamic = dynamicOrchestrationSections(context);
+  const base = hasDeviceTools
     ? `${COOP_CODE_ORCHESTRATION_INSTRUCTIONS}\n${COOP_CODE_DEVICE_TOOL_INSTRUCTIONS}\n`
     : COOP_CODE_ORCHESTRATION_INSTRUCTIONS;
+  return dynamic.length === 0 ? base : `${base.trimEnd()}\n\n${dynamic.join("\n\n")}\n`;
+};
 
 function prependCoopOrchestrationInstructions(prompt: string, instructions: string): string {
   return `<coop_code_orchestration_instructions>${instructions.trim()}</coop_code_orchestration_instructions>\n\n<user_request>\n${prompt}\n</user_request>`;
 }
 
 /** For providers whose instructions ride on the prompt, so a compacted conversation loses them. */
-export function coopOrchestrationPrompt(input: {
-  readonly prompt: string;
-  readonly hasCoopMcp: boolean;
-  readonly hasDeviceTools: boolean;
-  readonly orchestrationDelivered: boolean;
-  readonly deviceInstructionsDelivered: boolean;
-}): string {
-  if (!input.hasCoopMcp) return input.prompt;
+export function coopOrchestrationPrompt(
+  input: CoopOrchestrationDynamicContext & {
+    readonly prompt: string;
+    readonly hasCoopMcp: boolean;
+    readonly hasDeviceTools: boolean;
+    readonly orchestrationDelivered: boolean;
+    readonly deviceInstructionsDelivered: boolean;
+  },
+): string {
+  const dynamic = dynamicOrchestrationSections(input);
+  if (!input.hasCoopMcp) {
+    return dynamic.length === 0
+      ? input.prompt
+      : prependCoopOrchestrationInstructions(input.prompt, dynamic.join("\n\n"));
+  }
   if (!input.orchestrationDelivered) {
     return prependCoopOrchestrationInstructions(
       input.prompt,
-      orchestrationInstructions(input.hasDeviceTools),
+      orchestrationInstructions(input.hasDeviceTools, input),
     );
   }
   return input.hasDeviceTools && !input.deviceInstructionsDelivered
@@ -136,6 +235,11 @@ export function coopOrchestrationPrompt(input: {
 export function coopOrchestrationSystemPrompt(
   hasCoopMcp: boolean,
   hasDeviceTools: boolean,
+  context?: CoopOrchestrationDynamicContext,
 ): string | undefined {
-  return hasCoopMcp ? orchestrationInstructions(hasDeviceTools) : undefined;
+  if (!hasCoopMcp) {
+    const dynamic = dynamicOrchestrationSections(context);
+    return dynamic.length === 0 ? undefined : dynamic.join("\n\n");
+  }
+  return orchestrationInstructions(hasDeviceTools, context);
 }

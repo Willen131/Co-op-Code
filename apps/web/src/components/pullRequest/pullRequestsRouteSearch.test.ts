@@ -1,4 +1,5 @@
 import {
+  type AnyRoute,
   createMemoryHistory,
   createRootRoute,
   createRoute,
@@ -8,37 +9,30 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { Route as PullRequestsRoute } from "../../routes/_chat.pull-requests";
 
-function matchedSearch(url: string) {
+async function legacyRedirect(url: string) {
   const root = createRootRoute();
-  const chat = createRoute({ getParentRoute: () => root, id: "_chat" });
+  const chat: AnyRoute = createRoute({ getParentRoute: () => root, id: "_chat" });
   const pullRequests = createRoute({
     getParentRoute: () => chat,
     path: "pull-requests",
+    beforeLoad: PullRequestsRoute.options.beforeLoad!,
     validateSearch: PullRequestsRoute.options.validateSearch,
   });
   const router = createRouter({
     routeTree: root.addChildren([chat.addChildren([pullRequests])]),
-    history: createMemoryHistory({ initialEntries: [url] }),
+    history: createMemoryHistory({ initialEntries: ["/"] }),
   });
-  // useSearch reads matched-route search, which can differ from URL search.
-  return router.matchRoutes(router.latestLocation).at(-1)?.search as
-    | Record<string, unknown>
-    | undefined;
+  await router.navigate({ href: url });
+  return router.state.redirect;
 }
 
-describe("pull requests route search", () => {
-  it("drops a q the URL parser turned into a number", () => {
-    expect(matchedSearch("/pull-requests?q=4089")?.q).toBeUndefined();
-    expect(matchedSearch("/pull-requests?q=true")?.q).toBeUndefined();
-  });
-
-  it("keeps a q that is text, including quoted digits", () => {
-    expect(matchedSearch("/pull-requests?q=fix")?.q).toBe("fix");
-    expect(matchedSearch("/pull-requests?q=%224089%22")?.q).toBe("4089");
-  });
-
-  it("drops an author or labels the URL parser turned into a number", () => {
-    expect(matchedSearch("/pull-requests?author=4089")?.author).toBeUndefined();
-    expect(matchedSearch("/pull-requests?labels=4089")?.labels).toBeUndefined();
-  });
+describe("legacy pull requests route", () => {
+  it.each(["", "?q=4089", "?q=true", "?q=fix", "?q=%224089%22", "?author=4089", "?labels=4089"])(
+    "redirects /pull-requests%s to the home route without retaining filters",
+    async (search) => {
+      const redirect = await legacyRedirect(`/pull-requests${search}`);
+      expect(redirect?.headers.get("Location")).toBe("/");
+      expect(redirect?.options.replace).toBe(true);
+    },
+  );
 });

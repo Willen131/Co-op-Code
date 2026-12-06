@@ -405,7 +405,7 @@ function WelcomeSection({
 }) {
   return (
     <section className="grid gap-x-10 border-b border-border/60 py-4 sm:grid-cols-[6rem_minmax(0,1fr)]">
-      <h2 className="text-sm leading-10 text-muted-foreground">{title}</h2>
+      <h2 className="text-xs leading-11 text-muted-foreground">{title}</h2>
       <div className="min-w-0">{children}</div>
     </section>
   );
@@ -678,7 +678,7 @@ function AgentsSection({
         />
       ))}
       {checking && found.length === 0 ? (
-        <p className="text-sm leading-10 text-muted-foreground">
+        <p className="px-3 text-xs leading-11 text-muted-foreground">
           <T>
             Checking <Var>{label}</Var>…
           </T>
@@ -690,7 +690,7 @@ function AgentsSection({
         </p>
       ))}
       <Collapsible open={showMore} onOpenChange={setMoreOpen}>
-        <CollapsibleTrigger className="group flex min-h-10 w-full items-center gap-3 rounded-md text-left outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
+        <CollapsibleTrigger className="group flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
           <RowIcon>
             <PlusIcon className="size-4" />
           </RowIcon>
@@ -718,7 +718,7 @@ function AgentsSection({
             ))}
           </div>
           {acpAllowed ? (
-            <div className="flex min-h-9 items-center gap-3">
+            <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 hover:bg-muted/40 focus-within:bg-muted/40">
               <RowIcon>
                 <ACPRegistryIcon className="size-4" />
               </RowIcon>
@@ -835,7 +835,7 @@ function ProjectsSection({
   if (scan.isPending && candidates.length === 0) {
     return (
       <WelcomeSection title={gt("Projects")}>
-        <p className="text-sm leading-10 text-muted-foreground">
+        <p className="px-3 text-xs leading-11 text-muted-foreground">
           <T>
             Looking for projects in your <Var>{importSourcesLabel}</Var> history…
           </T>
@@ -883,7 +883,7 @@ function ProjectsSection({
     !(selected.length === defaultKeys.length && defaultKeys.every((key) => selectedKeys.has(key)));
   return (
     <WelcomeSection title={gt("Projects")}>
-      <div className="flex min-h-10 items-center gap-3 py-1">
+      <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 py-1 hover:bg-muted/40 focus-within:bg-muted/40">
         <label className="flex min-w-0 flex-1 items-center gap-3">
           <RowIcon>
             <Checkbox
@@ -928,8 +928,7 @@ function ProjectsSection({
         ) : null}
       </div>
       {reviewing && canWrite ? (
-        // The negative margin lines the list's checkboxes up with the one above it.
-        <fieldset className="-mx-1.5 mt-1 min-w-0" disabled={isImporting}>
+        <fieldset className="mt-1 min-w-0" disabled={isImporting}>
           <div className="flex items-center justify-between gap-3 px-2 text-xs text-muted-foreground">
             <span role="status">
               {gt(
@@ -1115,7 +1114,7 @@ function AgentRow({
             getProviderSummary(provider, messages).headline)
           : (brokenMessage ?? getProviderSummary(provider, messages).headline);
   return (
-    <div className={cn("flex items-center gap-3", compact ? "min-h-9" : "min-h-10 py-1")}>
+    <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 py-1 has-[button]:hover:bg-muted/40 focus-within:bg-muted/40">
       <RowIcon>
         <ProviderInstanceIcon
           driverKind={provider.driver}
@@ -1651,7 +1650,7 @@ function ImportCandidateList({
       ))}
       {other.length > 0 ? (
         <Collapsible>
-          <div className="flex items-center gap-2.5 rounded-md px-2 py-1.5 hover:bg-muted/40">
+          <div className="flex min-h-11 items-center gap-2.5 rounded-lg px-3 py-1.5 hover:bg-muted/40 focus-within:bg-muted/40">
             <Checkbox
               checked={otherSelected === other.length}
               indeterminate={otherSelected > 0 && otherSelected < other.length}
@@ -1718,7 +1717,7 @@ function ImportRepositoryGroup({
   }
   return (
     <Collapsible defaultOpen>
-      <div className="flex items-center gap-2.5 rounded-md px-2 py-1.5 hover:bg-muted/40">
+      <div className="flex min-h-11 items-center gap-2.5 rounded-lg px-3 py-1.5 hover:bg-muted/40 focus-within:bg-muted/40">
         <Checkbox
           checked={selectedCount === keys.length}
           indeterminate={selectedCount > 0 && selectedCount < keys.length}
@@ -1784,8 +1783,8 @@ function ImportCandidateRow({
   return (
     <label
       className={cn(
-        "flex cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 hover:bg-muted/40 has-disabled:cursor-default",
-        nested && "pl-8",
+        "flex min-h-11 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-1.5 hover:bg-muted/40 focus-within:bg-muted/40 has-disabled:cursor-default",
+        nested && "ps-9",
       )}
     >
       <Checkbox checked={checked} onCheckedChange={(value) => onCheckedChange(value === true)} />
@@ -1799,7 +1798,7 @@ function ImportCandidateRow({
           {path !== undefined ? (
             <ProjectPathText
               path={path}
-              className={label === undefined ? "text-xs" : "text-2xs text-muted-foreground"}
+              className={label === undefined ? "text-xs" : "text-xs text-muted-foreground"}
             />
           ) : null}
         </TooltipTrigger>
@@ -1870,7 +1869,7 @@ function CliPathSetup() {
   const setup = state?.pathSetup;
   if (!setup) return null;
   return (
-    <div className="flex min-h-10 items-center gap-3">
+    <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 py-1 has-[button]:hover:bg-muted/40 focus-within:bg-muted/40">
       <RowIcon>
         <TerminalIcon className="size-4" />
       </RowIcon>

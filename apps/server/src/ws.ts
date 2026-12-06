@@ -116,6 +116,7 @@ import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts"
 import * as ThreadMessageIntake from "./orchestration-v2/ThreadMessageIntake.ts";
 import * as DocumentText from "./provider/DocumentText.ts";
 import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
+import * as ProjectMemories from "./memory/ProjectMemoryService.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import {
   bufferShellLiveStream,
@@ -1405,6 +1406,7 @@ export const layerWsRpc = (
       const threadViewers = yield* ThreadViewers.ThreadViewers;
       const providerSessionManager = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const scheduledTasks = yield* ScheduledTasks.ScheduledTaskService;
+      const projectMemories = yield* ProjectMemories.ProjectMemoryService;
       const secretRequests = yield* SecretRequests.SecretRequests;
       const pullRequests = yield* PullRequestService.PullRequestService;
       const issues = yield* IssueService.IssueService;
@@ -2253,6 +2255,12 @@ export const layerWsRpc = (
           Effect.annotateCurrentSpan({ "scheduled_task.id": input.id }).pipe(
             Effect.andThen(scheduledTasks.getWebhookDelivery(input)),
           ),
+        [WS_METHODS.projectMemoriesGet]: (input) => projectMemories.get(input),
+        [WS_METHODS.projectMemoriesSave]: (input) => projectMemories.save(input),
+        [WS_METHODS.projectMemoriesPromoteToGlobal]: (input) =>
+          projectMemories.promoteToGlobal(input),
+        [WS_METHODS.projectMemoriesExtractFromThread]: (input) =>
+          projectMemories.extractFromThread(input),
         [WS_METHODS.serverProbe]: (_input) => Effect.succeed({}),
         [WS_METHODS.serverGetConfig]: (_input) =>
           loadServerConfig({

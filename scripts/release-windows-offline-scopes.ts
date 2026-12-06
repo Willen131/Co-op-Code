@@ -116,7 +116,6 @@ export const caseScopes: CaseScope[] = [
         "a newer client still replaces an older managed server",
       ]),
       ...inSuite("SSH launch during desktop update", [
-        "archive launcher reuses the replacement without host Node",
         "reuses recorded managed server without runtime metadata or an update wait",
         "reuses recorded external server without runtime metadata or an update wait",
         "preserves malformed markers without waiting",
@@ -128,8 +127,7 @@ export const caseScopes: CaseScope[] = [
         "waits across the eight-second installer gap and reuses the replacement server",
         "keeps waiting while a stale runtime record points at a dead port",
         "starts a server when the marker expires without a replacement becoming ready",
-        "waits for a boot service between two servers (archive: false)",
-        "waits for a boot service between two servers (archive: true)",
+        "waits for a boot service between two servers",
         "fails without starting a second server when the home's owner never answers",
         "starts immediately without a marker",
       ]),
@@ -500,14 +498,6 @@ export const caseScopes: CaseScope[] = [
       "holds a launch PR link until project discovery settles, then opens the PR view",
       "holds a launch PR link with Local environment disabled until discovery settles",
     ],
-  },
-  {
-    file: "apps/web/src/components/pullRequest/pullRequestsRouteSearch.test.ts",
-    reason: "The standalone /pull-requests route redirects to / before consuming search filters.",
-    names: inSuite("pull requests route search", [
-      "drops a q the URL parser turned into a number",
-      "drops an author or labels the URL parser turned into a number",
-    ]),
   },
   {
     file: "apps/server/src/auth/EnvironmentAuthAdmin.test.ts",

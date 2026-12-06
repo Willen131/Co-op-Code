@@ -79,14 +79,16 @@ async function main() {
   // oxlint-disable-next-line coop/no-global-process-runtime -- The release gate must probe its actual Windows token and filesystem.
   if (process.platform !== "win32") throw new Error("Run this gate on Windows.");
   process.chdir(root);
-  const parent = NodePath.join(root, ".coop-code");
+  const parent = NodePath.resolve(
+    process.env.COOP_CODE_OFFLINE_GATE_DIR ?? NodePath.join(root, ".coop-code"),
+  );
   NodeFS.mkdirSync(parent, { recursive: true });
   const fullRun = !values.list && !values.preflight && !checkSelection && !values.file;
   const output =
     values.report ?? (fullRun ? NodePath.join(parent, "windows-offline-result.json") : undefined);
-  let reportPath: string | undefined;
-  if (output !== undefined) {
-    const path = NodePath.resolve(root, output);
+  let reportPath = output;
+  if (values.report !== undefined) {
+    const path = NodePath.resolve(root, values.report);
     const parent = NodeFS.realpathSync(NodePath.dirname(path));
     const relative = relativePath(root, parent);
     if (relative === ".." || relative.startsWith("../") || NodePath.isAbsolute(relative))
@@ -160,7 +162,7 @@ async function main() {
     run: true,
     watch: false,
     allowOnly: false,
-    maxWorkers: 5,
+    maxWorkers: 2,
     ...(values.preflight
       ? { project: ["root", "@coop-code/server"], testNamePattern: new RegExp(testNames.join("|")) }
       : {}),
@@ -226,11 +228,29 @@ async function main() {
         for (const name of missingNames) issues.push(`Stale exclusion: ${file} > ${name}`);
       }
     }
-    const result = checkSelection
-      ? await vitest.collectTests(specs)
-      : await vitest.runTestSpecifications(specs);
-    const unhandledErrors = [...(baseline?.unhandledErrors ?? []), ...result.unhandledErrors];
-    const testModules = result.testModules;
+    const results = [];
+    if (checkSelection) {
+      results.push(await vitest.collectTests(specs));
+    } else {
+      const nodeSpecs = specs.filter((spec) => !spec.project.config.browser.enabled);
+      if (nodeSpecs.length) results.push(await vitest.runTestSpecifications(nodeSpecs));
+      // Long-lived Chromium renderers can disconnect before the final files create their testers.
+      const browserSpecs = specs.filter((spec) => spec.project.config.browser.enabled);
+      const batchSize = 120;
+      for (let start = 0; start < browserSpecs.length; start += batchSize) {
+        const batch = browserSpecs.slice(start, start + batchSize);
+        results.push(await vitest.runTestSpecifications(batch));
+        for (const project of new Set(batch.map((spec) => spec.project))) {
+          await project.browser?.closeBrowserProvider();
+        }
+      }
+    }
+    const unhandledErrors = [
+      ...(baseline?.unhandledErrors ?? []),
+      ...results.flatMap((result) => result.unhandledErrors),
+    ];
+    // Vitest returns cumulative module state, but clears unhandled errors between runs.
+    const testModules = results.at(-1)!.testModules;
     const missing = new Set(specs.map((spec) => spec.taskId));
     const totals = { passed: 0, failed: 0, pending: 0, skipped: 0, excluded: 0 };
     const modules = testModules.map((mod) => {

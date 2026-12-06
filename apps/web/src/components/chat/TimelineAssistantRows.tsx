@@ -32,7 +32,7 @@ import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../times
 import { readThreadTurnItems } from "../../state/entities";
 import { useV2ItemSupport } from "../../state/v2ItemSupport";
 import { TimelineRowCtx, TimelineRowActivityCtx, type TimelineRow } from "./timelineRowContext";
-import { MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
+import { ActivityStatusDot, MESSAGE_HEADING_LEVEL, MessageAuthorHeading } from "./TimelineRowParts";
 import { useAtomValue } from "@effect/atom-react";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { vcsEnvironment } from "../../state/vcs";
@@ -83,6 +83,11 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
             />
           </AssistantCitationSource>
         </div>
+        {row.message.streaming && (
+          <div className="flex h-4 items-center text-muted-foreground">
+            <ActivityStatusDot />
+          </div>
+        )}
         {ctx.onOpenTurnDiff ? (
           <AssistantChangedFilesSection
             turnSummary={row.assistantTurnDiffSummary}
@@ -173,8 +178,8 @@ function AssistantForkButton({
         render={
           <Button
             type="button"
-            size="xs"
-            variant="ghost"
+            size="icon-xs"
+            variant="ghost-muted"
             disabled={busy}
             onClick={() => {
               setBusy(true);
@@ -186,7 +191,7 @@ function AssistantForkButton({
           />
         }
       >
-        <GitForkIcon className={cn("size-3", busy && "animate-pulse")} />
+        <GitForkIcon className="size-3.5" />
       </TooltipTrigger>
       <TooltipPopup side="top">
         <T>Fork from this response</T>
@@ -235,10 +240,10 @@ function AssistantMessageMeta({
   return (
     <div
       className={cn(
-        "flex items-center gap-2 text-xs tabular-nums transition-opacity duration-200",
+        "flex items-center gap-1.5 text-xs tabular-nums motion-safe:transition-opacity",
         alwaysVisible
           ? "opacity-100"
-          : "opacity-0 pointer-coarse:opacity-100 focus-within:opacity-100 group-hover/assistant:opacity-100",
+          : "opacity-0 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100 group-focus-within/assistant:opacity-100 group-hover/assistant:opacity-100",
         className,
       )}
     >
@@ -309,14 +314,14 @@ function AssistantReplyButton({ message, itemId }: { message: ChatMessage; itemI
         render={
           <Button
             type="button"
-            size="xs"
+            size="icon-xs"
             variant="ghost-muted"
             onClick={reply}
             aria-label={gt("Reply to this response")}
           />
         }
       >
-        <ReplyIcon className="size-3" />
+        <ReplyIcon className="size-3.5" />
       </TooltipTrigger>
       <TooltipPopup side="top">
         <T>Reply to this response</T>

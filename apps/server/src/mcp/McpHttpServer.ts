@@ -75,6 +75,8 @@ import * as WorktreeMcpService from "./WorktreeMcpService.ts";
 import * as PullRequestsHandlers from "./toolkits/pullRequests/handlers.ts";
 import * as ToolSearchHandlers from "./toolkits/toolSearch/handlers.ts";
 import { ToolSearchToolkit } from "./toolkits/toolSearch/tools.ts";
+import * as TaskPlanHandlers from "./toolkits/taskPlan/handlers.ts";
+import { TaskPlanToolkit } from "./toolkits/taskPlan/tools.ts";
 import { PullRequestsToolkit } from "./toolkits/pullRequests/tools.ts";
 import * as IssuesHandlers from "./toolkits/issues/handlers.ts";
 import { IssuesToolkit } from "./toolkits/issues/tools.ts";
@@ -1127,6 +1129,8 @@ export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandl
 
 const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
 
+export const layerTaskPlanToolkit = toolkitRegistration(TaskPlanToolkit, TaskPlanHandlers.layer);
+
 const layerWorktreeToolkitRegistration = toolkitRegistration(
   WorktreeToolkit,
   WorktreeHandlers.layer,
@@ -1268,5 +1272,5 @@ export const layerApiDelegation = toolkitRegistration(
 );
 
 export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerApiDelegation),
+  Layer.mergeAll(layerTools, layerToolSearch, layerApiDelegation, layerTaskPlanToolkit),
 );

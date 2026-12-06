@@ -690,25 +690,29 @@ export function dedupeShellEnrichment<E, R>(
   });
 }
 
+function markedShellSnapshot(
+  snapshot: OrchestrationV2ShellSnapshot,
+  resolvedRoots: ReadonlySet<string>,
+): Extract<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }> {
+  return {
+    kind: "snapshot",
+    snapshot: {
+      ...snapshot,
+      projects: snapshot.projects.filter((project) => resolvedRoots.has(project.workspaceRoot)),
+      threads: [],
+      archivedThreads: [],
+    },
+    resolvedRepositoryIdentityRoots: [...resolvedRoots],
+  };
+}
+
 export function shellStreamItemFromEnrichmentRefresh(input: {
   readonly snapshot: OrchestrationV2ShellSnapshot;
   readonly changes: ReadonlyArray<{ readonly workspaceRoot: string }>;
 }): Extract<OrchestrationV2ShellStreamItem, { readonly kind: "snapshot" }> {
-  const resolvedRepositoryIdentityRoots = [
-    ...new Set(input.changes.map((change) => change.workspaceRoot)),
-  ];
-  return {
-    kind: "snapshot",
-    snapshot: {
-      ...input.snapshot,
-      projects: input.snapshot.projects.filter((project) =>
-        resolvedRepositoryIdentityRoots.includes(project.workspaceRoot),
-      ),
-      threads: [],
-      archivedThreads: [],
-    },
-    resolvedRepositoryIdentityRoots,
-  };
+  const resolvedRoots = new Set<string>();
+  for (const change of input.changes) resolvedRoots.add(change.workspaceRoot);
+  return markedShellSnapshot(input.snapshot, resolvedRoots);
 }
 
 export function shellStreamItemsFromInitialSnapshot(input: {
@@ -722,21 +726,8 @@ export function shellStreamItemsFromInitialSnapshot(input: {
   if (input.resolvedRepositoryIdentityRoots.length === 0) {
     return [authoritative];
   }
-  return [
-    authoritative,
-    {
-      kind: "snapshot" as const,
-      snapshot: {
-        ...input.snapshot,
-        projects: input.snapshot.projects.filter((project) =>
-          input.resolvedRepositoryIdentityRoots.includes(project.workspaceRoot),
-        ),
-        threads: [],
-        archivedThreads: [],
-      },
-      resolvedRepositoryIdentityRoots: [...new Set(input.resolvedRepositoryIdentityRoots)],
-    },
-  ];
+  const resolvedRoots = new Set(input.resolvedRepositoryIdentityRoots);
+  return [authoritative, markedShellSnapshot(input.snapshot, resolvedRoots)];
 }
 
 export function shellStreamItemsFromResumeSnapshot(input: {

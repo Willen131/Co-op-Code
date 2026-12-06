@@ -9,14 +9,8 @@ import type { EnvironmentId, ProviderOptionDescriptor, RuntimeMode } from "@coop
 import type { EffortDisplay } from "@coop-code/contracts/settings";
 import { getProviderOptionCurrentLabel } from "@coop-code/shared/model";
 import { msg, T, useGT, useMessages } from "gt-react";
-import {
-  RotateCcwIcon,
-  CheckIcon,
-  ChevronRightIcon,
-  ChevronUpIcon,
-  WorkflowIcon,
-} from "lucide-react";
-import { type KeyboardEvent, type ReactNode, use, useRef, useState } from "react";
+import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon } from "lucide-react";
+import { type KeyboardEvent, type ReactNode, type RefObject, use, useRef, useState } from "react";
 
 import {
   hasEnabledDelegationTarget,
@@ -40,6 +34,8 @@ import { ComposerControl, type ComposerControlSize } from "./ComposerControl";
 import { ComposerPermissionsSection, type RuntimeModeOption } from "./ComposerFooterControls";
 import { composerFloatingLayerProps, focusCheckedPermission } from "./composerEventScope";
 import { EffortGlyph, FastBolt, resolveEffortGlyph } from "./EffortGlyph";
+import { CodexReasoningPopover } from "./CodexReasoningPopover";
+import { formatCodexEffortLabel, isUltraReasoningEffort } from "./codexEffortLabels";
 import { DockedPickerContext } from "./ProviderModelPicker";
 import {
   getTraitsSectionVisibility,
@@ -102,10 +98,17 @@ export function describeComposerEffort(
   size: ComposerControlSize,
   resolve: MessageResolver = m,
   separateSlider = false,
-): { suffix: ReactNode; detail: string | null; slider?: SelectDescriptor } {
-  if (!traits) return { suffix: null, detail: null };
+  leadingFastBolt = false,
+): {
+  suffix: ReactNode;
+  detail: string | null;
+  slider?: SelectDescriptor;
+  reasoningDescriptor?: SelectDescriptor;
+  fastMode: boolean;
+} {
+  if (!traits) return { suffix: null, detail: null, fastMode: false };
   const visibility = getTraitsSectionVisibility({ ...traits, resolve });
-  if (!visibility.hasAnyControls) return { suffix: null, detail: null };
+  if (!visibility.hasAnyControls) return { suffix: null, detail: null, fastMode: false };
   const modelSelection =
     traits.instanceId && traits.model
       ? { instanceId: traits.instanceId, model: traits.model, options: traits.modelOptions ?? [] }
@@ -126,17 +129,15 @@ export function describeComposerEffort(
     columnControls(visibility.selectDescriptors, visibility.booleanDescriptors).effort
       ?.descriptor ?? null;
   const ultrathink = visibility.ultrathinkPromptControlled && reasoning === primary;
-  const glyph =
+  const selectedReasoningId =
     reasoning?.type === "select"
-      ? resolveEffortGlyph(
-          reasoning,
-          ultrathink
-            ? "ultrathink"
-            : getDescriptorStringValue(reasoning, modelSelection, traits.reportedModelSelection),
-        )
+      ? ultrathink
+        ? "ultrathink"
+        : getDescriptorStringValue(reasoning, modelSelection, traits.reportedModelSelection)
       : null;
-  // Workflow levels such as Ultracode always show their name; the setting names every level.
-  const word = glyph
+  const glyph =
+    reasoning?.type === "select" ? resolveEffortGlyph(reasoning, selectedReasoningId) : null;
+  const rawWord = glyph
     ? (glyph.special ?? (effortDisplay === "label" ? glyph.label : null))
     : !reasoning
       ? null
@@ -151,7 +152,14 @@ export function describeComposerEffort(
               modelSelection,
               traits.reportedModelSelection,
             ) ?? (reasoning.id === "thinking" ? reasoning.label : null));
+  const word =
+    rawWord && reasoning?.type === "select" && !ultrathink
+      ? formatCodexEffortLabel(selectedReasoningId ?? rawWord, resolve)
+      : rawWord;
+  const ultraTail =
+    isUltraReasoningEffort(selectedReasoningId) || isUltraReasoningEffort(rawWord ?? undefined);
   const fast = display.speedLabel === "Fast" || display.speedLabel === "Ultrafast";
+  const trailingFast = fast && !leadingFastBolt;
   // Agent options such as modes live in the picker; the trigger adds only the context window.
   const contextWindow =
     visibility.contextWindowDescriptor &&
@@ -160,27 +168,37 @@ export function describeComposerEffort(
       modelSelection,
       traits.reportedModelSelection,
     );
-  const slider =
-    separateSlider &&
-    effortDisplay === "bars" &&
+  const reasoningDescriptor =
     !visibility.modelIsUnavailable &&
     !ultrathink &&
     reasoning?.type === "select" &&
     selectableProviderOptionChoices(reasoning).length > 1 &&
-    selectableProviderOptionChoices(reasoning).some(
-      (option) =>
-        option.id ===
-        getDescriptorStringValue(reasoning, modelSelection, traits.reportedModelSelection),
-    )
+    selectableProviderOptionChoices(reasoning).some((option) => option.id === selectedReasoningId)
       ? reasoning
       : undefined;
-  if (slider && !fast && !display.ultracode && !contextWindow)
-    return { suffix: null, detail: display.label, slider };
-  if (!word && !glyph && !fast && !display.ultracode && !contextWindow)
-    return { suffix: null, detail: display.label };
+  const slider = separateSlider && effortDisplay === "bars" ? reasoningDescriptor : undefined;
+  if (slider && !trailingFast && !display.ultracode && !contextWindow) {
+    return {
+      suffix: null,
+      detail: display.label,
+      slider,
+      ...(reasoningDescriptor ? { reasoningDescriptor } : {}),
+      fastMode: fast,
+    };
+  }
+  if (!word && !glyph && !trailingFast && !display.ultracode && !contextWindow) {
+    return {
+      suffix: null,
+      detail: display.label,
+      ...(reasoningDescriptor ? { reasoningDescriptor } : {}),
+      fastMode: fast,
+    };
+  }
   return {
     detail: display.label,
     ...(slider ? { slider } : {}),
+    ...(reasoningDescriptor ? { reasoningDescriptor } : {}),
+    fastMode: fast,
     suffix: (
       <span
         className={cn(
@@ -190,13 +208,18 @@ export function describeComposerEffort(
         )}
       >
         {slider ? null : word ? (
-          <span data-composer-control-label className="max-w-24 truncate">
+          <span
+            data-composer-control-label
+            data-composer-effort-tail=""
+            data-ultra={ultraTail ? "true" : undefined}
+            className="max-w-24 truncate"
+          >
             {word}
           </span>
         ) : glyph ? (
           <EffortGlyph count={glyph.count} filled={glyph.filled} size={size} />
         ) : null}
-        {fast ? <FastBolt ultra={display.speedLabel === "Ultrafast"} /> : null}
+        {trailingFast ? <FastBolt ultra={display.speedLabel === "Ultrafast"} /> : null}
         {display.ultracode ? (
           <WorkflowIcon aria-hidden="true" data-composer-control-icon className="size-3" />
         ) : null}
@@ -316,9 +339,7 @@ function EffortLevels(props: { traits: TraitsSelectionInput; bars?: boolean | un
     effort?.descriptor.id === traits.primarySelectDescriptor?.id && traits.ultrathinkInBodyText;
   return (
     <>
-      {effort ? (
-        <EffortRows control={effort} traits={traits} locked={locked} bars={props.bars} />
-      ) : null}
+      {effort ? <EffortRows control={effort} traits={traits} locked={locked} /> : null}
       {others.length > 0 ? (
         <div
           className={cn("flex flex-col gap-0.5", effort && "mt-1 border-t border-border/70 pt-1")}
@@ -348,6 +369,117 @@ function EffortLevels(props: { traits: TraitsSelectionInput; bars?: boolean | un
 
 type TraitsSelection = ReturnType<typeof useTraitsSelection>;
 
+function CodexTraitsReasoningContent(props: {
+  input: TraitsSelectionInput;
+  descriptor: SelectDescriptor;
+  modelName?: string | null | undefined;
+  onOpenModels?: (() => void) | undefined;
+}) {
+  const traits = useTraitsSelection(props.input);
+  const resolve = useMessages();
+  const choices = selectableProviderOptionChoices(props.descriptor);
+  const value = traits.selectValue(props.descriptor);
+  const defaultOption = choices.find((entry) => entry.isDefault) ?? choices[0];
+  const levels = choices.map((choice) => ({
+    id: choice.id,
+    label: formatCodexEffortLabel(choice.id, resolve),
+    isDefault: choice.isDefault,
+    isUltra: isUltraReasoningEffort(choice.id) || isUltraReasoningEffort(choice.label),
+  }));
+  const speed = traits.selectDescriptors.find((d) => d.id === "serviceTier");
+  const tiers = speed ? selectableProviderOptionChoices(speed) : [];
+  const fastChoice = tiers.find(
+    (tier) => tier.id === "fast" || tier.id === "priority" || tier.id === "ultrafast",
+  );
+  const standardChoice =
+    tiers.find((tier) => tier.id === "standard" || tier.id === "default") ??
+    tiers.find((tier) => tier.id !== fastChoice?.id && (tier.isDefault || tiers.length === 2));
+  const tierSwitch =
+    speed && tiers.length >= 2 && fastChoice && standardChoice
+      ? { speed, fast: fastChoice, standard: standardChoice }
+      : null;
+  const toggle = traits.fastModeDescriptor;
+  const fastModeSupported = Boolean(tierSwitch || toggle);
+  const currentSpeedId = tierSwitch ? traits.selectValue(tierSwitch.speed) : null;
+  const fastEnabled = tierSwitch
+    ? currentSpeedId === tierSwitch.fast.id || currentSpeedId === "ultrafast"
+    : toggle?.currentValue === true;
+
+  return (
+    <CodexReasoningPopover
+      levels={levels}
+      selectedLevelId={value}
+      defaultLevelId={defaultOption?.id}
+      onSelectLevel={(levelId) => traits.changeSelect(props.descriptor, levelId)}
+      fastMode={fastEnabled}
+      fastModeSupported={fastModeSupported}
+      onToggleFastMode={() => {
+        if (tierSwitch) {
+          traits.changeSelect(
+            tierSwitch.speed,
+            fastEnabled ? tierSwitch.standard.id : tierSwitch.fast.id,
+          );
+        } else if (toggle) {
+          traits.changeBoolean(toggle.id, !fastEnabled);
+        }
+      }}
+      onReset={() => {
+        const updates: Array<{ id: string; value: string | boolean }> = [];
+        if (defaultOption && defaultOption.id !== value) {
+          updates.push({ id: props.descriptor.id, value: defaultOption.id });
+        }
+        if (fastEnabled) {
+          if (tierSwitch) updates.push({ id: tierSwitch.speed.id, value: tierSwitch.standard.id });
+          else if (toggle) updates.push({ id: toggle.id, value: false });
+        }
+        traits.changeMany(updates);
+      }}
+      modelName={props.modelName}
+      onOpenModels={props.onOpenModels}
+      ariaLabel={props.descriptor.label}
+    />
+  );
+}
+
+export function ComposerCodexReasoningPopover(props: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  anchor: RefObject<HTMLElement | null>;
+  align?: "start" | "center" | "end" | undefined;
+  input: TraitsSelectionInput;
+  descriptor: SelectDescriptor;
+  onOpenModels: () => void;
+}) {
+  const gt = useGT();
+  const model =
+    props.input.models.find((candidate) => candidate.slug === props.input.model)?.name ??
+    props.input.model;
+  return (
+    <Popover open={props.open} onOpenChange={props.onOpenChange}>
+      <PopoverPopup
+        {...composerFloatingLayerProps}
+        anchor={props.anchor}
+        side="top"
+        align={props.align ?? "start"}
+        sideOffset={8}
+        padding="none"
+        touchBackdrop
+        aria-label={gt("Reasoning effort")}
+      >
+        <CodexTraitsReasoningContent
+          input={props.input}
+          descriptor={props.descriptor}
+          modelName={model}
+          onOpenModels={() => {
+            props.onOpenChange(false);
+            props.onOpenModels();
+          }}
+        />
+      </PopoverPopup>
+    </Popover>
+  );
+}
+
 export function ComposerEffortSlider({
   input,
   descriptor,
@@ -365,7 +497,9 @@ export function ComposerEffortSlider({
   const traits = useTraitsSelection(input);
   const gt = useGT();
   const resolve = useMessages();
-  const value = traits.currentLabel(descriptor) ?? descriptor.label;
+  const rawValue = traits.currentLabel(descriptor) ?? descriptor.label;
+  const selectedId = traits.selectValue(descriptor);
+  const displayValue = formatCodexEffortLabel(selectedId || rawValue, resolve);
   const model =
     input.models.find((candidate) => candidate.slug === input.model)?.name ?? input.model;
   return (
@@ -375,24 +509,23 @@ export function ComposerEffortSlider({
           <ComposerControl
             size={size}
             disabled={disabled}
-            aria-label={`${descriptor.label}: ${value}`}
+            aria-label={`${descriptor.label}: ${rawValue}`}
           />
         }
       >
-        {effortLabel(value, resolve)}
+        {displayValue}
       </PopoverTrigger>
       <PopoverPopup
         {...composerFloatingLayerProps}
         side="top"
-        width="sm"
-        padding="compact"
+        sideOffset={8}
+        padding="none"
+        touchBackdrop
         aria-label={gt("Reasoning effort")}
       >
-        <EffortRows
-          control={{ kind: "select", descriptor }}
-          traits={traits}
-          locked={false}
-          bars
+        <CodexTraitsReasoningContent
+          input={input}
+          descriptor={descriptor}
           modelName={model}
           onOpenModels={
             onOpenModels
@@ -408,25 +541,7 @@ export function ComposerEffortSlider({
   );
 }
 
-const LEVEL_NAMES: Record<string, string> = {
-  low: msg("Low", { $context: "reasoning level" }),
-  medium: msg("Medium", { $context: "reasoning level" }),
-  high: msg("High", { $context: "reasoning level" }),
-  xhigh: msg("Extra High", { $context: "reasoning level" }),
-};
-function effortLabel(label: string, resolve: MessageResolver) {
-  const key = LEVEL_NAMES[label.toLowerCase().replace("extra high", "xhigh")];
-  return key ? resolve(key) : label;
-}
-
-function EffortRows(props: {
-  control: ColumnControl;
-  traits: TraitsSelection;
-  locked: boolean;
-  bars?: boolean | undefined;
-  modelName?: string | null | undefined;
-  onOpenModels?: (() => void) | undefined;
-}) {
+function EffortRows(props: { control: ColumnControl; traits: TraitsSelection; locked: boolean }) {
   const gt = useGT();
   const messages = useMessages();
   const { control, traits } = props;
@@ -453,135 +568,8 @@ function EffortRows(props: {
   const { locked } = props;
   const value = traits.selectValue(control.descriptor);
   const choices = selectableProviderOptionChoices(control.descriptor);
-  // An "Ultrathink:" prefix selects a level the column does not offer.
   const index = choices.findIndex((option) => option.id === value);
   const shown = index >= 0;
-  if (props.bars && !locked && shown && choices.length > 1) {
-    const option = choices[index]!;
-    const defaultOption = choices.find((entry) => entry.isDefault);
-    const percent = (100 * index) / (choices.length - 1);
-    const label = effortLabel(option.label, messages);
-    const speed = traits.selectDescriptors.find((d) => d.id === "serviceTier");
-    const tiers = speed ? selectableProviderOptionChoices(speed) : [];
-    const fast = tiers.find((tier) => tier.id === "fast" || tier.id === "priority");
-    const standard =
-      tiers.find((tier) => tier.id === "standard" || tier.id === "default") ??
-      tiers.find((tier) => tier.id !== fast?.id && (tier.isDefault || tiers.length === 2));
-    const toggle = traits.fastModeDescriptor;
-    const tierSwitch =
-      speed && tiers.length >= 2 && fast && standard ? { speed, fast, standard } : null;
-    const fastEnabled = tierSwitch
-      ? traits.selectValue(tierSwitch.speed) === tierSwitch.fast.id
-      : toggle?.currentValue === true;
-    return (
-      <div className="effort-slider-card">
-        {tierSwitch || toggle ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <button
-                  type="button"
-                  className="effort-slider-speed"
-                  aria-label={tierSwitch?.fast.label ?? toggle?.label}
-                  aria-pressed={fastEnabled}
-                  onClick={() => {
-                    if (tierSwitch)
-                      traits.changeSelect(
-                        tierSwitch.speed,
-                        fastEnabled ? tierSwitch.standard.id : tierSwitch.fast.id,
-                      );
-                    else if (toggle) traits.changeBoolean(toggle.id, !fastEnabled);
-                  }}
-                >
-                  <FastBolt ultra={false} />
-                </button>
-              }
-            />
-            <TooltipPopup side="top" role="tooltip">
-              <div>
-                <div>{tierSwitch?.fast.label ?? toggle?.label}</div>
-                <div className="opacity-70">{gt("Higher usage")}</div>
-              </div>
-            </TooltipPopup>
-          </Tooltip>
-        ) : null}
-        <strong>{label}</strong>
-        {props.modelName && (
-          <div className="truncate text-xs text-muted-foreground">
-            {props.onOpenModels ? (
-              <button
-                type="button"
-                className="inline-flex max-w-full cursor-pointer items-center"
-                onClick={props.onOpenModels}
-              >
-                <span className="truncate">{props.modelName}</span>
-                <ChevronRightIcon size={12} />
-              </button>
-            ) : (
-              props.modelName
-            )}
-          </div>
-        )}
-        {defaultOption && (
-          <button
-            type="button"
-            className="effort-slider-reset"
-            aria-label={gt("Reset to default")}
-            disabled={defaultOption.id === value}
-            onClick={() => traits.changeSelect(control.descriptor, defaultOption.id)}
-          >
-            <RotateCcwIcon size={14} />
-          </button>
-        )}
-        <div
-          className="effort-slider-track"
-          style={{
-            background: `linear-gradient(to right, #3784f5 ${percent}%, var(--muted) ${percent}%)`,
-          }}
-        >
-          <div aria-hidden="true" className="effort-slider-ticks">
-            {choices.map((entry) => (
-              <i key={entry.id} />
-            ))}
-          </div>
-          {(tierSwitch || toggle) && fastEnabled && (
-            <div
-              className="effort-particle-lane"
-              aria-hidden
-              style={{ right: `calc(12px + (100% - 24px) * ${1 - index / (choices.length - 1)})` }}
-            >
-              {[0, 1, 2, 3, 4, 5].map((n) => (
-                <i
-                  key={n}
-                  style={{ top: `${5 + ((n * 7) % 15)}px`, animationDelay: `${-n * 180}ms` }}
-                />
-              ))}
-            </div>
-          )}
-          <input
-            type="range"
-            min={0}
-            max={choices.length - 1}
-            step={1}
-            value={index}
-            data-effort-level
-            aria-label={descriptor.label}
-            aria-valuetext={label}
-            onKeyDown={(e) => {
-              if (
-                ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)
-              )
-                e.stopPropagation();
-            }}
-            onChange={(event) => {
-              const picked = choices[event.currentTarget.valueAsNumber];
-              if (picked) traits.changeSelect(control.descriptor, picked.id);
-            }}
-          />
-        </div>
-      </div>
-    );
-  }
   return (
     <div role="radiogroup" aria-label={descriptor.label} className="flex flex-col gap-0.5">
       {locked ? (

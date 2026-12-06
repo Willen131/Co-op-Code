@@ -1,5 +1,10 @@
 import {
+  hasQuotaFallbackThreadTag,
   isOrchestrationV2WorkActive,
+  parseQuotaFallbackModelThreadTag,
+  parseRelayIndexThreadTag,
+  parseRelayRootThreadTag,
+  type EnvironmentId,
   type MessageId,
   type NodeId,
   type OrchestrationV2PlanStep,
@@ -20,6 +25,475 @@ import type {
   ThreadStructureTurnItem,
 } from "@coop-code/client-runtime/state/models";
 import { workEntryHiddenByToolCallVisibility } from "@coop-code/client-runtime/work-log/presentation";
+import type { TaskPlanItem, TaskPlanState, TaskStepStatus } from "./taskPlan.types";
+
+export type { TaskPlanItem, TaskPlanState, TaskStepStatus } from "./taskPlan.types";
+
+const PLAN_MANAGEMENT_TOOLS = new Set([
+  "todowrite",
+  "taskcreate",
+  "taskupdate",
+  "tasklist",
+  "update_plan",
+  "task_plan",
+]);
+
+const SUMMARY_TAIL_STEP_RE =
+  /(汇报|总结|汇总|结论|报告|分析结果|整理结果|输出结果|回复|回答|复盘|说明|反馈)|\b(summar(?:y|ize|ise)|report|conclud(?:e|ing)|conclusion|present|respond|response|answer|final(?:ize|ise)?|analysis\s+results?|wrap[\s-]?up)\b/i;
+
+function canonicalToolName(toolName: string | null | undefined): string | null {
+  if (!toolName) return null;
+  const trimmed = toolName.trim().toLowerCase();
+  if (!trimmed) return null;
+  return trimmed.split(/[/:.]|__/).at(-1) ?? null;
+}
+
+export function isPlanManagementTool(toolName: string | null | undefined): boolean {
+  const canonical = canonicalToolName(toolName);
+  return canonical !== null && PLAN_MANAGEMENT_TOOLS.has(canonical);
+}
+
+function isDelegateFallbackTool(toolName: string | null | undefined): boolean {
+  const canonical = canonicalToolName(toolName);
+  return canonical === "api_delegate" || canonical === "expert_api_activity";
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed.startsWith("{")) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function readString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readId(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return readString(value);
+}
+
+function normalizeOptionalStepStatus(raw: unknown): TaskStepStatus | undefined {
+  const value = readString(raw)?.toLowerCase();
+  if (!value) return undefined;
+  if (value === "completed" || value === "done" || value === "finished") return "completed";
+  if (
+    value === "in_progress" ||
+    value === "in-progress" ||
+    value === "running" ||
+    value === "active" ||
+    value === "working" ||
+    value === "waiting" ||
+    value === "preparing" ||
+    value === "starting"
+  ) {
+    return "in_progress";
+  }
+  if (
+    value === "failed" ||
+    value === "error" ||
+    value === "cancelled" ||
+    value === "canceled" ||
+    value === "interrupted"
+  ) {
+    return "failed";
+  }
+  if (value === "pending" || value === "todo" || value === "queued" || value === "not_started") {
+    return "pending";
+  }
+  return undefined;
+}
+
+function normalizeStepStatus(raw: unknown): TaskStepStatus {
+  return normalizeOptionalStepStatus(raw) ?? "pending";
+}
+
+function applySequentialCompensation(
+  steps: TaskPlanItem[],
+  previousStatuses: ReadonlyMap<string, TaskStepStatus>,
+  explicitInProgressCount: number,
+): void {
+  if (explicitInProgressCount !== 1) return;
+  let newlyActiveIndex = -1;
+  for (let i = 0; i < steps.length; i++) {
+    const step = steps[i]!;
+    if (step.status === "in_progress" && previousStatuses.get(step.id) !== "in_progress") {
+      newlyActiveIndex = i;
+    }
+  }
+  if (newlyActiveIndex <= 0) return;
+  for (let i = 0; i < newlyActiveIndex; i++) {
+    const prev = steps[i]!;
+    if (prev.status === "in_progress") {
+      steps[i] = { ...prev, status: "completed" };
+    }
+  }
+}
+
+function applyCompletionCloseout(
+  steps: TaskPlanItem[],
+  runStatus: TaskProgressStatus | null | undefined,
+  isStreaming: boolean,
+  hasFinalAssistantText: boolean,
+): TaskPlanItem[] {
+  if (runStatus !== "completed" || isStreaming || steps.length === 0) return steps;
+  const closed = steps.map((step) =>
+    step.status === "in_progress" ? { ...step, status: "completed" as const } : step,
+  );
+  if (!hasFinalAssistantText) return closed;
+  let pendingCount = 0;
+  let pendingIndex = -1;
+  for (let i = 0; i < closed.length; i++) {
+    if (closed[i]!.status === "pending") {
+      pendingCount++;
+      pendingIndex = i;
+    }
+  }
+  if (pendingCount === 1 && pendingIndex === closed.length - 1) {
+    const tail = closed[pendingIndex]!;
+    if (SUMMARY_TAIL_STEP_RE.test(tail.title)) {
+      closed[pendingIndex] = { ...tail, status: "completed" };
+    }
+  }
+  return closed;
+}
+
+function planStepsFromOrchestration(steps: readonly OrchestrationV2PlanStep[]): TaskPlanItem[] {
+  return steps.map((step) => ({
+    id: step.id,
+    title: step.text,
+    status: normalizeStepStatus(step.status),
+  }));
+}
+
+function planItemsToOrchestrationSteps(steps: readonly TaskPlanItem[]): OrchestrationV2PlanStep[] {
+  return steps.map((step) => ({
+    id: step.id,
+    text: step.title,
+    status:
+      step.status === "completed"
+        ? "completed"
+        : step.status === "in_progress"
+          ? "running"
+          : "pending",
+  }));
+}
+
+function parsePlanList(
+  entries: readonly unknown[],
+  titleKeys: readonly string[],
+): { steps: TaskPlanItem[]; explicitInProgress: number } {
+  const steps: TaskPlanItem[] = [];
+  let explicitInProgress = 0;
+  for (let idx = 0; idx < entries.length; idx++) {
+    const obj = asRecord(entries[idx]);
+    if (!obj) continue;
+    let title: string | undefined;
+    for (const key of titleKeys) {
+      title = readString(obj[key]);
+      if (title) break;
+    }
+    if (!title) continue;
+    const status = normalizeStepStatus(obj.status);
+    if (status === "in_progress") explicitInProgress++;
+    const detail = readString(obj.detail) ?? readString(obj.description);
+    const activeForm = readString(obj.activeForm);
+    steps.push({
+      id: readId(obj.id) ?? String(idx + 1),
+      title,
+      status,
+      ...(detail ? { detail } : {}),
+      ...(activeForm ? { activeForm } : {}),
+    });
+  }
+  return { steps, explicitInProgress };
+}
+
+type DynamicToolTurnItem = Extract<ThreadStructureTurnItem, { type: "dynamic_tool" }>;
+
+function mergeTaskPlanSteps(
+  existing: readonly TaskPlanItem[],
+  entries: readonly unknown[],
+): { steps: TaskPlanItem[]; explicitInProgress: number } {
+  const steps = [...existing];
+  let explicitInProgress = 0;
+  for (let idx = 0; idx < entries.length; idx++) {
+    const obj = asRecord(entries[idx]);
+    if (!obj) continue;
+    const id = readId(obj.id) ?? String(idx + 1);
+    const title =
+      readString(obj.title) ??
+      readString(obj.text) ??
+      readString(obj.content) ??
+      readString(obj.step);
+    const detail = readString(obj.detail) ?? readString(obj.description);
+    const activeForm = readString(obj.activeForm);
+    const status = normalizeOptionalStepStatus(obj.status);
+    if (status === "in_progress") explicitInProgress++;
+    const existingIndex = steps.findIndex((step) => step.id === id);
+    if (existingIndex >= 0) {
+      const current = steps[existingIndex]!;
+      steps[existingIndex] = {
+        ...current,
+        ...(title ? { title } : {}),
+        ...(detail ? { detail } : {}),
+        ...(activeForm ? { activeForm } : {}),
+        ...(status ? { status } : {}),
+      };
+    } else if (title) {
+      steps.push({
+        id,
+        title,
+        status: status ?? "pending",
+        ...(detail ? { detail } : {}),
+        ...(activeForm ? { activeForm } : {}),
+      });
+    }
+  }
+  return { steps, explicitInProgress };
+}
+
+function delegateFallbackSteps(items: readonly DynamicToolTurnItem[]): TaskPlanItem[] {
+  return items.map((item, idx) => {
+    const record = asRecord(item.input);
+    const title =
+      readString(record?.display_title) ??
+      readString(record?.displayTitle) ??
+      readString(item.expertTitle) ??
+      readString(record?.title) ??
+      readString(item.title) ??
+      item.toolName ??
+      `Step ${idx + 1}`;
+    const status: TaskStepStatus =
+      item.status === "completed"
+        ? "completed"
+        : item.status === "failed" || item.status === "cancelled" || item.status === "interrupted"
+          ? "failed"
+          : isTaskInProgress(item.status)
+            ? "in_progress"
+            : "pending";
+    return { id: item.id, title, status };
+  });
+}
+
+function applyPlanToolItem(
+  item: DynamicToolTurnItem,
+  state: { steps: TaskPlanItem[]; nextTaskCreateId: number },
+): boolean {
+  const canonical = canonicalToolName(item.toolName);
+  const record = asRecord(item.input);
+  if (!canonical || !record) return false;
+  const prevStatuses = new Map(state.steps.map((step) => [step.id, step.status]));
+  if (canonical === "task_plan" && Array.isArray(record.steps)) {
+    const mode = readString(record.mode)?.toLowerCase();
+    const parsed =
+      mode === "merge" && state.steps.length > 0
+        ? mergeTaskPlanSteps(state.steps, record.steps)
+        : parsePlanList(record.steps, ["title", "text", "content", "step"]);
+    state.steps = parsed.steps;
+    applySequentialCompensation(state.steps, prevStatuses, parsed.explicitInProgress);
+    return true;
+  }
+  if (canonical === "todowrite" && Array.isArray(record.todos)) {
+    const parsed = parsePlanList(record.todos, ["content", "title", "text"]);
+    state.steps = parsed.steps;
+    applySequentialCompensation(state.steps, prevStatuses, parsed.explicitInProgress);
+    return true;
+  }
+  if (canonical === "update_plan" && Array.isArray(record.plan)) {
+    const parsed = parsePlanList(record.plan, ["step", "title", "text"]);
+    state.steps = parsed.steps;
+    applySequentialCompensation(state.steps, prevStatuses, parsed.explicitInProgress);
+    return true;
+  }
+  if (canonical === "taskcreate") {
+    const outputRecord = asRecord(item.output);
+    const id =
+      readId(record.id) ??
+      readId(record.taskId) ??
+      readId(outputRecord?.id) ??
+      readId(outputRecord?.taskId) ??
+      String(state.nextTaskCreateId);
+    state.nextTaskCreateId++;
+    const title =
+      readString(record.subject) ??
+      readString(record.title) ??
+      readString(record.content) ??
+      readString(record.description);
+    if (!title) return false;
+    const rawDetail = readString(record.description) ?? readString(record.detail);
+    const detail = rawDetail && rawDetail !== title ? rawDetail : undefined;
+    const activeForm = readString(record.activeForm);
+    const status = normalizeStepStatus(record.status);
+    state.steps = [
+      ...state.steps,
+      {
+        id,
+        title,
+        status,
+        ...(detail ? { detail } : {}),
+        ...(activeForm ? { activeForm } : {}),
+      },
+    ];
+    applySequentialCompensation(state.steps, prevStatuses, status === "in_progress" ? 1 : 0);
+    return true;
+  }
+  if (canonical === "taskupdate") {
+    const rawId = readId(record.taskId) ?? readId(record.id);
+    if (!rawId) return false;
+    const normalizedId = rawId.startsWith("#") ? rawId.slice(1) : rawId;
+    const index = state.steps.findIndex((step) => step.id === rawId || step.id === normalizedId);
+    if (readString(record.status)?.toLowerCase() === "deleted") {
+      if (index >= 0) state.steps = state.steps.filter((_, i) => i !== index);
+      return true;
+    }
+    if (index < 0) return false;
+    const explicitStatus = normalizeOptionalStepStatus(record.status);
+    const title = readString(record.subject) ?? readString(record.title);
+    const detail = readString(record.description) ?? readString(record.detail);
+    const activeForm = readString(record.activeForm);
+    state.steps = state.steps.map((step, i) =>
+      i === index
+        ? {
+            ...step,
+            ...(title ? { title } : {}),
+            ...(detail ? { detail } : {}),
+            ...(activeForm ? { activeForm } : {}),
+            ...(explicitStatus ? { status: explicitStatus } : {}),
+          }
+        : step,
+    );
+    applySequentialCompensation(
+      state.steps,
+      prevStatuses,
+      explicitStatus === "in_progress" ? 1 : 0,
+    );
+    return true;
+  }
+  return false;
+}
+
+export interface DeriveTaskPlanStateInput {
+  readonly turnItems?: readonly ThreadStructureTurnItem[];
+  readonly planSteps?: readonly OrchestrationV2PlanStep[];
+  readonly runStatus?: TaskProgressStatus | null;
+  readonly isStreaming?: boolean;
+  readonly hasFinalAssistantText?: boolean;
+  readonly updatedAt?: number;
+}
+
+function turnItemTimestamp(item: ThreadStructureTurnItem): number {
+  if (item.startedAt) return DateTime.toEpochMillis(item.startedAt);
+  if ("updatedAt" in item && item.updatedAt) return DateTime.toEpochMillis(item.updatedAt);
+  return 0;
+}
+
+function assistantItemHasFinalText(
+  item: Extract<ThreadStructureTurnItem, { type: "assistant_message" }>,
+): boolean {
+  if (item.streaming) return false;
+  if ("text" in item && typeof item.text === "string") {
+    return item.text.trim().length > 0 || item.textOmitted === true;
+  }
+  return item.textOmitted === true || item.status === "completed";
+}
+
+export function deriveTaskPlanState(input: DeriveTaskPlanStateInput): TaskPlanState {
+  const sortedItems = input.turnItems
+    ? input.turnItems.toSorted((a, b) => {
+        const aTime = turnItemTimestamp(a);
+        const bTime = turnItemTimestamp(b);
+        return aTime - bTime || a.ordinal - b.ordinal;
+      })
+    : [];
+  const state = { steps: [] as TaskPlanItem[], nextTaskCreateId: 1 };
+  let hasExplicitPlan = false;
+  let latestUpdatedAt = input.updatedAt;
+  let inferredStreaming = false;
+  let inferredAssistantText = false;
+  const delegateItems: DynamicToolTurnItem[] = [];
+
+  for (const item of sortedItems) {
+    if (item.type === "assistant_message") {
+      if (item.streaming) inferredStreaming = true;
+      else if (assistantItemHasFinalText(item)) {
+        inferredAssistantText = true;
+      }
+      continue;
+    }
+    if (item.type === "reasoning" || item.type === "proposed_plan") {
+      if (item.streaming) inferredStreaming = true;
+      continue;
+    }
+    if (item.type === "todo_list") {
+      if (input.planSteps === undefined) {
+        state.steps = planStepsFromOrchestration(item.steps);
+        if (state.steps.length > 0) hasExplicitPlan = true;
+        latestUpdatedAt = Math.max(
+          latestUpdatedAt ?? -Infinity,
+          DateTime.toEpochMillis(item.updatedAt),
+        );
+      }
+      continue;
+    }
+    if (item.type === "dynamic_tool") {
+      if (isPlanManagementTool(item.toolName)) {
+        if (applyPlanToolItem(item, state)) {
+          hasExplicitPlan = true;
+          latestUpdatedAt = Math.max(
+            latestUpdatedAt ?? -Infinity,
+            DateTime.toEpochMillis(item.updatedAt),
+          );
+        }
+        continue;
+      }
+      if (isDelegateFallbackTool(item.toolName)) {
+        delegateItems.push(item);
+      }
+    }
+  }
+
+  if (!hasExplicitPlan && input.planSteps && input.planSteps.length > 0) {
+    state.steps = planStepsFromOrchestration(input.planSteps);
+    hasExplicitPlan = true;
+  }
+  if (!hasExplicitPlan && delegateItems.length >= 2) {
+    state.steps = delegateFallbackSteps(delegateItems);
+    for (const item of delegateItems) {
+      latestUpdatedAt = Math.max(
+        latestUpdatedAt ?? -Infinity,
+        DateTime.toEpochMillis(item.updatedAt),
+      );
+    }
+  }
+
+  const finalSteps = applyCompletionCloseout(
+    state.steps,
+    input.runStatus,
+    input.isStreaming ?? inferredStreaming,
+    input.hasFinalAssistantText ?? inferredAssistantText,
+  );
+  return {
+    steps: finalSteps,
+    ...(latestUpdatedAt !== undefined && Number.isFinite(latestUpdatedAt)
+      ? { updatedAt: latestUpdatedAt }
+      : {}),
+  };
+}
 
 export type TaskProgressStatus = OrchestrationV2RunStatus | OrchestrationV2TurnItemStatus;
 
@@ -72,6 +546,8 @@ export interface TaskProgress {
   readonly status: TaskProgressStatus | null;
   readonly waitingForApproval: boolean;
   readonly steps: readonly OrchestrationV2PlanStep[];
+  readonly plan?: TaskPlanState;
+  readonly planSteps?: readonly TaskPlanItem[];
   readonly stepActivities: ReadonlyMap<string, readonly Activity[]>;
   readonly subagents: readonly OrchestrationV2Subagent[];
   readonly experts: ReadonlyArray<{
@@ -105,8 +581,12 @@ type ProgressSource = Pick<ThreadStructure, "plans" | "turnItems" | "nodes" | "s
 interface RunWork {
   deferredWork?: { threadId: ThreadId; anchors: { id: string; cursor: string; ordinal: number }[] };
   phase?: "reasoning" | "assistant_message";
+  streaming: boolean;
+  hasFinalAssistantText: boolean;
   readonly plans: Plan[];
   readonly snapshots: Todo[];
+  readonly planToolItems: DynamicToolTurnItem[];
+  readonly delegateItems: DynamicToolTurnItem[];
   readonly activities: Activity[];
   readonly experts: TaskProgress["experts"][number][];
   readonly subagents: OrchestrationV2Subagent[];
@@ -433,7 +913,17 @@ export function indexTaskProgress(
   const workFor = (id: Owner) => {
     let work = byRun.get(id);
     if (!work) {
-      work = { plans: [], snapshots: [], activities: [], subagents: [], experts: [] };
+      work = {
+        streaming: false,
+        hasFinalAssistantText: false,
+        plans: [],
+        snapshots: [],
+        planToolItems: [],
+        delegateItems: [],
+        activities: [],
+        subagents: [],
+        experts: [],
+      };
       byRun.set(id, work);
     }
     return work;
@@ -460,32 +950,59 @@ export function indexTaskProgress(
       // Earlier history pages can restore a turn's prompt without its run record.
       const held = ownersByPrompt.get(item.messageId);
       ownersByPrompt.set(item.messageId, held === undefined || held === owner ? owner : null);
-    } else if (
-      childThread &&
-      (item.type === "reasoning" || item.type === "assistant_message") &&
-      item.streaming
-    ) {
-      workFor(owner).phase = item.type;
-    } else if (item.type === "todo_list") workFor(owner).snapshots.push(item);
-    else if (isActivity(item) && visibleActivity(item, visibility)) {
-      const work = workFor(owner);
-      if (item.type === "dynamic_tool" && item.toolName === "expert_context_preview") continue;
-      if (item.type === "dynamic_tool" && item.toolName === "expert_api_activity") {
-        work.experts.push({
-          id: item.id,
-          title: item.expertTitle ?? item.title,
-          status: item.status,
-          ...(item.expertModel ? { model: item.expertModel } : {}),
-          activity:
-            item.input === "tool_activity" &&
-            isOrchestrationV2WorkActive(item.status) &&
-            typeof item.output === "string"
-              ? item.output
-              : null,
-        });
-        if (item.input !== "tool_activity") continue;
+    } else if (item.type === "assistant_message") {
+      if (item.streaming) {
+        const work = workFor(owner);
+        work.streaming = true;
+        if (childThread) work.phase = item.type;
+      } else if (assistantItemHasFinalText(item)) {
+        workFor(owner).hasFinalAssistantText = true;
       }
-      work.activities.push(item);
+    } else if (item.type === "reasoning") {
+      if (item.streaming) {
+        const work = workFor(owner);
+        work.streaming = true;
+        if (childThread) work.phase = item.type;
+      }
+    } else if (item.type === "proposed_plan") {
+      if (item.streaming) workFor(owner).streaming = true;
+    } else if (item.type === "todo_list") workFor(owner).snapshots.push(item);
+    else if (item.type === "dynamic_tool" && isPlanManagementTool(item.toolName)) {
+      workFor(owner).planToolItems.push(item);
+    } else {
+      if (item.type === "dynamic_tool" && isDelegateFallbackTool(item.toolName)) {
+        workFor(owner).delegateItems.push(item);
+      }
+      if (isActivity(item) && visibleActivity(item, visibility)) {
+        const work = workFor(owner);
+        if (item.type === "dynamic_tool" && item.toolName === "expert_context_preview") continue;
+        if (item.type === "dynamic_tool" && item.toolName === "expert_api_activity") {
+          work.experts.push({
+            id: item.id,
+            title: item.expertTitle ?? item.title,
+            status: item.status,
+            ...(item.expertModel ? { model: item.expertModel } : {}),
+            activity:
+              item.input === "tool_activity" &&
+              isOrchestrationV2WorkActive(item.status) &&
+              typeof item.output === "string"
+                ? item.output
+                : null,
+          });
+          if (item.input !== "tool_activity") continue;
+        }
+        work.activities.push(item);
+      }
+    }
+  }
+  for (const message of source.messages ?? []) {
+    if (
+      message.role === "assistant" &&
+      message.runId &&
+      !message.streaming &&
+      message.text.trim().length > 0
+    ) {
+      workFor(message.runId).hasFinalAssistantText = true;
     }
   }
   for (const child of source.subagents) {
@@ -519,12 +1036,20 @@ export function indexTaskProgress(
     }
     indexedRuns.add(run.id);
     const work = byRun.get(run.id);
-    if (work && (work.plans.length || work.snapshots.length)) {
-      const plan = planSnapshots(work).findLast((s) => !s.superseded);
-      lastPlan =
-        plan?.steps.some((step) => step.status !== "completed") && run.status !== "rolled_back"
-          ? run.id
-          : undefined;
+    if (work && (work.plans.length || work.snapshots.length || work.planToolItems.length)) {
+      const hasIncomplete = work.planToolItems.length
+        ? deriveTaskPlanState({
+            turnItems: work.planToolItems,
+            runStatus: run.status,
+            isStreaming: work.streaming,
+            hasFinalAssistantText: work.hasFinalAssistantText,
+          }).steps.some((step) => step.status !== "completed")
+        : Boolean(
+            planSnapshots(work)
+              .findLast((s) => !s.superseded)
+              ?.steps.some((step) => step.status !== "completed"),
+          );
+      lastPlan = hasIncomplete && run.status !== "rolled_back" ? run.id : undefined;
     } else if (lastPlan && work?.subagents.length) {
       // Manual follow-ups carry no task identity. Show the preceding plan as context only.
       planContext.set(run.id, lastPlan);
@@ -547,7 +1072,10 @@ export function indexTaskProgress(
       const member = byRun.get(cursor);
       if (member) {
         chain.push(member);
-        if (!planWork && (member.plans.length || member.snapshots.length)) {
+        if (
+          !planWork &&
+          (member.plans.length || member.snapshots.length || member.planToolItems.length)
+        ) {
           planOwner = cursor;
           planWork = member;
         }
@@ -565,6 +1093,17 @@ export function indexTaskProgress(
     const snapshots = planWork && planSnapshots(planWork);
     const current =
       snapshots?.findLast((s) => !s.superseded) ?? (historical ? snapshots?.at(-1) : undefined);
+    const planTurnItems = planWork
+      ? [...planWork.planToolItems, ...chain.flatMap((member) => member.delegateItems)]
+      : chain.flatMap((member) => member.delegateItems);
+    const plan = deriveTaskPlanState({
+      turnItems: planTurnItems,
+      ...(current?.steps ? { planSteps: current.steps } : {}),
+      runStatus: previous ? null : status,
+      isStreaming: work?.streaming ?? false,
+      hasFinalAssistantText: chain.some((member) => member.hasFinalAssistantText),
+      ...(current && Number.isFinite(current.at) ? { updatedAt: current.at } : {}),
+    });
     const run = typeof owner === "string" ? runs.get(owner) : owner;
     const runEnd = run?.completedAt
       ? DateTime.toEpochMillis(run.completedAt)
@@ -580,12 +1119,18 @@ export function indexTaskProgress(
     const phase =
       childThread && status && isTaskInProgress(status)
         ? (work?.phase ??
-          (!activity && !current?.steps.length && !subagents.length && !experts.length && !approval
+          (!activity &&
+          !current?.steps.length &&
+          !plan.steps.length &&
+          !subagents.length &&
+          !experts.length &&
+          !approval
             ? "waiting"
             : undefined))
         : undefined;
     if (
       !current?.steps.length &&
+      !plan.steps.length &&
       !experts.length &&
       !subagents.length &&
       !activity &&
@@ -605,7 +1150,9 @@ export function indexTaskProgress(
       waitingForApproval: approval !== null,
       approvalDetail: approval?.detail ?? approval?.reason ?? approval?.appName ?? null,
       activity,
-      steps: current?.steps ?? [],
+      steps: current?.steps ?? planItemsToOrchestrationSteps(plan.steps),
+      plan,
+      planSteps: plan.steps,
       ...(current?.steps.length && planWork?.deferredWork
         ? {
             deferredWork: {
@@ -689,4 +1236,87 @@ export function useTaskProgress(
     [index, runId, status, approval],
   );
   return { taskProgress, historicalTaskProgress };
+}
+
+export interface MergedDelegatedSubagentGroup {
+  readonly key: string;
+  readonly primary: OrchestrationV2Subagent;
+  readonly title: string | null;
+  readonly members: ReadonlyArray<OrchestrationV2Subagent>;
+  readonly relayCount: number;
+  readonly quotaFallbackUsed: boolean;
+  readonly quotaFallbackModel: string | undefined;
+}
+
+export function groupRelayDelegatedSubagents(
+  subagents: ReadonlyArray<OrchestrationV2Subagent>,
+  environmentId: EnvironmentId,
+  resolveChildTags: (
+    environmentId: EnvironmentId,
+    threadId: ThreadId,
+  ) => ReadonlyArray<string> | undefined,
+): MergedDelegatedSubagentGroup[] {
+  const buckets = new Map<
+    string,
+    Array<{
+      subagent: OrchestrationV2Subagent;
+      tags: ReadonlyArray<string> | undefined;
+      relayIndex: number | undefined;
+      order: number;
+    }>
+  >();
+
+  subagents.forEach((subagent, order) => {
+    const childId = subagent.remoteChild?.threadId ?? subagent.childThreadId;
+    const childEnv = subagent.remoteChild?.environmentId ?? environmentId;
+    const tags = childId === null ? undefined : resolveChildTags(childEnv, childId);
+    const relayRoot = childId === null ? undefined : (parseRelayRootThreadTag(tags) ?? childId);
+    const key =
+      relayRoot !== undefined ? `relay:${childEnv}:${relayRoot}` : `subagent:${subagent.id}`;
+    const relayIndex = parseRelayIndexThreadTag(tags);
+    const existing = buckets.get(key);
+    const entry = { subagent, tags, relayIndex, order };
+    if (existing) {
+      existing.push(entry);
+    } else {
+      buckets.set(key, [entry]);
+    }
+  });
+
+  const groups: MergedDelegatedSubagentGroup[] = [];
+  for (const [key, entries] of buckets) {
+    const sorted = entries.toSorted((left, right) => {
+      if (
+        left.relayIndex !== undefined &&
+        right.relayIndex !== undefined &&
+        left.relayIndex !== right.relayIndex
+      ) {
+        return left.relayIndex - right.relayIndex;
+      }
+      return left.order - right.order;
+    });
+    const primary = sorted.at(-1)!.subagent;
+    const firstTitle = sorted[0]!.subagent.title;
+    let maxIndex = 0;
+    let quotaFallbackUsed = false;
+    let quotaFallbackModel: string | undefined;
+    for (const [idx, entry] of sorted.entries()) {
+      maxIndex = Math.max(maxIndex, entry.relayIndex ?? idx);
+      const fallbackModel = parseQuotaFallbackModelThreadTag(entry.tags);
+      if (hasQuotaFallbackThreadTag(entry.tags) || fallbackModel !== undefined) {
+        quotaFallbackUsed = true;
+        if (fallbackModel !== undefined) quotaFallbackModel = fallbackModel;
+      }
+    }
+    groups.push({
+      key,
+      primary,
+      title: primary.title ?? firstTitle,
+      members: sorted.map((entry) => entry.subagent),
+      relayCount: Math.max(sorted.length, maxIndex + 1),
+      quotaFallbackUsed,
+      quotaFallbackModel,
+    });
+  }
+  return groups;
 }

@@ -21,6 +21,7 @@ import {
   MessageId,
   ORCHESTRATION_V2_WS_METHODS,
   RunId,
+  ScheduledTaskId,
   WS_METHODS,
   WsRpcGroup,
 } from "@coop-code/contracts";
@@ -158,6 +159,122 @@ describe("RPC scope middleware", () => {
     }),
   );
 });
+
+it.effect(
+  "denies preset, fallback, memory and task configuration changes with the paired phone grant",
+  () =>
+    Effect.gen(function* () {
+      const w = WS_METHODS;
+      const methods = [
+        w.serverUpdateSettings,
+        w.projectMemoriesSave,
+        w.projectMemoriesPromoteToGlobal,
+        w.projectMemoriesExtractFromThread,
+        w.scheduledTasksUpsert,
+        w.scheduledTasksSetEnabled,
+        w.scheduledTasksDelete,
+        w.scheduledTasksRotateWebhookToken,
+      ] as const;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+            !(methods as readonly string[]).includes(tag),
+        ),
+      );
+      const unexpected = () => Effect.die("Phone configuration request reached its handler");
+      const handlers = Layer.mergeAll(
+        group.toLayerHandler(w.serverUpdateSettings, unexpected),
+        group.toLayerHandler(w.projectMemoriesSave, unexpected),
+        group.toLayerHandler(w.projectMemoriesPromoteToGlobal, unexpected),
+        group.toLayerHandler(w.projectMemoriesExtractFromThread, unexpected),
+        group.toLayerHandler(w.scheduledTasksUpsert, unexpected),
+        group.toLayerHandler(w.scheduledTasksSetEnabled, unexpected),
+        group.toLayerHandler(w.scheduledTasksDelete, unexpected),
+        group.toLayerHandler(w.scheduledTasksRotateWebhookToken, unexpected),
+      );
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer(
+              [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              MOBILE_ACCESS_SUBJECT,
+            ),
+          ),
+        ),
+      );
+      const id = ScheduledTaskId.make("task-1");
+      const projectId = ProjectId.make("project-1");
+      const requests = [
+        client[w.serverUpdateSettings]({ patch: { agentPresets: [] } }),
+        client[w.serverUpdateSettings]({ patch: { fallbackChain: [] } }),
+        client[w.serverUpdateSettings]({ patch: { quotaCooldownMinutes: 10 } }),
+        client[w.serverUpdateSettings]({ patch: { memoryMaxBytes: 8_192 } }),
+        client[w.projectMemoriesSave]({ projectId, content: "new rule" }),
+        client[w.projectMemoriesSave]({ scope: { kind: "global" }, content: "- global rule" }),
+        client[w.projectMemoriesPromoteToGlobal]({
+          sourceProjectId: projectId,
+          text: "Always check exit codes",
+        }),
+        client[w.projectMemoriesExtractFromThread]({
+          projectId,
+          threadId: ThreadId.make("thread-1"),
+        }),
+        client[w.scheduledTasksUpsert]({
+          id,
+          projectId,
+          title: "Check",
+          prompt: "Review",
+          enabled: true,
+          schedule: { type: "local_event", event: "git.commit" },
+          presetId: "review",
+          workspaceStrategy: { type: "root" },
+          modelSelection: { instanceId: ProviderInstanceId.make("test"), model: "test" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+        }),
+        client[w.scheduledTasksSetEnabled]({ id, enabled: false }),
+        client[w.scheduledTasksDelete]({ id }),
+        client[w.scheduledTasksRotateWebhookToken]({ id }),
+      ];
+      for (const request of requests) {
+        const call: Effect.Effect<unknown, Effect.Error<(typeof requests)[number]>> = request;
+        expect(yield* Effect.flip(Effect.asVoid(call))).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthSettingsWriteScope,
+        });
+      }
+      const elevatedPhone = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handlers,
+            RpcAuthorization.layer(
+              [AuthOrchestrationReadScope, AuthOrchestrationOperateScope, AuthSettingsWriteScope],
+              MOBILE_ACCESS_SUBJECT,
+            ),
+          ),
+        ),
+      );
+      const deniedRequests = [
+        elevatedPhone[w.projectMemoriesSave]({ scope: { kind: "global" }, content: "- blocked" }),
+        elevatedPhone[w.projectMemoriesPromoteToGlobal]({
+          sourceProjectId: projectId,
+          text: "Blocked promotion",
+        }),
+        elevatedPhone[w.projectMemoriesExtractFromThread]({
+          projectId,
+          threadId: ThreadId.make("thread-1"),
+        }),
+      ];
+      for (const denied of deniedRequests) {
+        const call: Effect.Effect<unknown, Effect.Error<(typeof deniedRequests)[number]>> = denied;
+        expect(yield* Effect.flip(Effect.asVoid(call))).toMatchObject({
+          _tag: "EnvironmentAuthorizationError",
+          requiredPermission: AuthSettingsWriteScope,
+        });
+      }
+    }),
+);
 
 it.effect(
   "lets paired phones refresh usage prices without granting general diagnostics access",

@@ -95,13 +95,14 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --appearance-contrast-boost: 0%;
   --appearance-contrast-border-boost: 0%;
   --appearance-contrast-target: black;
-  --app-scrollbar-thumb: rgb(31 30 29 / 16%);
-  --app-scrollbar-thumb-hover: rgb(31 30 29 / 28%);
+  --app-scrollbar-thumb: rgb(31 30 29 / 22%);
+  --app-scrollbar-thumb-hover: rgb(31 30 29 / 36%);
+  --app-scrollbar-thumb-active: rgb(31 30 29 / 46%);
   /*
    * Compact UI geometry. Keep these values semantic so sidebar, palette,
    * tooltip, and toolbar controls cannot quietly drift apart.
    */
-  --control-radius: 0.5rem;
+  --control-radius: var(--radius);
   --sidebar-content-inset: 0.5rem;
   --sidebar-control-gap: 0.5rem;
   --sidebar-icon-color: color-mix(
@@ -148,6 +149,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
     /* Keeps the idle thumb above 3:1 (WCAG 1.4.11) on the charcoal canvas. */
     --app-scrollbar-thumb: rgb(236 235 230 / 30%);
     --app-scrollbar-thumb-hover: rgb(236 235 230 / 42%);
+    --app-scrollbar-thumb-active: rgb(236 235 230 / 52%);
     --glass-blur: 16px;
     --glass-saturation: 1.08;
   }
@@ -178,6 +180,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
 }
 
 @theme inline {
+  --text-xs--line-height: 1.4;
+  --text-sm--line-height: 1.45;
   /* Two steps below Tailwind's text-xs (12px) for dense UI: metadata rows,
      badges, counters, keyboard hints and diagnostics tables. 2xs is 11px,
      3xs is 10px. Provider icon overlays use 4xs (8px) and 5xs (7px) to fit
@@ -430,13 +434,19 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
   border-color: color-mix(in srgb, var(--contrast-foreground) 10%, transparent);
-  box-shadow: 0 24px 64px -24px rgb(0 0 0 / 65%);
+  box-shadow:
+    0 24px 48px -16px rgb(0 0 0 / 18%),
+    0 2px 6px rgb(0 0 0 / 6%);
 
   @variant dark {
     border-color: color-mix(in srgb, var(--color-white) 8%, transparent);
     box-shadow:
       inset 0 1px rgb(255 255 255 / 4%),
-      0 24px 72px -20px rgb(0 0 0 / 90%);
+      0 24px 64px -24px rgb(0 0 0 / 60%);
+    &[data-slot="alert-dialog-popup"] {
+      background: var(--popover);
+      border-color: color-mix(in srgb, var(--popover-foreground) 14%, transparent);
+    }
   }
 
   @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
@@ -445,12 +455,15 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
 }
 
 @utility dialog-backdrop {
-  background: color-mix(in srgb, var(--background) 60%, transparent);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
+  background: color-mix(in srgb, var(--foreground) 16%, transparent);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
 
   @variant dark {
-    background: color-mix(in srgb, var(--background) 64%, transparent);
+    background: color-mix(in srgb, var(--background) 70%, transparent);
+    &[data-slot="alert-dialog-backdrop"] {
+      background: color-mix(in srgb, var(--color-black) 60%, transparent);
+    }
   }
 }
 
@@ -548,35 +561,6 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
       color-mix(in srgb, var(--stage-fade) 96%, transparent) 85%,
       var(--stage-fade) 93%
     );
-  }
-}
-
-@keyframes live-tool-shine {
-  from {
-    background-position:
-      -4.5rem 0,
-      0 0;
-  }
-  to {
-    background-position:
-      calc(100% + 4.5rem) 0,
-      0 0;
-  }
-}
-
-@utility live-tool-shine {
-  @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-    color: transparent;
-    background-image:
-      linear-gradient(to right, transparent, var(--contrast-foreground), transparent),
-      linear-gradient(var(--contrast-secondary-label), var(--contrast-secondary-label));
-    background-size:
-      4.5rem 100%,
-      100% 100%;
-    background-repeat: no-repeat;
-    background-clip: text;
-    animation: live-tool-shine 2.2s steps(30) infinite;
-    animation-play-state: var(--visible-animation-state, paused);
   }
 }
 
@@ -1153,7 +1137,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --tool-error-icon: var(--error);
   --error-surface: color-mix(in srgb, var(--error) 8%, transparent);
   --destructive: var(--error);
-  --border: #e6e3da;
+  --border: color-mix(in srgb, var(--foreground) 11%, var(--background));
   --input: #d9d5ca;
   --ring: var(--primary);
   --destructive-foreground: var(--error-foreground);
@@ -1194,7 +1178,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
     --foreground: #ecebe6;
     --card: #30302e;
     --card-foreground: var(--foreground);
-    --popover: #30302e;
+    --popover: color-mix(in srgb, var(--surface-raised) 97%, var(--foreground));
     --popover-foreground: var(--foreground);
     --primary: #d97757;
     --primary-foreground: #ffffff;
@@ -1207,10 +1191,10 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
     --accent-foreground: var(--foreground);
     --message-surface: #333337;
     --error: color-mix(in srgb, var(--color-red-500) 90%, var(--color-white));
-    --error-foreground: var(--color-red-400);
+    --error-foreground: var(--color-red-300);
     --tool-error-icon: #fca5a5;
     --error-surface: color-mix(in srgb, var(--error) 16%, transparent);
-    --border: rgb(255 255 255 / 9%);
+    --border: rgb(255 255 255 / 10%);
     --input: rgb(255 255 255 / 13%);
     --info-foreground: var(--color-blue-400);
     --guest-foreground: var(--color-fuchsia-300);
@@ -1234,17 +1218,15 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
    rail hierarchy as the root tokens. */
 [data-app-sidebar] {
   --background: var(--sidebar);
-  --card: #ffffff;
-  --accent: #ebe9e1;
-  --muted: #efede6;
+  --card: var(--surface-raised);
+  --accent: var(--sidebar-row-hover);
+  --muted: color-mix(in srgb, var(--sidebar) 50%, var(--sidebar-control-surface));
   --sidebar-border: var(--border);
   --sidebar-stage-fade: var(--sidebar);
 
   @variant dark {
     --background: var(--sidebar);
-    --card: #30302e;
-    --accent: rgb(255 255 255 / 6%);
-    --muted: rgb(255 255 255 / 4%);
+    --muted: var(--sidebar-control-surface);
     /* Row metadata sits a step below read titles. */
     --secondary-label: #8f8c84;
   }
@@ -1840,6 +1822,28 @@ code {
   background: var(--app-scrollbar-thumb-hover);
 }
 
+:where(:not(iframe))::-webkit-scrollbar-thumb:active {
+  background: var(--app-scrollbar-thumb-active);
+}
+
+@layer base {
+  @supports not selector(::-webkit-scrollbar) {
+    :where(:not(iframe)) {
+      scrollbar-width: thin;
+      scrollbar-color: var(--app-scrollbar-thumb) transparent;
+    }
+  }
+}
+
+@media (forced-colors: active) {
+  :root,
+  :root.dark {
+    --app-scrollbar-thumb: CanvasText;
+    --app-scrollbar-thumb-hover: Highlight;
+    --app-scrollbar-thumb-active: Highlight;
+  }
+}
+
 /* Chat markdown rendering */
 
 .chat-markdown > :first-child {
@@ -2157,23 +2161,12 @@ code {
   border-radius: 0.5rem;
   background: var(--muted);
   padding: 0.8rem 0.9rem;
-  scrollbar-width: thin;
-  scrollbar-color: color-mix(in srgb, var(--contrast-border) 78%, transparent) transparent;
 }
 
 .chat-markdown pre code {
   border: none;
   background: transparent;
   padding: 0;
-}
-
-.chat-markdown pre::-webkit-scrollbar {
-  height: var(--app-scrollbar-width);
-}
-
-.chat-markdown pre::-webkit-scrollbar-thumb {
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--contrast-border) 78%, transparent);
 }
 
 :is(.chat-markdown, .composer-tiptap) .chat-markdown-codeblock-header {
@@ -2360,6 +2353,26 @@ code {
   --trees-git-added-color-override: var(--diff-addition);
   --trees-git-deleted-color-override: var(--diff-deletion);
   --trees-git-untracked-color-override: var(--diff-addition);
+}
+
+@utility file-panel-toolbar {
+  & button:enabled:hover {
+    background-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  }
+
+  & button:enabled:is(:active, [aria-pressed="true"], [data-pressed]) {
+    background-color: var(--accent);
+  }
+
+  & button:focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: -2px;
+    box-shadow: none;
+  }
+
+  & button:is(:disabled, [aria-disabled="true"]) {
+    opacity: 0.5;
+  }
 }
 
 .diff-render-surface diffs-container {
@@ -2663,122 +2676,6 @@ code {
   padding: 0;
 }
 
-.effort-slider-card {
-  position: relative;
-  padding: 8px;
-  text-align: center;
-}
-.effort-slider-card strong {
-  color: #478ff7;
-  font-size: 14px;
-}
-.effort-slider-speed {
-  position: absolute;
-  left: 4px;
-  top: 6px;
-  padding: 4px;
-  cursor: pointer;
-}
-.effort-slider-speed[aria-pressed="true"] {
-  color: #478ff7;
-}
-.effort-slider-reset {
-  position: absolute;
-  right: 4px;
-  top: 6px;
-  padding: 4px;
-  cursor: pointer;
-}
-.effort-slider-reset:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-.effort-slider-track {
-  position: relative;
-  height: 24px;
-  margin-top: 12px;
-  border-radius: 99px;
-}
-.effort-slider-ticks {
-  position: absolute;
-  inset: 0 12px;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  pointer-events: none;
-}
-.effort-slider-ticks i {
-  width: 4px;
-  height: 4px;
-  border-radius: 50%;
-  background: var(--muted-foreground);
-}
-.effort-slider-track input {
-  appearance: none;
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  background: transparent;
-  border-radius: inherit;
-  cursor: pointer;
-}
-.effort-slider-track input::-webkit-slider-thumb {
-  appearance: none;
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  border: 1px solid #0002;
-  background: white;
-  box-shadow: 0 1px 3px #0003;
-}
-.effort-slider-track input::-moz-range-thumb {
-  width: 24px;
-  height: 24px;
-  border-radius: 50%;
-  background: white;
-}
-
-.effort-particle-lane {
-  position: absolute;
-  inset: 0 auto 0 0;
-  pointer-events: none;
-  overflow: hidden;
-}
-.effort-particle-lane i {
-  position: absolute;
-  left: 0;
-  width: 100%;
-  height: 3px;
-  animation: effort-particle-left 1.08s linear infinite;
-}
-.effort-particle-lane i::after {
-  content: "";
-  position: absolute;
-  right: 0;
-  width: 3px;
-  height: 3px;
-  border-radius: 50%;
-  background: white;
-}
-@keyframes effort-particle-left {
-  from {
-    transform: translateX(0);
-    opacity: 0;
-  }
-  12% {
-    opacity: 0.9;
-  }
-  to {
-    transform: translateX(-100%);
-    opacity: 0;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .effort-particle-lane {
-    display: none;
-  }
-}
 [data-settings-page-scroll] [data-slot="switch"] {
   --thumb-size: 20px;
   width: 38px;
@@ -2791,4 +2688,55 @@ code {
   background: white;
   width: 18px;
   height: 18px;
+}
+
+/* Settings and task plans retain their original typography within the refreshed shell. */
+[data-app-modal]:has([data-workspace-area="settings"]),
+[data-task-plan-card] {
+  --text-xs--line-height: calc(1 / 0.75);
+  --text-sm--line-height: calc(1.25 / 0.875);
+
+  & .text-xs {
+    line-height: var(--tw-leading, var(--text-xs--line-height));
+  }
+
+  & .text-sm {
+    line-height: var(--tw-leading, var(--text-sm--line-height));
+  }
+}
+
+html:not([data-theme-id]) [data-app-modal]:has([data-workspace-area="settings"]) {
+  --border: #e6e3da;
+  @variant dark {
+    --border: rgb(255 255 255 / 9%);
+    --popover: #30302e;
+    --error-foreground: var(--color-red-400);
+  }
+}
+
+[data-app-modal]:has([data-workspace-area="settings"]) {
+  & [data-slot="switch"] {
+    --tw-inset-ring-shadow: 0 0 #0000;
+  }
+
+  & [data-slot="kbd"] {
+    font-family: var(--font-sans);
+    font-size: 0.75rem;
+    line-height: 1rem;
+    box-shadow: none;
+    background: color-mix(in srgb, var(--foreground) 7%, transparent);
+  }
+
+  & [data-slot="kbd"].border-b-2 {
+    background: transparent;
+    border-color: color-mix(in srgb, var(--foreground) 15%, transparent);
+  }
+}
+
+[data-slot="dialog-backdrop"]:has(+ * [data-app-modal] [data-workspace-area="settings"]) {
+  background: color-mix(in srgb, var(--background) 60%, transparent);
+  backdrop-filter: blur(4px);
+  @variant dark {
+    background: color-mix(in srgb, var(--background) 64%, transparent);
+  }
 }

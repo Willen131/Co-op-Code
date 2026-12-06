@@ -12,6 +12,7 @@ import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { m } from "../i18n/messages.ts";
+import { STARTUP_CANVAS } from "../window/startupCanvas.ts";
 import type { BackendStartupFailure } from "../backend/DesktopBackendManager.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
@@ -52,13 +53,14 @@ function buildStartupRecoveryHtml(input: {
     : null;
   const title = escapeHtml(m(msg("Co-op Code could not start")));
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${title}</title><style>
-:root{color-scheme:light dark;--bg:#fff;--fg:#111;--muted:#666;--line:#ddd;--code:#f4f4f4}
-@media (prefers-color-scheme:dark){:root{--bg:#000;--fg:#fff;--muted:#999;--line:#333;--code:#111}}
+:root{color-scheme:light dark;--bg:${STARTUP_CANVAS.light};--fg:#1f1e1d;--muted:#6b6963;--line:#e6e3da;--code:#f6f4ee;--ring:#c96442}
+@media (prefers-color-scheme:dark){:root{--bg:${STARTUP_CANVAS.dark};--fg:#ecebe6;--muted:#a6a39b;--line:#403f3c;--code:#1f1e1d;--ring:#d97757}}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--fg)}
 body{font:13px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;padding:28px;box-sizing:border-box;display:flex;flex-direction:column;gap:14px}
 h1{font-size:18px;margin:0}p{margin:0}.muted{color:var(--muted)}
 .actions{display:flex;gap:8px;flex-wrap:wrap}
 .button{color:var(--fg);text-decoration:none;border:1px solid var(--line);border-radius:6px;padding:6px 12px}
+.button:hover{background:var(--code)}.button:active{background:var(--line)}.button:focus-visible{outline:2px solid var(--ring);outline-offset:2px}
 pre{flex:1;min-height:60px;margin:0;overflow:auto;background:var(--code);border:1px solid var(--line);border-radius:6px;padding:10px;font:11px/1.4 ui-monospace,Menlo,Consolas,monospace;white-space:pre-wrap;word-break:break-word}
 </style></head><body>
 <h1>${title}</h1>
@@ -143,7 +145,7 @@ export const listen: Effect.Effect<
           show: false,
           title: m(msg("Co-op Code could not start")),
           autoHideMenuBar: true,
-          backgroundColor: shouldUseDarkColors ? "#000000" : "#ffffff",
+          backgroundColor: shouldUseDarkColors ? STARTUP_CANVAS.dark : STARTUP_CANVAS.light,
           webPreferences: {
             contextIsolation: true,
             nodeIntegration: false,

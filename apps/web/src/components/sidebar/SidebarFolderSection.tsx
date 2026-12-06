@@ -1,0 +1,166 @@
+import type { ContextMenuSource } from "@coop-code/contracts";
+import { ChevronDownIcon, ChevronRightIcon, PlusIcon } from "lucide-react";
+import { useGT } from "gt-react";
+import { memo, useState, type ReactNode } from "react";
+
+import { cn } from "~/lib/utils";
+import { contextMenuSourceOf } from "../../contextMenuSource";
+import type {
+  SidebarFolderGroupViewModel,
+  SidebarThreadViewModel,
+} from "./threadSidebarFusion.types";
+
+const DEFAULT_ACTIVE_LIMIT = 8;
+const DEFAULT_ARCHIVED_PAGE_SIZE = 12;
+
+export interface SidebarFolderSectionProps {
+  readonly folder: SidebarFolderGroupViewModel;
+  readonly expanded: boolean;
+  readonly archivedExpanded: boolean;
+  readonly onToggleFolder: (folderId: string) => void;
+  readonly onToggleArchived: (folderId: string) => void;
+  readonly onNewThreadInFolder: (folder: SidebarFolderGroupViewModel) => void;
+  readonly onFolderContextMenu?:
+    | ((
+        folder: SidebarFolderGroupViewModel,
+        position: { x: number; y: number },
+        source: ContextMenuSource,
+      ) => void)
+    | undefined;
+  readonly renderThreadRow: (thread: SidebarThreadViewModel, navigationParent: string) => ReactNode;
+  readonly activeLimit?: number | undefined;
+  readonly archivedPageSize?: number | undefined;
+}
+
+function sidebarFusionFolderRowId(folderId: string): string {
+  return `folder:${folderId}`;
+}
+
+export const SidebarFolderSection = memo(function SidebarFolderSection({
+  folder,
+  expanded,
+  archivedExpanded,
+  onToggleFolder,
+  onToggleArchived,
+  onNewThreadInFolder,
+  onFolderContextMenu,
+  renderThreadRow,
+  activeLimit = DEFAULT_ACTIVE_LIMIT,
+  archivedPageSize = DEFAULT_ARCHIVED_PAGE_SIZE,
+}: SidebarFolderSectionProps) {
+  const gt = useGT();
+  const [showAllActive, setShowAllActive] = useState(false);
+  const [archivedPages, setArchivedPages] = useState(1);
+  const rowId = sidebarFusionFolderRowId(folder.id);
+
+  const visibleActiveThreads = showAllActive
+    ? folder.activeThreads
+    : folder.activeThreads.slice(0, activeLimit);
+  const remainingActiveCount = folder.activeThreads.length - visibleActiveThreads.length;
+
+  const visibleArchivedCount = archivedPages * archivedPageSize;
+  const visibleArchivedThreads = folder.archivedThreads.slice(0, visibleArchivedCount);
+  const remainingArchivedCount = folder.archivedThreads.length - visibleArchivedThreads.length;
+
+  return (
+    <div data-sidebar-folder={folder.id} className="mt-3.5 first:mt-0">
+      <div className="group/folder-header relative flex items-center">
+        <button
+          type="button"
+          data-sidebar-row={rowId}
+          data-sidebar-folder-trigger=""
+          aria-expanded={expanded}
+          onClick={() => onToggleFolder(folder.id)}
+          onContextMenu={(event) => {
+            if (!onFolderContextMenu) return;
+            event.preventDefault();
+            onFolderContextMenu(
+              folder,
+              { x: event.clientX, y: event.clientY },
+              contextMenuSourceOf(event),
+            );
+          }}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-md px-1.5 py-1.5 text-left font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <span className="truncate">{folder.name}</span>
+          <ChevronDownIcon
+            aria-hidden="true"
+            className={cn(
+              "size-[13px] shrink-0 transition-transform duration-150",
+              expanded ? "rotate-0" : "-rotate-90",
+            )}
+          />
+          {!expanded && folder.spotlightCount > 0 ? (
+            <span
+              aria-hidden="true"
+              data-sidebar-folder-dot=""
+              className="size-1.5 shrink-0 rounded-full"
+            />
+          ) : null}
+        </button>
+        <button
+          type="button"
+          data-sidebar-folder-add=""
+          aria-label={gt("New thread in {project}", { project: folder.name })}
+          onClick={() => onNewThreadInFolder(folder)}
+          className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md opacity-0 transition-opacity duration-150 outline-none group-hover/folder-header:opacity-100 group-focus-within/folder-header:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        >
+          <PlusIcon aria-hidden="true" className="size-3.5" />
+        </button>
+      </div>
+      {expanded ? (
+        <div className="mt-0.5 flex flex-col gap-0.5">
+          {visibleActiveThreads.map((thread) => renderThreadRow(thread, rowId))}
+          {remainingActiveCount > 0 ? (
+            <button
+              type="button"
+              data-sidebar-folder-more=""
+              onClick={() => setShowAllActive(true)}
+              className="mt-0.5 w-full cursor-pointer rounded-md px-2 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            >
+              {gt("Show {count} more", { count: remainingActiveCount })}
+            </button>
+          ) : null}
+          {folder.archivedThreads.length > 0 ? (
+            <div className="mt-1">
+              <button
+                type="button"
+                data-sidebar-folder-archived-trigger=""
+                aria-expanded={archivedExpanded}
+                onClick={() => onToggleArchived(folder.id)}
+                className="flex w-full cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              >
+                <ChevronRightIcon
+                  aria-hidden="true"
+                  className={cn(
+                    "size-[12.5px] shrink-0 transition-transform duration-150",
+                    archivedExpanded ? "rotate-90" : "rotate-0",
+                  )}
+                />
+                <span>{gt("Settled · {count}", { count: folder.archivedThreads.length })}</span>
+              </button>
+              {archivedExpanded ? (
+                <div
+                  data-sidebar-folder-archived-list=""
+                  className="mt-0.5 ml-2.5 flex flex-col gap-0.5 pl-2"
+                >
+                  {visibleArchivedThreads.map((thread) => renderThreadRow(thread, rowId))}
+                  {remainingArchivedCount > 0 ? (
+                    <button
+                      type="button"
+                      data-sidebar-folder-more=""
+                      onClick={() => setArchivedPages((pages) => pages + 1)}
+                      className="mt-0.5 w-full cursor-pointer rounded-md px-2 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    >
+                      {gt("Show {count} more", { count: remainingArchivedCount })}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+});

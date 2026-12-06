@@ -244,7 +244,7 @@ function McpConsent({
       <StandalonePage>
         <ConnectAgentHeading
           title={gt("This sign-in cannot continue")}
-          description={loaded.message}
+          description={<span className="text-error-foreground">{loaded.message}</span>}
         />
         <p className="mt-4 text-sm text-muted-foreground">
           <T>Close this page and start the sign-in again from your agent.</T>
@@ -288,7 +288,7 @@ function McpConsent({
           )
         }
       />
-      <dl className="mt-4 grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-sm">
+      <dl className="mt-4 grid grid-cols-[fit-content(40%)_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-sm wrap-anywhere">
         <dt className="text-muted-foreground">
           <T context="the app requesting access">App</T>
         </dt>
@@ -334,11 +334,12 @@ function McpConsent({
       >
         {acceptsCode ? (
           <div className="space-y-2">
-            <label className="text-sm font-medium" htmlFor="connect-agent-pairing-code">
+            <label className="block text-sm font-medium" htmlFor="connect-agent-pairing-code">
               <T>Sign-in code</T>
             </label>
             <Input
               id="connect-agent-pairing-code"
+              font="mono"
               autoCapitalize="none"
               autoComplete="one-time-code"
               autoCorrect="off"
@@ -349,7 +350,7 @@ function McpConsent({
               spellCheck={false}
               value={pairingCode}
             />
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs leading-relaxed text-muted-foreground">
               <T>
                 Get one from Use Co-op Code in another app (MCP), Settings → Sharing & access, or{" "}
                 <code>coop-code auth pairing create</code> on this machine.
@@ -384,7 +385,7 @@ function McpConsent({
                 />
               ))}
             </RadioGroup>
-            <p className="text-xs text-muted-foreground">
+            <p className="text-xs leading-relaxed text-muted-foreground">
               <T>
                 Beyond read only, it can start, message and stop threads, and none of them can run
                 with more than the mode you pick.
@@ -395,7 +396,9 @@ function McpConsent({
 
         {errorMessage ? (
           <Alert variant="error">
-            <AlertDescription>{errorMessage}</AlertDescription>
+            <AlertDescription>
+              <span className="wrap-anywhere">{errorMessage}</span>
+            </AlertDescription>
           </Alert>
         ) : null}
 
@@ -431,7 +434,9 @@ function ConnectAgentHeading({
 }) {
   const gt = useGT();
   return (
-    <StandalonePageHeader context={gt("Agent sign-in")} title={title} description={description} />
+    <div className="wrap-anywhere">
+      <StandalonePageHeader context={gt("Agent sign-in")} title={title} description={description} />
+    </div>
   );
 }
 
@@ -471,11 +476,11 @@ function AccessOption({
       value={access}
       disabled={disabledReason !== undefined}
       className={cn(
-        "flex cursor-pointer items-start gap-3 rounded-lg border px-3 py-2.5 text-left outline-none transition-[background-color,border-color,box-shadow]",
+        "flex min-w-0 cursor-pointer items-start gap-3 rounded-xl border px-3 py-2.5 text-start outline-none transition-[background-color,border-color,box-shadow] data-disabled:cursor-not-allowed",
         "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
         selected
-          ? "border-primary bg-background ring-2 ring-inset ring-primary/25 dark:border-transparent dark:bg-primary/10 dark:ring-1 dark:ring-primary/30"
-          : "border-border bg-background hover:bg-muted/50 dark:border-transparent dark:bg-white/[0.035] dark:hover:bg-accent",
+          ? "border-primary bg-primary/5 ring-1 ring-inset ring-primary/25"
+          : "border-border bg-background not-data-disabled:hover:bg-muted/50",
       )}
     >
       <Icon
@@ -485,10 +490,12 @@ function AccessOption({
           selected ? "text-primary" : "text-muted-foreground",
         )}
       />
-      <span className="min-w-0">
+      <span className="min-w-0 wrap-anywhere">
         <span className="block text-sm font-medium text-foreground">{messages(label)}</span>
         {detail === null ? null : (
-          <span className="block text-xs text-muted-foreground">{detail}</span>
+          <span className="mt-0.5 block text-xs leading-relaxed text-muted-foreground">
+            {detail}
+          </span>
         )}
       </span>
     </RadioPrimitive.Root>

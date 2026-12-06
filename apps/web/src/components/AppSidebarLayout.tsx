@@ -412,7 +412,10 @@ function SidebarControl({ showSidebar }: { readonly showSidebar: boolean }) {
         </Tooltip>
       ) : null}
       {showSidebar && !isSidebarVisible && (
-        <div ref={reserveCollapsedModeWidth} className="pointer-events-auto">
+        <div
+          ref={reserveCollapsedModeWidth}
+          className="pointer-events-auto flex items-center ps-1 empty:hidden"
+        >
           <ModeSwitch />
         </div>
       )}

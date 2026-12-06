@@ -1393,7 +1393,7 @@ it.effect.each(["Zed Nightly", "Zed Preview"])(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-const launchWindowsShimEditor = (cwd: string) =>
+const launchWindowsShimEditor = (cwd: string, extension = "CMD") =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -1409,7 +1409,9 @@ const launchWindowsShimEditor = (cwd: string) =>
           platform: "win32",
           env: { PATH: binDir, PATHEXT: ".COM;.EXE;.BAT;.CMD" },
           resolveExecutable: (command) =>
-            command === "code" ? "C:\\Program Files\\Microsoft VS Code\\bin\\code.CMD" : command,
+            command === "code"
+              ? `C:\\Program Files\\Microsoft VS Code\\bin\\code.${extension}`
+              : command,
           onSpawn: (command) => {
             spawned = command;
           },
@@ -1422,6 +1424,7 @@ const launchWindowsShimEditor = (cwd: string) =>
 it.effect.each([
   ["CRLF", "C:\\workspace\\file.ts\r\ncalc.exe"],
   ["LF", "C:\\workspace\\file.ts\ncalc.exe"],
+  ["percent", "C:\\workspace\\100%.ts"],
   ["double quote", 'C:\\workspace\\file.ts" & calc.exe & "'],
 ] as const)("does not start a Windows command shim for a path with a $0", ([, cwd]) =>
   Effect.gen(function* () {
@@ -1440,7 +1443,7 @@ it.effect.each([
 it.effect("starts a Windows command shim for unicode paths with cmd metacharacters", () =>
   Effect.gen(function* () {
     const { exit, spawned } = yield* launchWindowsShimEditor(
-      "C:\\Users\\jö\\R&D (100%)\\naïve ^file!.ts:3:7",
+      "C:\\Users\\jö\\R&D (100)\\naïve ^file!.ts:3:7",
     );
     assert.isTrue(Exit.isSuccess(exit));
     assert.ok(spawned);
@@ -1448,9 +1451,20 @@ it.effect("starts a Windows command shim for unicode paths with cmd metacharacte
     assert.deepEqual(spawned.args, []);
     assert.isTrue(
       spawned.command.endsWith(
-        ' ^"--goto^" ^"C:\\Users\\jö\\R^&D^ ^(100^%^)\\naïve^ ^^file^!.ts:3:7^"',
+        ' ^"--goto^" ^"C:\\Users\\jö\\R^&D^ ^(100^)\\naïve^ ^^file^!.ts:3:7^"',
       ),
     );
+  }),
+);
+
+it.effect("passes a Unicode path containing percent directly to a Windows executable", () =>
+  Effect.gen(function* () {
+    const cwd = "C:\\Users\\j\u00f6\\R&D (100%)\\na\u00efve ^file!.ts:3:7";
+    const { exit, spawned } = yield* launchWindowsShimEditor(cwd, "EXE");
+    assert.isTrue(Exit.isSuccess(exit));
+    assert.ok(spawned);
+    assert.equal(spawned.options.shell, false);
+    assert.deepEqual(spawned.args, ["--goto", cwd]);
   }),
 );
 

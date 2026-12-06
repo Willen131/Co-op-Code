@@ -1,6 +1,8 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   AuthSessionId,
+  AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   ProviderInstanceId,
   MOBILE_DELEGATION_PATH,
   MOBILE_FILES_PATH,
@@ -41,7 +43,7 @@ it.effect("accepts only a paired phone on the active mapping and only the enable
               Effect.succeed({
                 sessionId: AuthSessionId.make("test"),
                 subject: req.headers.cookie === "paired" ? MOBILE_ACCESS_SUBJECT : "other",
-                scopes: [],
+                scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
                 method: "browser-session-cookie",
               }),
           }),
@@ -97,6 +99,17 @@ it.effect("accepts only a paired phone on the active mapping and only the enable
     expect(
       yield* post(MOBILE_DELEGATION_PATH, { enabled: false, credentialGuardMode: "off" }),
     ).toBe(400);
+    const before = yield* settings.getSettings;
+    for (const extra of [
+      { agentPresets: [] },
+      { fallbackChain: [] },
+      { quotaCooldownMinutes: 1 },
+      { content: "project rule" },
+      { presetId: "review", idleDelaySeconds: 1 },
+    ]) {
+      expect(yield* post(MOBILE_DELEGATION_PATH, { enabled: false, ...extra })).toBe(400);
+    }
+    expect(yield* settings.getSettings).toEqual(before);
     expect(yield* post(MOBILE_DELEGATION_PATH, { enabled: false })).toBe(204);
     expect((yield* settings.getSettings).apiDelegation).toMatchObject({
       enabled: false,

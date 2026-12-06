@@ -2328,4 +2328,114 @@ describe("acpRegistryManagedBinaryDirectories", () => {
       ),
     ).toBe(false);
   });
+
+  it.effect(
+    "merges supplemental agents and falls back to built-in curated agents when offline",
+    () => {
+      let online = true;
+      const upstreamKimi: AcpRegistrySupport.AcpRegistryAgent = {
+        id: "kimi-code",
+        name: "Kimi Code",
+        version: "9.9.9",
+        description: "Upstream Kimi Code",
+        distribution: { npx: { package: "@moonshot-ai/kimi-code@9.9.9", args: ["acp"] } },
+      };
+      return Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "coop-acp-builtin-",
+        });
+        const localBin = path.join(cacheDir, "local-bin");
+        yield* fileSystem.makeDirectory(localBin, { recursive: true });
+        const dshBinary = path.join(localBin, exe("dsh"));
+        const zcodeBinary = path.join(localBin, exe("zcode-acp"));
+        const qwenBinary = path.join(localBin, exe("qwen"));
+        for (const binPath of [dshBinary, zcodeBinary, qwenBinary]) {
+          yield* fileSystem.writeFile(binPath, exampleBinary);
+          yield* fileSystem.chmod(binPath, 0o755);
+        }
+        const toolchain = yield* makeFakeNpmToolchain(cacheDir);
+        const env = {
+          ...toolchain.environment,
+          PATH: `${localBin}${NodePath.delimiter}${toolchain.environment.PATH ?? ""}`,
+        };
+
+        const onlineCatalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir,
+          toolsDir: `${cacheDir}/tools`,
+          registryUrl,
+          includeBuiltinAgents: true,
+        }).pipe(Effect.provideService(HostProcess.Environment, env));
+
+        const dshSearch = yield* onlineCatalog.search({ query: "deepseek" });
+        expect(dshSearch.agents.map((candidate) => candidate.id)).toContain("deepseek-harness");
+
+        const zcodeSearch = yield* onlineCatalog.search({ query: "zcode" });
+        expect(zcodeSearch.agents.map((candidate) => candidate.id)).toContain("zcode");
+
+        const resolvedDsh = yield* onlineCatalog.resolve(
+          settings({ agentId: "deepseek-harness", commandPath: "dsh" }),
+          "/workspace",
+          env,
+        );
+        expect(resolvedDsh.spawn.args).toEqual(["--profile", "acp"]);
+
+        expect(yield* onlineCatalog.inspect(settings({ agentId: "kimi-code" }), env)).toMatchObject(
+          {
+            status: "ready",
+            version: "9.9.9",
+          },
+        );
+
+        online = false;
+        const offlineCacheDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "coop-acp-builtin-offline-",
+        });
+        const offlineCatalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir: offlineCacheDir,
+          toolsDir: `${offlineCacheDir}/tools`,
+          registryUrl,
+          includeBuiltinAgents: true,
+        }).pipe(Effect.provideService(HostProcess.Environment, env));
+
+        expect(
+          yield* offlineCatalog.inspect(
+            settings({ agentId: "zcode", commandPath: "zcode-acp" }),
+            env,
+          ),
+        ).toMatchObject({ status: "ready", agentId: "zcode" });
+        expect(
+          yield* offlineCatalog.inspect(
+            settings({ agentId: "qwen-code", commandPath: "qwen" }),
+            env,
+          ),
+        ).toMatchObject({ status: "ready", agentId: "qwen-code" });
+
+        const unknownOffline = yield* offlineCatalog
+          .inspect(settings({ agentId: "unknown-only-online" }), env)
+          .pipe(Effect.flip);
+        expect(unknownOffline.reason).toBe("registry_unavailable");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerResolver((request) =>
+            online
+              ? Effect.succeed(
+                  HttpClientResponse.fromWeb(
+                    request,
+                    new Response(JSON.stringify({ version: "1.0.0", agents: [upstreamKimi] }), {
+                      status: 200,
+                      headers: { "content-type": "application/json" },
+                    }),
+                  ),
+                )
+              : Effect.succeed(
+                  HttpClientResponse.fromWeb(request, new Response("offline", { status: 503 })),
+                ),
+          ),
+        ),
+      );
+    },
+  );
 });

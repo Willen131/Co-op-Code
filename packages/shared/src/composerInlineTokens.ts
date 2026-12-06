@@ -1,4 +1,5 @@
 import { markdownMathRanges } from "./markdownMath.ts";
+import { presetMarkdownRanges } from "./composerPresetMarkdown.ts";
 
 export type ComposerInlineToken =
   | {
@@ -14,7 +15,18 @@ export type ComposerInlineToken =
       readonly source: string;
       readonly start: number;
       readonly end: number;
+    }
+  | {
+      readonly type: "preset";
+      readonly value: string;
+      readonly source: string;
+      readonly start: number;
+      readonly end: number;
     };
+
+export function formatComposerPresetMention(presetId: string): string {
+  return `preset:${presetId.trim()}`;
+}
 
 export interface CollectComposerInlineTokensOptions {
   readonly preserveTrailingFrom?: ReadonlyArray<ComposerInlineToken>;
@@ -25,6 +37,8 @@ const SKILL_MENTION_SOURCE =
     .source;
 const SKILL_TOKEN_REGEX = new RegExp(`${SKILL_MENTION_SOURCE}(?=\\s)`, "gu");
 export const SKILL_MENTION_PATTERN = new RegExp(`${SKILL_MENTION_SOURCE}(?=\\s|$)`, "gu");
+const PRESET_CANONICAL_TOKEN_REGEX = /(^|\s)preset:([^\s*]+)(?=\s)/gu;
+const PRESET_STAR_TOKEN_REGEX = /(^|\s)\*(?!\*)([\p{L}\p{N}_][\p{L}\p{N}:_-]*)(?=\s)/gu;
 const MENTION_TOKEN_REGEX = /(^|\s)@(?:"((?:\\.|[^"\\])*)"|([^\s@"]+))(?=\s)/g;
 // Bound unmatched-bracket rescans to avoid quadratic work; only basenames survive, and common filesystems cap them at 255.
 const MAX_FILE_LINK_LABEL_LENGTH = 512;
@@ -141,6 +155,38 @@ export function collectComposerInlineTokens(
     });
   }
 
+  for (const match of text.matchAll(PRESET_CANONICAL_TOKEN_REGEX)) {
+    const fullMatch = match[0];
+    const prefix = match[1] ?? "";
+    const value = match[2] ?? "";
+    if (!value) continue;
+    const start = (match.index ?? 0) + prefix.length;
+    const end = start + fullMatch.length - prefix.length;
+    matches.push({
+      type: "preset",
+      value,
+      source: text.slice(start, end),
+      start,
+      end,
+    });
+  }
+
+  for (const match of text.matchAll(PRESET_STAR_TOKEN_REGEX)) {
+    const fullMatch = match[0];
+    const prefix = match[1] ?? "";
+    const value = match[2] ?? "";
+    if (!value || /^[0-9]+$/.test(value)) continue;
+    const start = (match.index ?? 0) + prefix.length;
+    const end = start + fullMatch.length - prefix.length;
+    matches.push({
+      type: "preset",
+      value,
+      source: text.slice(start, end),
+      start,
+      end,
+    });
+  }
+
   for (const token of options.preserveTrailingFrom ?? []) {
     if (
       token.end === text.length &&
@@ -158,7 +204,15 @@ export function collectComposerInlineTokens(
   // They remain formula source rather than becoming composer context chips.
   // Confirmed trailing file links are masked too, so a kept chip is not read as TeX.
   const math = matches.length > 0 ? composerMathRanges(text, matches) : [];
+  const markdown = matches.some((match) => match.type === "preset")
+    ? presetMarkdownRanges(text)
+    : [];
   return matches
+    .filter(
+      (match) =>
+        match.type !== "preset" ||
+        !markdown.some(({ start, end }) => match.start >= start && match.start < end),
+    )
     .filter(
       (match) => !math.some((formula) => match.start < formula.end && match.end > formula.start),
     )

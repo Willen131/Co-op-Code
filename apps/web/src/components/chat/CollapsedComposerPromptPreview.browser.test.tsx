@@ -1,6 +1,6 @@
 import "~/index.css";
 
-import { EnvironmentId, MessageId, ThreadId } from "@coop-code/contracts";
+import { EnvironmentId, MessageId, ProviderInstanceId, ThreadId } from "@coop-code/contracts";
 import { serializeAssistantCitation } from "@coop-code/shared/assistantCitations";
 import { expect, it } from "vite-plus/test";
 
@@ -97,4 +97,34 @@ it("leaves unknown skills as the text the user typed", async () => {
 
   expect(container.querySelector('[data-slot="context-chip"]')).toBeNull();
   expect(container.textContent).toBe("run $missing now");
+});
+
+it("shows the selected preset name without adding a focus stop", async () => {
+  await using screen = await render(
+    <CollapsedComposerPromptPreview
+      prompt="run preset:review with $missing and *unknown now"
+      presets={[
+        {
+          id: "review",
+          name: "Code Review",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+          readOnly: true,
+          maxContextTokens: null,
+          maxTurnsFallback: 15,
+          instructions: "",
+        },
+      ]}
+      skills={[]}
+      contextRecords={EMPTY_COMPOSER_CONTEXT_RECORDS}
+      theme="dark"
+    />,
+    // The inert preview has no router-dependent children.
+    { router: false },
+  );
+  const { container } = screen;
+
+  expect(container.querySelectorAll('[data-slot="context-chip"]')).toHaveLength(1);
+  expect(container.querySelector('[data-slot="context-chip"]')?.textContent).toBe("*Code Review");
+  expect(container.textContent).toBe("run *Code Review with $missing and *unknown now");
+  expect(container.querySelector("button, a, [tabindex]")).toBeNull();
 });

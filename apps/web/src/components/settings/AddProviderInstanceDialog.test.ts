@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  buildProviderCatalogOptions,
+  deriveCuratedPresetInstanceId,
+  filterProviderCatalogOptions,
   getProviderIdentityDraft,
   resolveAcpRegistryWizardNavigation,
   resolveWizardNavigation,
@@ -69,5 +72,53 @@ describe("ACP Registry wizard", () => {
       label: "Gemini CLI",
       instanceIdOverride: "acpRegistry_gemini_cli",
     });
+  });
+});
+
+describe("curated provider catalog and filtering", () => {
+  it("merges native drivers and curated ACP presets and filters by category and search aliases", () => {
+    const options = buildProviderCatalogOptions(null);
+    const ids = options.map((option) => option.key);
+    expect(ids).toContain("driver:codex");
+    expect(ids).toContain("preset:deepseek-harness");
+    expect(ids).toContain("preset:zcode");
+    expect(ids).toContain("driver:fx");
+
+    const domestic = filterProviderCatalogOptions(options, "domestic", "");
+    expect(domestic.map((option) => option.key)).toEqual([
+      "preset:deepseek-harness",
+      "preset:zcode",
+      "preset:kimi-code",
+      "preset:qwen-code",
+      "preset:minimax-code",
+      "preset:codebuddy-code",
+    ]);
+
+    expect(filterProviderCatalogOptions(options, "recommended", "dsh").map((o) => o.key)).toEqual([
+      "preset:deepseek-harness",
+    ]);
+    expect(filterProviderCatalogOptions(options, "recommended", "智谱").map((o) => o.key)).toEqual([
+      "preset:zcode",
+    ]);
+    // Search spans all options even while viewing the Recommended tab.
+    expect(filterProviderCatalogOptions(options, "recommended", "fx").map((o) => o.key)).toContain(
+      "driver:fx",
+    );
+  });
+
+  it("derives clean instance IDs for curated ACP presets", () => {
+    const zcodePreset = buildProviderCatalogOptions(null).find(
+      (option) => option.key === "preset:zcode",
+    );
+    expect(zcodePreset?.kind).toBe("acpPreset");
+    if (zcodePreset?.kind !== "acpPreset") return;
+
+    expect(deriveCuratedPresetInstanceId(zcodePreset.preset, "ZCode", new Set())).toBe("zcode");
+    expect(deriveCuratedPresetInstanceId(zcodePreset.preset, "ZCode", new Set(["zcode"]))).toBe(
+      "zcode_2",
+    );
+    expect(deriveCuratedPresetInstanceId(zcodePreset.preset, "Work", new Set(["zcode"]))).toBe(
+      "zcode_work",
+    );
   });
 });

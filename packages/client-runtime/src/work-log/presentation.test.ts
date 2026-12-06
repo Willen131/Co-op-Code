@@ -5,6 +5,7 @@ import * as DateTime from "effect/DateTime";
 
 import {
   resolveWorkEntryToolPresentation,
+  summarizeToolGroup,
   toolItemForDisplay,
   type WorkLogPresentationEntry,
   workEntryIndicatesToolFailure,
@@ -202,5 +203,60 @@ describe("resolveWorkEntryToolPresentation", () => {
         toolData: { server: "another-server", tool: "preview_click" },
       }),
     ).toBeNull();
+  });
+});
+
+describe("summarizeToolGroup", () => {
+  it("suppresses internal coop-code-direct integration badges while preserving external integrations", () => {
+    const internalDelegate: WorkLogPresentationEntry = {
+      id: "delegate-1",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      tone: "tool",
+      label: "coop-code-direct · api_delegate",
+      itemType: "dynamic_tool",
+      toolSource: {
+        key: "mcp:coop-code-direct",
+        name: "coop code direct",
+        kind: "integration",
+      },
+    };
+    const readEntry: WorkLogPresentationEntry = {
+      id: "read-1",
+      createdAt: "2026-09-19T00:00:01.000Z",
+      tone: "tool",
+      label: "Read src/App.tsx",
+      requestKind: "file-read",
+      toolData: { path: "src/App.tsx" },
+    };
+    const commandEntry: WorkLogPresentationEntry = {
+      id: "cmd-1",
+      createdAt: "2026-09-19T00:00:02.000Z",
+      tone: "tool",
+      label: "Ran rg",
+      itemType: "command_execution",
+      command: "rg foo",
+    };
+
+    const internalOnly = summarizeToolGroup([internalDelegate]);
+    expect(internalOnly.summary).not.toContain("coop code direct");
+    expect(internalOnly.summary).toBe("Used 1 tool");
+
+    const mixedInternal = summarizeToolGroup([readEntry, commandEntry, internalDelegate]);
+    expect(mixedInternal.summary).not.toContain("coop code direct");
+    expect(mixedInternal.summary).toBe("Read 1 file, ran 1 command, and performed 1 other action");
+
+    const externalLinear: WorkLogPresentationEntry = {
+      id: "linear-1",
+      createdAt: "2026-09-19T00:00:03.000Z",
+      tone: "tool",
+      label: "linear · list_issues",
+      itemType: "dynamic_tool",
+      toolSource: {
+        key: "mcp:linear",
+        name: "Linear",
+        kind: "integration",
+      },
+    };
+    expect(summarizeToolGroup([externalLinear]).summary).toBe("Used Linear integration");
   });
 });

@@ -6,7 +6,7 @@ import { m } from "~/i18n/messages";
 
 import { useTheme } from "~/hooks/useTheme";
 
-import { FileSurfaceLoading } from "./fileSurfaceChrome";
+import { FILE_PREVIEW_CARD_CLASS, FileSurfaceLoading } from "./fileSurfaceChrome";
 
 const MAX_FONT_BYTES = 10 * 1024 * 1024;
 
@@ -72,10 +72,7 @@ export default function FontViewer(props: { readonly src: string; readonly name:
   }, [props.src]);
   if (error)
     return (
-      <div
-        role="alert"
-        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-6 text-center"
-      >
+      <div role="alert" className={FILE_PREVIEW_CARD_CLASS}>
         <p className="text-sm font-medium">
           <T>No preview for this file</T>
         </p>

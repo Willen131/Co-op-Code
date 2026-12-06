@@ -15,6 +15,7 @@ import * as Struct from "effect/Struct";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import {
   EnvironmentId,
+  ForwardCompatibleArray,
   ForwardCompatibleNullable,
   ForwardCompatibleOptional,
   OmittedWhenNull,
@@ -23,6 +24,9 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
+import { AgentPresetSchema, DEFAULT_QUOTA_COOLDOWN_MINUTES } from "./agentPreset.ts";
+export * from "./agentPreset.ts";
+import { DEFAULT_MEMORY_MAX_BYTES, MemoryMaxBytes } from "./projectMemory.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
 import {
   DEFAULT_USAGE_MONITOR_SETTINGS,
@@ -1557,6 +1561,18 @@ export const ServerSettings = Schema.Struct({
   fallbackModelSelection: Schema.NullOr(ModelSelection).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  agentPresets: ForwardCompatibleArray(AgentPresetSchema).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  fallbackChain: ForwardCompatibleArray(ModelSelection).pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
+  quotaCooldownMinutes: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1440 })).pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_QUOTA_COOLDOWN_MINUTES)),
+  ),
+  memoryMaxBytes: MemoryMaxBytes.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_MEMORY_MAX_BYTES)),
+  ),
   defaultRuntimeMode: RuntimeMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE)),
   ),
@@ -2019,6 +2035,12 @@ export const ServerSettingsPatch = Schema.Struct({
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
+  agentPresets: Schema.optionalKey(Schema.Array(AgentPresetSchema)),
+  fallbackChain: Schema.optionalKey(Schema.Array(ModelSelection)),
+  quotaCooldownMinutes: Schema.optionalKey(
+    Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1440 })),
+  ),
+  memoryMaxBytes: Schema.optionalKey(MemoryMaxBytes),
   /** Replaces each project's override set; null removes it. Omitted providerInstances retains its stored value. */
   projectSettingsOverrides: Schema.optionalKey(
     Schema.Record(

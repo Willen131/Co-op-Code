@@ -112,8 +112,10 @@ export function ThreadFindBar(props: ThreadFindBarProps) {
           <span
             aria-hidden
             className={cn(
-              "min-w-10 text-center text-xs tabular-nums",
-              noResults ? "text-destructive" : "text-muted-foreground",
+              "min-w-10 rounded-md px-1.5 py-0.5 text-center text-xs tabular-nums",
+              noResults
+                ? "bg-error-surface text-destructive-foreground"
+                : "bg-muted text-muted-foreground",
             )}
           >
             {label}

@@ -354,6 +354,18 @@ describe("detectComposerTrigger", () => {
       rangeEnd: cursorAfterAt,
     });
   });
+
+  it("detects *preset triggers while ignoring markdown lists, bold markers, and multiplication", () => {
+    expect(detectComposerTrigger("Run *sec", "Run *sec".length)).toEqual({
+      kind: "preset",
+      query: "sec",
+      rangeStart: 4,
+      rangeEnd: 8,
+    });
+    expect(detectComposerTrigger("* item", 1)).toBeNull();
+    expect(detectComposerTrigger("**bold**", 4)).toBeNull();
+    expect(detectComposerTrigger("2 * 3", 5)).toBeNull();
+  });
 });
 
 describe("filterComposerPullRequestMatches", () => {
@@ -512,6 +524,14 @@ it("preserves the caret before trailing text after mixed-width skill chips", () 
   const expanded = "𑿝ui a $review ".length;
   expect(collapseExpandedComposerCursor(text, expanded)).toBe(6);
   expect(expandCollapsedComposerCursor(text, 6)).toBe(expanded);
+});
+
+it("collapses and expands preset:<id> inline tokens cleanly", () => {
+  const text = "Use preset:sec-audit now";
+  const expandedAfterPreset = "Use preset:sec-audit".length;
+  const collapsed = collapseExpandedComposerCursor(text, expandedAfterPreset);
+  expect(collapsed).toBe("Use ".length + 1);
+  expect(expandCollapsedComposerCursor(text, collapsed)).toBe(expandedAfterPreset);
 });
 
 describe("assistant citation cursor offsets", () => {

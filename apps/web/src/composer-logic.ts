@@ -10,6 +10,7 @@ import {
   withAssistantCitationComment,
 } from "@coop-code/shared/assistantCitations";
 import {
+  detectComposerPresetTrigger,
   detectComposerPullRequestTrigger,
   isCurrencyAmountQuery,
   isPathWord,
@@ -30,7 +31,8 @@ export type ComposerTriggerKind =
   | "pull-request"
   | "slash-command"
   | "skill"
-  | "delegate-model";
+  | "delegate-model"
+  | "preset";
 export type ComposerSlashCommand = "model" | "side" | "btw" | "clear";
 export type ComposerSubmissionIntent = "foreground" | "background" | "alternate";
 
@@ -154,7 +156,7 @@ export function expandCollapsedComposerCursor(
       expandedCursor += expandedLength;
       continue;
     }
-    if (segment.type === "skill" || segment.type === "model") {
+    if (segment.type === "skill" || segment.type === "model" || segment.type === "preset") {
       const expandedLength = segment.source.length;
       if (remaining <= 1) {
         return expandedCursor + (remaining === 0 ? 0 : expandedLength);
@@ -240,7 +242,7 @@ export function collapseExpandedComposerCursor(
       collapsedCursor += 1;
       continue;
     }
-    if (segment.type === "skill" || segment.type === "model") {
+    if (segment.type === "skill" || segment.type === "model" || segment.type === "preset") {
       const expandedLength = segment.source.length;
       if (remaining === 0) {
         return collapsedCursor;
@@ -297,6 +299,8 @@ export function detectComposerTrigger(text: string, cursorInput: number): Compos
       rangeEnd: cursor,
     };
   }
+  const presetTrigger = detectComposerPresetTrigger(text, tokenStart, cursor, isWhitespace);
+  if (presetTrigger) return presetTrigger;
   if (!token.startsWith("@")) {
     return null;
   }

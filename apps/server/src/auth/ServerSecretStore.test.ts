@@ -1,4 +1,5 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -51,6 +52,15 @@ const layerRenameFailureFileSystem = Layer.effect(
 
     return {
       ...fileSystem,
+      writeFile: (path, data, options) =>
+        Effect.gen(function* () {
+          assert.equal(options?.mode, 0o600);
+          yield* fileSystem.writeFile(path, data, options);
+          if ((yield* HostProcess.Platform) !== "win32") {
+            const info = yield* fileSystem.stat(path);
+            assert.equal(info.mode & 0o077, 0);
+          }
+        }),
       rename: (from, to) =>
         Effect.fail(
           PlatformError.systemError({
@@ -268,6 +278,9 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStor
 
       assert.instanceOf(error, ServerSecretStore.SecretStorePersistError);
       assert.include(error.message, "Failed to persist secret session-signing-key.");
+      const fs = yield* FileSystem.FileSystem;
+      assert.ok(secretStore.directory);
+      assert.deepEqual(yield* fs.readDirectory(secretStore.directory), []);
       assert.instanceOf(error.cause, PlatformError.PlatformError);
       assert.equal((error.cause as PlatformError.PlatformError).reason._tag, "PermissionDenied");
     }).pipe(Effect.provide(layerRenameFailureSecretStore())),

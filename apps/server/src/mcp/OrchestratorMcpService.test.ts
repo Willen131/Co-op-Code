@@ -2586,6 +2586,7 @@ describe("OrchestratorMcpService provider resolution", () => {
       const opencodeInstanceId = ProviderInstanceId.make("opencode");
       const workspaceRoot = "/work/uni";
       const model = "uni/medium-local";
+      const relaySourceId = ThreadId.make("completed-review");
       const machineModels = [
         { slug: "opencode/big-pickle", name: "Big Pickle", isCustom: false, capabilities: null },
       ];
@@ -2624,6 +2625,17 @@ describe("OrchestratorMcpService provider resolution", () => {
         NodeCrypto.layer,
         Layer.mock(ThreadManagementService.ThreadManagementService)({
           hasReceipt: () => Effect.succeed(false),
+          getThreadShell: () =>
+            Effect.succeed({
+              ...childProjection.thread,
+              id: relaySourceId,
+              projectId,
+              deletedAt: null,
+              lineage: { ...childProjection.thread.lineage, parentThreadId },
+              worktreePath: "/work/review",
+              branch: "review",
+              tags: ["coop:relay-needed", "coop:relay-index:1"],
+            } as never),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
@@ -2635,7 +2647,23 @@ describe("OrchestratorMcpService provider resolution", () => {
               commands.push(command);
               return {
                 sequence: 1,
-                storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
+                storedEvents: [
+                  { event: { type: "subagent.updated", payload: task } },
+                  ...(command.type === "delegated_task.request" && command.workspaceStrategy
+                    ? [
+                        {
+                          event: {
+                            type: "run.created",
+                            threadId: childThreadId,
+                            payload: {
+                              id: RunId.make("relay-run"),
+                              workspacePreparation: command.workspaceStrategy,
+                            },
+                          },
+                        },
+                      ]
+                    : []),
+                ],
               } as never;
             }),
         }),
@@ -2673,6 +2701,56 @@ describe("OrchestratorMcpService provider resolution", () => {
           instanceId: opencodeInstanceId,
           model,
         });
+        const offset = commands.length;
+        yield* service.delegateTask(scope, {
+          task: "Continue review.",
+          target: { providerInstanceId: opencodeInstanceId, model },
+          mode: "async",
+          clientRequestId: "folder-scoped-relay",
+          continueFromThreadId: relaySourceId,
+        });
+        const relayCommands = commands.slice(offset);
+        assert.include(relayCommands[0], { type: "delegated_task.request" });
+        assert.deepInclude(relayCommands[0], {
+          workspaceStrategy: {
+            type: "existing_worktree",
+            worktreePath: "/work/review",
+            branch: "review",
+          },
+        });
+        assert.isTrue(
+          relayCommands.some((command) => {
+            const update = command as { tag?: string; tagged?: boolean; threadId?: ThreadId };
+            return (
+              update.threadId === childThreadId &&
+              update.tag === "coop:relay-index:2" &&
+              update.tagged
+            );
+          }),
+        );
+        assert.include(relayCommands.at(-2), {
+          type: "thread.tag.set",
+          threadId: relaySourceId,
+          tag: "coop:relay-needed",
+          tagged: false,
+        });
+        assert.include(relayCommands.at(-1), {
+          type: "prepared-run.release",
+          threadId: childThreadId,
+        });
+        const acceptedCount = commands.length;
+        for (const invalid of [-1, 1.5, 4]) {
+          const error = yield* service
+            .delegateTask(scope, {
+              task: "Review",
+              mode: "async",
+              relayIndex: invalid,
+              target: { providerInstanceId: opencodeInstanceId, model },
+            })
+            .pipe(Effect.flip);
+          assert.equal(error.code, "invalid_request");
+        }
+        assert.equal(commands.length, acceptedCount);
       }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
     }),
   );

@@ -17,7 +17,10 @@ import {
 } from "../../test/fakeEnvironment";
 import { act, render } from "../../test/render";
 import { makeThreadFixture } from "../test-fixtures";
+import * as layoutStorage from "./sidebar/threadSidebarFusion.storage";
 import { SidebarSearchResultRow } from "./sidebar/SidebarThreadRow";
+
+vi.mock("./sidebar/threadSidebarFusion.storage", { spy: true });
 
 // The socket is the only fake layer; see test/appScenarios.renders.tsx.
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
@@ -35,6 +38,7 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
 }));
 
 it("shows the titled preview inside and outside search results from a collapsed folder", async () => {
+  using _layout = vi.spyOn(layoutStorage, "readSidebarLayoutMode").mockReturnValue("status_stream");
   await page.viewport(1400, 900);
   const [first, second] = [threadWithHistory("visible", 1), threadWithHistory("search-target", 1)];
   using _environment = installFakeEnvironment([first, second]);

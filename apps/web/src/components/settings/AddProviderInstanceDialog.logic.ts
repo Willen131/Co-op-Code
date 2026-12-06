@@ -1,4 +1,44 @@
+import {
+  deriveAvailableInstanceId,
+  deriveInstanceId,
+} from "@coop-code/client-runtime/provider-instance-ids";
+import {
+  isManagedDriverAllowed,
+  ProviderDriverKind,
+  type ManagedPolicySummary,
+} from "@coop-code/contracts";
+import type { ProviderClientDefinition } from "@coop-code/provider-core/client";
 import { msg } from "gt-react";
+
+import {
+  CURATED_ACP_PRESETS,
+  getNativeDriverCategories,
+  getNativeDriverSearchKeywords,
+  providerClients,
+  type CuratedAcpPreset,
+  type ProviderCatalogCategory,
+} from "./providerDriverMeta";
+
+export type ProviderWizardCategoryTab = "recommended" | "all" | "domestic" | "global" | "community";
+
+export type ProviderCatalogOption =
+  | {
+      readonly kind: "driver";
+      readonly key: `driver:${string}`;
+      readonly label: string;
+      readonly badgeLabel?: string | undefined;
+      readonly categories: ReadonlyArray<ProviderCatalogCategory>;
+      readonly searchKeywords: ReadonlyArray<string>;
+      readonly definition: ProviderClientDefinition;
+    }
+  | {
+      readonly kind: "acpPreset";
+      readonly key: `preset:${string}`;
+      readonly label: string;
+      readonly categories: ReadonlyArray<ProviderCatalogCategory>;
+      readonly searchKeywords: ReadonlyArray<string>;
+      readonly preset: CuratedAcpPreset;
+    };
 
 export type WizardNavigation =
   | { readonly kind: "navigate"; readonly step: number }
@@ -121,4 +161,80 @@ export function resolveAcpRegistryWizardNavigation(
     identityStep: ACP_REGISTRY_IDENTITY_STEP,
     prerequisite: { step: 0, error: validation.selectionError },
   });
+}
+
+const ACP_REGISTRY_DRIVER = ProviderDriverKind.make("acpRegistry");
+
+export function buildProviderCatalogOptions(
+  managedPolicy: ManagedPolicySummary | null | undefined,
+): ReadonlyArray<ProviderCatalogOption> {
+  const policy = managedPolicy ?? undefined;
+  const nativeDrivers = providerClients.definitions
+    .filter(
+      (definition) =>
+        definition.driverKind !== ACP_REGISTRY_DRIVER &&
+        isManagedDriverAllowed(policy, definition.driverKind),
+    )
+    .map((definition) => ({
+      kind: "driver" as const,
+      key: `driver:${definition.driverKind}` as const,
+      label: definition.label,
+      badgeLabel: definition.badgeLabel,
+      categories: getNativeDriverCategories(definition.driverKind),
+      searchKeywords: getNativeDriverSearchKeywords(definition.driverKind),
+      definition,
+    }));
+
+  const acpAllowed = isManagedDriverAllowed(policy, ACP_REGISTRY_DRIVER);
+  const presetOptions: ReadonlyArray<ProviderCatalogOption> = acpAllowed
+    ? CURATED_ACP_PRESETS.map((preset) => ({
+        kind: "acpPreset",
+        key: `preset:${preset.agentId}`,
+        label: preset.label,
+        categories: preset.categories,
+        searchKeywords: [preset.agentId, preset.subtitle, ...preset.searchKeywords],
+        preset,
+      }))
+    : [];
+
+  const primaryNative = nativeDrivers.filter((item) => item.definition.featured !== false);
+  const secondaryNative = nativeDrivers.filter((item) => item.definition.featured === false);
+
+  return [...primaryNative, ...presetOptions, ...secondaryNative];
+}
+
+export function filterProviderCatalogOptions(
+  options: ReadonlyArray<ProviderCatalogOption>,
+  tab: Exclude<ProviderWizardCategoryTab, "community">,
+  query: string,
+): ReadonlyArray<ProviderCatalogOption> {
+  const normalizedQuery = query.trim().toLowerCase();
+  if (normalizedQuery.length > 0) {
+    return options.filter((option) => {
+      if (option.label.toLowerCase().includes(normalizedQuery)) return true;
+      return option.searchKeywords.some((keyword) =>
+        keyword.toLowerCase().includes(normalizedQuery),
+      );
+    });
+  }
+  if (tab === "all") return options;
+  return options.filter((option) => option.categories.includes(tab));
+}
+
+export function deriveCuratedPresetInstanceId(
+  preset: CuratedAcpPreset,
+  label: string,
+  existingIds: ReadonlySet<string>,
+): string {
+  return deriveAvailableInstanceId(
+    (candidateLabel) => {
+      const trimmed = candidateLabel.trim();
+      if (!trimmed || trimmed === preset.label) {
+        return preset.defaultInstanceBaseId;
+      }
+      return deriveInstanceId(preset.defaultInstanceBaseId, trimmed);
+    },
+    label,
+    existingIds,
+  );
 }

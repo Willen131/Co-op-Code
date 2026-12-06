@@ -83,7 +83,15 @@ export function ConfirmDialogHost() {
     >
       <AlertDialogPopup>
         <AlertDialogHeader>
-          <AlertDialogTitle>{copy.title}</AlertDialogTitle>
+          <AlertDialogTitle>
+            <span
+              className={
+                confirmVariant === "destructive" ? "border-s-2 border-destructive ps-3" : undefined
+              }
+            >
+              {copy.title}
+            </span>
+          </AlertDialogTitle>
           {copy.description ? (
             <AlertDialogDescription className="whitespace-pre-line">
               {copy.description}
@@ -91,7 +99,7 @@ export function ConfirmDialogHost() {
           ) : null}
         </AlertDialogHeader>
         {state.status !== "idle" && state.choices.length > 0 ? (
-          <div className="space-y-3 px-6 pb-4">
+          <div className="mx-6 mb-4 space-y-3 rounded-lg border border-border/70 bg-muted/30 p-3">
             {state.choices.map((choice, index) => (
               <div key={choice.label}>
                 <label className="flex items-center gap-2">

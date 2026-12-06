@@ -32,6 +32,11 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
+import {
+  BUILTIN_FALLBACK_ACP_AGENTS,
+  hasBuiltinFallbackAcpAgent,
+  mergeSupplementalAcpAgents,
+} from "./builtinAgents.ts";
 import * as PlatformError from "effect/PlatformError";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
@@ -565,6 +570,7 @@ export interface AcpRegistryCatalogOptions {
   /** Owns the temp files of agents whose unpacker cannot clean up after a kill. */
   readonly runtimeTempDir?: string;
   readonly registryUrl?: string;
+  readonly includeBuiltinAgents?: boolean;
 }
 
 // Unpacks about 140 MB into TEMP on every launch and cannot remove it when the process is killed.
@@ -718,6 +724,15 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
   const resolveExecutable = yield* SpawnExecutableResolution;
   const platformTarget = resolveAcpRegistryPlatformTarget(platform, architecture);
   const registryUrl = input.registryUrl ?? ACP_REGISTRY_URL;
+  const includeBuiltinAgents = input.includeBuiltinAgents ?? input.registryUrl === undefined;
+  const withSupplementalAgents = (registry: AcpRegistryIndex): AcpRegistryIndex =>
+    includeBuiltinAgents
+      ? { ...registry, agents: mergeSupplementalAcpAgents(registry.agents) }
+      : registry;
+  const builtinFallbackIndex: AcpRegistryIndex = {
+    version: "builtin",
+    agents: BUILTIN_FALLBACK_ACP_AGENTS,
+  };
   const registryDirectory = path.join(input.cacheDir, "acp-registry");
   const registryCachePath = path.join(registryDirectory, "registry.json");
   const installsDirectory = input.toolsDir;
@@ -995,7 +1010,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
         const current = yield* Ref.get(registryRef);
         if (current !== undefined && currentRevision !== observedRevision) return current;
 
-        const { registry, fetched } = yield* fetchRegistry().pipe(
+        const { registry: rawRegistry, fetched } = yield* fetchRegistry().pipe(
           Effect.map((registry) => ({ registry, fetched: true })),
           Effect.catch((networkError) =>
             readCachedRegistry.pipe(
@@ -1008,6 +1023,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
             ),
           ),
         );
+        const registry = withSupplementalAgents(rawRegistry);
         yield* Ref.set(registryRef, registry);
         yield* Ref.set(registryFetchedAtMs, fetched ? yield* Clock.currentTimeMillis : undefined);
         yield* Ref.update(registryRevision, (revision) => revision + 1);
@@ -1038,9 +1054,24 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
 
     const cached = yield* readCachedRegistry;
     if (Option.isNone(cached)) return yield* refreshRegistry();
-    yield* Ref.set(registryRef, cached.value);
-    return cached.value;
+    const merged = withSupplementalAgents(cached.value);
+    yield* Ref.set(registryRef, merged);
+    return merged;
   });
+
+  const loadRegistryWithBuiltinFallback = (
+    loader: Effect.Effect<AcpRegistryIndex, AcpRegistryError>,
+    agentId?: string,
+  ): Effect.Effect<AcpRegistryIndex, AcpRegistryError> =>
+    loader.pipe(
+      Effect.catchIf(
+        (error) =>
+          includeBuiltinAgents &&
+          error.reason === "registry_unavailable" &&
+          (agentId === undefined || hasBuiltinFallbackAcpAgent(agentId)),
+        () => Effect.succeed(builtinFallbackIndex),
+      ),
+    );
 
   const runCommand = Effect.fn("AcpRegistryCatalog.runCommand")(function* (
     command: string,
@@ -1781,7 +1812,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
 
   const search: AcpRegistryCatalog["Service"]["search"] = Effect.fn("AcpRegistryCatalog.search")(
     function* (input) {
-      const registry = yield* recentRegistry();
+      const registry = yield* loadRegistryWithBuiltinFallback(recentRegistry());
       const ranked = registry.agents.flatMap((agent) => {
         const distribution = resolveAcpRegistryDistribution({
           agent,
@@ -1828,7 +1859,10 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
 
   const prepare: AcpRegistryCatalog["Service"]["prepare"] = Effect.fn("AcpRegistryCatalog.prepare")(
     function* (input) {
-      const registry = yield* refreshRegistry();
+      const registry = yield* loadRegistryWithBuiltinFallback(
+        refreshRegistry(),
+        input.agentId.trim(),
+      );
       const agent = yield* findAgent(registry, input.agentId);
       const distribution = yield* compatibleDistribution(agent, "auto");
       if (distribution.kind === "binary") {
@@ -1880,7 +1914,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
       }
       const agentId = settings.agentId.trim();
       if (agentId.length === 0) return { status: "unconfigured" } as const;
-      const registry = yield* loadRegistry();
+      const registry = yield* loadRegistryWithBuiltinFallback(loadRegistry(), agentId);
       const agent = registry.agents.find((candidate) => candidate.id === agentId);
       if (agent === undefined) return { status: "not_found", agentId } as const;
       const documentationUrl = agent.website ?? agent.repository;
@@ -2011,7 +2045,7 @@ export const makeAcpRegistryCatalog = Effect.fn("AcpRegistryCatalog.make")(funct
           detail: "ACP Registry provider requires a registry agent ID.",
         });
       }
-      const registry = yield* loadRegistry();
+      const registry = yield* loadRegistryWithBuiltinFallback(loadRegistry(), agentId);
       const agent = yield* findAgent(registry, agentId);
       const distribution = yield* compatibleDistribution(agent, settings.distribution);
 

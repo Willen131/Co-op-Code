@@ -178,8 +178,8 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
 
 function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
   return (
-    <span className="inline-flex min-w-0 items-center gap-1.5 text-sm font-medium tracking-tight">
-      <CoopWordmark aria-hidden className="size-5 shrink-0" />
+    <span className="inline-flex min-w-0 items-center gap-2 text-sm font-medium tracking-tight">
+      <CoopWordmark aria-hidden className="size-4 shrink-0" />
       <span
         className={cn(
           "truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
@@ -202,7 +202,7 @@ function SidebarUtilityItem({
   onClick: () => void;
 }) {
   return (
-    <SidebarMenuItem className="shrink-0">
+    <SidebarMenuItem className="me-1 shrink-0">
       <Tooltip>
         <TooltipTrigger
           render={
@@ -280,8 +280,10 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
 export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
   return (
     <SidebarFooter>
-      <SidebarBrand onBackdrop={false} />
-      <SidebarProviderUpdatePill />
+      <div className="contents md:flex md:min-w-0 md:flex-col md:gap-2">
+        <SidebarBrand onBackdrop={false} />
+        <SidebarProviderUpdatePill />
+      </div>
       <SidebarUtilityMenu />
     </SidebarFooter>
   );

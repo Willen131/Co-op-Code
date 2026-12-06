@@ -179,10 +179,11 @@ function NoticeCard({
       variant={item.variant}
       detached={detached}
       density="comfortable"
+      className="px-2"
       data-chat-composer-collapsed-controls="true"
     >
       <ComposerBanner.Row layout="wrap-actions">
-        <ComposerBanner.Icon className="h-(--composer-banner-icon-column) self-start">
+        <ComposerBanner.Icon className="h-(--composer-banner-icon-column) self-start [[data-variant=warning]_&]:text-warning-foreground [[data-variant=error]_&]:text-destructive [&>svg]:size-3.5">
           {item.icon}
         </ComposerBanner.Icon>
         <ComposerBanner.Content className="items-baseline whitespace-nowrap">

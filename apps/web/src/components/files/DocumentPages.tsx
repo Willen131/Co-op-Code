@@ -51,6 +51,7 @@ export function sanitizeDocumentHtml(source: string): string {
     ],
     ALLOWED_ATTR: ["src", "alt", "colspan", "rowspan", "data-odf-whitespace"],
   });
+  if (fragment === null) return "";
   for (const image of fragment.querySelectorAll("img")) {
     if (
       !/^data:image\/(png|jpeg|gif|webp);base64,[a-z\d+/]*={0,2}$/i.test(
@@ -66,9 +67,16 @@ export function sanitizeDocumentHtml(source: string): string {
 
 function documentColors() {
   const style = getComputedStyle(document.documentElement);
-  return ["background", "foreground", "card", "border"].map((token) =>
-    style.getPropertyValue(`--${token}`),
-  );
+  return {
+    canvas: style.getPropertyValue("--background"),
+    text: style.getPropertyValue("--foreground"),
+    page: style.getPropertyValue("--card"),
+    border: style.getPropertyValue("--border"),
+    scrollbarWidth: style.getPropertyValue("--app-scrollbar-width"),
+    thumb: style.getPropertyValue("--app-scrollbar-thumb"),
+    thumbHover: style.getPropertyValue("--app-scrollbar-thumb-hover"),
+    thumbActive: style.getPropertyValue("--app-scrollbar-thumb-active"),
+  };
 }
 
 export default function DocumentPages(props: {
@@ -93,7 +101,15 @@ export default function DocumentPages(props: {
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Disconnect the iframe body's resize observer when the document unmounts.
   useEffect(() => () => stopObserving.current?.(), []);
   const html = sanitizeDocumentHtml(props.html);
-  const srcDoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>:root{color-scheme:${resolvedTheme}}html{background:${colors[0]};color:${colors[1]};font:${15 * zoom}px/1.65 system-ui,sans-serif}body{box-sizing:border-box;margin:${props.output ? "0" : "20px auto"};padding:${props.output ? "16px" : "32px"};width:${props.output ? "100%" : "calc(100% - 40px)"};max-width:${860 * zoom}px;min-height:${props.output ? "0" : "calc(100vh - 40px)"};display:flow-root;background:${colors[2]};overflow-wrap:anywhere}h1,h2,h3{line-height:1.25}img{max-width:100%;height:auto}table{border-collapse:collapse;min-width:100%;max-width:100%}td,th{border:1px solid ${colors[3]};padding:6px 12px;text-align:left}th{background:${colors[0]}}tr:nth-child(even){background:${colors[0]}}pre,span[data-odf-whitespace]{white-space:pre-wrap}*{scrollbar-width:thin}${props.output ? "" : "@media(max-width:420px){body{padding:20px;width:calc(100% - 24px);margin:12px auto}}"}</style></head><body>${html}</body></html>`;
+  const srcDoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"><style>:root{color-scheme:${resolvedTheme}}html{background:${colors.canvas};color:${colors.text};font:${15 * zoom}px/1.65 system-ui,sans-serif}body{box-sizing:border-box;margin:${props.output ? "0" : "20px auto"};padding:${props.output ? "16px" : "32px"};width:${props.output ? "100%" : "calc(100% - 40px)"};max-width:${860 * zoom}px;min-height:${props.output ? "0" : "calc(100vh - 40px)"};display:flow-root;background:${colors.page};overflow-wrap:anywhere}h1,h2,h3{line-height:1.25}img{max-width:100%;height:auto}table{border-collapse:collapse;min-width:100%;max-width:100%}td,th{border:1px solid ${colors.border};padding:6px 12px;text-align:left}th{background:${colors.canvas}}tr:nth-child(even){background:${colors.canvas}}pre,span[data-odf-whitespace]{white-space:pre-wrap}
+::-webkit-scrollbar{width:${colors.scrollbarWidth};height:${colors.scrollbarWidth}}
+::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
+::-webkit-scrollbar-thumb{background:${colors.thumb};border-radius:9999px}
+::-webkit-scrollbar-thumb:hover{background:${colors.thumbHover}}
+::-webkit-scrollbar-thumb:active{background:${colors.thumbActive}}
+@supports not selector(::-webkit-scrollbar){html{scrollbar-width:thin;scrollbar-color:${colors.thumb} transparent}}
+@media(forced-colors:active){::-webkit-scrollbar-thumb{background:CanvasText}}
+${props.output ? "" : "@media(max-width:420px){body{padding:20px;width:calc(100% - 24px);margin:12px auto}}"}</style></head><body>${html}</body></html>`;
   return (
     <>
       {!props.output ? (

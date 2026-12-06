@@ -57,6 +57,7 @@ import { m } from "../i18n/messages.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
 import { makeQuitShortcutHandler } from "./QuitHold.ts";
 import { copyContextMenuImage } from "./ContextMenuImage.ts";
+import { STARTUP_CANVAS } from "./startupCanvas.ts";
 
 const TITLEBAR_HEIGHT = 40;
 
@@ -178,7 +179,7 @@ function getIconOption(
 }
 
 function getInitialWindowBackgroundColor(shouldUseDarkColors: boolean): string {
-  return shouldUseDarkColors ? "#000000" : "#ffffff";
+  return shouldUseDarkColors ? STARTUP_CANVAS.dark : STARTUP_CANVAS.light;
 }
 
 type DisplayBounds = Pick<Electron.Rectangle, "x" | "y" | "width" | "height">;
@@ -354,13 +355,13 @@ function getWindowTitleBarOptions(
 }
 
 function getTitleBarOverlay(shouldUseDarkColors: boolean, platform: NodeJS.Platform) {
-  const palette = shouldUseDarkColors
-    ? { background: "#262624", symbol: "#f8fafc" }
-    : { background: "#faf9f5", symbol: "#1f2937" };
   return {
-    color: platform === "win32" ? palette.background : TITLEBAR_TRANSPARENT_COLOR,
+    color:
+      platform === "win32"
+        ? getInitialWindowBackgroundColor(shouldUseDarkColors)
+        : TITLEBAR_TRANSPARENT_COLOR,
     height: TITLEBAR_HEIGHT,
-    symbolColor: palette.symbol,
+    symbolColor: shouldUseDarkColors ? "#f8fafc" : "#1f2937",
   };
 }
 

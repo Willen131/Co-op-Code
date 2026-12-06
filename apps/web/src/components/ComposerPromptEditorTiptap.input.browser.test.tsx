@@ -11,6 +11,7 @@ import {
   ComposerContextId,
   type ComposerContextRecord,
   EnvironmentId,
+  ProviderInstanceId,
   type ServerProviderSkill,
 } from "@coop-code/contracts";
 import {
@@ -62,6 +63,7 @@ function Composer({
   value,
   richTextEnabled,
   skills,
+  presets,
   onChange,
   onCommandKeyDown = () => false,
   importContextFragment,
@@ -71,6 +73,7 @@ function Composer({
   value: string;
   richTextEnabled: boolean;
   skills: ReadonlyArray<ServerProviderSkill>;
+  presets?: ComposerPromptEditorProps["presets"];
   onChange?: ComposerPromptEditorProps["onChange"] | undefined;
   onCommandKeyDown?: ComposerPromptEditorProps["onCommandKeyDown"] | undefined;
   importContextFragment?: ComposerPromptEditorProps["importContextFragment"];
@@ -86,6 +89,7 @@ function Composer({
       richTextEnabled={richTextEnabled}
       contextRecords={new Map()}
       skills={skills}
+      {...(presets && { presets })}
       disabled={disabled}
       placeholder=""
       onChange={(...args) => {
@@ -598,6 +602,41 @@ async function focusAt(editor: Editor, position: number | "end") {
   await vi.waitFor(() => expect(document.activeElement).toBe(editor.view.dom));
   vi.runOnlyPendingTimers();
 }
+
+it("pastes a preset after text and deletes the chip in one selection", async () => {
+  await using screen = await render(
+    <Composer
+      value="run"
+      richTextEnabled
+      skills={[]}
+      presets={[
+        {
+          id: "review",
+          name: "Code Review",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+          readOnly: true,
+          instructions: "",
+          maxContextTokens: null,
+          maxTurnsFallback: 15,
+        },
+      ]}
+    />,
+  );
+  const editor = editorIn(screen.container);
+  await focusAt(editor, "end");
+  await act(async () => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", "preset:review");
+    editor.view.dom.dispatchEvent(new ClipboardEvent("paste", { clipboardData, cancelable: true }));
+  });
+  expect(serializeEditorDoc(editor.state.doc).value).toBe("run preset:review ");
+  expect(editor.state.doc.nodeAt(5)?.type.name).toBe("composer-preset");
+  await act(async () => {
+    editor.commands.setNodeSelection(5);
+  });
+  await userEvent.keyboard("{Delete}");
+  expect(serializeEditorDoc(editor.state.doc).value).toBe("run  ");
+});
 
 it("reopens a long draft scrolled to its caret without taking focus", async () => {
   // App CSS is not loaded here; give the editor its own scroll box.
