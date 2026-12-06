@@ -66,7 +66,7 @@ interface TargetPathAndPosition {
 }
 
 // cmd shims reparse %* after escaping is gone; newlines and quotes can expose shell operators.
-const WINDOWS_SHIM_UNSAFE_ARG_PATTERN = /[\u0000-\u001f\u007f"]/;
+const WINDOWS_SHIM_UNSAFE_ARG_PATTERN = /[\u0000-\u001f\u007f%"]/;
 const TARGET_WITH_POSITION_PATTERN = /^(.*?):(\d+)(?::(\d+))?$/;
 const POWERSHELL_ARGUMENTS_PREFIX = [
   "-NoProfile",
@@ -958,10 +958,13 @@ const launchEditorProcess = Effect.fn("externalLauncher.launchEditorProcess")(fu
     });
   }
 
-  const spawnCommand = yield* resolveSpawnCommand(launch.command, launch.args, { env });
-  if (spawnCommand.shell && launch.args.some((arg) => WINDOWS_SHIM_UNSAFE_ARG_PATTERN.test(arg))) {
-    return yield* new ExternalLauncherUnsupportedTargetError({ editor: launch.editor });
+  if (launch.args.some((arg) => WINDOWS_SHIM_UNSAFE_ARG_PATTERN.test(arg))) {
+    const launcher = yield* resolveSpawnCommand(launch.command, [], { env });
+    if (launcher.shell) {
+      return yield* new ExternalLauncherUnsupportedTargetError({ editor: launch.editor });
+    }
   }
+  const spawnCommand = yield* resolveSpawnCommand(launch.command, launch.args, { env });
   yield* launchAndUnref(
     {
       command: spawnCommand.command,

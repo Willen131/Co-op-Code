@@ -2,13 +2,16 @@ import { isChatWorkspaceActive } from "../../browser/workspaceModeStore";
 import { useEffect, useRef, useState, type ComponentType, type KeyboardEvent } from "react";
 import {
   BarChart3Icon,
+  BookOpenIcon,
   BotIcon,
   DatabaseIcon,
   GitBranchIcon,
   GlobeIcon,
   InfoIcon,
+  PaletteIcon,
   SearchIcon,
   Settings2Icon,
+  SlidersHorizontalIcon,
   SmartphoneIcon,
   WrenchIcon,
   XIcon,
@@ -44,12 +47,15 @@ import { workspaceAreaProps } from "../../lib/workspaceFocus";
 
 const CATEGORY_ICONS: Partial<Record<SettingsPath, ComponentType<{ className?: string }>>> = {
   "/settings/general": Settings2Icon,
+  "/settings/appearance": PaletteIcon,
   "/settings/providers": BotIcon,
+  "/settings/presets": SlidersHorizontalIcon,
   "/settings/chat-browser": GlobeIcon,
   "/settings/api-delegation": SearchIcon,
   "/settings/mobile-access": SmartphoneIcon,
   "/settings/usage-monitor": BarChart3Icon,
   "/settings/projects": GitBranchIcon,
+  "/settings/memories": BookOpenIcon,
   "/settings/keybindings": WrenchIcon,
   "/settings/cache": DatabaseIcon,
   "/settings/about": InfoIcon,

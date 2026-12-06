@@ -106,6 +106,7 @@ const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
 const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
   supportsIssues = false,
+  settings: Partial<ServerConfig["settings"]> = {},
 ): ServerConfig => ({
   ...decodeServerConfig({
     environment: {
@@ -125,7 +126,7 @@ const makeServerConfig = (
       otlpTracesEnabled: false,
       otlpMetricsEnabled: false,
     },
-    settings: {},
+    settings,
     threadSnapshotPagination: true,
     threadResumeCompletionMarker: true,
     shellResumeCompletionMarker: true,
@@ -426,7 +427,7 @@ let pendingDispatches: Array<{
 }> = [];
 let pendingAssetUrls: Array<Deferred.Deferred<AssetCreateUrlResult>> = [];
 let sequence = 1;
-let vcsStatusSubscriber: Queue.Queue<VcsStatusStreamEvent> | null = null;
+const vcsStatusSubscribers = new Set<Queue.Queue<VcsStatusStreamEvent>>();
 
 const subscribe = <A>(first: ReadonlyArray<A>, register?: (queue: Queue.Queue<A>) => () => void) =>
   Stream.unwrap(
@@ -534,11 +535,11 @@ const handlers: Record<string, (input: never) => unknown> = {
         : [],
     });
   },
-  [WS_METHODS.subscribeVcsStatus]: () =>
+  [WS_METHODS.subscribeVcsStatus]: ({ cwd }: { cwd: string }) =>
     subscribe<VcsStatusStreamEvent>([], (queue) => {
-      vcsStatusSubscriber = queue;
+      if (cwd === project.workspaceRoot) vcsStatusSubscribers.add(queue);
       return () => {
-        if (vcsStatusSubscriber === queue) vcsStatusSubscriber = null;
+        vcsStatusSubscribers.delete(queue);
       };
     }),
   [WS_METHODS.subscribeServerConfig]: () =>
@@ -603,6 +604,7 @@ export function installFakeEnvironment(
     /** Commands left unanswered even when accepting, until `rejectPendingCommand`. */
     readonly holdCommand?: (command: OrchestrationV2Command) => boolean;
     readonly providers?: ReadonlyArray<unknown>;
+    readonly settings?: Partial<ServerConfig["settings"]>;
   },
 ): Disposable {
   threads = fixtures;
@@ -610,6 +612,7 @@ export function installFakeEnvironment(
     ...makeServerConfig(
       options?.providers ?? [CODEX_PROVIDER],
       fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
+      options?.settings,
     ),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
   };
@@ -744,6 +747,8 @@ export function runningRun(threadId: ThreadId, id: string, ordinal: number, user
 export { userItem };
 
 export async function emitVcsStatus(event: VcsStatusStreamEvent): Promise<void> {
-  if (vcsStatusSubscriber === null) throw new Error("No VCS status subscription");
-  await Effect.runPromise(Queue.offer(vcsStatusSubscriber, event));
+  if (vcsStatusSubscribers.size === 0) throw new Error("No VCS status subscription");
+  await Effect.runPromise(
+    Effect.forEach(vcsStatusSubscribers, (queue) => Queue.offer(queue, event)),
+  );
 }

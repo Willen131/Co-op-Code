@@ -114,8 +114,8 @@ export const Route = createRootRoute({
 
 function RootRouteNotFoundView() {
   return (
-    <main className="flex min-h-0 min-w-0 flex-1 items-center justify-center p-6">
-      <div className="flex max-w-sm flex-col items-center gap-4 text-center">
+    <main className="flex min-h-0 min-w-0 flex-1 items-center-safe justify-center overflow-y-auto scrollbar-gutter-both p-4 sm:p-6">
+      <div className="flex w-full max-w-sm flex-col items-center gap-4 rounded-xl border border-border/70 bg-muted/20 p-5 text-center sm:p-6">
         <h1 className="text-lg font-medium text-foreground">
           <T>Page not found</T>
         </h1>
@@ -241,7 +241,10 @@ function RootRouteErrorView({ error }: ErrorComponentProps) {
 
   return (
     <StandalonePage>
-      <StandalonePageHeader title={gt("Something went wrong.")} description={message} />
+      <StandalonePageHeader
+        title={gt("Something went wrong.")}
+        description={<span className="wrap-anywhere text-error-foreground">{message}</span>}
+      />
 
       <div className="mt-5 flex flex-wrap gap-2">
         <Button
@@ -258,11 +261,11 @@ function RootRouteErrorView({ error }: ErrorComponentProps) {
         <CopyErrorButton report={report} />
       </div>
 
-      <div className="mt-5 overflow-hidden rounded-lg border border-border/70 bg-background/55">
-        <p className="px-3 py-1.5 text-xs font-medium text-muted-foreground">
+      <div className="mt-5 overflow-hidden rounded-xl border border-border/70 bg-muted/30">
+        <p className="px-3 py-2 text-xs font-medium text-muted-foreground">
           <T>Error report</T>
         </p>
-        <pre className="max-h-64 overflow-auto border-t border-border/70 bg-background/80 px-3 py-2 text-xs whitespace-pre-wrap text-foreground/85">
+        <pre className="max-h-64 overflow-auto border-t border-border/70 bg-background/80 px-3 py-2 text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap text-foreground">
           {report}
         </pre>
       </div>

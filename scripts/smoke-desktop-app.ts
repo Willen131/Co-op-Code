@@ -60,8 +60,10 @@ try {
   step = "waiting for the first window";
   const page = await app.firstWindow({ timeout: STEP_TIMEOUT_MS });
   try {
-    step = `finding "${THREAD_TITLE}" in the sidebar`;
-    const thread = page.locator("li[data-thread-item]", { hasText: THREAD_TITLE });
+    step = `finding "${THREAD_TITLE}"`;
+    const thread = page.locator("[data-sidebar-row]").filter({
+      has: page.getByText(THREAD_TITLE, { exact: true }),
+    });
     await thread.waitFor({ timeout: STEP_TIMEOUT_MS });
     step = "opening the thread";
     await thread.click();

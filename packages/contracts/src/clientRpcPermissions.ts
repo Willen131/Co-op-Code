@@ -16,9 +16,17 @@ import {
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
 
-/** Paired phones select project directories and query usage through these methods. */
+/** Phone-specific scopes for browsing, usage and configuration. */
 export function pairedPhoneRpcScope(method: string): AuthEnvironmentScope | undefined {
   switch (method) {
+    case WS_METHODS.projectMemoriesSave:
+    case WS_METHODS.projectMemoriesPromoteToGlobal:
+    case WS_METHODS.projectMemoriesExtractFromThread:
+    case WS_METHODS.scheduledTasksUpsert:
+    case WS_METHODS.scheduledTasksSetEnabled:
+    case WS_METHODS.scheduledTasksDelete:
+    case WS_METHODS.scheduledTasksRotateWebhookToken:
+      return AuthSettingsWriteScope;
     case WS_METHODS.filesystemBrowse:
     case WS_METHODS.serverRefreshUsageMonitor:
       return AuthOrchestrationOperateScope;
@@ -93,6 +101,9 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.scheduledTasksDelete]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksRunNow]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksRotateWebhookToken]: AuthOrchestrationOperateScope,
+  [WS_METHODS.projectMemoriesSave]: AuthSettingsWriteScope,
+  [WS_METHODS.projectMemoriesPromoteToGlobal]: AuthSettingsWriteScope,
+  [WS_METHODS.projectMemoriesExtractFromThread]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: AuthOrchestrationOperateScope,
   // Force stop kills agent processes, as Stop on a terminal does.
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,

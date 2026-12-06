@@ -20,6 +20,28 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   --diffs-code-grid: var(--diffs-grid-number-column-width) minmax(0, 1fr);
 }
 
+[data-background] [data-line-type="change-addition"] {
+  --diffs-computed-diff-line-bg: color-mix(in srgb, var(--diff-addition) 12%, var(--diffs-computed-decoration-bg));
+}
+
+[data-background] [data-line-type="change-deletion"] {
+  --diffs-computed-diff-line-bg: color-mix(in srgb, var(--diff-deletion) 12%, var(--diffs-computed-decoration-bg));
+}
+
+[data-line-number-content] {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+[data-diff-type="single"] {
+  --diffs-gap-style: 1px solid var(--border);
+}
+
+[data-diff-type="split"][data-overflow="scroll"] > [data-deletions],
+[data-diff-type="split"] [data-deletions] > [data-content] {
+  border-right-color: var(--border);
+}
+
 /* Translucent find matches keep the syntax colours under them. */
 :host {
   --diffs-bg-search-match-override: light-dark(#ff963288, #ff963266);
@@ -99,15 +121,16 @@ export const DIFF_VIEW_UNSAFE_CSS = `${DIFF_SURFACE_THEME_UNSAFE_CSS}
   top: 0;
   z-index: 4;
   background-color: var(--code-background) !important;
-  border-bottom-color: transparent !important;
+  border-bottom: 1px solid var(--border) !important;
   align-items: center !important;
   font-family: var(--font-sans) !important;
   font-size: 12px !important;
   line-height: 1 !important;
-  /* Collapsed items are never remeasured: the painted header must match diffHeaderHeight.
-     Center controls in that height instead of adding padding to their intrinsic height. */
-  height: 32px !important;
-  min-height: 32px !important;
+  /* The 28px path bar and its 4px gap share the virtualizer's 32px header slot. */
+  box-sizing: border-box;
+  height: 28px !important;
+  min-height: 28px !important;
+  margin-block-end: 4px;
   padding-block: 0 !important;
   padding-inline: 8px 12px !important;
 }

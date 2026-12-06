@@ -470,10 +470,12 @@ function LinkPage({
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
       {isElectron ? <WorkspacePageHeader electron /> : null}
       <Empty className="flex-1">
-        <EmptyHeader className="max-w-md">
+        <EmptyHeader variant="panel" className="max-w-md">
           <EmptyTitle>{title}</EmptyTitle>
           {description ? <EmptyDescription>{description}</EmptyDescription> : null}
-          {children ? <div className="mt-5 flex justify-center gap-2">{children}</div> : null}
+          {children ? (
+            <div className="mt-4 flex flex-wrap justify-center gap-2">{children}</div>
+          ) : null}
         </EmptyHeader>
       </Empty>
     </SidebarInset>

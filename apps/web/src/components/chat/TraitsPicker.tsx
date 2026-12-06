@@ -381,6 +381,23 @@ export function useTraitsSelection({
         ),
       );
     },
+    changeMany: (
+      updates: ReadonlyArray<{ readonly id: string; readonly value: string | boolean }>,
+    ) => {
+      if (updates.length === 0) return;
+      let nextDescriptors = selected.descriptors;
+      for (const update of updates) {
+        if (
+          typeof update.value === "string" &&
+          update.id === selected.primarySelectDescriptor?.id &&
+          selected.ultrathinkPromptControlled
+        ) {
+          onPromptEdit?.((prompt) => prompt.replace(/^Ultrathink:\s*/i, ""));
+        }
+        nextDescriptors = replaceDescriptorCurrentValue(nextDescriptors, update.id, update.value);
+      }
+      updateModelOptions(buildProviderOptionSelectionsFromDescriptors(nextDescriptors));
+    },
   };
 }
 

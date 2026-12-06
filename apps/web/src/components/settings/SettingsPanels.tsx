@@ -2183,6 +2183,8 @@ export function MaintenanceSettingsPanel() {
   );
 }
 
+const UPDATES_REPOSITORY_URL = "https://github.com/Willen131/Co-op-Code";
+
 export function AboutSettingsPanel() {
   const setting = useSearchableSetting();
   const gt = useGT();
@@ -2202,6 +2204,35 @@ export function AboutSettingsPanel() {
               size="sm"
               variant="outline"
               render={<Link to="/settings/open-source-licenses" />}
+            >
+              <T context="verb, opens a page">Open</T>
+            </Button>
+          }
+        />
+        <SettingsRow
+          {...setting("check-for-updates")}
+          description={
+            <a
+              href={UPDATES_REPOSITORY_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="underline-offset-2 hover:text-foreground hover:underline"
+              onClick={(event) => {
+                if (window.desktopBridge) {
+                  event.preventDefault();
+                  void ensureLocalApi().shell.openExternal(UPDATES_REPOSITORY_URL);
+                }
+              }}
+            >
+              {UPDATES_REPOSITORY_URL}
+            </a>
+          }
+          control={
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void ensureLocalApi().shell.openExternal(UPDATES_REPOSITORY_URL)}
             >
               <T context="verb, opens a page">Open</T>
             </Button>

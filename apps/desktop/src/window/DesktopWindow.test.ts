@@ -1535,8 +1535,8 @@ describe("DesktopWindow", () => {
   );
 
   it.effect.each([
-    { dark: false, background: "#ffffff", overlay: "#faf9f5", symbol: "#1f2937" },
-    { dark: true, background: "#000000", overlay: "#262624", symbol: "#f8fafc" },
+    { dark: false, background: "#faf9f5", overlay: "#faf9f5", symbol: "#1f2937" },
+    { dark: true, background: "#262624", overlay: "#262624", symbol: "#f8fafc" },
   ])(
     "keeps Windows controls on the rendered appearance when the native theme repaints (dark=$dark)",
     (appearance) =>
@@ -1577,8 +1577,8 @@ describe("DesktopWindow", () => {
         assert.lengthOf(vi.mocked(framed.window.setTitleBarOverlay).mock.calls, 0);
         assert.deepEqual(vi.mocked(overlay.window.setBackgroundColor).mock.calls, [
           [appearance.background],
-          [appearance.dark ? "#ffffff" : "#000000"],
-          [appearance.dark ? "#ffffff" : "#000000"],
+          [appearance.dark ? "#faf9f5" : "#262624"],
+          [appearance.dark ? "#faf9f5" : "#262624"],
           ["#ffffff"],
           ["#191d20"],
           ["#191d20"],

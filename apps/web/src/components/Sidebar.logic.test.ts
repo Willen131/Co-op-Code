@@ -10,6 +10,7 @@ import {
   deleteSelectedThreadEntries,
   getFallbackThreadIdAfterDelete,
   hasUnseenCompletion,
+  isSilentOnPassLiveFocusSuppressed,
   orderItemsByPreferredIds,
   pinOrderKeyBetween,
   resolveSidebarSweepKeys,
@@ -1697,5 +1698,24 @@ describe("resolveSidebarFolderDot", () => {
     expect(resolveSidebarFolderDot([idle, working])).toBe("working");
     expect(resolveSidebarFolderDot([working, unread])).toBe("unread");
     expect(resolveSidebarFolderDot([unread, limited])).toBe("attention");
+
+    const silentWorking = { ...working, tags: ["coop:silent-on-pass"] };
+    const silentUnread = { ...unread, tags: ["coop:silent-on-pass"] };
+    const silentFailed = {
+      ...idle,
+      tags: ["coop:silent-on-pass"],
+      runtime: { ...runtime, status: "failed" as const },
+    };
+    const silentWithRequest = {
+      ...silentWorking,
+      source: { tags: ["coop:silent-on-pass"], pendingRuntimeRequest: { requestId: "req-1" } },
+    };
+
+    expect(isSilentOnPassLiveFocusSuppressed(silentWorking, "working")).toBe(true);
+    expect(isSilentOnPassLiveFocusSuppressed(silentUnread, "ready")).toBe(true);
+    expect(isSilentOnPassLiveFocusSuppressed(silentFailed, "failed")).toBe(false);
+    expect(isSilentOnPassLiveFocusSuppressed(silentWithRequest, "working")).toBe(false);
+    expect(resolveSidebarFolderDot([idle, silentWorking, silentUnread])).toBeNull();
+    expect(resolveSidebarFolderDot([idle, silentFailed])).toBe("failed");
   });
 });

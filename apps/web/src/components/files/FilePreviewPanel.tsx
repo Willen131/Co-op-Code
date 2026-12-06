@@ -116,6 +116,7 @@ import { installFileEditorDismissal } from "./fileEditorDismissal";
 import {
   FILE_LINK_REVEAL_ATTRIBUTE,
   FILE_LINK_REVEAL_UNSAFE_CSS,
+  FILE_SURFACE_NOTICE_CLASS,
   FILE_SURFACE_SUBHEADER_CLASS,
   FileSurfaceAction,
   FileSurfaceFailure,
@@ -386,7 +387,7 @@ function WorkspaceVideoPreview(props: {
   const latestUrl = assetUrl._tag === "Success" ? `${assetUrl.url}${revisionSuffix}` : null;
 
   return (
-    <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden p-4">
+    <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted/30 p-4">
       <MediaVideoPlayer
         src={latestUrl}
         sourceFailed={assetUrl._tag === "Failure"}
@@ -1548,7 +1549,7 @@ export default function FilePreviewPanel({
             className="min-w-0 flex-1"
             data-file-breadcrumbs
           >
-            <div className="flex h-full w-max min-w-full items-center text-xs">
+            <div className="flex h-full w-max min-w-full items-center font-mono text-xs">
               <FileBreadcrumbs
                 cwd={cwd}
                 environmentId={environmentId}
@@ -1638,7 +1639,7 @@ export default function FilePreviewPanel({
       !renderBrowserFile &&
       file.data?.truncated &&
       (draft || isMarkdown || isMermaid || isHtml) ? (
-        <div className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-2xs text-warning-foreground">
+        <div className={FILE_SURFACE_NOTICE_CLASS}>
           {gt(
             "{count, plural, one {Preview limited to the first 1 MB of a {formatted} byte file.} other {Preview limited to the first 1 MB of a {formatted} byte file.}}",
             { count: file.data.byteLength, formatted: file.data.byteLength.toLocaleString() },

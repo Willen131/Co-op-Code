@@ -625,6 +625,12 @@ export function applyServerSettingsPatch(
     ...(patch.defaultProjectScripts !== undefined
       ? { defaultProjectScripts: patch.defaultProjectScripts }
       : {}),
+    ...(patch.agentPresets !== undefined ? { agentPresets: patch.agentPresets } : {}),
+    ...(patch.fallbackChain !== undefined ? { fallbackChain: patch.fallbackChain } : {}),
+    ...(patch.quotaCooldownMinutes !== undefined
+      ? { quotaCooldownMinutes: patch.quotaCooldownMinutes }
+      : {}),
+    ...(patch.memoryMaxBytes !== undefined ? { memoryMaxBytes: patch.memoryMaxBytes } : {}),
     ...(usageLimitSourcesPatch !== undefined
       ? {
           usageLimitSources: mergeSettingsEntries(

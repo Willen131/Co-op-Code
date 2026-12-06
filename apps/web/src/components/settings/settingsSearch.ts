@@ -41,7 +41,9 @@ export type SettingsPath =
   | "/settings/maintenance"
   | "/settings/cache"
   | "/settings/about"
-  | "/settings/archived";
+  | "/settings/archived"
+  | "/settings/presets"
+  | "/settings/memories";
 
 export type SettingsSearchScope =
   | "environment"
@@ -105,6 +107,8 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/about": msg("About"),
   "/settings/voice": msg("Voice"),
   "/settings/archived": msg("Archive"),
+  "/settings/presets": msg("Presets"),
+  "/settings/memories": msg("Memories"),
 };
 
 interface SettingsCategory {
@@ -127,6 +131,10 @@ const settingsCategories: readonly SettingsCategory[] = [
       "/settings/archived",
       ...(isSecretsFeatureEnabled ? (["/settings/secrets"] as const) : []),
     ],
+  },
+  {
+    label: msg("Presets & memories"),
+    paths: ["/settings/presets", "/settings/memories"],
   },
   {
     label: msg("Chat browser"),
@@ -323,6 +331,12 @@ export const SETTINGS_SEARCH_ITEMS = [
     id: "settings-licenses",
     title: msg("Open source licenses"),
     to: "/settings/about",
+  },
+  {
+    id: "check-for-updates",
+    title: msg("Check for updates"),
+    to: "/settings/about",
+    searchTerms: [msg("github release version upgrade latest")],
   },
   {
     id: "storage-worktree-keep-when",
@@ -1372,6 +1386,31 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/archived",
     searchTerms: [msg("restore reopen deleted history projects")],
   },
+  {
+    id: "agent-presets",
+    title: msg("Agent presets"),
+    to: "/settings/presets",
+    searchTerms: [msg("presets templates role model read-only context tokens prompt instructions")],
+    environmentOnly: true,
+  },
+  {
+    id: "quota-fallback-chain",
+    title: msg("Quota fallback chain"),
+    to: "/settings/presets",
+    searchTerms: [msg("rate limit 429 quota exhaustion fallback model cooldown minutes")],
+    environmentOnly: true,
+  },
+  {
+    id: "project-memories",
+    title: msg("Memories"),
+    to: "/settings/memories",
+    searchTerms: [
+      msg(
+        "project memories global memory _global.md lessons markdown rules conventions export capacity 4kb 64kb",
+      ),
+    ],
+    environmentOnly: true,
+  },
 ] as const satisfies ReadonlyArray<SettingsSearchItem>;
 
 export type SettingsSearchItemId = (typeof SETTINGS_SEARCH_ITEMS)[number]["id"];
@@ -1403,6 +1442,8 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/cache": null,
   "/settings/about": null,
   "/settings/archived": "project-defaults",
+  "/settings/presets": null,
+  "/settings/memories": null,
 };
 
 const RENAMED_SETTINGS_PATHS: Readonly<Record<string, SettingsPath>> = {
@@ -1410,10 +1451,13 @@ const RENAMED_SETTINGS_PATHS: Readonly<Record<string, SettingsPath>> = {
   "/settings/storage": "/settings/maintenance",
   "/settings/beta": "/settings/threads",
   "/settings/labs": "/settings/threads",
+  "/settings/presets-and-memories": "/settings/presets",
 };
 const SPLIT_SETTINGS_PATHS: ReadonlySet<string> = new Set([
   "/settings/general",
   "/settings/appearance",
+  "/settings/providers",
+  "/settings/projects",
   "/settings/chat-browser",
   "/settings/source-control",
   "/settings/about",
@@ -1424,10 +1468,14 @@ const MOVED_SECTION_ANCHORS: Readonly<Record<string, SettingsPath>> = {
   "text-generation": "/settings/threads",
   about: "/settings/about",
 };
+const SHARED_PAGE_ANCHORS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "/settings/projects": new Set(["project-defaults"]),
+};
 
 /** Where an old settings link now lives. Its anchor finds the page its row moved to. */
 export function movedSettingsPath(pathname: string, hash: string): SettingsPath | null {
   if (!SPLIT_SETTINGS_PATHS.has(pathname)) return null;
+  if (hash && SHARED_PAGE_ANCHORS[pathname]?.has(hash)) return null;
   const items: readonly SettingsSearchItem[] = SETTINGS_SEARCH_ITEMS;
   const anchored = hash
     ? (items.find((item) => item.id === hash) ?? items.find((item) => item.targetId === hash))

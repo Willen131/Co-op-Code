@@ -1,12 +1,21 @@
 import {
+  type AgentPreset,
   CommandId,
+  DEFAULT_SCHEDULED_TASK_IDLE_DELAY_SECONDS,
+  formatMaxContextTokensThreadTag,
+  formatMaxTurnsFallbackThreadTag,
+  formatPresetThreadTag,
   MessageId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ProjectId,
   ScheduledTask,
   ScheduledTaskError,
   ScheduledTaskId,
+  type ScheduledTaskLocalEventKind,
+  THREAD_TAG_READ_ONLY,
+  THREAD_TAG_SILENT_ON_PASS,
   ThreadId,
+  ThreadTag,
   ScheduledTaskWebhookDeliveryId,
   type ScheduledTaskDeleteInput,
   type ScheduledTaskDeleteResult,
@@ -56,6 +65,7 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as DueHint from "../scheduling/DueHint.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -234,6 +244,10 @@ interface ScheduledTaskRow {
   readonly run_count: number;
   readonly webhook_token: string | null;
   readonly webhook_secret: string | null;
+  readonly preset_id?: string | null;
+  readonly local_event_kind?: string | null;
+  readonly silent_on_pass?: number;
+  readonly idle_delay_seconds?: number;
 }
 
 interface WebhookDeliveryRow {
@@ -279,6 +293,15 @@ export class ScheduledTaskService extends Context.Service<
     readonly runNow: (
       input: ScheduledTaskRunNowInput,
     ) => Effect.Effect<
+      ScheduledTaskRunNowResult & { readonly threadId: ThreadId | null },
+      ScheduledTaskError
+    >;
+    readonly runLocalEventTask: (input: {
+      readonly id: ScheduledTaskId;
+      readonly event: ScheduledTaskLocalEventKind;
+      readonly commitSha: string;
+      readonly branch: string;
+    }) => Effect.Effect<
       ScheduledTaskRunNowResult & { readonly threadId: ThreadId | null },
       ScheduledTaskError
     >;
@@ -401,6 +424,13 @@ const decodeRow = Effect.fnUntraced(
     const webhook = schedule.type === "webhook" ? webhookEndpoint(row, origin) : undefined;
     const workspaceStrategy = yield* decodeWorkspaceStrategyJson(row.workspace_strategy_json);
     const modelSelection = yield* decodeModelSelectionJson(row.model_selection_json);
+    const presetId = row.preset_id ?? null;
+    const localEventKind =
+      schedule.type === "local_event" ? schedule.event : (row.local_event_kind ?? null);
+    // Raw SQL inserts without preset_id inherit the migration's DEFAULT 1; keep them non-silent.
+    const silentOnPass =
+      presetId === null && localEventKind === null ? false : row.silent_on_pass === 1;
+    const idleDelaySeconds = row.idle_delay_seconds ?? DEFAULT_SCHEDULED_TASK_IDLE_DELAY_SECONDS;
     return yield* decodeTask({
       id: row.task_id,
       title: row.title,
@@ -423,6 +453,10 @@ const decodeRow = Effect.fnUntraced(
       lastRunStatus: row.last_run_status,
       lastRunError: row.last_run_error,
       runCount: row.run_count,
+      presetId,
+      localEventKind,
+      silentOnPass,
+      idleDelaySeconds,
       ...(webhook === undefined ? {} : { webhook }),
     });
   },
@@ -485,7 +519,59 @@ export const layer = Layer.effect(
     const secretRequests = yield* SecretRequests.SecretRequests;
     const scheduler = yield* Scheduler.Scheduler;
     const readWebhookOrigin = yield* ScheduledTaskWebhookOrigin;
+    const serverSettingsOption = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const managedPolicy = yield* ManagedPolicy.ManagedPolicy;
+
+    const readAgentPresets = (taskId?: ScheduledTaskId) =>
+      Option.isSome(serverSettingsOption)
+        ? serverSettingsOption.value.getSettings.pipe(
+            Effect.map((settings) => settings.agentPresets),
+            Effect.mapError((cause) =>
+              taskError("Could not read agent presets from server settings.", {
+                ...(taskId === undefined ? {} : { taskId }),
+                cause,
+              }),
+            ),
+          )
+        : Effect.succeed([] as ReadonlyArray<AgentPreset>);
+
+    const validateSilentCheckPreset = Effect.fn("ScheduledTaskService.validateSilentCheckPreset")(
+      function* (input: {
+        readonly taskId: ScheduledTaskId;
+        readonly presetId: string | null;
+        readonly schedule: ScheduledTask["schedule"];
+        readonly localEventKind: ScheduledTaskLocalEventKind | null;
+        readonly silentOnPass: boolean;
+      }) {
+        const requiresReadOnlyPreset =
+          input.schedule.type === "local_event" ||
+          input.localEventKind === "git.commit" ||
+          input.silentOnPass;
+        if (input.presetId === null) {
+          if (requiresReadOnlyPreset) {
+            return yield* taskError(
+              "Silent or local-event checks must bind a read-only agent preset.",
+              { taskId: input.taskId },
+            );
+          }
+          return undefined;
+        }
+        const presets = yield* readAgentPresets(input.taskId);
+        const preset = presets.find((candidate) => candidate.id === input.presetId);
+        if (preset === undefined) {
+          return yield* taskError(`Agent preset '${input.presetId}' was not found.`, {
+            taskId: input.taskId,
+          });
+        }
+        if (requiresReadOnlyPreset && !preset.readOnly) {
+          return yield* taskError(
+            `Agent preset '${preset.name}' must be read-only for silent or local-event checks.`,
+            { taskId: input.taskId },
+          );
+        }
+        return preset;
+      },
+    );
     const webhookPolicyOrganization = ManagedPolicy.deniedBy(managedPolicy, "webhookTasks");
     // Existing webhook tasks stay stored but report why they do not run.
     const webhookPolicyBlock =
@@ -548,7 +634,11 @@ export const layer = Layer.effect(
         last_run_error,
         run_count,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        preset_id,
+        local_event_kind,
+        silent_on_pass,
+        idle_delay_seconds
       FROM scheduled_tasks
       -- Not updated_at: toggles, runs and edits rewrite it, and clients render
       -- this order as-is, so rows would move under the pointer.
@@ -590,7 +680,11 @@ export const layer = Layer.effect(
         last_run_error,
         run_count,
         webhook_token,
-        webhook_secret
+        webhook_secret,
+        preset_id,
+        local_event_kind,
+        silent_on_pass,
+        idle_delay_seconds
       FROM scheduled_tasks
       WHERE task_id = ${id}
     `.pipe(NodeSqliteClient.readOnly);
@@ -668,7 +762,11 @@ export const layer = Layer.effect(
           last_run_error,
           run_count,
           webhook_token,
-          webhook_secret
+          webhook_secret,
+          preset_id,
+          local_event_kind,
+          silent_on_pass,
+          idle_delay_seconds
         )
         SELECT
           ${task.id},
@@ -693,7 +791,11 @@ export const layer = Layer.effect(
           ${task.lastRunError},
           ${task.runCount},
           ${webhook.token},
-          ${webhook.secret}
+          ${webhook.secret},
+          ${task.presetId ?? null},
+          ${task.localEventKind ?? null},
+          ${task.silentOnPass ? 1 : 0},
+          ${task.idleDelaySeconds ?? DEFAULT_SCHEDULED_TASK_IDLE_DELAY_SECONDS}
         WHERE ${requireExisting ? 0 : 1} = 1
            OR EXISTS (SELECT 1 FROM scheduled_tasks WHERE task_id = ${task.id})
         ON CONFLICT (task_id)
@@ -738,7 +840,11 @@ export const layer = Layer.effect(
           webhook_secret = CASE
             WHEN ${webhook.secretChanged ? 1 : 0} = 1 THEN excluded.webhook_secret
             ELSE scheduled_tasks.webhook_secret
-          END
+          END,
+          preset_id = excluded.preset_id,
+          local_event_kind = excluded.local_event_kind,
+          silent_on_pass = excluded.silent_on_pass,
+          idle_delay_seconds = excluded.idle_delay_seconds
         RETURNING task_id
       `.pipe(
         Effect.mapError((cause) =>
@@ -893,28 +999,146 @@ export const layer = Layer.effect(
       ),
     );
 
-    // A dispatch is recorded once the message is accepted; the provider can still
-    // reject the turn after that, so follow the run and record its failure. A one-time
-    // task whose turn completed at or after its runAt is spent, so it is removed; its
-    // thread stays. A paused task always has a NULL next_run_at, so that alone proves nothing.
+    const buildPresetThreadTags = (
+      preset: AgentPreset | undefined,
+      silentOnPass: boolean,
+    ): ReadonlyArray<string> => {
+      const tags: string[] = [];
+      if (preset !== undefined) {
+        if (preset.readOnly) tags.push(THREAD_TAG_READ_ONLY);
+        tags.push(formatPresetThreadTag(preset.id));
+        if (preset.maxContextTokens !== null) {
+          tags.push(formatMaxContextTokensThreadTag(preset.maxContextTokens));
+        }
+        tags.push(formatMaxTurnsFallbackThreadTag(preset.maxTurnsFallback));
+      }
+      if (silentOnPass) tags.push(THREAD_TAG_SILENT_ON_PASS);
+      return tags;
+    };
+
+    const applyTaskThreadTags = (
+      threadId: ThreadId,
+      fireKey: string,
+      tags: ReadonlyArray<string>,
+    ) =>
+      tags.length === 0
+        ? Effect.void
+        : Effect.forEach(
+            tags,
+            (tag, index) =>
+              threadManagement.dispatch({
+                type: "thread.tag.set",
+                commandId: CommandId.make(`scheduled-task:${fireKey}:tag:${index}`),
+                threadId,
+                tag: ThreadTag.make(tag),
+                tagged: true,
+              }),
+            { concurrency: 1, discard: true },
+          );
+
+    const promoteSilentThreadToActive = Effect.fn(
+      "ScheduledTaskService.promoteSilentThreadToActive",
+    )(function* (threadId: ThreadId, key: string) {
+      yield* threadManagement.dispatch({
+        type: "thread.tag.set",
+        commandId: CommandId.make(`scheduled-task:${key}:unsilent`),
+        threadId,
+        tag: ThreadTag.make(THREAD_TAG_SILENT_ON_PASS),
+        tagged: false,
+      });
+      const currentShell = yield* threadManagement.getThreadShell(threadId);
+      if (currentShell?.settledOverride === "settled") {
+        yield* threadManagement.dispatch({
+          type: "thread.unsettle",
+          commandId: CommandId.make(`scheduled-task:${key}:unsettle`),
+          threadId,
+          reason: "user",
+        });
+      }
+    });
+
     const recordRunOutcome = Effect.fn("ScheduledTaskService.recordRunOutcome")(function* (
       taskId: ScheduledTaskId,
       startedAtIso: string,
       threadId: ThreadId,
       messageId: MessageId,
+      options?: { readonly fireKey: string; readonly silentOnPass: boolean },
     ) {
       const shell = yield* threadManagement.getThreadShell(threadId);
       if (shell === null) return;
       const thread = { projectId: shell.projectId, threadId };
+      const afterSequence = options?.silentOnPass
+        ? yield* threadManagement
+            .getThreadEventSequence(threadId)
+            .pipe(Effect.catchCause(() => Effect.succeed(0)))
+        : 0;
       const { runs } = yield* threadManagement.getProjectThreadRecords(thread, ["runs"]);
       const dispatched = runs.find((run) => run.userMessageId === messageId);
       if (dispatched === undefined) return;
-      const { run } = yield* threadManagement.waitForThread({
-        ...thread,
-        runId: dispatched.id,
-        timeoutMs: RUN_OUTCOME_WAIT_MS,
-      });
+      const { run } = yield* Effect.scoped(
+        Effect.gen(function* () {
+          if (options?.silentOnPass) {
+            yield* Stream.unwrap(
+              Effect.sync(() =>
+                threadManagement.streamStoredEventsFrom({
+                  threadId,
+                  afterSequence,
+                  eventType: "runtime-request.updated",
+                }),
+              ),
+            ).pipe(
+              Stream.filter(
+                (stored) =>
+                  stored.event.type === "runtime-request.updated" &&
+                  stored.event.payload.status === "pending",
+              ),
+              Stream.take(1),
+              Stream.runForEach(() =>
+                promoteSilentThreadToActive(threadId, `${options.fireKey}:live`),
+              ),
+              Effect.ignoreCause,
+              Effect.forkScoped,
+            );
+          }
+          return yield* threadManagement.waitForThread({
+            ...thread,
+            runId: dispatched.id,
+            timeoutMs: RUN_OUTCOME_WAIT_MS,
+          });
+        }),
+      );
       if (run === null || !ThreadManagementService.isTerminalRunStatus(run.status)) return;
+      if (options?.silentOnPass) {
+        const latestShell = yield* threadManagement.getThreadShell(threadId);
+        const { nodes, runtimeRequests } = yield* threadManagement
+          .getProjectThreadRecords(thread, ["nodes", "runtimeRequests"])
+          .pipe(
+            Effect.catchCause(() =>
+              Effect.succeed({
+                nodes: [],
+                runtimeRequests: [],
+              }),
+            ),
+          );
+        const runNodeIds = new Set(
+          (nodes ?? []).filter((node) => node.runId === run.id).map((node) => node.id),
+        );
+        const hasRuntimeRequest =
+          (latestShell?.pendingRuntimeRequest ?? null) !== null ||
+          (runtimeRequests ?? []).some(
+            (request) => request.status === "pending" || runNodeIds.has(request.nodeId),
+          );
+        if (run.status === "failed" || hasRuntimeRequest) {
+          yield* promoteSilentThreadToActive(threadId, options.fireKey);
+        } else {
+          yield* threadManagement.dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make(`scheduled-task:${options.fireKey}:settle`),
+            threadId,
+            expectedLatestRunId: run.id,
+          });
+        }
+      }
       if (run.status === "completed") {
         const removed = yield* sql`
           DELETE FROM scheduled_tasks
@@ -960,11 +1184,16 @@ export const layer = Layer.effect(
 
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
       task: ScheduledTask,
-      trigger: "scheduled" | "manual" | "webhook",
+      trigger: "scheduled" | "manual" | "webhook" | "local_event",
       webhook?: {
         readonly deliveryId: string;
         readonly prompt: string;
         readonly dispatched: Ref.Ref<boolean>;
+      },
+      localEvent?: {
+        readonly event: ScheduledTaskLocalEventKind;
+        readonly commitSha: string;
+        readonly branch: string;
       },
     ) {
       // Read before reserving: nothing between the reservation and its release may fail.
@@ -995,6 +1224,20 @@ export const layer = Layer.effect(
             threadId: null,
             dispatchFailed: false,
           };
+        if (
+          trigger === "local_event" &&
+          (!active.enabled ||
+            (active.schedule.type !== "local_event" && active.localEventKind !== localEvent?.event))
+        ) {
+          return { task: active, threadId: null, dispatchFailed: false };
+        }
+        const preset = yield* validateSilentCheckPreset({
+          taskId: active.id,
+          presetId: active.presetId ?? null,
+          schedule: active.schedule,
+          localEventKind: active.localEventKind ?? null,
+          silentOnPass: active.silentOnPass === true,
+        });
         const parsedNextRunAt =
           active.nextRunAt === null ? Option.none() : DateTime.make(active.nextRunAt);
         if (
@@ -1061,11 +1304,23 @@ export const layer = Layer.effect(
 
         const fireKey =
           webhook === undefined
-            ? `${active.id}:${DateTime.toEpochMillis(startedAt)}:${trigger}`
+            ? localEvent === undefined
+              ? `${active.id}:${DateTime.toEpochMillis(startedAt)}:${trigger}`
+              : `${active.id}:${DateTime.toEpochMillis(startedAt)}:${localEvent.event}:${localEvent.commitSha}`
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
         const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
-        const prompt = webhook?.prompt ?? active.prompt;
+        const basePrompt =
+          webhook?.prompt ??
+          (localEvent === undefined
+            ? active.prompt
+            : `${active.prompt}\n\nTarget commit: ${localEvent.commitSha} (${localEvent.branch})`);
+        const prompt =
+          preset !== undefined && preset.instructions.trim().length > 0
+            ? `${preset.instructions.trim()}\n\n${basePrompt}`
+            : basePrompt;
+        const launchModelSelection = preset?.modelSelection ?? active.modelSelection;
+        const presetTags = buildPresetThreadTags(preset, active.silentOnPass === true);
         const threadMode = scheduledTaskThreadMode(active);
 
         // A bound thread can move to another project (No project to a project) while
@@ -1114,7 +1369,7 @@ export const layer = Layer.effect(
                     commandId,
                     projectId: active.projectId,
                     title: active.title,
-                    modelSelection: active.modelSelection,
+                    modelSelection: launchModelSelection,
                     runtimeMode: active.runtimeMode,
                     interactionMode: active.interactionMode,
                     workspaceStrategy: active.workspaceStrategy,
@@ -1129,6 +1384,7 @@ export const layer = Layer.effect(
                   })
                   .pipe(
                     Effect.map((launched) => launched.threadId),
+                    Effect.tap((threadId) => applyTaskThreadTags(threadId, fireKey, presetTags)),
                     Effect.tap((threadId) =>
                       threadMode === "new_thread" ? Effect.void : bindThread(active, threadId),
                     ),
@@ -1137,7 +1393,8 @@ export const layer = Layer.effect(
             : yield* Effect.exit(
                 // The stored selection only seeds fresh threads. A bound run
                 // follows the thread's current provider, so it passes none.
-                sendBound(ThreadId.make(active.threadId), active.projectId, 2).pipe(
+                applyTaskThreadTags(ThreadId.make(active.threadId), fireKey, presetTags).pipe(
+                  Effect.andThen(sendBound(ThreadId.make(active.threadId), active.projectId, 2)),
                   Effect.as(ThreadId.make(active.threadId)),
                 ),
               );
@@ -1213,7 +1470,10 @@ export const layer = Layer.effect(
           );
         if (written) yield* notifyChanged;
         if (written && threadId !== null) {
-          yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId).pipe(
+          yield* recordRunOutcome(active.id, startedAtIso, threadId, messageId, {
+            fireKey,
+            silentOnPass: active.silentOnPass === true,
+          }).pipe(
             Effect.catchCause((cause) =>
               Effect.logWarning("Could not record scheduled run outcome", {
                 taskId: active.id,
@@ -1581,6 +1841,38 @@ export const layer = Layer.effect(
         isSameSchedule(existingTask.schedule, schedule);
       if (!scheduleUnchanged)
         yield* requireFutureOnce({ enabled: input.enabled, schedule }, now, id);
+      const presetId =
+        input.presetId === undefined ? (existingTask?.presetId ?? null) : input.presetId;
+      const localEventKind: ScheduledTaskLocalEventKind | null =
+        schedule.type === "local_event"
+          ? schedule.event
+          : input.localEventKind !== undefined
+            ? input.localEventKind
+            : existingTask?.schedule.type === "local_event"
+              ? null
+              : (existingTask?.localEventKind ?? null);
+      const idleDelaySeconds =
+        input.idleDelaySeconds ??
+        existingTask?.idleDelaySeconds ??
+        DEFAULT_SCHEDULED_TASK_IDLE_DELAY_SECONDS;
+      const silentOnPass =
+        input.silentOnPass !== undefined
+          ? input.silentOnPass
+          : presetId === null
+            ? false
+            : existingTask !== null &&
+                existingTask.presetId === presetId &&
+                existingTask.silentOnPass !== undefined
+              ? existingTask.silentOnPass
+              : (yield* readAgentPresets(id)).find((candidate) => candidate.id === presetId)
+                  ?.readOnly === true;
+      yield* validateSilentCheckPreset({
+        taskId: id,
+        presetId,
+        schedule,
+        localEventKind,
+        silentOnPass,
+      });
       const task: ScheduledTask = {
         id,
         title: input.title,
@@ -1605,6 +1897,10 @@ export const layer = Layer.effect(
         lastRunStatus: existingTask?.lastRunStatus ?? "never",
         lastRunError: existingTask?.lastRunError ?? null,
         runCount: existingTask?.runCount ?? 0,
+        presetId,
+        localEventKind,
+        silentOnPass,
+        idleDelaySeconds,
       };
       yield* saveTask(
         task,
@@ -1634,6 +1930,15 @@ export const layer = Layer.effect(
           : undefined;
       if (modeDenial !== undefined) {
         return yield* taskError(modeDenial, { taskId: input.id });
+      }
+      if (input.enabled) {
+        yield* validateSilentCheckPreset({
+          taskId: input.id,
+          presetId: existing.presetId ?? null,
+          schedule: existing.schedule,
+          localEventKind: existing.localEventKind ?? null,
+          silentOnPass: existing.silentOnPass === true,
+        });
       }
       const now = yield* localNow;
       yield* requireFutureOnce(
@@ -1762,6 +2067,23 @@ export const layer = Layer.effect(
           isScheduledTaskError(cause)
             ? cause
             : taskError("Could not run schedule task.", { taskId: input.id, cause }),
+        ),
+      );
+    });
+
+    const runLocalEventTask: ScheduledTaskService["Service"]["runLocalEventTask"] = Effect.fn(
+      "ScheduledTaskService.runLocalEventTask",
+    )(function* (input) {
+      const task = yield* loadTask(input.id);
+      return yield* runTask(task, "local_event", undefined, {
+        event: input.event,
+        commitSha: input.commitSha,
+        branch: input.branch,
+      }).pipe(
+        Effect.mapError((cause) =>
+          isScheduledTaskError(cause)
+            ? cause
+            : taskError("Could not run local-event schedule task.", { taskId: input.id, cause }),
         ),
       );
     });
@@ -2681,6 +3003,7 @@ export const layer = Layer.effect(
       deleteForThread,
       moveThreadTasks,
       runNow,
+      runLocalEventTask,
       rotateWebhookToken,
       listWebhookDeliveries,
       getWebhookDelivery,

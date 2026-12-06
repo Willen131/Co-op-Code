@@ -2,10 +2,13 @@ import type {
   EditorId,
   EnvironmentId,
   ProjectId,
+  ProjectMemoryExtractResult,
   ProjectScript,
   ResolvedKeybindingsConfig,
   ThreadId,
 } from "@coop-code/contracts";
+import { useAtomValue } from "@effect/atom-react";
+import { squashAtomCommandFailure } from "@coop-code/client-runtime/state/runtime";
 
 import { scopeProjectRef } from "@coop-code/client-runtime/environment";
 import { isScratchProject } from "@coop-code/client-runtime/state/projects";
@@ -19,34 +22,41 @@ import ProjectScriptsControl, {
   type NewProjectScriptInput,
   type ProjectScriptActionResult,
 } from "../ProjectScriptsControl";
+import { Link } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { useState, type ComponentProps } from "react";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
 import { ThreadDetailsFolderMenu } from "./ThreadDetailsFolderMenu";
 import { OpenInPicker } from "./OpenInPicker";
-import { ThreadDetailsSection } from "./ThreadDetailsSection";
+import { InspectorSection } from "./InspectorSection";
+import { ContextSkillManager } from "./SkillManagerDialog";
 import { ThreadAutomationsPanel } from "./ThreadAutomationsPanel";
 import { ThreadRelationshipsPanel } from "./ThreadRelationshipsControl";
 import { ThreadServersPanel } from "./ThreadServersPanel";
 import {
   ContextSkillLaunch,
-  ContextSkillManager,
   ThreadDetailsContext,
   type ThreadDetailsUsageInput,
 } from "./ThreadDetailsUsage";
 import { ThreadDetailsItemsMenuItems } from "./ThreadDetailsItemsMenu";
 import { resolveThreadDetailsVisibility, THREAD_DETAILS_ITEMS } from "./threadDetailsItems";
 import { useClientSettings } from "../../hooks/useSettings";
-import { useProject, useServerConfigs } from "../../state/entities";
+import { useProject, useServerConfigs, useThreadShell } from "../../state/entities";
 import { ThreadDetailsThreadPrRows } from "./ThreadDetailsPrRows";
 import { cn } from "../../lib/utils";
-import { SlidersHorizontalIcon } from "lucide-react";
+import { BookOpenIcon, SlidersHorizontalIcon } from "lucide-react";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import {
   THREAD_DETAILS_PANEL_ICON_CLASS,
   THREAD_DETAILS_PANEL_LABEL_CLASS,
+  THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS,
+  THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS,
 } from "./threadDetailsPanelStyles";
 import { Menu, MenuPopup } from "../ui/menu";
+import { toastManager } from "../ui/toast";
+import { projectMemoriesEnvironment, useExtractProjectMemory } from "../../state/projectMemories";
+import { canExtractLessonsFromThread } from "./extractProjectMemory.logic";
+import { ExtractProjectMemoryDialog } from "./ExtractProjectMemoryDialog";
 
 interface ThreadDetailsPanelProps extends Pick<
   ComponentProps<typeof ThreadDetailsCard>,
@@ -97,6 +107,18 @@ interface ThreadDetailsPanelProps extends Pick<
 
 export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
   const [managerOpen, setManagerOpen] = useState(false);
+  const [extractingLessons, setExtractingLessons] = useState(false);
+  const [extractDialogState, setExtractDialogState] = useState<{
+    key: number;
+    result: ProjectMemoryExtractResult;
+  } | null>(null);
+  const extractLessons = useExtractProjectMemory();
+  const canExtractPermission = useAtomValue(
+    projectMemoriesEnvironment.extractFromThread.permissionAtom(props.environmentId),
+  );
+  const canSaveMemoryPermission = useAtomValue(
+    projectMemoriesEnvironment.save.permissionAtom(props.environmentId),
+  );
   const visible = useClientSettings(resolveThreadDetailsVisibility);
   const gt = useGT();
   const [menuPosition, setMenuPosition] = useState<{ x: number; y: number } | null>(null);
@@ -105,16 +127,52 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
     props.activeProjectScripts && visible.scripts ? props.gitCwd : null,
   );
   const activeThreadRef = { environmentId: props.environmentId, threadId: props.threadId };
+  const threadShell = useThreadShell(activeThreadRef);
   const project = useProject(scopeProjectRef(props.environmentId, props.projectId));
   const serverConfig = useServerConfigs().get(props.environmentId);
   const workspacePath = props.gitCwd ?? project?.workspaceRoot;
+  const workspaceFolderName =
+    workspacePath
+      ?.replace(/[\\/]+$/, "")
+      .split(/[\\/]/)
+      .filter(Boolean)
+      .at(-1) || props.activeProjectName;
+  const activeBranchName = props.activeThreadBranchOverride ?? threadShell?.branch ?? null;
   // A No project thread's folder sits inside the shared scratch root, so it must never get git.
   // Until the config and project load, a No project thread looks like any other folder.
-  const offersGit =
-    props.gitCwd !== null &&
-    serverConfig !== undefined &&
-    project !== null &&
-    !isScratchProject(project, serverConfig.scratchWorkspaceRoot);
+  const isScratch =
+    project === null ||
+    serverConfig === undefined ||
+    isScratchProject(project, serverConfig.scratchWorkspaceRoot);
+  const offersGit = props.gitCwd !== null && !isScratch;
+  const showExtractLessons =
+    canExtractPermission &&
+    canSaveMemoryPermission &&
+    canExtractLessonsFromThread({
+      isServerThread: props.isServerThread,
+      hasDraftId: Boolean(props.draftId),
+      isScratchProject: isScratch,
+      threadShell,
+    });
+  const handleExtractLessons = async () => {
+    if (extractingLessons) return;
+    setExtractingLessons(true);
+    const res = await extractLessons({
+      environmentId: props.environmentId,
+      input: { projectId: props.projectId, threadId: props.threadId },
+    });
+    setExtractingLessons(false);
+    if (res._tag === "Success") {
+      setExtractDialogState((prev) => ({ key: (prev?.key ?? 0) + 1, result: res.value }));
+      return;
+    }
+    const err = squashAtomCommandFailure(res);
+    toastManager.add({
+      type: "error",
+      title: gt("Could not extract lessons"),
+      description: err instanceof Error ? err.message : undefined,
+    });
+  };
   const branchToolbarProps = {
     showGitControls: props.isGitRepo,
     environmentId: props.environmentId,
@@ -184,18 +242,29 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                 props.activeProjectName !== undefined &&
                 (visible.gitActions || (visible.changes && props.isGitRepo)),
             };
+            const hasEnvironmentSection =
+              show.environment || show.openIn || show.scripts || show.branch || show.pullRequests;
+            const hasVisibleDirectSection =
+              hasEnvironmentSection ||
+              visible.context ||
+              showExtractLessons ||
+              (show.git && Boolean(props.gitCwd));
             return (
               <>
                 <div className="group/details-items">
-                  {show.environment ||
-                  show.openIn ||
-                  show.scripts ||
-                  show.branch ||
-                  show.pullRequests ? (
-                    <ThreadDetailsSection
+                  {hasEnvironmentSection ? (
+                    <InspectorSection
+                      id="environment"
                       headingId="thread-details-workspace-heading"
                       title={gt("Environment")}
                       separated={false}
+                      collapsedSummary={
+                        workspaceFolderName ? (
+                          <span className="max-w-[120px] truncate text-xs text-muted-foreground">
+                            {workspaceFolderName}
+                          </span>
+                        ) : undefined
+                      }
                     >
                       <div className="flex flex-col">
                         {show.environment ? (
@@ -261,17 +330,62 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                           />
                         ) : null}
                       </div>
-                    </ThreadDetailsSection>
+                    </InspectorSection>
                   ) : null}
 
                   {visible.context ? (
                     <ThreadDetailsContext usage={props.usage.contextWindow} details={props.usage} />
                   ) : null}
 
+                  {showExtractLessons ? (
+                    <div className="px-2 py-1">
+                      <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
+                        <ThreadDetailsControl
+                          size="xs"
+                          variant="ghost"
+                          part="primary"
+                          panel
+                          disabled={extractingLessons}
+                          onClick={() => void handleExtractLessons()}
+                        >
+                          <BookOpenIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+                          <span className={cn("ml-0.5", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
+                            {extractingLessons
+                              ? gt("Extracting lessons...")
+                              : gt("Extract lessons")}
+                          </span>
+                        </ThreadDetailsControl>
+                        <span className={THREAD_DETAILS_PANEL_SPLIT_SEPARATOR_CLASS} aria-hidden />
+                        <ThreadDetailsControl
+                          size="xs"
+                          variant="ghost"
+                          part="secondary"
+                          panel
+                          aria-label={gt("Manage memories")}
+                          title={gt("Manage memories")}
+                          render={<Link to="/settings/memories" />}
+                        >
+                          <SlidersHorizontalIcon
+                            className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                            aria-hidden
+                          />
+                        </ThreadDetailsControl>
+                      </div>
+                    </div>
+                  ) : null}
+
                   {show.git && props.gitCwd ? (
-                    <ThreadDetailsSection
+                    <InspectorSection
+                      id={props.isGitRepo ? "changes" : "vcs"}
                       headingId="thread-details-version-control-heading"
                       title={props.isGitRepo ? gt("Changes") : gt("Version Control")}
+                      collapsedSummary={
+                        props.isGitRepo && activeBranchName ? (
+                          <span className="max-w-[120px] truncate text-xs text-muted-foreground">
+                            {activeBranchName}
+                          </span>
+                        ) : undefined
+                      }
                     >
                       <div className="flex flex-col">
                         <GitActionsControl
@@ -285,7 +399,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                           {...(props.onOpenChanges ? { onOpenChanges: props.onOpenChanges } : {})}
                         />
                       </div>
-                    </ThreadDetailsSection>
+                    </InspectorSection>
                   ) : null}
 
                   {density === "full" && !props.draftId && visible.servers ? (
@@ -314,26 +428,28 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   ) : null}
 
                   {/* Shown only when no section above has content, so an emptied card can be refilled. */}
-                  <div className="p-2 group-has-[>section>:last-child:not(:empty)]/details-items:hidden">
-                    <ThreadDetailsControl
-                      size="xs"
-                      variant="ghost"
-                      part="row"
-                      panel
-                      onClick={(event) => {
-                        const rect = event.currentTarget.getBoundingClientRect();
-                        setMenuPosition({ x: rect.left, y: rect.bottom });
-                      }}
-                    >
-                      <SlidersHorizontalIcon
-                        className={THREAD_DETAILS_PANEL_ICON_CLASS}
-                        aria-hidden
-                      />
-                      <span className={cn("ml-0.5", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
-                        <T>Choose what to show</T>
-                      </span>
-                    </ThreadDetailsControl>
-                  </div>
+                  {!hasVisibleDirectSection ? (
+                    <div className="p-2 group-has-[>section>:last-child:not(:empty)]/details-items:hidden group-has-[[data-inspector-section]]/details-items:hidden">
+                      <ThreadDetailsControl
+                        size="xs"
+                        variant="ghost"
+                        part="row"
+                        panel
+                        onClick={(event) => {
+                          const rect = event.currentTarget.getBoundingClientRect();
+                          setMenuPosition({ x: rect.left, y: rect.bottom });
+                        }}
+                      >
+                        <SlidersHorizontalIcon
+                          className={THREAD_DETAILS_PANEL_ICON_CLASS}
+                          aria-hidden
+                        />
+                        <span className={cn("ml-0.5", THREAD_DETAILS_PANEL_LABEL_CLASS)}>
+                          <T>Choose what to show</T>
+                        </span>
+                      </ThreadDetailsControl>
+                    </div>
+                  ) : null}
                 </div>
 
                 <Menu
@@ -365,6 +481,18 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           key={`skills:${props.environmentId}:${props.threadId}:${props.usage.providerInstanceId ?? ""}:${props.gitCwd ?? ""}`}
           details={props.usage}
           close={() => setManagerOpen(false)}
+        />
+      ) : null}
+      {extractDialogState ? (
+        <ExtractProjectMemoryDialog
+          key={`extract:${extractDialogState.key}`}
+          open
+          environmentId={props.environmentId}
+          projectId={props.projectId}
+          extractResult={extractDialogState.result}
+          onOpenChange={(open) => {
+            if (!open) setExtractDialogState(null);
+          }}
         />
       ) : null}
     </>

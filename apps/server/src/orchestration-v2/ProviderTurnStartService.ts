@@ -3,6 +3,7 @@ import { projectComposerContextForProvider } from "@coop-code/shared/composerCon
 import { expandAssistantCitationsForProvider } from "@coop-code/shared/assistantCitations";
 import {
   CommandId,
+  hasReadOnlyThreadTag,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   latestProviderTurnForAttempt,
   withMessageSenderNote,
@@ -33,6 +34,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
+import { resolveMemoryFilePath } from "../memory/ProjectMemoryService.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -58,6 +60,12 @@ import {
   latestNativeContextUsage,
 } from "@coop-code/provider-core/server/handoffBudget";
 import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDelivery.ts";
+import {
+  COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS,
+  formatAvailablePresetsCatalogSection,
+  formatGlobalMemorySection,
+  formatProjectMemorySection,
+} from "@coop-code/provider-core/server/orchestrationInstructions";
 import * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -275,6 +283,8 @@ export const layer: Layer.Layer<
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
+    const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const serverSettingsOpt = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
     const projects = yield* ProjectService.ProjectService;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -792,16 +802,19 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
-      if (recreateResult._tag === "Failure") {
-        if (input.willRetry === true) return yield* recreateResult.failure;
-        yield* settleStartFailure({
-          signal: "worktree-recreate-failure",
-          title: "Couldn't recreate thread workspace",
-          error: recreateResult.failure,
-          message: recreateResult.failure.message,
-        });
-        return;
+      const isReadOnlyThread = hasReadOnlyThreadTag(projection.thread.tags);
+      if (!isReadOnlyThread) {
+        const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
+        if (recreateResult._tag === "Failure") {
+          if (input.willRetry === true) return yield* recreateResult.failure;
+          yield* settleStartFailure({
+            signal: "worktree-recreate-failure",
+            title: "Couldn't recreate thread workspace",
+            error: recreateResult.failure,
+            message: recreateResult.failure.message,
+          });
+          return;
+        }
       }
       const selectInheritedBackgroundItems = (
         current: ProjectionStore.ProjectionRuntimeRecoveryState,
@@ -855,7 +868,14 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const resolvedRuntimePolicy = resolvedPolicy.success;
+      const resolvedRuntimePolicy = isReadOnlyThread
+        ? ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            ...resolvedPolicy.success,
+            interactionMode: "plan",
+            approvalPolicy: "never",
+            sandboxPolicy: { type: "readOnly" },
+          })
+        : resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -913,11 +933,13 @@ export const layer: Layer.Layer<
         if (!repaired.committed) return;
       }
       // Opening a session does not prompt the provider, so the workspace is still unchanged.
-      const baseline = yield* runExecution.forkBaseline({
-        appThread: projection.thread,
-        run,
-        checkpointScope,
-      });
+      const baseline = isReadOnlyThread
+        ? Effect.void
+        : yield* runExecution.forkBaseline({
+            appThread: projection.thread,
+            run,
+            checkpointScope,
+          });
       const brokenNativeThread = providerThread.status === "error";
       // Opened without the broken native id, a session that was not live starts fresh.
       const opensFreshSession =
@@ -1955,6 +1977,52 @@ export const layer: Layer.Layer<
           ],
         });
       });
+      const nativeThreadHasPriorTurns =
+        nativeInputRunIds.size > 0 ||
+        (legacyInputRunIds.size > 0 &&
+          sameNativeThread &&
+          !acceptedAttempts.some((source) => source.nativeThreadId !== undefined));
+      const instructionPrelude =
+        nativeThreadHasPriorTurns || isCompactionCommandMessage(providerMessage) || goalCommand
+          ? ""
+          : yield* Effect.gen(function* () {
+              const settings = Option.isSome(serverSettingsOpt)
+                ? yield* serverSettingsOpt.value.getSettings.pipe(
+                    Effect.orElseSucceed(() => undefined),
+                  )
+                : undefined;
+              const availablePresets = settings?.agentPresets ?? [];
+              const memoryMaxBytes = settings?.memoryMaxBytes;
+              const memoriesDir =
+                Option.isSome(serverConfigOpt) &&
+                typeof serverConfigOpt.value.memoriesDir === "string"
+                  ? serverConfigOpt.value.memoriesDir
+                  : undefined;
+              const [globalMemoryMarkdown, projectMemoryMarkdown] =
+                memoriesDir === undefined
+                  ? [undefined, undefined]
+                  : yield* Effect.all([
+                      resolveMemoryFilePath(path, memoriesDir, { kind: "global" }).pipe(
+                        Effect.flatMap(({ filePath }) => fileSystem.readFileString(filePath)),
+                        Effect.orElseSucceed(() => undefined),
+                      ),
+                      resolveMemoryFilePath(path, memoriesDir, {
+                        kind: "project",
+                        projectId: projection.thread.projectId,
+                      }).pipe(
+                        Effect.flatMap(({ filePath }) => fileSystem.readFileString(filePath)),
+                        Effect.orElseSucceed(() => undefined),
+                      ),
+                    ]);
+              return [
+                ...(isReadOnlyThread ? [COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS] : []),
+                formatAvailablePresetsCatalogSection(availablePresets),
+                formatGlobalMemorySection(globalMemoryMarkdown, memoryMaxBytes),
+                formatProjectMemorySection(projectMemoryMarkdown, memoryMaxBytes),
+              ]
+                .filter((section): section is string => section !== undefined && section !== "")
+                .join("\n\n");
+            });
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const delivery = yield* deliverContextHandoffs({
@@ -1981,7 +2049,7 @@ export const layer: Layer.Layer<
             sideChatHandoff === undefined || compact || goalCommand
               ? ""
               : sideChatHandoff.summaryText;
-          const context = [delivery.context, sideChatContext, restartNote]
+          const context = [instructionPrelude, delivery.context, sideChatContext, restartNote]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -2071,6 +2139,7 @@ export const layer: Layer.Layer<
         ),
       );
       const deliverySession =
+        instructionPrelude === "" &&
         effectiveHandoffs.length === 0 &&
         retryHandoff.handoffs.length === 0 &&
         retryHandoff.attachments.length === 0 &&
@@ -2146,6 +2215,7 @@ export const layer: Layer.Layer<
             // Storage cleanup removes worktrees under the same lease. Only startup
             // holds it; the provider turn runs after it is released.
             const { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
+            const readOnly = hasReadOnlyThreadTag(thread.tags);
             const cwd =
               thread.worktreePath ??
               (yield* projects
@@ -2157,7 +2227,7 @@ export const layer: Layer.Layer<
                   fileSystem,
                   path,
                   path.resolve(cwd),
-                  thread.worktreePath === null
+                  readOnly || thread.worktreePath === null
                     ? start(input, captureStartingRun)
                     : withWorkspaceLease(
                         path.resolve(thread.worktreePath),

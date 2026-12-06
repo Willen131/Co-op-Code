@@ -26,19 +26,15 @@ import * as Predicate from "effect/Predicate";
 import { useGT, useMessages } from "gt-react";
 import {
   ArrowUpRightIcon,
-  CheckCircle2Icon,
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  CircleDotIcon,
-  CircleIcon,
   ListChecksIcon,
-  XCircleIcon,
 } from "lucide-react";
 import { memo, type ReactNode, useState } from "react";
 import { cn } from "~/lib/utils";
 import { connectionRetryLabel } from "../../session-logic";
-import { useQuietThreadProjection } from "../../state/entities";
+import { useQuietThreadProjection, useQuietThreadShells } from "../../state/entities";
 import { useTurnItemDetail } from "../../state/queries";
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -46,10 +42,12 @@ import { useEnvironmentQuery } from "../../state/query";
 import { InlineButton } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import {
+  groupRelayDelegatedSubagents,
   useTaskProgress,
   isTaskInProgress,
   taskActivityStatus,
   type Activity,
+  type MergedDelegatedSubagentGroup,
   type TaskProgress,
   type TaskProgressStatus,
 } from "./taskProgress.logic";
@@ -59,6 +57,37 @@ import {
   useTaskProgressWorkHistory,
   type TaskProgressDeferredWork,
 } from "./useTaskProgressWorkHistory";
+import type { TaskPlanItem, TaskPlanState, TaskStepStatus } from "./taskPlan.types";
+import "./taskProgressCard.css";
+
+type TaskProgressWithPlan = TaskProgress & {
+  readonly plan?: TaskPlanState | null | undefined;
+};
+
+function normalizeTaskStepStatus(status: TaskStepStatus | TaskProgressStatus): TaskStepStatus {
+  if (status === "completed") return "completed";
+  if (status === "failed" || status === "cancelled" || status === "interrupted") return "failed";
+  if (
+    status === "in_progress" ||
+    status === "running" ||
+    status === "waiting" ||
+    status === "preparing" ||
+    status === "starting" ||
+    status === "queued"
+  ) {
+    return "in_progress";
+  }
+  return "pending";
+}
+
+function resolveTaskPlanSteps(progress: TaskProgressWithPlan): readonly TaskPlanItem[] {
+  if (progress.plan?.steps.length) return progress.plan.steps;
+  return progress.steps.map((step) => ({
+    id: step.id,
+    title: step.text,
+    status: normalizeTaskStepStatus(step.status),
+  }));
+}
 
 function ProgressStatus({
   status,
@@ -79,36 +108,102 @@ function ProgressStatus({
   );
 }
 
-function ProgressMark({ status }: { readonly status: TaskProgressStatus }) {
-  const Icon =
-    status === "completed"
-      ? CheckCircle2Icon
-      : status === "failed" || status === "cancelled" || status === "interrupted"
-        ? XCircleIcon
-        : status === "running" || status === "waiting"
-          ? CircleDotIcon
-          : CircleIcon;
+function TaskStepIcon({ status }: { readonly status: TaskStepStatus | TaskProgressStatus }) {
+  const normalized = normalizeTaskStepStatus(status);
   return (
-    <Icon
+    <svg
       aria-hidden
-      className={cn(
-        "size-3.5 shrink-0",
-        status === "failed" && "text-destructive",
-        status === "waiting" && "text-warning-foreground",
-        status === "completed" ? "text-success" : status === "running" && "text-info",
+      data-status={normalized}
+      data-task-plan-icon=""
+      height="16"
+      viewBox="0 0 16 16"
+      width="16"
+    >
+      {normalized === "completed" ? (
+        <>
+          <circle cx="8" cy="8" fill="var(--task-plan-done-fill)" r="7" />
+          <path
+            d="M5.1 8.2L7.0 10.1L11.0 5.9"
+            data-task-plan-check-path=""
+            fill="none"
+            stroke="var(--task-plan-done-check)"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeWidth="1.75"
+          />
+        </>
+      ) : normalized === "in_progress" ? (
+        <>
+          <circle
+            cx="8"
+            cy="8"
+            fill="none"
+            r="6.3"
+            stroke="var(--task-plan-track)"
+            strokeWidth="1.6"
+          />
+          <circle
+            cx="8"
+            cy="8"
+            data-task-plan-spinner-arc=""
+            fill="none"
+            r="6.3"
+            stroke="var(--task-plan-active-arc)"
+            strokeDasharray="11 29"
+            strokeLinecap="round"
+            strokeWidth="1.6"
+          />
+        </>
+      ) : normalized === "failed" ? (
+        <>
+          <circle
+            cx="8"
+            cy="8"
+            fill="none"
+            r="6.3"
+            stroke="var(--task-plan-failed-stroke)"
+            strokeWidth="1.5"
+          />
+          <path
+            d="M5.75 5.75L10.25 10.25M10.25 5.75L5.75 10.25"
+            fill="none"
+            stroke="var(--task-plan-failed-stroke)"
+            strokeLinecap="round"
+            strokeWidth="1.6"
+          />
+        </>
+      ) : (
+        <circle
+          cx="8"
+          cy="8"
+          fill="none"
+          r="6.3"
+          stroke="var(--task-plan-pending-stroke)"
+          strokeDasharray="2.5 2.4"
+          strokeLinecap="round"
+          strokeWidth="1.5"
+        />
       )}
-    />
+    </svg>
   );
+}
+
+function ProgressMark({ status }: { readonly status: TaskProgressStatus }) {
+  return <TaskStepIcon status={status} />;
 }
 
 function DelegatedProgressRow({
   title,
   status,
+  statusSuffix,
+  trailingNote,
   detail,
   waitingForApproval,
 }: {
   readonly title: ReactNode;
   readonly status: TaskProgressStatus;
+  readonly statusSuffix?: ReactNode;
+  readonly trailingNote?: ReactNode;
   readonly detail: ReactNode;
   readonly waitingForApproval?: boolean;
 }) {
@@ -119,7 +214,13 @@ function DelegatedProgressRow({
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
           <div className="min-w-0 text-foreground [overflow-wrap:anywhere]">{title}</div>
-          <ProgressStatus status={status} waitingForApproval={waitingForApproval ?? false} />
+          <div className="flex shrink-0 flex-wrap items-baseline gap-x-1.5">
+            <ProgressStatus status={status} waitingForApproval={waitingForApproval ?? false} />
+            {statusSuffix ? <span className="text-muted-foreground">· {statusSuffix}</span> : null}
+            {trailingNote ? (
+              <span className="text-xs text-muted-foreground">{trailingNote}</span>
+            ) : null}
+          </div>
         </div>
         {detail && (
           <p className="mt-0.5 line-clamp-2 [overflow-wrap:anywhere]">
@@ -136,14 +237,15 @@ function DelegatedProgressRow({
 type OpenThread = (threadId: ThreadId, environmentId: EnvironmentId) => void;
 
 function ChildProgress({
-  child,
+  group,
   environmentId,
   onOpenThread,
 }: {
-  readonly child: OrchestrationV2Subagent;
+  readonly group: MergedDelegatedSubagentGroup;
   readonly environmentId: EnvironmentId;
   readonly onOpenThread: OpenThread;
 }) {
+  const child = group.primary;
   const gt = useGT();
   const m = useMessages();
   const childId = child.remoteChild?.threadId ?? child.childThreadId;
@@ -176,8 +278,9 @@ function ChildProgress({
     progress?.activity && (!progress.phase || progress.activity.status === "running") ? (
       <ActivitySummary item={progress.activity} current />
     ) : null;
+  const rawTitle = group.title ?? child.title;
   const title = formatSubagentDisplayTitle(
-    child.title && !containsActivityCredential(child.title) ? child.title : gt("Subagent"),
+    rawTitle && !containsActivityCredential(rawTitle) ? rawTitle : gt("Subagent"),
   );
   return (
     <DelegatedProgressRow
@@ -195,6 +298,14 @@ function ChildProgress({
         )
       }
       status={status}
+      statusSuffix={group.relayCount > 1 ? gt("{count} relays", { count: group.relayCount }) : null}
+      trailingNote={
+        group.quotaFallbackUsed
+          ? status === "completed"
+            ? gt("Completed via fallback")
+            : gt("Via fallback")
+          : null
+      }
       waitingForApproval={waitingForApproval}
       detail={
         isTaskInProgress(child.status) && child.connectionRetry
@@ -525,7 +636,7 @@ function ProgressStep({
   activities,
   environmentId,
 }: {
-  readonly step: TaskProgress["steps"][number];
+  readonly step: TaskPlanItem;
   readonly status: TaskProgressStatus;
   readonly activities: readonly Activity[];
   readonly environmentId: EnvironmentId;
@@ -535,42 +646,57 @@ function ProgressStep({
   const outputs = activities.filter(hasActivityOutput);
   const latest = activities.at(-1);
   const result = latest && step.status === "completed" ? completedResult(latest) : null;
+  const visualStatus =
+    step.status === "in_progress" ? normalizeTaskStepStatus(status) : step.status;
+  const rawSubtitle =
+    step.status === "in_progress" ? (step.activeForm ?? step.detail) : step.detail;
+  const trimmedSubtitle = rawSubtitle?.trim();
+  const subtitle =
+    trimmedSubtitle && trimmedSubtitle !== step.title.trim()
+      ? containsActivityCredential(trimmedSubtitle)
+        ? gt("Sensitive activity")
+        : trimmedSubtitle
+      : null;
   const row = (
     <>
-      <ProgressMark status={status} />
-      <span
-        className={cn(
-          "min-w-0 flex-1 text-start [overflow-wrap:anywhere]",
-          step.status === "running" && "font-medium text-foreground",
-        )}
-      >
-        {containsActivityCredential(step.text) ? gt("Sensitive activity") : step.text}
+      <TaskStepIcon status={visualStatus} />
+      <span data-status={visualStatus} data-task-plan-step-title="">
+        {containsActivityCredential(step.title) ? gt("Sensitive activity") : step.title}
       </span>
-      {step.status === "pending" ? (
-        <span className="shrink-0">{gt("Not started")}</span>
-      ) : (
-        <ProgressStatus status={status} />
-      )}
+      <span data-task-plan-step-meta="">
+        {step.status === "pending" ? gt("Not started") : <ProgressStatus status={status} />}
+      </span>
     </>
   );
   return (
     <li>
       <Collapsible open={open} onOpenChange={setOpen}>
         {outputs.length ? (
-          <CollapsibleTrigger className="group flex w-full items-baseline gap-2 rounded-sm py-1 hover:bg-accent/45">
+          <CollapsibleTrigger className="group" data-task-plan-step-trigger="">
             {row}
             <ChevronDownIcon
               aria-hidden
-              className="size-3 shrink-0 group-data-panel-open:rotate-180"
+              className="mt-1 size-3 shrink-0 group-data-panel-open:rotate-180"
             />
           </CollapsibleTrigger>
         ) : (
-          <div className="flex items-baseline gap-2 py-1 pe-5">{row}</div>
+          <div className="pe-5" data-task-plan-step-row="">
+            {row}
+          </div>
+        )}
+        {subtitle && (
+          <div data-task-plan-step-sub="">
+            <p className="truncate" data-task-plan-step-detail="">
+              {subtitle}
+            </p>
+          </div>
         )}
         {latest && (!open || outputs.length === 0) && (
-          <div className="ms-5">
+          <div data-task-plan-step-sub="">
             {result ? (
-              <p className="truncate">{result}</p>
+              <p className="truncate" data-task-plan-step-detail="">
+                {result}
+              </p>
             ) : (
               <ActivitySummary item={latest} stepStatus={status} />
             )}
@@ -603,39 +729,120 @@ function EarlierActivity({
 }
 
 function TaskProgressSteps({
-  progress,
+  planSteps,
+  stepActivities,
   activeStepStatus,
   environmentId,
 }: {
-  readonly progress: TaskProgress;
+  readonly planSteps: readonly TaskPlanItem[];
+  readonly stepActivities: TaskProgress["stepActivities"];
   readonly activeStepStatus: TaskProgressStatus;
   readonly environmentId: EnvironmentId;
 }) {
   const gt = useGT();
-  const renderStep = (step: TaskProgress["steps"][number]) => (
+  const renderStep = (step: TaskPlanItem) => (
     <ProgressStep
       key={step.id}
       step={step}
-      status={step.status === "running" ? activeStepStatus : step.status}
-      activities={progress.stepActivities.get(step.id) ?? []}
+      status={step.status === "in_progress" ? activeStepStatus : step.status}
+      activities={stepActivities.get(step.id) ?? []}
       environmentId={environmentId}
     />
   );
-  const done = progress.steps.filter((step) => step.status === "completed");
+  const done = planSteps.filter((step) => step.status === "completed");
+  const remaining = planSteps.filter((step) => step.status !== "completed");
   return (
     <>
       {done.length > 0 && (
-        <details className="text-muted-foreground">
+        <details>
           <summary className="cursor-pointer">
             {gt("Completed steps")} · {done.length}
           </summary>
-          <ol className="mt-1.5 space-y-1.5">{done.map(renderStep)}</ol>
+          <ol className="mt-2.5" data-task-plan-list="">
+            {done.map(renderStep)}
+          </ol>
         </details>
       )}
-      <ol className="space-y-1.5">
-        {progress.steps.filter((step) => step.status !== "completed").map(renderStep)}
-      </ol>
+      {remaining.length > 0 && <ol data-task-plan-list="">{remaining.map(renderStep)}</ol>}
     </>
+  );
+}
+
+function isPastAttempt(task: { readonly status: TaskProgressStatus }) {
+  return task.status === "failed" || task.status === "interrupted" || task.status === "cancelled";
+}
+
+function DelegatedTasksSection({
+  subagents,
+  experts,
+  expertTitleCounts,
+  environmentId,
+  onOpenThread,
+}: {
+  readonly subagents: ReadonlyArray<OrchestrationV2Subagent>;
+  readonly experts: TaskProgress["experts"];
+  readonly expertTitleCounts: ReadonlyMap<string | null, number>;
+  readonly environmentId: EnvironmentId;
+  readonly onOpenThread: OpenThread;
+}) {
+  const gt = useGT();
+  const shells = useQuietThreadShells();
+  const shellTagsByKey = new Map(
+    shells.map((shell) => [`${shell.environmentId}:${shell.id}`, shell.source.tags] as const),
+  );
+  const groups = groupRelayDelegatedSubagents(subagents, environmentId, (childEnv, childId) =>
+    shellTagsByKey.get(`${childEnv}:${childId}`),
+  );
+  const activeGroups = groups.filter((group) => !isPastAttempt(group.primary));
+  const pastGroups = groups.filter((group) => isPastAttempt(group.primary));
+  const pastExperts = experts.filter(isPastAttempt);
+  const attempts = pastGroups.length + pastExperts.length;
+  const renderGroup = (group: MergedDelegatedSubagentGroup) => (
+    <ChildProgress
+      key={group.key}
+      group={group}
+      environmentId={environmentId}
+      onOpenThread={onOpenThread}
+    />
+  );
+  const renderExpert = (expert: TaskProgress["experts"][number], index: number) => (
+    <DelegatedProgressRow
+      key={expert.id}
+      title={<ExpertTitle title={expert.title} />}
+      status={expert.status}
+      detail={[
+        (expertTitleCounts.get(expert.title) ?? 0) > 1 &&
+          gt("Task {number}", { number: index + 1 }),
+        expert.model !== expert.title && expert.model,
+        expert.activity,
+      ]
+        .filter(Boolean)
+        .join(" · ")}
+    />
+  );
+  return (
+    <div className="space-y-1.5">
+      <p className="font-medium text-foreground">{gt("Delegated tasks")}</p>
+      <ul className="space-y-2">
+        {activeGroups.map(renderGroup)}
+        {experts.map((expert, index) =>
+          isPastAttempt(expert) ? null : renderExpert(expert, index),
+        )}
+      </ul>
+      {attempts > 0 && (
+        <details>
+          <summary className="cursor-pointer">
+            {gt("Attempts")} · {attempts}
+          </summary>
+          <ul className="mt-2 space-y-2">
+            {pastGroups.map(renderGroup)}
+            {experts.map((expert, index) =>
+              isPastAttempt(expert) ? renderExpert(expert, index) : null,
+            )}
+          </ul>
+        </details>
+      )}
+    </div>
   );
 }
 
@@ -644,17 +851,18 @@ export const TaskProgressCard = memo(function TaskProgressCard({
   environmentId,
   onOpenThread,
 }: {
-  readonly progress: TaskProgress;
+  readonly progress: TaskProgressWithPlan;
   readonly environmentId: EnvironmentId;
   readonly onOpenThread: OpenThread;
 }) {
   const gt = useGT();
-  const { steps, subagents, experts, status, waitingForApproval } = progress;
+  const { subagents, experts, status, waitingForApproval } = progress;
+  const planSteps = resolveTaskPlanSteps(progress);
   const [open, setOpen] = useState(false);
-  const activeStep = steps.find((step) => step.status === "running");
+  const activeStep = planSteps.find((step) => step.status === "in_progress");
   const headlineStep =
-    activeStep ?? steps.find((step) => step.status === "pending") ?? steps.at(-1);
-  const completed = steps.filter((step) => step.status === "completed").length;
+    activeStep ?? planSteps.find((step) => step.status === "pending") ?? planSteps.at(-1);
+  const completed = planSteps.filter((step) => step.status === "completed").length;
   const activeStepStatus = progress.previousPlan
     ? "idle"
     : waitingForApproval
@@ -665,7 +873,7 @@ export const TaskProgressCard = memo(function TaskProgressCard({
           : "idle"
         : (status ?? "pending");
   const hasDelegations = subagents.length > 0 || experts.length > 0;
-  const hasDetails = steps.length > 0 || hasDelegations;
+  const hasDetails = planSteps.length > 0 || hasDelegations;
   const showStatus =
     waitingForApproval || (status !== null && status !== "running" && status !== "completed");
   if (!hasDetails && !progress.activity && !progress.phase && !waitingForApproval) return null;
@@ -679,9 +887,9 @@ export const TaskProgressCard = memo(function TaskProgressCard({
   let headline: ReactNode = showPlanHeading
     ? gt("Task progress")
     : headlineStep &&
-      (containsActivityCredential(headlineStep.text)
+      (containsActivityCredential(headlineStep.title)
         ? gt("Sensitive activity")
-        : headlineStep.text);
+        : headlineStep.title);
   if (progress.previousPlan)
     headline = open ? (
       gt("Previous plan")
@@ -704,42 +912,20 @@ export const TaskProgressCard = memo(function TaskProgressCard({
     else if (experts[0]) headline = <ExpertTitle title={experts[0].title} />;
     else headline = gt("Waiting for approval");
   }
-  const isPastAttempt = (task: { readonly status: TaskProgressStatus }) =>
-    task.status === "failed" || task.status === "interrupted" || task.status === "cancelled";
-  const pastChildren = subagents.filter(isPastAttempt);
-  const pastExperts = experts.filter(isPastAttempt);
-  const attempts = pastChildren.length + pastExperts.length;
-  const renderChild = (child: OrchestrationV2Subagent) => (
-    <ChildProgress
-      key={child.id}
-      child={child}
-      environmentId={environmentId}
-      onOpenThread={onOpenThread}
-    />
-  );
-  const renderExpert = (expert: TaskProgress["experts"][number], index: number) => (
-    <DelegatedProgressRow
-      key={expert.id}
-      title={<ExpertTitle title={expert.title} />}
-      status={expert.status}
-      detail={[
-        (expertTitleCounts.get(expert.title) ?? 0) > 1 &&
-          gt("Task {number}", { number: index + 1 }),
-        expert.model !== expert.title && expert.model,
-        expert.activity,
-      ]
-        .filter(Boolean)
-        .join(" · ")}
-    />
-  );
   const header = (
     <>
-      <ListChecksIcon aria-hidden className="size-4 shrink-0" />
+      {!open && activeStep ? (
+        <TaskStepIcon status={activeStepStatus} />
+      ) : (
+        <ListChecksIcon aria-hidden className="size-4 shrink-0" />
+      )}
       {hasDetails && !showPlanHeading && <span className="sr-only">{gt("Task progress")}</span>}
-      <span className="min-w-0 truncate text-start font-medium text-foreground">{headline}</span>
+      <span className="min-w-0 truncate text-start" data-task-plan-header-title="">
+        {headline}
+      </span>
       {headlineStep && (
         <span className="shrink-0">
-          · {gt("Completed {completed}/{total}", { completed, total: steps.length })}
+          · {gt("Completed {completed}/{total}", { completed, total: planSteps.length })}
         </span>
       )}
       {!open &&
@@ -753,17 +939,15 @@ export const TaskProgressCard = memo(function TaskProgressCard({
       {showStatus && <ProgressStatus status={status} waitingForApproval={waitingForApproval} />}
     </>
   );
-  const headerClassName = "flex w-full min-w-0 items-center gap-2.5 px-3 py-2.5";
   return (
     <div className="chat-content-lane pb-2" data-testid="task-progress">
-      <div className="rounded-lg border border-border/75 bg-card text-xs text-muted-foreground">
+      <div data-task-plan-card="">
         <Collapsible open={open} onOpenChange={setOpen}>
           {hasDetails ? (
             <CollapsibleTrigger
-              className={cn(
-                headerClassName,
-                "group rounded-lg hover:bg-accent/45 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring",
-              )}
+              className="group focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+              data-task-plan-header=""
+              data-task-plan-header-trigger=""
             >
               {header}
               <ChevronDownIcon
@@ -772,15 +956,16 @@ export const TaskProgressCard = memo(function TaskProgressCard({
               />
             </CollapsibleTrigger>
           ) : (
-            <div className={headerClassName}>{header}</div>
+            <div data-task-plan-header="">{header}</div>
           )}
           {hasDetails && (
             <CollapsiblePanel animate={false}>
-              <div className="space-y-3 border-t border-border/65 px-3 py-2.5">
-                {steps.length > 0 && progress.phase && <ChildPhase phase={progress.phase} />}
-                {open && steps.length > 0 && (
+              <div className="space-y-3" data-task-plan-body="">
+                {planSteps.length > 0 && progress.phase && <ChildPhase phase={progress.phase} />}
+                {open && planSteps.length > 0 && (
                   <TaskProgressSteps
-                    progress={progress}
+                    planSteps={planSteps}
+                    stepActivities={progress.stepActivities}
                     activeStepStatus={activeStepStatus}
                     environmentId={environmentId}
                   />
@@ -789,28 +974,13 @@ export const TaskProgressCard = memo(function TaskProgressCard({
                   <EarlierActivity environmentId={environmentId} work={progress.deferredWork} />
                 ) : null}
                 {hasDelegations && (
-                  <div className="space-y-1.5">
-                    <p className="font-medium text-foreground">{gt("Delegated tasks")}</p>
-                    <ul className="space-y-2">
-                      {subagents.filter((child) => !isPastAttempt(child)).map(renderChild)}
-                      {experts.map((expert, index) =>
-                        isPastAttempt(expert) ? null : renderExpert(expert, index),
-                      )}
-                    </ul>
-                    {attempts > 0 && (
-                      <details>
-                        <summary className="cursor-pointer">
-                          {gt("Attempts")} · {attempts}
-                        </summary>
-                        <ul className="mt-2 space-y-2">
-                          {pastChildren.map(renderChild)}
-                          {experts.map((expert, index) =>
-                            isPastAttempt(expert) ? renderExpert(expert, index) : null,
-                          )}
-                        </ul>
-                      </details>
-                    )}
-                  </div>
+                  <DelegatedTasksSection
+                    subagents={subagents}
+                    experts={experts}
+                    expertTitleCounts={expertTitleCounts}
+                    environmentId={environmentId}
+                    onOpenThread={onOpenThread}
+                  />
                 )}
               </div>
             </CollapsiblePanel>

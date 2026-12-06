@@ -181,13 +181,13 @@ export function SidebarProviderUpdatePill() {
               onClick={openProviderSettings}
             >
               {displayedView.tone === "loading" ? (
-                <Spinner size="sm" className="shrink-0" />
+                <Spinner size="md" className="shrink-0" />
               ) : displayedView.tone === "success" ? (
-                <CircleCheckIcon className="size-3.5 shrink-0" />
+                <CircleCheckIcon className="size-4 shrink-0" />
               ) : displayedView.tone === "error" ? (
-                <TriangleAlertIcon className="size-3.5 shrink-0" />
+                <TriangleAlertIcon className="size-4 shrink-0" />
               ) : (
-                <DownloadIcon className="size-3.5 shrink-0" />
+                <DownloadIcon className="size-4 shrink-0" />
               )}
               <span className="min-w-0 wrap-break-word">{displayedView.title}</span>
             </button>
@@ -205,7 +205,7 @@ export function SidebarProviderUpdatePill() {
                 className="relative z-[1] mr-1 flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md opacity-70 outline-none hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 onClick={() => startExit(displayedView.key, null, displayedView.key)}
               >
-                <XIcon className="size-3.5 shrink-0" />
+                <XIcon className="size-4 shrink-0" />
               </button>
             }
           />

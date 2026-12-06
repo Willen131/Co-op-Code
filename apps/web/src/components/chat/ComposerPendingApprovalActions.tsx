@@ -103,7 +103,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
     const button = (
       <Button
         key={option.decision}
-        variant={option.decision === "accept" ? "default" : "outline"}
+        variant={option.decision === "decline" ? "destructive-outline" : "default"}
         size="touch-multiline"
         disabled={blocked}
         aria-description={option.warning}
@@ -111,7 +111,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
           if (!blocked) void onRespondToApproval(requestId, option.decision);
         }}
       >
-        {option.warning && <TriangleAlertIcon className="size-3.5 shrink-0" />}
+        {option.warning && <TriangleAlertIcon aria-hidden className="size-3.5 shrink-0" />}
         <span className="min-w-0 wrap-anywhere">{optionLabel(option.label)}</span>
       </Button>
     );
@@ -150,7 +150,9 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
                       if (!blocked) void onRespondToApproval(requestId, option.decision);
                     }}
                   >
-                    {option.warning ? <TriangleAlertIcon className="size-3 text-warning" /> : null}
+                    {option.warning ? (
+                      <TriangleAlertIcon aria-hidden className="size-3.5 text-warning-foreground" />
+                    ) : null}
                     <span className="min-w-0 whitespace-normal wrap-break-word">
                       {optionLabel(option.label)}
                     </span>

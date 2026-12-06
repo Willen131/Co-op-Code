@@ -32,6 +32,7 @@ import type { Project } from "../types";
 import Sidebar from "./Sidebar";
 import { THREAD_JUMP_HINT_SHOW_DELAY_MS } from "./Sidebar.logic";
 import { SortableThreadRow } from "./sidebar/SidebarThreadRow";
+import * as layoutStorage from "./sidebar/threadSidebarFusion.storage";
 import { SidebarProvider } from "./ui/sidebar";
 
 vi.mock(import("../state/olderSettledShelf"), async (original) => {
@@ -43,6 +44,7 @@ vi.mock("../hooks/useHandleNewThread", { spy: true });
 vi.mock("../hooks/useScratchProject", { spy: true });
 vi.mock("../hooks/useNowMinute", { spy: true });
 vi.mock("../hooks/useThreadRouteTarget", { spy: true });
+vi.mock("./sidebar/threadSidebarFusion.storage", { spy: true });
 vi.mock("./sidebar/SidebarThreadRow", { spy: true });
 vi.mock("../state/session", { spy: true });
 vi.mock("../state/use-orchestration-command", { spy: true });
@@ -150,82 +152,92 @@ function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShel
 
 describe("sidebar render isolation", () => {
   // regression: #33100 Cmd+J re-rendered every sidebar row, which took hundreds of ms with many threads
-  it("does not re-render thread rows when a quick Mod shortcut opens and focuses the terminal", async () => {
-    using stack = new DisposableStack();
-    const activeProject = project("active");
-    const threads = Array.from({ length: 5 }, (_, index) => threadShell(activeProject.id, index));
-    const routeThreadRef: ScopedThreadRef = {
-      environmentId: activeProject.environmentId,
-      threadId: threads[0]!.id,
-    };
-    threads.unshift(threadShell(activeProject.id, 100));
-    // A real wall-clock minute tick mid-test re-renders every row and reads as a leak.
-    vi.mocked(useNowMinute).mockReturnValue("2026-01-01T00:00");
-    vi.mocked(useProjects).mockReturnValue([activeProject]);
-    vi.mocked(useQuietThreadShells).mockReturnValue(threads);
-    vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef: routeThreadRef });
-    vi.mocked(useHandleNewThread).mockReturnValue({
-      activeDraftThread: null,
-      activeThread: null,
-      defaultProjectRef: {
+  it.each(["project_tree", "status_stream"] as const)(
+    "%s keeps rows stable on a quick Mod shortcut and shows jump hints on hold",
+    async (mode) => {
+      using _layout = vi.spyOn(layoutStorage, "readSidebarLayoutMode").mockReturnValue(mode);
+      using stack = new DisposableStack();
+      const activeProject = project("active");
+      const threads = Array.from({ length: 5 }, (_, index) => threadShell(activeProject.id, index));
+      const routeThreadRef: ScopedThreadRef = {
         environmentId: activeProject.environmentId,
-        projectId: activeProject.id,
-      },
-      defaultProjectFallbackReady: true,
-      handleNewThread: vi.fn().mockResolvedValue(null),
-      routeDraftId: null,
-      routeThreadRef,
-    });
-    const terminal = document.createElement("div");
-    terminal.dataset.terminalOwner = "drawer";
-    const terminalInput = document.createElement("textarea");
-    terminal.append(terminalInput);
-    document.body.append(terminal);
-    stack.defer(() => terminal.remove());
-    stack.defer(() => useTerminalUiStateStore.getState().setTerminalOpen(routeThreadRef, false));
-    await using screen = await render(
-      <SidebarProvider>
-        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
-      </SidebarProvider>,
-    );
-    await expect.element(screen.getByText("Thread 4").first()).toBeInTheDocument();
-    const rowRenders = () => vi.mocked(SortableThreadRow).mock.calls.length;
+        threadId: threads[0]!.id,
+      };
+      threads.unshift(threadShell(activeProject.id, 100));
+      // A real wall-clock minute tick mid-test re-renders every row and reads as a leak.
+      vi.mocked(useNowMinute).mockReturnValue("2026-01-01T00:00");
+      vi.mocked(useProjects).mockReturnValue([activeProject]);
+      vi.mocked(useQuietThreadShells).mockReturnValue(threads);
+      vi.mocked(useThreadRouteTarget).mockReturnValue({
+        kind: "server",
+        threadRef: routeThreadRef,
+      });
+      vi.mocked(useHandleNewThread).mockReturnValue({
+        activeDraftThread: null,
+        activeThread: null,
+        defaultProjectRef: {
+          environmentId: activeProject.environmentId,
+          projectId: activeProject.id,
+        },
+        defaultProjectFallbackReady: true,
+        handleNewThread: vi.fn().mockResolvedValue(null),
+        routeDraftId: null,
+        routeThreadRef,
+      });
+      const terminal = document.createElement("div");
+      terminal.dataset.terminalOwner = "drawer";
+      const terminalInput = document.createElement("textarea");
+      terminal.append(terminalInput);
+      document.body.append(terminal);
+      stack.defer(() => terminal.remove());
+      stack.defer(() => useTerminalUiStateStore.getState().setTerminalOpen(routeThreadRef, false));
+      await using screen = await render(
+        <SidebarProvider>
+          <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+        </SidebarProvider>,
+      );
+      await expect.element(screen.getByText("Thread 4").first()).toBeInTheDocument();
+      const rowRenders = () => vi.mocked(SortableThreadRow).mock.calls.length;
+      using _timers = fakeTimers();
+      const modifier = isMacPlatform(navigator.platform) ? "Meta" : "Control";
+      const beforeShortcut = rowRenders();
+      await userEvent.keyboard(`{${modifier}>}`);
+      await act(() => useTerminalUiStateStore.getState().setTerminalOpen(routeThreadRef, true));
+      await act(() => terminalInput.focus());
+      await userEvent.keyboard(`{/${modifier}}`);
+      await act(() => terminalInput.blur());
+      if (mode === "status_stream")
+        expect(
+          rowRenders() - beforeShortcut,
+          "thread rows re-rendered while opening the terminal with a quick Mod shortcut",
+        ).toBe(0);
 
-    using _timers = fakeTimers();
-    const modifier = isMacPlatform(navigator.platform) ? "Meta" : "Control";
-    const beforeShortcut = rowRenders();
-    await userEvent.keyboard(`{${modifier}>}`);
-    await act(() => useTerminalUiStateStore.getState().setTerminalOpen(routeThreadRef, true));
-    await act(() => terminalInput.focus());
-    await userEvent.keyboard(`{/${modifier}}`);
-    await act(() => terminalInput.blur());
-    expect(
-      rowRenders() - beforeShortcut,
-      "thread rows re-rendered while opening the terminal with a quick Mod shortcut",
-    ).toBe(0);
-
-    const jumpLabelsSince = (start: number) =>
-      vi
-        .mocked(SortableThreadRow)
-        .mock.calls.slice(start)
-        .map(([props]) => props.jumpLabel)
-        .filter((label) => label !== null);
-    const beforeHold = rowRenders();
-    await userEvent.keyboard(`{${modifier}>}`);
-    await act(() => vi.advanceTimersByTime(THREAD_JUMP_HINT_SHOW_DELAY_MS));
-    expect(jumpLabelsSince(beforeHold), "holding Mod showed no jump hints").toHaveLength(2);
-    const beforeRelease = rowRenders();
-    await userEvent.keyboard(`{/${modifier}}`);
-    expect(rowRenders()).toBeGreaterThan(beforeRelease);
-    expect(jumpLabelsSince(beforeRelease)).toEqual([]);
-  });
+      const hints = () =>
+        Array.from(screen.container.querySelectorAll("[data-jump-hint]"), (el) => el.textContent);
+      expect(hints()).toEqual([]);
+      await userEvent.keyboard(`{${modifier}>}`);
+      await act(() => vi.advanceTimersByTime(THREAD_JUMP_HINT_SHOW_DELAY_MS));
+      expect(hints()).toHaveLength(2);
+      expect(new Set(hints()).size).toBe(2);
+      const beforeRelease = rowRenders();
+      await userEvent.keyboard(`{/${modifier}}`);
+      if (mode === "status_stream") expect(rowRenders()).toBeGreaterThan(beforeRelease);
+      expect(hints()).toEqual([]);
+    },
+  );
 });
 
 describe("sidebar thread rename", () => {
   // regression: #35151 an untouched rename wrote back the title it opened with over a newer one
-  it.each(["{Enter}", "{Tab}"])(
-    "ending an untouched rename with %s keeps a title that arrived while it was open",
-    async (finish) => {
+  it.each([
+    ["project_tree", "{Enter}"],
+    ["project_tree", "{Tab}"],
+    ["status_stream", "{Enter}"],
+    ["status_stream", "{Tab}"],
+  ] as const)(
+    "%s ending an untouched rename with %s keeps a title that arrived while it was open",
+    async (mode, finish) => {
+      using _layout = vi.spyOn(layoutStorage, "readSidebarLayoutMode").mockReturnValue(mode);
       const activeProject = project("active");
       const routeThreadRef: ScopedThreadRef = {
         environmentId: activeProject.environmentId,
@@ -314,7 +326,10 @@ describe("sidebar thread menu", () => {
 });
 
 describe("sidebar settled pagination", () => {
-  it("keeps the viewport in place when showing more settled threads", async () => {
+  it("keeps the Stream viewport in place when showing more settled threads", async () => {
+    using _layout = vi
+      .spyOn(layoutStorage, "readSidebarLayoutMode")
+      .mockReturnValue("status_stream");
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;

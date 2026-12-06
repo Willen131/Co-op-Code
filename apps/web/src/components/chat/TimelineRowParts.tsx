@@ -43,6 +43,10 @@ export function TimelineRowTimestamp({
   );
 }
 
+export function ActivityStatusDot() {
+  return <span aria-hidden className="inline-block size-1.5 shrink-0 rounded-full bg-current" />;
+}
+
 export function ActivityShimmerOverlay({
   children,
   className,

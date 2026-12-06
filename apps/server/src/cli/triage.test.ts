@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Exercise the CLI with isolated executable fixtures.
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
@@ -10,7 +11,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { TRIAGE_PROMPT_FILE_NAME } from "@coop-code/contracts";
-import * as HostProcess from "@coop-code/shared/HostProcess";
+import { writeNodeCli } from "./nodeCli.testFixture.ts";
 import * as NetService from "@coop-code/shared/Net";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -29,22 +30,16 @@ async function fixture(commands: ReadonlyArray<string>) {
   const bin = NodePath.join(root, "bin");
   const record = NodePath.join(root, "launch.json");
   await NodeFSP.mkdir(bin);
-  const script = NodePath.join(root, "agent.cjs");
-  await NodeFSP.writeFile(
-    script,
-    `require("node:fs").writeFileSync(process.env.TRIAGE_TEST_RECORD, JSON.stringify({ command: process.argv[2], args: process.argv.slice(3), cwd: process.cwd() }));`,
-  );
   for (const command of commands) {
-    const windows = HostProcess.Platform.defaultValue() === "win32";
-    const executable = NodePath.join(bin, windows ? `${command}.cmd` : command);
-    const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-    await NodeFSP.writeFile(
-      executable,
-      windows
-        ? `@"${process.execPath}" "${script}" ${command} %*\r\n`
-        : `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(script)} ${quote(command)} "$@"\n`,
-      { mode: 0o755 },
-    );
+    writeNodeCli({
+      directory: bin,
+      name: command,
+      source: `import { writeFileSync } from "node:fs";
+writeFileSync(process.env.TRIAGE_TEST_RECORD, JSON.stringify({ command: ${JSON.stringify(command)}, args: process.argv.slice(2), cwd: process.cwd() }));`,
+    });
+  }
+  if (HostProcess.Platform.defaultValue() === "win32") {
+    await NodeFSP.copyFile(process.execPath, NodePath.join(bin, "node.exe"));
   }
   return {
     root,
@@ -134,22 +129,21 @@ it.live("reports the missing agy executable when Antigravity is explicitly reque
   }),
 );
 
-const FAILING_AGENT_POSIX = `#!/bin/sh
-echo "Error: There is not enough space on the disk. (os error 112)" >&2
-exit 1
-`;
-const FAILING_AGENT_WINDOWS = `@echo Error: There is not enough space on the disk. (os error 112) 1>&2
-@exit /b 1
-`;
-
 it.live("a failed agent launch points at the prompt it could not run", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-triage-cli-" });
     const binDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-triage-bin-" });
     const codexHome = NodePath.join(baseDir, "codex-home");
-    NodeFS.writeFileSync(NodePath.join(binDir, "codex"), FAILING_AGENT_POSIX, { mode: 0o755 });
-    NodeFS.writeFileSync(NodePath.join(binDir, "codex.cmd"), FAILING_AGENT_WINDOWS);
+    writeNodeCli({
+      directory: binDir,
+      name: "codex",
+      source:
+        'console.error("Error: There is not enough space on the disk. (os error 112)"); process.exitCode = 1;',
+    });
+    if (HostProcess.Platform.defaultValue() === "win32") {
+      NodeFS.copyFileSync(process.execPath, NodePath.join(binDir, "node.exe"));
+    }
     yield* Effect.acquireRelease(
       // PATH holds only the fake agent, so a broken fixture can never fall through to a real codex.
       Effect.sync(() => {

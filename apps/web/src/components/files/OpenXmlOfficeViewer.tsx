@@ -6,6 +6,7 @@ import { m } from "~/i18n/messages";
 import {
   FileSurfaceLoading,
   FileSurfaceNotice,
+  FILE_PREVIEW_CARD_CLASS,
   FILE_SURFACE_SUBHEADER_CLASS,
 } from "./fileSurfaceChrome";
 import { OFFICE_PREVIEW_MAX_BYTES, type OfficeWorkerResult } from "./officePreviewProtocol";
@@ -104,10 +105,7 @@ export default function OfficeViewer(props: {
   }, [props.src, props.kind, props.sizeBytes, fail]);
   if (error)
     return (
-      <div
-        role="alert"
-        className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-6 text-center"
-      >
+      <div role="alert" className={FILE_PREVIEW_CARD_CLASS}>
         <p className="text-sm font-medium">
           <T>No preview for this file</T>
         </p>

@@ -3,6 +3,7 @@ import {
   CheckpointScopeId,
   CommandId,
   GitCommandError,
+  type OrchestrationV2AppThread,
   RunId,
   ThreadId,
 } from "@coop-code/contracts";
@@ -31,13 +32,21 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as ThreadTitles from "./ThreadTitleRegenerationService.ts";
 
 it.effect.each([
-  ["starts the next turn after a post-capture Git status failure", false],
-  ["keeps the next turn queued when checkpoint capture fails", true],
-] as const)("%s", ([, captureFails]) => {
+  ["starts the next turn after a post-capture Git status failure", "normal"],
+  ["keeps the next turn queued when checkpoint capture fails", "capture-failure"],
+  ["releases the queue without capturing a read-only checkout", "read-only"],
+  ["holds capture until the thread policy can be read", "read-failure"],
+] as const)("%s", ([, scenario]) => {
+  const captureFails = scenario === "capture-failure";
+  const mustRetry = captureFails || scenario === "read-failure";
   const threadId = ThreadId.make("thread:finalization-queue");
   const runId = RunId.make("run:finalization-queue");
   const scopeId = CheckpointScopeId.make("scope:finalization-queue");
   const calls: string[] = [];
+  const thread: Pick<OrchestrationV2AppThread, "id" | "tags"> = {
+    id: threadId,
+    tags: scenario === "read-only" ? ["coop:read-only"] : [],
+  };
   const checkpointFailure = new CheckpointCapture.CheckpointCaptureExecutionError({
     threadId,
     runId,
@@ -103,7 +112,12 @@ it.effect.each([
         Layer.mock(ThreadManagement.ThreadManagementService)({
           recoverDelegatedTask: () => Effect.void,
         }),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThread: () =>
+            scenario === "read-failure"
+              ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId }))
+              : Effect.succeed(thread as OrchestrationV2AppThread),
+        }),
         ServerSettings.layerTest(),
         Layer.mock(ProviderTurnStart.ProviderTurnStartServiceV2)({
           start: () => Effect.sync(() => calls.push("start")).pipe(Effect.asVoid),
@@ -132,15 +146,22 @@ it.effect.each([
       },
     ]);
 
-    assert.equal(yield* effectWorker.drain(2), captureFails ? 1 : 2);
+    assert.equal(yield* effectWorker.drain(2), mustRetry ? 1 : 2);
     const captured = Option.getOrThrow(yield* queue.get("effect:finalization-queue:capture"));
     const started = Option.getOrThrow(yield* queue.get("effect:finalization-queue:start"));
-    assert.equal(captured.status, captureFails ? "pending" : "succeeded");
+    assert.equal(captured.status, mustRetry ? "pending" : "succeeded");
     assert.equal(captured.attemptCount, 1);
-    assert.equal(started.status, captureFails ? "pending" : "succeeded");
-    assert.equal(started.attemptCount, captureFails ? 0 : 1);
-    assert.deepEqual(calls, captureFails ? ["capture"] : ["capture", "refresh", "start"]);
+    assert.equal(started.status, mustRetry ? "pending" : "succeeded");
+    assert.equal(started.attemptCount, mustRetry ? 0 : 1);
+    const expectedCalls = {
+      normal: ["capture", "refresh", "start"],
+      "capture-failure": ["capture"],
+      "read-only": ["start"],
+      "read-failure": [],
+    };
+    assert.deepEqual(calls, expectedCalls[scenario]);
     if (captureFails) assert.include(captured.lastError ?? "", "checkpoint storage unavailable");
+    else if (scenario === "read-failure") assert.include(captured.lastError ?? "", threadId);
     else assert.equal(captured.lastError, null);
   }).pipe(Effect.provide(Layer.fresh(worker)));
 });

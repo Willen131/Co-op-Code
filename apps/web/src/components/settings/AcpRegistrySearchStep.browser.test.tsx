@@ -53,12 +53,12 @@ vi.mock(import("../../state/use-atom-command"), async (original) => ({
 import { AcpRegistrySearchStep, useAcpRegistrySearch } from "./AcpRegistrySearchStep";
 
 const environmentId = EnvironmentId.make("remote-device");
-const gemini: AcpRegistrySearchAgent = {
-  id: "gemini",
-  name: "Gemini CLI",
+const kilo: AcpRegistrySearchAgent = {
+  id: "kilo",
+  name: "Kilo Code",
   version: "1.2.3",
-  description: "Google's agent",
-  authors: ["Google <gemini-cli@google.com>", "Contributor"],
+  description: "Community coding agent",
+  authors: ["Kilo <kilo@example.com>", "Contributor"],
   license: "Apache-2.0",
   website: "https://example.com/docs",
   repository: "https://example.com/source",
@@ -84,9 +84,9 @@ function Step({
       providerInstances={
         configured
           ? {
-              acpRegistry_gemini: {
+              acpRegistry_kilo: {
                 driver: ProviderDriverKind.make("acpRegistry"),
-                config: { agentId: "gemini" },
+                config: { agentId: "kilo" },
               },
             }
           : {}
@@ -106,7 +106,7 @@ function setup() {
   state.search.mockReset();
   state.prepare.mockReset().mockResolvedValue({
     _tag: "Success",
-    value: { agentId: "gemini", version: "1.2.3", distribution: "npx", prepared: true },
+    value: { agentId: "kilo", version: "1.2.3", distribution: "npx", prepared: true },
   });
 }
 
@@ -120,12 +120,12 @@ it("waits for the registry step to open before searching", async () => {
 
 it("rechecks the grant before preparing an agent", async () => {
   setup();
-  state.result = { agents: [gemini] };
+  state.result = { agents: [kilo] };
   const onPrepared = vi.fn();
   await using _screen = await render(<Step onPrepared={onPrepared} />);
   state.canManage = false;
 
-  await page.getByRole("button", { name: "Add Gemini CLI" }).click();
+  await page.getByRole("button", { name: "Add Kilo Code" }).click();
 
   expect(state.prepare).not.toHaveBeenCalled();
   expect(onPrepared).not.toHaveBeenCalled();
@@ -150,9 +150,16 @@ it("bounds pasted registry searches before debounce and submission", async () =>
 
 it("leaves out Registry agents that Co-op Code supports as their own providers", async () => {
   setup();
-  state.result = { agents: [gemini, { ...gemini, id: "codex-acp", name: "Codex" }] };
+  state.result = {
+    agents: [
+      kilo,
+      { ...kilo, id: "codex-acp", name: "Codex" },
+      { ...kilo, id: "gemini", name: "Gemini CLI" },
+    ],
+  };
   await using _screen = await render(<Step />);
 
-  expect(page.getByRole("button", { name: "Add Gemini CLI" }).query()).not.toBeNull();
+  expect(page.getByRole("button", { name: "Add Kilo Code" }).query()).not.toBeNull();
   expect(page.getByRole("button", { name: "Add Codex" }).query()).toBeNull();
+  expect(page.getByRole("button", { name: "Add Gemini CLI" }).query()).toBeNull();
 });

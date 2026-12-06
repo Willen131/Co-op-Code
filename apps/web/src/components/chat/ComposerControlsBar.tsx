@@ -4,6 +4,7 @@ import type { ProviderInstanceEntry } from "../../providerInstances";
 import { type AppModelOption } from "../../modelSelection";
 import { useGT, useMessages } from "gt-react";
 import { CircleAlertIcon } from "lucide-react";
+import { useRef, useState } from "react";
 import { CompactComposerControlsMenu } from "./CompactComposerControlsMenu";
 import { ComposerControl } from "./ComposerControl";
 import {
@@ -25,6 +26,7 @@ import { resolveComposerTraitsInput } from "./composerProviderState";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import {
+  ComposerCodexReasoningPopover,
   ComposerEffortColumn,
   ComposerEffortSlider,
   ComposerPickerFooter,
@@ -165,12 +167,24 @@ export function ComposerControlsBar(props: {
     promptUltrathink,
     onPromptEdit,
   });
+  const singleModelMode = !multipleModelSelections?.length;
   const effort = describeComposerEffort(
     traitsInput,
     props.effortDisplay,
     controlSize,
     m,
-    !multipleModelSelections?.length,
+    singleModelMode,
+    singleModelMode,
+  );
+  const [reasoningPopoverOpen, setReasoningPopoverOpen] = useState(false);
+  const triggerElementRef = useRef<HTMLButtonElement | null>(null);
+  const handleTriggerElement = useStableCallback((node: HTMLButtonElement | null) => {
+    triggerElementRef.current = node;
+  });
+  const unifiedReasoningDescriptor =
+    singleModelMode && props.effortDisplay === "label" ? effort.reasoningDescriptor : undefined;
+  const isUnifiedReasoningOpen = Boolean(
+    unifiedReasoningDescriptor && !modelPickerOpen && reasoningPopoverOpen,
   );
   const restingBlockDefs = showModeBlock
     ? [
@@ -226,6 +240,17 @@ export function ComposerControlsBar(props: {
         MODEL_TRIGGER_STATES,
         composerControlsCollapsed ? "min-w-13 shrink text-xs!" : "min-w-13",
       )}
+      onTriggerElement={handleTriggerElement}
+      leadingFastBolt={singleModelMode && effort.fastMode}
+      externalPopupOpen={isUnifiedReasoningOpen}
+      onTriggerIntercept={
+        unifiedReasoningDescriptor
+          ? () => {
+              setReasoningPopoverOpen((prev) => !prev);
+              return true;
+            }
+          : undefined
+      }
       triggerSuffix={effort.suffix}
       triggerDetail={effort.detail}
       triggerShortcuts={
@@ -253,7 +278,10 @@ export function ComposerControlsBar(props: {
       {...(modelPickerIconClassName
         ? { activeProviderIconClassName: modelPickerIconClassName }
         : {})}
-      onOpenChange={onModelPickerOpenChange}
+      onOpenChange={(open) => {
+        if (open) setReasoningPopoverOpen(false);
+        onModelPickerOpenChange(open);
+      }}
       getModelDisabledReason={getModelDisabledReason}
       onOpenProviderSetup={onOpenProviderSetup}
     />
@@ -276,6 +304,17 @@ export function ComposerControlsBar(props: {
   ) : (
     <>
       {composerModelPicker}
+      {unifiedReasoningDescriptor && traitsInput ? (
+        <ComposerCodexReasoningPopover
+          open={isUnifiedReasoningOpen}
+          onOpenChange={setReasoningPopoverOpen}
+          anchor={triggerElementRef}
+          align={composerControlsCollapsed ? "start" : "end"}
+          input={traitsInput}
+          descriptor={unifiedReasoningDescriptor}
+          onOpenModels={() => onModelPickerOpenChange(true)}
+        />
+      ) : null}
       {effort.slider && traitsInput && (
         <ComposerEffortSlider
           input={traitsInput}

@@ -1,5 +1,5 @@
 import { isProviderSkillUserInvocable } from "@coop-code/client-runtime/providerSkills";
-import type { ServerProviderSkill } from "@coop-code/contracts";
+import type { AgentPreset, ServerProviderSkill } from "@coop-code/contracts";
 import { assistantCitationLabel } from "@coop-code/shared/assistantCitations";
 import { formatProviderSkillDisplayName } from "@coop-code/shared/inlineSkills";
 import { fileBasename } from "@coop-code/shared/path";
@@ -23,6 +23,7 @@ import type {
 } from "../composerContextPresentation";
 import { ContextChip, ContextChipLabel } from "../ContextChip";
 import { ContextChipShell } from "../contextChipParts";
+import { resolveComposerPreset } from "./composerPresetMentions";
 import { PierreEntryIcon } from "./PierreEntryIcon";
 import { SkillChipIcon } from "./SkillInlineText";
 
@@ -61,6 +62,7 @@ function resolvedContextRecord(
 export function CollapsedComposerPromptPreview(props: {
   prompt: string;
   skills: ReadonlyArray<ServerProviderSkill>;
+  presets?: ReadonlyArray<AgentPreset>;
   contextRecords: ComposerDraftContextRecords;
   theme: Theme;
 }) {
@@ -71,9 +73,18 @@ export function CollapsedComposerPromptPreview(props: {
     switch (segment.type) {
       case "text":
         return segment.text;
-      // The editor's model chip is a popover trigger, which cannot nest in the row's button.
       case "model":
         return segment.source;
+      case "preset": {
+        const preset = resolveComposerPreset(props.presets ?? [], segment.presetId);
+        return preset ? (
+          <ContextChip key={key} kind="model">
+            <ContextChipLabel>*{preset.name}</ContextChipLabel>
+          </ContextChip>
+        ) : (
+          segment.source
+        );
+      }
       case "citation":
         return (
           <ContextChip key={key} kind="citation">

@@ -4,8 +4,10 @@ import {
   CheckpointScopeId,
   CommandId,
   GitCommandError,
+  hasRelayNeededThreadTag,
   OrchestrationV2AppThreadJson,
   OrchestrationV2ProviderSessionJson,
+  parseRelayRootThreadTag,
   ScratchFolderCleanupError,
 } from "@coop-code/contracts";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -244,6 +246,42 @@ export function storageCleanupActivityAt(thread: OrchestrationV2ThreadShell): nu
       thread.latestRunCompletedAt,
     ].flatMap((value) => (value == null ? [] : [DateTime.toEpochMillis(value)])),
   );
+}
+
+export function isProtectedByRelayChain(
+  group: ReadonlyArray<
+    Pick<OrchestrationV2ThreadShell, "id" | "tags" | "archivedAt" | "deletedAt" | "lineage">
+  >,
+  allThreads: ReadonlyArray<
+    Pick<OrchestrationV2ThreadShell, "id" | "tags" | "archivedAt" | "deletedAt" | "settledAt">
+  >,
+): boolean {
+  const relayRoots = new Set<string>();
+  for (const member of group) {
+    if (member.deletedAt !== null) continue;
+    if (member.archivedAt === null && hasRelayNeededThreadTag(member.tags)) return true;
+    const rootId = parseRelayRootThreadTag(member.tags);
+    if (rootId !== undefined) relayRoots.add(rootId);
+  }
+  if (relayRoots.size === 0) return false;
+  return allThreads.some((candidate) => {
+    if (candidate.deletedAt !== null || candidate.archivedAt !== null) return false;
+    const candidateRoot = parseRelayRootThreadTag(candidate.tags);
+    if (
+      candidateRoot !== undefined &&
+      relayRoots.has(candidateRoot) &&
+      candidate.settledAt === null
+    ) {
+      return true;
+    }
+    return group.some(
+      (member) =>
+        parseRelayRootThreadTag(member.tags) !== undefined &&
+        (candidate.id === member.lineage.parentThreadId ||
+          candidate.id === member.lineage.rootThreadId) &&
+        candidate.settledAt === null,
+    );
+  });
 }
 
 /** Only a complete subagent or side chat chain within this worktree shares ownership. */
@@ -1525,6 +1563,8 @@ const make = Effect.gen(function* () {
           return;
         }
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
+        if (isProtectedByRelayChain(group, snapshot.threads))
+          return keep("protected for active relay chain");
         if (members.length > 1 && worktreeOwner(members) === undefined)
           return keep(`shared by ${members.length} threads`);
         if (project === undefined) return keep("project is unavailable");
@@ -1624,6 +1664,8 @@ const make = Effect.gen(function* () {
             shell.worktreePath === null ? Effect.succeed(null) : canonical(shell.worktreePath),
           );
           const latestOwner = worktreeOwner(deleted ? [thread, ...latestGroup] : latestGroup);
+          if (isProtectedByRelayChain(latestGroup, [...snapshot.threads, ...latestGroup]))
+            return waitForStop("protected for active relay chain");
           if (
             latestGroup.length !== group.length ||
             latestOwner?.id !== thread.id ||

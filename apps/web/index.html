@@ -462,14 +462,22 @@
         --boot-error-fg: #1f1e1d;
         --boot-error-bg: #faf9f5;
         --boot-error-line: color-mix(in srgb, currentColor 12%, transparent);
+        --boot-error-inset: color-mix(in srgb, var(--boot-error-fg) 4%, var(--boot-error-bg));
+        box-sizing: border-box;
         display: flex;
         flex-direction: column;
         align-items: flex-start;
         align-self: flex-start;
-        width: min(400px, calc(100% - 48px));
-        padding: clamp(24px, 22vh, 220px) 0 24px;
+        width: min(460px, calc(100% - 32px));
+        margin: clamp(16px, 16vh, 160px) 0 24px;
+        padding: clamp(16px, 4vw, 24px);
+        border: 1px solid var(--boot-error-line);
+        border-radius: 12px;
+        background: var(--boot-error-bg);
+        color: var(--boot-error-fg);
         font-size: 13px;
         line-height: 20px;
+        overflow-wrap: anywhere;
       }
 
       html.dark #boot-error {
@@ -554,8 +562,11 @@
       }
 
       #boot-error details {
+        box-sizing: border-box;
         width: 100%;
-        margin-top: 32px;
+        margin-top: 20px;
+        padding-top: 16px;
+        border-top: 1px solid var(--boot-error-line);
       }
 
       #boot-error summary {
@@ -592,6 +603,7 @@
 
       #boot-error details > :not(summary) {
         display: grid;
+        grid-template-columns: minmax(0, 1fr);
         gap: 8px;
         margin-top: 20px;
       }
@@ -613,7 +625,8 @@
         gap: 8px;
         padding: 4px 4px 4px 10px;
         border: 1px solid var(--boot-error-line);
-        border-radius: 6px;
+        border-radius: 8px;
+        background: var(--boot-error-inset);
       }
 
       #boot-error-command code {
@@ -647,7 +660,8 @@
         padding: 10px 12px;
         overflow: auto;
         border: 1px solid var(--boot-error-line);
-        border-radius: 6px;
+        border-radius: 8px;
+        background: var(--boot-error-inset);
         font-size: 11px;
         line-height: 16px;
         white-space: pre-wrap;

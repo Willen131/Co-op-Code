@@ -10,6 +10,7 @@ import {
 import { useAtomValue } from "@effect/atom-react";
 import { useState } from "react";
 import type {
+  AgentPreset,
   EnvironmentId,
   ProjectId,
   ProviderDriverKind,
@@ -50,6 +51,7 @@ import {
 } from "../pullRequest/pullRequestList.logic";
 import type { ComposerCommandItem } from "./ComposerCommandMenu";
 import { matchComposerModelItems } from "./composerModelMentions";
+import { matchComposerPresetItems } from "./composerPresetMentions";
 import type { ModelEsque } from "./providerIconUtils";
 import type { ProviderInstanceEntry } from "../../providerInstances";
 import {
@@ -83,6 +85,7 @@ export function useComposerMenuItems({
   workspaceSkillsScanning,
   questionAttachmentTarget,
   modelMentions,
+  agentPresets = [],
 }: {
   readonly composerTrigger: ComposerTrigger | null;
   readonly environmentId: EnvironmentId;
@@ -106,6 +109,7 @@ export function useComposerMenuItems({
     readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;
     readonly modelOptionsByInstance: ReadonlyMap<ProviderInstanceId, ReadonlyArray<ModelEsque>>;
   };
+  readonly agentPresets?: ReadonlyArray<AgentPreset>;
 }) {
   const gt = useGT();
   const messages = useMessages();
@@ -216,6 +220,9 @@ export function useComposerMenuItems({
         query: composerTrigger.query,
         delegation: true,
       });
+    }
+    if (composerTrigger.kind === "preset") {
+      return matchComposerPresetItems(agentPresets, composerTrigger.query);
     }
     if (composerTrigger.kind === "path") {
       return [
@@ -433,6 +440,11 @@ export function useComposerMenuItems({
   const emptyState = (() => {
     if (composerTriggerKind === "delegate-model") {
       return gt("No matching models in enabled providers.");
+    }
+    if (composerTriggerKind === "preset") {
+      return agentPresets.length === 0
+        ? gt("No presets configured yet. Add one in Settings > Presets & memories.")
+        : gt("No matching presets.");
     }
     if (composerTriggerKind === "skill") {
       return gt("No skills found. Try / to browse provider commands.");

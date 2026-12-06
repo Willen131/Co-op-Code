@@ -203,7 +203,7 @@ const seedCompaction = Effect.fnUntraced(function* () {
     ('thread-projections', 2, 151, '1969-12-30T00:00:00.000Z')
   ON CONFLICT(projection_name) DO UPDATE SET last_sequence = excluded.last_sequence`;
   yield* sql`WITH RECURSIVE history(n) AS (
-    SELECT 1 UNION ALL SELECT n + 1 FROM history WHERE n < 100
+    SELECT 1 UNION ALL SELECT n + 1 FROM history WHERE n < 101
   ) INSERT INTO orchestration_command_receipts (
     rowid, command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, command_type
   ) SELECT n * 2, 'command-' || n, 'thread', 'imported', '2026-10-17', 0, 'accepted', 'legacy' FROM history`;
@@ -227,7 +227,7 @@ it.effect("discovers on the reader worker and deletes on the writer", () =>
       const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
       const result = yield* maintenance.pruneEventStore();
       assert.equal(result.deletedEventCount, 150);
-      assert.equal(result.deletedReceiptCount, 100);
+      assert.equal(result.deletedReceiptCount, 101);
       const writer = workerStatements.filter((statement) => !statement.readOnly);
       // Only the in-transaction check for rows appended during the pass reads on the writer.
       assert.deepEqual(

@@ -9,7 +9,13 @@ import { DIFF_SURFACE_THEME_UNSAFE_CSS } from "~/lib/diffRendering";
 import { cn } from "~/lib/utils";
 
 export const FILE_SURFACE_SUBHEADER_CLASS =
-  "flex h-10 min-h-10 shrink-0 items-center gap-2 border-b border-border/60 bg-background px-3 in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7 in-data-[preview-panel-mode=inline]:border-b-transparent";
+  "file-panel-toolbar flex h-10 min-h-10 shrink-0 items-center gap-2 border-b border-border/60 bg-muted/30 px-3 in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7";
+
+export const FILE_PREVIEW_CARD_CLASS =
+  "mx-auto my-auto flex min-h-0 w-[calc(100%-2rem)] max-w-sm flex-col items-center gap-2 overflow-y-auto rounded-lg border border-border bg-card p-4 text-center text-card-foreground";
+
+export const FILE_SURFACE_NOTICE_CLASS =
+  "mx-3 my-2 shrink-0 rounded-md border border-warning/20 bg-warning-surface px-3 py-2 text-xs leading-relaxed text-warning-foreground";
 
 export const FILE_LINK_REVEAL_ATTRIBUTE = "data-file-link-reveal";
 
@@ -105,10 +111,7 @@ export function FileSurfaceAction(props: {
 
 export function FileSurfaceNotice(props: { readonly children: ReactNode }) {
   return (
-    <div
-      role="status"
-      className="shrink-0 border-b border-warning/20 bg-warning-surface px-3 py-1.5 text-2xs text-warning-foreground"
-    >
+    <div role="status" className={FILE_SURFACE_NOTICE_CLASS}>
       {props.children}
     </div>
   );

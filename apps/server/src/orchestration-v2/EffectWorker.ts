@@ -1,4 +1,4 @@
-import { CommandId, type RunId } from "@coop-code/contracts";
+import { CommandId, hasReadOnlyThreadTag, type RunId } from "@coop-code/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -586,29 +586,34 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
-          case "checkpoint.capture":
-            return runFinalization
-              .finalize({
-                threadId: effect.threadId,
-                runId: effect.request.runId,
-                scopeId: effect.request.scopeId,
-              })
-              .pipe(
-                // Completion bookkeeping must survive a missed live run update, including capture retries.
-                Effect.andThen(
-                  threads.recoverDelegatedTask(effect.threadId, {
-                    completedRunId: effect.request.runId,
-                  }),
-                ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
+          case "checkpoint.capture": {
+            const request = effect.request;
+            return projectionStore.getThread(effect.threadId).pipe(
+              Effect.flatMap((thread) =>
+                hasReadOnlyThreadTag(thread.tags)
+                  ? Effect.void
+                  : runFinalization.finalize({
+                      threadId: effect.threadId,
+                      runId: request.runId,
+                      scopeId: request.scopeId,
                     }),
-                ),
-              );
+              ),
+              // Completion bookkeeping must survive a missed live run update, including capture retries.
+              Effect.andThen(
+                threads.recoverDelegatedTask(effect.threadId, {
+                  completedRunId: request.runId,
+                }),
+              ),
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: request.type,
+                    cause,
+                  }),
+              ),
+            );
+          }
           case "scheduled-tasks.cleanup":
             return resourceCleanup.cleanupScheduledTasks(effect.threadId).pipe(
               Effect.mapError(

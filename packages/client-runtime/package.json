@@ -279,6 +279,10 @@
       "types": "./src/state/peerLinks.ts",
       "default": "./src/state/peerLinks.ts"
     },
+    "./state/projectMemories": {
+      "types": "./src/state/projectMemories.ts",
+      "default": "./src/state/projectMemories.ts"
+    },
     "./state/environmentHttpAuth": {
       "types": "./src/state/environmentHttpAuth.ts",
       "default": "./src/state/environmentHttpAuth.ts"

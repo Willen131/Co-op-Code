@@ -1,4 +1,6 @@
-export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill";
+import { presetMarkdownRanges } from "./composerPresetMarkdown.ts";
+
+export type ComposerTriggerKind = "path" | "pull-request" | "slash-command" | "skill" | "preset";
 export type ComposerSlashCommand = "model" | "plan" | "default";
 
 export interface ComposerTrigger {
@@ -78,6 +80,49 @@ export function detectComposerPullRequestTrigger(token: string, cursor: number) 
   };
 }
 
+export function detectComposerPresetTrigger(
+  text: string,
+  tokenStart: number,
+  cursor: number,
+  isWhitespaceChar: (char: string) => boolean = isWhitespace,
+): ComposerTrigger | null {
+  if (tokenStart > 0 && !isWhitespaceChar(text[tokenStart - 1] ?? "")) return null;
+  const token = text.slice(tokenStart, cursor);
+  if (!token.startsWith("*") || token.startsWith("**")) return null;
+  const query = token.slice(1);
+  if (query.includes("*")) return null;
+
+  // Exclude unordered list `* item` when caret sits right after `*` before a space, and `*italic*`.
+  const nextChar = text[cursor] ?? "";
+  if (nextChar === "*" || (query.length === 0 && (nextChar === " " || nextChar === "\t"))) {
+    return null;
+  }
+  let wordEnd = cursor;
+  while (wordEnd < text.length && !isWhitespaceChar(text[wordEnd] ?? "")) {
+    if (text[wordEnd] === "*") return null;
+    wordEnd += 1;
+  }
+
+  // Exclude arithmetic multiplication such as `2 * 3`, `3.14 *`, or `(10) * 5`.
+  const lineStart = Math.max(text.lastIndexOf("\n", tokenStart - 1) + 1, 0);
+  const beforeOnLine = text.slice(lineStart, tokenStart);
+  if (/(?:^|[\s(+-])[0-9]+(?:\.[0-9]+)?\)?[ \t]+$/.test(beforeOnLine) && /^[0-9.]*$/.test(query)) {
+    return null;
+  }
+  if (/^[0-9]+(?:\.[0-9]+)?$/.test(query)) {
+    return null;
+  }
+  if (presetMarkdownRanges(text).some(({ start, end }) => tokenStart >= start && tokenStart < end))
+    return null;
+
+  return {
+    kind: "preset",
+    query,
+    rangeStart: tokenStart,
+    rangeEnd: cursor,
+  };
+}
+
 export function detectComposerTrigger(
   text: string,
   cursorInput: number,
@@ -113,6 +158,8 @@ export function detectComposerTrigger(
       rangeEnd: cursor,
     };
   }
+  const presetTrigger = detectComposerPresetTrigger(text, tokenStart, cursor, wsCheck);
+  if (presetTrigger) return presetTrigger;
   if (!token.startsWith("@")) {
     return null;
   }

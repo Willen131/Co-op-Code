@@ -30,7 +30,7 @@ import { makeProcessProbe, processProbeSource } from "../testUtils/processProbe.
 import * as TextGeneration from "./TextGeneration.ts";
 import * as TextGenerators from "./TextGenerators.ts";
 import { makeCodexTextGeneration } from "./CodexTextGeneration.ts";
-import { writeFakeCli } from "@coop-code/provider-testing/fakeCli";
+import { writeNodeCli } from "../cli/nodeCli.testFixture.ts";
 const decodeCodexSettings = Schema.decodeSync(CodexSettings);
 
 const DEFAULT_TEST_MODEL_SELECTION = createModelSelection(
@@ -83,7 +83,7 @@ function makeFakeCodexBinary(dir: string, input: FakeCodexInput) {
   });
   return Effect.gen(function* () {
     const path = yield* Path.Path;
-    return writeFakeCli({
+    return writeNodeCli({
       directory: path.join(dir, "bin"),
       name: "codex",
       source: [

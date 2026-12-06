@@ -42,6 +42,7 @@ import { AudioPreview } from "./AudioPreview";
 import { BrowserDocumentFrame } from "./BrowserDocumentFrame";
 import { DelimitedTablePreview } from "./DelimitedTablePreview";
 import {
+  FILE_PREVIEW_CARD_CLASS,
   FILE_SURFACE_SUBHEADER_CLASS,
   FileSurfaceAction,
   FileSurfaceFailure,
@@ -372,13 +373,13 @@ export function AttachmentFilePreview(props: {
       onError={() => setError(gt("Unable to load audio."))}
     />
   ) : kind === "video" ? (
-    <div className="flex min-h-0 flex-1 items-center justify-center bg-black">
+    <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted/30 p-4">
       <video
         controls
         playsInline
         src={url}
         aria-label={props.name}
-        className="max-h-full max-w-full"
+        className="max-h-full max-w-full object-contain"
         onError={() => setError(gt("Unable to load video."))}
       />
     </div>
@@ -391,7 +392,7 @@ export function AttachmentFilePreview(props: {
       onError={() => setError(gt("Unable to load image."))}
     />
   ) : (
-    <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-1 px-6 text-center">
+    <div className={FILE_PREVIEW_CARD_CLASS}>
       <p className="text-sm font-medium">
         <T>No preview for this file</T>
       </p>
@@ -415,7 +416,7 @@ export function AttachmentFilePreview(props: {
             {props.origin ?? gt("Attachment")}
           </span>
           <ChevronRightIcon className="mx-1 size-3.5 shrink-0 text-muted-foreground/60" />
-          <span aria-current="page" className="min-w-0 truncate px-0.5 font-medium text-foreground">
+          <span aria-current="page" className="min-w-0 truncate px-0.5 font-mono text-foreground">
             {props.name}
           </span>
           {props.sizeBytes > 0 ? (

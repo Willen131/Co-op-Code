@@ -14,15 +14,13 @@ import type {
   UsageLimitSourceSnapshots,
 } from "@coop-code/contracts";
 import type { ContextWindowSnapshot } from "@coop-code/client-runtime/state/context-window";
-import { msg, useGT, useMessages } from "gt-react";
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useGT } from "gt-react";
+import { createContext, useContext, useMemo } from "react";
 
 import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
 import { useRightPanelStore } from "../../rightPanelStore";
-import { serverEnvironment } from "../../state/server";
-import { useAtomCommand } from "../../state/use-atom-command";
-import { Dialog, DialogDescription, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog";
-import { ThreadDetailsSection } from "./ThreadDetailsSection";
+import { ContextUsageMiniPill } from "./ContextUsageMiniPill";
+import { InspectorSection } from "./InspectorSection";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 
 export interface ThreadDetailsUsageInput {
@@ -72,271 +70,6 @@ function contextTrack(segments: readonly ContextSegment[], capacity: number): st
 }
 
 export const ContextSkillLaunch = createContext<(() => void) | null>(null);
-
-interface SkillRowItem {
-  readonly name: string;
-  readonly path?: string | undefined;
-  readonly description?: string | undefined;
-  readonly shortDescription?: string | undefined;
-  readonly enabled: boolean;
-  readonly scope?: string | undefined;
-  readonly manageable?: boolean | undefined;
-  readonly canToggle?: boolean | undefined;
-}
-
-export function ContextSkillManager({
-  details,
-  close,
-}: {
-  readonly details: ThreadDetailsUsageInput;
-  readonly close: () => void;
-}) {
-  const gt = useGT();
-  const messages = useMessages();
-  const { skills, environmentId, providerInstanceId, gitCwd, workspaceRoot } = details;
-  const cwd = gitCwd || workspaceRoot || "";
-  const bridge = window.desktopBridge;
-  const [managedRows, setRows] = useState<readonly SkillRowItem[] | null>();
-  const [query, setQuery] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
-  const task = useRef(false);
-  const refresh = useAtomCommand(serverEnvironment.refreshProviders, {
-    reportFailure: false,
-    reportDefect: false,
-  });
-
-  const readOnly: SkillRowItem[] = (skills || []).map((skill) => ({
-    name: skill.name,
-    path: skill.path,
-    description: skill.description,
-    shortDescription: skill.shortDescription,
-    scope: skill.scope,
-    enabled: (skill as { enabled?: boolean }).enabled !== false,
-  }));
-  const rows =
-    !bridge?.manageSkills || !environmentId || !cwd || managedRows === null
-      ? readOnly
-      : (managedRows ?? null);
-
-  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Read skill file state from the desktop host while its dialog is mounted.
-  useEffect(() => {
-    let current = true;
-    if (bridge?.manageSkills && cwd && environmentId) {
-      bridge
-        .manageSkills({
-          environmentId,
-          cwd,
-          provider: providerInstanceId ?? null,
-          action: "list",
-          skills,
-        })
-        .then(
-          (result) => {
-            if (current) {
-              setRows(Array.isArray(result) ? result : null);
-            }
-          },
-          (failure: unknown) => {
-            if (current) {
-              setRows(null);
-              setError(failure instanceof Error ? failure.message : String(failure));
-            }
-          },
-        );
-    }
-    return () => {
-      current = false;
-    };
-  }, [bridge, environmentId, cwd, providerInstanceId, skills]);
-
-  async function change(skill: SkillRowItem, action: "enable" | "disable" | "trash") {
-    const manageSkills = bridge?.manageSkills;
-    if (task.current || !manageSkills || !environmentId || !cwd) return;
-    task.current = true;
-    setBusy(true);
-    setError("");
-    setNotice("");
-    const updateSkill = async () => {
-      const requestBase = {
-        environmentId,
-        cwd,
-        provider: providerInstanceId ?? null,
-      };
-      const changed = await manageSkills({ ...requestBase, action, skill });
-      if (!changed) return;
-      const candidates = (rows || []).filter((row) => row.path !== skill.path);
-      if (action !== "trash") {
-        candidates.push({ ...skill, enabled: action === "enable" });
-      }
-      const nextRows = await manageSkills({
-        ...requestBase,
-        action: "list",
-        skills: candidates,
-      });
-      setRows(Array.isArray(nextRows) ? nextRows : candidates);
-      const result =
-        providerInstanceId &&
-        (await refresh({
-          environmentId,
-          input: { instanceId: providerInstanceId, cwd, fresh: true },
-        }));
-      setNotice(
-        result && result._tag === "Success"
-          ? msg("Skills updated. Start a new thread to reload them.")
-          : msg("Skill files updated. Start a new thread to reload them."),
-      );
-    };
-    return updateSkill()
-      .catch((failure: unknown) => {
-        setError(
-          failure instanceof Error && failure.message
-            ? failure.message
-            : gt("Could not update the skill."),
-        );
-      })
-      .finally(() => {
-        task.current = false;
-        setBusy(false);
-      });
-  }
-
-  const term = query.trim().toLowerCase();
-  const shown = (rows || []).filter((skill) =>
-    [skill.name, skill.shortDescription, skill.description].some((value) =>
-      value?.toLowerCase().includes(term),
-    ),
-  );
-
-  function renderRow(skill: SkillRowItem) {
-    const state = skill.enabled ? gt("Enabled") : gt("Disabled");
-    return (
-      <li key={skill.path || skill.name} className="flex items-center gap-3 py-3">
-        <div className="min-w-0 flex-1">
-          <div className="break-words text-sm font-medium">{skill.name}</div>
-          <p className="mt-0.5 break-words text-xs text-muted-foreground">
-            {skill.shortDescription || skill.description}
-          </p>
-        </div>
-        <span
-          className={
-            skill.enabled
-              ? "shrink-0 rounded-md bg-success/15 px-2 py-1 text-xs font-semibold text-success"
-              : "shrink-0 rounded-md bg-muted px-2 py-1 text-xs font-medium text-muted-foreground"
-          }
-        >
-          {state}
-        </span>
-        {skill.manageable ? (
-          <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              role="switch"
-              aria-label={skill.name}
-              aria-checked={skill.enabled}
-              disabled={busy || !skill.canToggle}
-              className="rounded-full p-0.5 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              style={{
-                width: 34,
-                height: 20,
-                background: skill.enabled ? "#15803d" : "#626976",
-              }}
-              aria-description={
-                skill.canToggle ? state : gt("Controlled by the agent configuration")
-              }
-              onClick={() => change(skill, skill.enabled ? "disable" : "enable")}
-            >
-              <span
-                className="block rounded-full bg-white transition-transform motion-reduce:transition-none"
-                style={{
-                  width: 16,
-                  height: 16,
-                  transform: skill.enabled ? "translateX(14px)" : undefined,
-                }}
-              />
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              className="rounded-md px-2 py-1 text-xs text-destructive-foreground hover:bg-destructive/15 disabled:opacity-50"
-              aria-label={gt("Delete {name}", { name: skill.name })}
-              onClick={() => change(skill, "trash")}
-            >
-              {gt("Delete")}
-            </button>
-          </div>
-        ) : (
-          <span className="shrink-0 px-2 text-xs text-muted-foreground">{gt("Read only")}</span>
-        )}
-      </li>
-    );
-  }
-
-  function renderGroup(enabled: boolean) {
-    const matching = shown.filter((skill) => skill.enabled === enabled);
-    if (!matching.length) return null;
-    return (
-      <section>
-        <h3 className="border-b border-border py-2 text-sm font-semibold">
-          {enabled ? gt("Enabled") : gt("Disabled")}
-          <span className="ml-2 text-xs font-normal text-muted-foreground">{matching.length}</span>
-        </h3>
-        <ul className="divide-y divide-border/65">{matching.map(renderRow)}</ul>
-      </section>
-    );
-  }
-
-  return (
-    <Dialog
-      open
-      onOpenChange={(open) => {
-        if (!open) close();
-      }}
-    >
-      <DialogPopup className="max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>{gt("Manage skills")}</DialogTitle>
-          <DialogDescription>{providerInstanceId || gt("Current thread")}</DialogDescription>
-          <input
-            type="search"
-            value={query}
-            onChange={(event) => setQuery(event.currentTarget.value)}
-            className="mt-2 w-full rounded-lg border border-border bg-background px-3 py-2 text-sm focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-            placeholder={gt("Search skills")}
-            aria-label={gt("Search skills")}
-          />
-          {error ? (
-            <p role="alert" className="text-xs text-destructive-foreground">
-              {error}
-            </p>
-          ) : null}
-          {notice ? (
-            <p role="status" className="text-xs text-muted-foreground">
-              {messages(notice)}
-            </p>
-          ) : null}
-        </DialogHeader>
-        <div
-          className="overflow-y-auto overscroll-contain px-6 pb-5"
-          style={{ maxHeight: "min(58vh, 620px)" }}
-        >
-          {shown.length ? renderGroup(true) : null}
-          {shown.length ? renderGroup(false) : null}
-          {!shown.length ? (
-            <p className="py-4 text-sm text-muted-foreground">
-              {rows === null
-                ? gt("Loading skills…")
-                : term
-                  ? gt("No matching skills")
-                  : gt("No skills in this thread")}
-            </p>
-          ) : null}
-        </div>
-      </DialogPopup>
-    </Dialog>
-  );
-}
 
 /** The thread's context window breakdown and session output file list. */
 export function ThreadDetailsContext({
@@ -420,11 +153,26 @@ export function ThreadDetailsContext({
 
   return (
     <>
-      <ThreadDetailsSection
+      <InspectorSection
+        id="context"
         headingId="thread-details-context-heading"
         title={gt("Context")}
-        showHeading
         data-thread-details-context=""
+        collapsedSummary={
+          <ContextUsageMiniPill
+            usedTokens={used}
+            maxTokens={maxTokens}
+            {...(used != null && maxTokens
+              ? {
+                  tooltipLabel: gt("{used} / {max} ({percent}%)", {
+                    used: formatTokens(used),
+                    max: formatTokens(maxTokens),
+                    percent: usedPct,
+                  }),
+                }
+              : {})}
+          />
+        }
       >
         <div className="flex flex-col gap-2.5 px-2.5 pt-0.5 pb-1 text-xs">
           <div className="flex items-baseline justify-between">
@@ -512,12 +260,18 @@ export function ThreadDetailsContext({
             </button>
           </div>
         </div>
-      </ThreadDetailsSection>
+      </InspectorSection>
       {connectors.length > 0 && (
-        <ThreadDetailsSection
+        <InspectorSection
+          id="connectors"
           headingId="thread-details-connectors-heading"
           title={gt("Connectors")}
           data-thread-details-connectors=""
+          collapsedSummary={
+            <span className="text-xs text-muted-foreground">
+              {gt("{count} connected", { count: connectors.length })}
+            </span>
+          }
         >
           <ul
             aria-label={gt("Connectors used in this thread")}
@@ -530,14 +284,21 @@ export function ThreadDetailsContext({
               </li>
             ))}
           </ul>
-        </ThreadDetailsSection>
+        </InspectorSection>
       )}
       {outputs.length > 0 ? (
-        <ThreadDetailsSection
+        <InspectorSection
+          id="outputs"
           headingId="thread-details-outputs-heading"
           title={gt("Output")}
-          showHeading
           data-thread-details-outputs=""
+          collapsedSummary={
+            outputs.length > 0 ? (
+              <span className="text-xs text-muted-foreground">
+                {gt("{count} files", { count: outputs.length })}
+              </span>
+            ) : undefined
+          }
         >
           <div className="flex flex-col gap-0.5 px-1">
             {outputs.slice(0, 12).map((file) => (
@@ -554,7 +315,7 @@ export function ThreadDetailsContext({
               </Tooltip>
             ))}
           </div>
-        </ThreadDetailsSection>
+        </InspectorSection>
       ) : null}
     </>
   );

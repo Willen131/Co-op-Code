@@ -44,6 +44,7 @@ import {
   type TimelineEntry,
   type WorkLogEntry,
 } from "../../session-logic";
+import { isPlanManagementTool } from "./taskProgress.logic";
 import {
   type ChatMessage,
   type ProposedPlan,
@@ -298,10 +299,18 @@ export function liveWorkEntryLabel(
   return workEntryDisplayLabel(entry, workspaceRoot, resolve);
 }
 
+function isPlanManagementWorkEntry(entry: WorkLogEntry): boolean {
+  if (entry.structuredPayload?.type === "dynamic_tool") {
+    return isPlanManagementTool(entry.structuredPayload.toolName);
+  }
+  return entry.itemType === "dynamic_tool" && isPlanManagementTool(entry.toolTitle);
+}
+
 export function workEntryIsVisibleInGroup(
   entry: WorkLogEntry,
   expandedToolGroupEntry = false,
 ): boolean {
+  if (isPlanManagementWorkEntry(entry)) return false;
   if (entry.itemType === "reasoning") return Boolean(entry.detail?.trim());
   return (
     (expandedToolGroupEntry &&
@@ -2054,6 +2063,9 @@ export function deriveMessagesTimelineRows(
     }
 
     if (timelineEntry.kind === "work") {
+      if (isPlanManagementWorkEntry(timelineEntry.entry)) {
+        continue;
+      }
       if (
         isPendingApproval(timelineEntry.entry) ||
         (timelineEntry.entry.runId != null && itemizedRunIds.has(timelineEntry.entry.runId)) ||

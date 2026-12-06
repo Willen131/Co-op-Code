@@ -29,7 +29,7 @@ export function StandalonePageHeader({
         </span>
         {context ? <span className="text-sm">{context}</span> : null}
       </div>
-      <h1 className="mt-6 text-xl leading-tight font-semibold">{title}</h1>
+      <h1 className="mt-6 text-[1.375rem] leading-7 font-semibold tracking-[-0.01em]">{title}</h1>
       <p className="mt-2 text-sm text-muted-foreground">{description}</p>
     </>
   );

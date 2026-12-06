@@ -35,18 +35,25 @@ export function NoProjectsHero() {
                 <T>What should we work on?</T>
               </EmptyTitle>
               <EmptyDescription>
-                {scratchTargetEnvironmentId === null
-                  ? gt("Add a project to start your first thread.")
-                  : gt("Add a project, or start without one.")}
+                <span className="text-xs">
+                  {scratchTargetEnvironmentId === null
+                    ? gt("Add a project to start your first thread.")
+                    : gt("Add a project, or start without one.")}
+                </span>
               </EmptyDescription>
-              <div className="mt-6 flex justify-center gap-2">
-                <Button size="sm" onClick={() => openCommandPalette({ open: "add-project" })}>
+              <div className="mt-6 flex flex-wrap justify-center gap-2">
+                <Button
+                  size="touch-multiline"
+                  className="sm:min-h-11"
+                  onClick={() => openCommandPalette({ open: "add-project" })}
+                >
                   <PlusIcon className="size-4" />
                   <T>Add project</T>
                 </Button>
                 {scratchTargetEnvironmentId === null ? null : (
                   <Button
-                    size="sm"
+                    size="touch-multiline"
+                    className="sm:min-h-11"
                     variant="outline"
                     onClick={() => void startScratchThread(scratchTargetEnvironmentId)}
                   >

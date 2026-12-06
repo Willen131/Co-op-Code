@@ -7,6 +7,7 @@ import {
 } from "@coop-code/contracts";
 import { RegistryContext } from "@effect/atom-react";
 import { T, useGT } from "gt-react";
+import { ZapIcon } from "lucide-react";
 import {
   createContext,
   memo,
@@ -122,6 +123,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
   triggerDetail?: string | null;
   /** Composer shortcuts this trigger answers besides the picker's own. */
   triggerShortcuts?: string;
+  leadingFastBolt?: boolean | undefined;
+  onTriggerIntercept?: (() => boolean) | undefined;
+  externalPopupOpen?: boolean | undefined;
+  onTriggerElement?: ((node: HTMLButtonElement | null) => void) | undefined;
   /**
    * Docks an effort column beside the list and a footer under both. The popup then stays open
    * until Escape or an outside press, and picking a model moves focus to its levels.
@@ -350,7 +355,10 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
       <PopoverTrigger
         render={
           <ComposerControl
-            ref={triggerRef}
+            ref={(node) => {
+              triggerRef.current = node;
+              props.onTriggerElement?.(node);
+            }}
             aria-label={[
               props.triggerAriaLabel ?? props.triggerLabel ?? allModelNames ?? triggerLabel,
               props.triggerDetail,
@@ -360,18 +368,35 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
             size={size}
             data-chat-provider-model-picker="true"
             data-composer-shortcut={props.triggerShortcuts}
+            {...(props.externalPopupOpen ? { "data-popup-open": "" } : {})}
             onClick={(event) => {
-              if (!isMenuOpen || !docked) return;
-              const target = takeOpenTarget(triggerRef.current);
-              if (!target) return;
-              // A shortcut aimed at the open picker moves within it instead of closing it.
-              (
-                event as typeof event & { preventBaseUIHandler?: () => void }
-              ).preventBaseUIHandler?.();
-              openTarget(target);
+              if (isMenuOpen) {
+                if (!docked) return;
+                const target = takeOpenTarget(triggerRef.current);
+                if (!target) return;
+                // A shortcut aimed at the open picker moves within it instead of closing it.
+                (
+                  event as typeof event & { preventBaseUIHandler?: () => void }
+                ).preventBaseUIHandler?.();
+                openTarget(target);
+                return;
+              }
+              if (props.disabled || triggerRef.current?.dataset.openToPermissions) {
+                return;
+              }
+              if (triggerRef.current?.dataset.openToEffort) {
+                if (!props.onTriggerIntercept) return;
+                takeOpenTarget(triggerRef.current);
+              }
+              if (props.onTriggerIntercept?.()) {
+                (
+                  event as typeof event & { preventBaseUIHandler?: () => void }
+                ).preventBaseUIHandler?.();
+              }
             }}
             className={cn(
               "min-w-0 shrink justify-between whitespace-nowrap",
+              props.isComposerOwned && ["rounded-full", size === "xs" ? "px-2" : "px-2.5"],
               props.compact
                 ? "max-w-42 shrink-0"
                 : !props.isComposerOwned && "max-w-48 sm:max-w-56",
@@ -411,6 +436,15 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
                   +{selectedEntries.length - 3}
                 </span>
               ) : null}
+            </span>
+          ) : props.leadingFastBolt && props.triggerLabel === undefined ? (
+            <span data-chat-provider-model-picker-icon className="contents">
+              <ZapIcon
+                aria-hidden="true"
+                data-composer-control-icon
+                data-composer-fast-bolt=""
+                className="size-3.5 shrink-0 fill-current text-foreground dark:text-zinc-25"
+              />
             </span>
           ) : activeEntry && props.triggerLabel === undefined ? (
             // Narrow compacted composers hide the provider icon before truncating the name.

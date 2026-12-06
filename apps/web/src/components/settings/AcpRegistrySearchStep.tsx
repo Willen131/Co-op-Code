@@ -32,7 +32,7 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { isConfiguredAcpRegistryAgent } from "./AddProviderInstanceDialog.logic";
 import { ProviderDriverKind } from "@coop-code/contracts";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
-import { providerClients } from "./providerDriverMeta";
+import { CURATED_ACP_PRESET_AGENT_IDS, providerClients } from "./providerDriverMeta";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error && error.message.trim()
@@ -41,9 +41,10 @@ function errorMessage(error: unknown): string {
 }
 
 const ACP_REGISTRY_SEARCH_DEBOUNCE_MS = 300;
-const FIRST_CLASS_REGISTRY_AGENT_IDS = new Set(
-  providerClients.definitions.flatMap((definition) => definition.acpRegistryAgentIds ?? []),
-);
+const FIRST_CLASS_REGISTRY_AGENT_IDS = new Set([
+  ...providerClients.definitions.flatMap((definition) => definition.acpRegistryAgentIds ?? []),
+  ...CURATED_ACP_PRESET_AGENT_IDS,
+]);
 
 function applyAcpRegistryPrepareResult(
   agent: AcpRegistrySearchAgent,

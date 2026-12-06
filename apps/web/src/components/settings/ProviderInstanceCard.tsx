@@ -65,6 +65,7 @@ import {
 } from "./ProviderSettingsForm";
 import { ProviderModelsSection } from "./ProviderModelsSection";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import { getCuratedAcpPreset } from "./providerDriverMeta";
 import { ProviderAccentColorPicker } from "./ProviderAccentColorPicker";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SettingResetButton, SettingsRow, SettingsSection } from "./settingsLayout";
@@ -224,18 +225,35 @@ function ProviderAuthEmail(props: { readonly email: string | undefined }) {
   );
 }
 
-function readProviderEnvironmentVariable(
+export function readProviderEnvironmentVariable(
   environment: ReadonlyArray<ProviderInstanceEnvironmentVariable> | undefined,
   name: string,
 ): ProviderInstanceEnvironmentVariable | undefined {
   return environment?.find((variable) => variable.name === name);
 }
 
-function providerEnvironmentWithoutNames(
+export function providerEnvironmentWithoutNames(
   environment: ReadonlyArray<ProviderInstanceEnvironmentVariable> | undefined,
   names: ReadonlySet<string>,
 ): ReadonlyArray<ProviderInstanceEnvironmentVariable> {
   return (environment ?? []).filter((variable) => !names.has(variable.name));
+}
+
+function resolveInstanceEnvironmentFields(
+  driver: ProviderDriverKind,
+  config: unknown,
+  driverOption:
+    | { readonly environmentFields?: ReadonlyArray<ProviderEnvironmentField> }
+    | undefined,
+): ReadonlyArray<ProviderEnvironmentField> {
+  if (driver === "acpRegistry" && config && typeof config === "object") {
+    const record = config as Record<string, unknown>;
+    if (record.source !== "local" && typeof record.agentId === "string") {
+      const presetFields = getCuratedAcpPreset(record.agentId)?.environmentFields;
+      if (presetFields) return presetFields;
+    }
+  }
+  return driverOption?.environmentFields ?? [];
 }
 
 export function nextProviderEnvironmentWithFieldValue(
@@ -284,7 +302,7 @@ export function nextProviderEnvironmentWithFieldSecret(
     : [...others, { name: field.name, value: secret, sensitive: true }];
 }
 
-function ProviderEnvironmentFieldRow(props: {
+export function ProviderEnvironmentFieldRow(props: {
   readonly field: ProviderEnvironmentField;
   readonly variable: ProviderInstanceEnvironmentVariable | undefined;
   readonly idPrefix: string;
@@ -956,7 +974,11 @@ export function ProviderInstanceCard({
         : (rest as ProviderInstanceConfig),
     );
   };
-  const environmentFields = driverOption?.environmentFields ?? [];
+  const environmentFields = resolveInstanceEnvironmentFields(
+    instance.driver,
+    instance.config,
+    driverOption,
+  );
   const environmentFieldNames = new Set(environmentFields.map((field) => field.name));
   const genericEnvironment = providerEnvironmentWithoutNames(
     instance.environment,

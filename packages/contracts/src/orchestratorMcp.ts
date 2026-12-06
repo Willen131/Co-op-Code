@@ -199,6 +199,20 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
     }),
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
+  presetId: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "Optional preset ID from available presets catalog.",
+  }),
+  skills: Schema.optional(Schema.Array(TrimmedNonEmptyString)).annotate({
+    description: "Optional skill names merged with preset skills.",
+  }),
+  continueFromThreadId: Schema.optional(ThreadId).annotate({
+    description: "Prior relay child thread ID to inherit its isolated worktree.",
+  }),
+  relayIndex: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 })),
+  ).annotate({
+    description: "Relay baton index (0..3).",
+  }),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 
@@ -253,6 +267,13 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   waitTimedOut: Schema.Boolean.annotate({
     description: "True only on the timed-out wait call. The child keeps running.",
   }),
+  presetId: Schema.optional(TrimmedNonEmptyString),
+  readOnly: Schema.optional(Schema.Boolean),
+  relayNeeded: Schema.optional(Schema.Boolean),
+  relayIndex: Schema.optional(NonNegativeInt),
+  continuedFromThreadId: Schema.optional(ThreadId),
+  quotaFallbackUsed: Schema.optional(Schema.Boolean),
+  quotaFallbackModel: Schema.optional(Schema.String),
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;

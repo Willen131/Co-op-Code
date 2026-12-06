@@ -6,6 +6,16 @@ import {
   ProviderDriverKind,
 } from "@coop-code/contracts";
 import { acpRegistryClient } from "@coop-code/provider-acp-registry/client";
+
+export {
+  CURATED_ACP_PRESETS,
+  CURATED_ACP_PRESET_AGENT_IDS,
+  getCuratedAcpPreset,
+  getNativeDriverCategories,
+  getNativeDriverSearchKeywords,
+  type CuratedAcpPreset,
+  type ProviderCatalogCategory,
+} from "@coop-code/provider-acp-registry/client";
 import { makeProviderClientRegistry } from "@coop-code/provider-core/client";
 import { modelShortName } from "@coop-code/provider-core/modelShortName";
 import { cursorClient } from "@coop-code/provider-cursor/client";

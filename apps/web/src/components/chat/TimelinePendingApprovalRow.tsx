@@ -101,7 +101,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
         event.stopPropagation();
         void onRespondToApproval(approval.requestId, decision);
       }}
-      className="my-2 grid w-full min-w-0 gap-4 rounded-2xl border border-border bg-card p-4 text-card-foreground shadow-sm focus-visible:outline-ring sm:p-5"
+      className="my-2 grid w-full min-w-0 gap-3 rounded-xl border border-border bg-card p-4 text-card-foreground shadow-sm focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
     >
       <header className="flex min-w-0 flex-wrap items-start gap-2.5">
         <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
@@ -123,7 +123,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
           ) : null}
         </div>
         {canRespond && (
-          <span className="inline-flex shrink-0 items-center gap-1.5 pt-1 text-xs text-muted-foreground">
+          <span className="inline-flex shrink-0 items-center gap-1.5 pt-1 text-xs text-warning-foreground">
             <span aria-hidden className="size-1.5 rounded-full bg-current opacity-60" />
             <T>Waiting for approval</T>
           </span>
@@ -139,7 +139,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
           aria-label={m(presentation.detailLabel)}
           data-approval-detail="complete"
           tabIndex={0}
-          className="block max-h-64 overflow-auto rounded-lg px-3 py-3 pe-11 font-mono text-sm leading-relaxed whitespace-pre-wrap select-text! wrap-anywhere [scrollbar-width:thin] focus-visible:outline-ring"
+          className="block max-h-64 overflow-auto rounded-lg px-3 py-3 pe-11 font-mono text-sm leading-relaxed whitespace-pre-wrap select-text! wrap-anywhere focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         >
           {shell ? (
             <>
@@ -164,7 +164,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
       <footer className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex min-w-0 flex-wrap items-center gap-2 text-xs">
           {!canRespond && (
-            <span className="text-warning">
+            <span className="rounded-md bg-destructive/10 px-2 py-1 text-destructive-foreground">
               <T>Provider process is gone. Interrupt or restart the run to respond.</T>
             </span>
           )}
@@ -200,7 +200,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
           ) : null}
         </div>
         {canRespond && onRespondToApproval && (
-          <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-2">
+          <div className="ms-auto flex max-w-full flex-wrap items-center justify-end gap-3">
             <ComposerPendingApprovalActions
               threadRef={threadRef}
               requestId={approval.requestId}

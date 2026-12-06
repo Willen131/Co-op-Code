@@ -68,6 +68,7 @@ export * from "./previewCapture.ts";
 export * from "./usage.ts";
 export * from "./usageMonitor.ts";
 export * from "./cacheStorage.ts";
+export * from "./projectMemory.ts";
 export * from "./scheduledTask.ts";
 export * from "./worktreeMcp.ts";
 export * from "./resourceTelemetry.ts";

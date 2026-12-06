@@ -104,10 +104,8 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
           aria-label={label}
           aria-description={statusSummary}
           className={cn(
-            "flex w-full min-w-0 items-center gap-2.5 py-2 pr-3.25 text-left transition-opacity hover:opacity-100",
-            expanded || summary.active
-              ? "text-foreground opacity-100"
-              : "text-muted-foreground opacity-55",
+            "flex w-full min-w-0 items-center gap-2.5 rounded-md py-2 pr-3.25 text-start tabular-nums hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
+            expanded || summary.active ? "text-foreground" : "text-muted-foreground",
           )}
         >
           <span className="flex shrink-0 items-center -space-x-1.5" aria-hidden>
@@ -128,11 +126,15 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
             ) : null}
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-xs font-semibold">{label}</span>
+            <span className="block text-(length:--activity-label-size) leading-4.5 font-semibold">
+              {label}
+            </span>
             <span
               className={cn(
-                "block truncate text-3xs text-muted-foreground",
-                summary.active ? "text-info" : summary.failed && "text-destructive",
+                "block truncate text-2xs text-muted-foreground",
+                summary.active
+                  ? "text-info-foreground"
+                  : summary.failed && "text-destructive-foreground",
               )}
             >
               {statusSummary}

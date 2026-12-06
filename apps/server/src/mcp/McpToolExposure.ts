@@ -9,6 +9,7 @@ const DIRECT_TOOLS: ReadonlySet<string> = new Set([
   "delegate_task",
   "task_status",
   "api_delegate",
+  "task_plan",
   TOOL_SEARCH,
 ]);
 

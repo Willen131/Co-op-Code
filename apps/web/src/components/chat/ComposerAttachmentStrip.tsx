@@ -190,7 +190,7 @@ export function ComposerAttachmentMediaRow({
         "mb-3 flex max-w-full gap-2",
         pendingSnapShotIds.length > 0 ||
           expandedImages.some((image) => image.source?.kind === "snap-shot")
-          ? "snap-x snap-proximity overflow-x-auto overscroll-x-contain pb-1 scrollbar-thumb-foreground/18 scrollbar-track-transparent [scrollbar-width:thin] [&::-webkit-scrollbar]:h-2.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:border-3 [&::-webkit-scrollbar-thumb]:border-transparent [&::-webkit-scrollbar-thumb]:bg-foreground/18 [&::-webkit-scrollbar-thumb]:bg-clip-content [&::-webkit-scrollbar-thumb:hover]:bg-foreground/28 [&::-webkit-scrollbar-track]:mx-1 [&::-webkit-scrollbar-track]:bg-transparent"
+          ? "snap-x snap-proximity overflow-x-auto overscroll-x-contain scroll-px-2 pb-2"
           : "flex-wrap",
       )}
     >
@@ -472,7 +472,7 @@ export function ComposerAttachmentFileList({
   const messages = useMessages();
   const uploadsByImageId = useAttachmentUploadStore((state) => state.uploadsByImageId);
   return (
-    <div className="mb-3 flex flex-col gap-1">
+    <div className="mb-3 flex flex-wrap gap-1.5">
       {files.map((file) => {
         const fileCanUpload =
           supportsAttachmentUploads &&
@@ -484,13 +484,13 @@ export function ComposerAttachmentFileList({
         return (
           <div
             key={file.id}
-            className="flex min-w-0 items-center gap-2 py-1 text-sm text-foreground"
+            className="flex h-5.5 min-w-0 max-w-full items-center gap-1 rounded-md bg-muted ps-1.5 pe-px text-xs text-foreground"
           >
             <PierreEntryIcon pathValue={file.name} kind="file" theme={resolvedTheme} />
             <button
               type="button"
               disabled={needsReattach}
-              className="min-w-0 flex-1 truncate text-left hover:underline focus-visible:outline-2"
+              className="min-w-0 max-w-72 truncate text-start enabled:hover:underline focus-visible:outline-2 focus-visible:outline-ring"
               onClick={() => onPreviewFile(file.id)}
             >
               {file.name}
@@ -518,7 +518,7 @@ export function ComposerAttachmentFileList({
                   render={
                     <Button
                       variant="ghost"
-                      size="icon-xs"
+                      size="icon-micro"
                       onClick={() =>
                         retryAttachmentUpload({
                           environmentId,
@@ -540,7 +540,7 @@ export function ComposerAttachmentFileList({
             ) : null}
             <Button
               variant="ghost"
-              size="icon-xs"
+              size="icon-micro"
               onClick={() => onRemoveFile(file.id)}
               aria-label={gt("Remove {name}", { name: file.name })}
             >

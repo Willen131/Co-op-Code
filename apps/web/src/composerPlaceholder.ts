@@ -1,5 +1,5 @@
 import { msg } from "gt-react";
 
 export const DEFAULT_COMPOSER_PLACEHOLDER = msg(
-  "Ask anything. @ files, $ skills, / commands, & choose a model",
+  "Ask anything. @ files, $ skills, / commands, & choose a model, * use a preset",
 );

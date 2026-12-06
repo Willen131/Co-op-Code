@@ -15,6 +15,7 @@ import { commands, page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 
 import { AppRoot } from "~/AppRoot";
+import * as layoutStorage from "~/components/sidebar/threadSidebarFusion.storage";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { useRightPanelStore } from "~/rightPanelStore";
@@ -38,6 +39,8 @@ import {
 } from "./fakeEnvironment";
 import { commitsSoFar, startCounting, stopCounting, type RenderReport } from "./renderCounter";
 import { act, fakeTimers, render } from "./render";
+
+vi.mock("~/components/sidebar/threadSidebarFusion.storage", { spy: true });
 
 // The socket is the only fake layer: client-runtime's driver hands every connection the
 // in-process session. A string path, since a typed import pulls client-runtime's sources
@@ -300,6 +303,7 @@ it("app-stream-assistant-turn", async () => {
 });
 
 it("app-terminal-updates-in-other-thread", async () => {
+  using _layout = vi.spyOn(layoutStorage, "readSidebarLayoutMode").mockReturnValue("status_stream");
   using _clock = frozenClock();
   await using _app = (await openThread(A)).screen;
   const counted = await measure(async () => {
@@ -365,6 +369,7 @@ it("app-answer-question", async () => {
 });
 
 it("app-switch-thread", async () => {
+  using _layout = vi.spyOn(layoutStorage, "readSidebarLayoutMode").mockReturnValue("status_stream");
   using _clock = frozenClock();
   const { screen, router } = await openThread(A);
   await using _app = screen;
@@ -377,6 +382,7 @@ it("app-switch-thread", async () => {
 // A row reads whether a thread is open only when its PR badge is clicked, so opening a thread
 // from a draft changes only the row that gains the highlight.
 it("app-open-thread-from-draft", async () => {
+  using _layout = vi.spyOn(layoutStorage, "readSidebarLayoutMode").mockReturnValue("status_stream");
   using _clock = frozenClock();
   const drafts = useComposerDraftStore.getState();
   const draftId = DraftId.make("draft-render");
@@ -384,8 +390,8 @@ it("app-open-thread-from-draft", async () => {
   using _draft = { [Symbol.dispose]: () => drafts.clearDraftThread(draftId) };
   const { screen, router } = await mountApp(`/draft/${draftId}`);
   await using _app = screen;
-  // The sidebar lists the project once the shell snapshot has arrived.
-  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  // Wait for the target row to mount before measuring the change in its active state.
+  await expect.element(page.getByText(`Thread ${A}`, { exact: true }).first()).toBeVisible();
   const counted = await measure(goToThread(router, A));
   expect(counted.components.SidebarThreadRow).toBe(1);
   await report("app-open-thread-from-draft", [counted], { commits: false });

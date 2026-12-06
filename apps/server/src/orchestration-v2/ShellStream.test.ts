@@ -25,6 +25,7 @@ import {
   omitOlderSettledShells,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemsFromInitialSnapshot,
+  shellStreamItemsFromResumeSnapshot,
   shouldPublishShellApplicationEvent,
   skipUnchangedThreadShells,
 } from "./ShellStream.ts";
@@ -337,26 +338,41 @@ describe("shellStreamItemsFromInitialSnapshot", () => {
       projects: [
         { id: "project-a", workspaceRoot: "/workspace/a" },
         { id: "project-b", workspaceRoot: "/workspace/b" },
+        { id: "project-c", workspaceRoot: "/workspace/c" },
+        { id: "project-d", workspaceRoot: "/workspace/a" },
       ],
       threads: [shellFixture({})],
       archivedThreads: [shellFixture({ id: ThreadId.make("thread-archived"), archivedAt: null })],
     } as unknown as OrchestrationV2ShellSnapshot;
 
+    const roots = ["/workspace/c", "/workspace/missing", "/workspace/a", "/workspace/c"];
     const items = shellStreamItemsFromInitialSnapshot({
       snapshot,
-      resolvedRepositoryIdentityRoots: ["/workspace/a"],
+      resolvedRepositoryIdentityRoots: roots,
     });
 
     expect(items[0]).toEqual({ kind: "snapshot", snapshot });
     expect(items[1]).toMatchObject({
       kind: "snapshot",
       snapshot: {
-        projects: [{ id: "project-a", workspaceRoot: "/workspace/a" }],
+        projects: [snapshot.projects[0], snapshot.projects[2], snapshot.projects[3]],
         threads: [],
         archivedThreads: [],
       },
-      resolvedRepositoryIdentityRoots: ["/workspace/a"],
+      resolvedRepositoryIdentityRoots: ["/workspace/c", "/workspace/missing", "/workspace/a"],
     });
+    expect(
+      shellStreamItemFromEnrichmentRefresh({
+        snapshot,
+        changes: roots.map((workspaceRoot) => ({ workspaceRoot })),
+      }),
+    ).toEqual(items[1]);
+    expect(
+      shellStreamItemsFromResumeSnapshot({ snapshot, resolvedRepositoryIdentityRoots: roots }),
+    ).toEqual([items[1]]);
+    const withoutRoots = { snapshot, resolvedRepositoryIdentityRoots: [] };
+    expect(shellStreamItemsFromInitialSnapshot(withoutRoots)).toEqual([items[0]]);
+    expect(shellStreamItemsFromResumeSnapshot(withoutRoots)).toEqual([]);
     expect(JSON.stringify(items[1]).length).toBeLessThan(JSON.stringify(items[0]).length);
   });
 });

@@ -55,6 +55,7 @@ export function scheduleLabel(
   resolve: MessageResolver = m,
   locale: string = getActiveLocale(),
 ): string {
+  if (schedule.type === "local_event") return resolve(msg("On Git commit"));
   if (schedule.type === "webhook") return resolve(msg("On webhook"));
   if (schedule.type === "once") {
     return resolve(msg("Once, {time}", { time: ONCE_FORMATTER.format(new Date(schedule.runAt)) }));
@@ -111,7 +112,7 @@ export function validateScheduledTasksSearch(raw: Record<string, unknown>) {
   };
 }
 
-export type ScheduleMode = "fixed" | "once" | "interval" | "webhook";
+export type ScheduleMode = "fixed" | "once" | "interval" | "webhook" | "local_event";
 export type WorkspaceMode = "root" | "worktree" | "existing_worktree";
 
 export interface DraftState {
@@ -295,6 +296,9 @@ export function scheduleFromDraft(draft: DraftState): ScheduledTaskUpsertSchedul
         ? { filters: parsedFilters.filters }
         : {}),
     };
+  }
+  if (draft.scheduleMode === "local_event") {
+    return { type: "local_event", event: "git.commit" };
   }
   if (draft.scheduleMode === "interval") {
     const everyMs = Math.round(Number(draft.intervalMinutes) * 60_000);

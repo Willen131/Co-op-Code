@@ -26,6 +26,9 @@ export const manageSkills = DesktopIpc.makeIpcMethod({
       home: NodeOS.homedir(),
       stateDir: environment.stateDir,
       trash: (file) => shell.trashItem(file),
+      reveal: (file) => {
+        shell.showItemInFolder(file);
+      },
       confirm: async (owner, skill, file) => {
         const options = {
           type: "warning" as const,

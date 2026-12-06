@@ -167,10 +167,6 @@ export function workLogEntryIsToolLike(entry: WorkLogEntry): boolean {
   );
 }
 
-export function workEntrySignalsSevereFailure(entry: WorkLogEntry): boolean {
-  return entry.itemType === "error";
-}
-
 export function workEntryIndicatesToolSuccess(entry: WorkLogEntry): boolean {
   if (
     !workLogEntryIsToolLike(entry) ||

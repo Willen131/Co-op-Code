@@ -6,7 +6,6 @@ import {
   createPullRequestEnvironmentAtoms,
   createPullRequestStackAtomFamily,
   pullRequestPendingEditsFor,
-  pullRequestHostAnswer,
   type PullRequestPendingEdit,
 } from "@coop-code/client-runtime/state/pull-requests";
 import {
@@ -19,7 +18,6 @@ import {
   type PullRequestFilesViewedResult,
   type PullRequestListInput,
   type PullRequestFilterOptionsInput,
-  type PullRequestListStatsInput,
   type PullRequestListEntry,
   type PullRequestRef,
   type PullRequestSummary,
@@ -40,7 +38,6 @@ import { connectionAtomRuntime } from "../connection/runtime";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import {
   mergePullRequestLists,
-  type EnvironmentPullRequestStat,
   type MergedPullRequestList,
 } from "../components/pullRequest/pullRequestList.logic";
 import { writePullRequestDetailSnapshot } from "../components/pullRequest/pullRequestDetail.logic";
@@ -714,42 +711,16 @@ function createMergedEnvironmentQuery<Input, A>(
   };
 }
 
-const usePullRequestHostListsQuery = createMergedEnvironmentQuery(
-  "web-pull-requests:host-list",
-  (target: EnvironmentQueryTarget<PullRequestListInput>) =>
-    pullRequestHostAnswer(pullRequestEnvironment.list(target)),
-  observeFailedPullRequestList,
-);
-
 const usePullRequestListsQuery = createMergedEnvironmentQuery(
   "web-pull-requests:list",
   pullRequestEnvironment.list,
   observeFailedPullRequestList,
 );
 
-const usePullRequestStatsQuery = createMergedEnvironmentQuery(
-  "web-pull-requests:list-stats",
-  pullRequestEnvironment.listStats,
-);
-
 const usePullRequestFilterOptionsQuery = createMergedEnvironmentQuery(
   "web-pull-requests:filter-options",
   pullRequestEnvironment.filterOptions,
 );
-
-const usePullRequestTurnRefreshQuery = createMergedEnvironmentQuery(
-  "web-pull-requests:turn-refreshes",
-  ({ environmentId }: EnvironmentQueryTarget<Readonly<Record<string, never>>>) =>
-    pullRequestEnvironment.refreshes({ environmentId, input: {} }),
-);
-
-export function usePullRequestTurnRefreshes(
-  environmentIds: ReadonlyArray<EnvironmentId>,
-): ReadonlyArray<readonly [EnvironmentId, number]> {
-  return usePullRequestTurnRefreshQuery(
-    environmentIds.map((environmentId) => ({ environmentId, input: {} })),
-  ).values;
-}
 
 export function usePullRequestTurnRefresh(environmentId: EnvironmentId): number | null {
   const result = useAtomValue(pullRequestEnvironment.refreshes({ environmentId, input: {} }));
@@ -780,40 +751,6 @@ export function usePullRequestList(
     refresh: query.refresh,
     retry: query.retry,
   };
-}
-
-export function usePullRequestHostList(
-  targets: ReadonlyArray<EnvironmentQueryTarget<PullRequestListInput>>,
-): MergedPullRequestListView {
-  const query = usePullRequestHostListsQuery(targets);
-  const data = mergePullRequestLists(query.values);
-  return {
-    data,
-    error: query.error,
-    isPending: query.isPending,
-    observations: query.observations,
-    refresh: query.refresh,
-    retry: query.retry,
-  };
-}
-
-export function usePullRequestListStats(
-  targets: ReadonlyArray<EnvironmentQueryTarget<PullRequestListStatsInput>>,
-): {
-  readonly stats: ReadonlyArray<EnvironmentPullRequestStat> | null;
-  readonly isPending: boolean;
-  readonly refresh: (
-    targets?: ReadonlyArray<EnvironmentQueryTarget<PullRequestListStatsInput>>,
-  ) => void;
-} {
-  const query = usePullRequestStatsQuery(targets);
-  const stats =
-    query.values.length === 0
-      ? null
-      : query.values.flatMap(([environmentId, result]) =>
-          result.stats.map((stat) => ({ ...stat, environmentId })),
-        );
-  return { stats, isPending: query.isPending, refresh: query.refresh };
 }
 
 export function usePullRequestFilterOptions(

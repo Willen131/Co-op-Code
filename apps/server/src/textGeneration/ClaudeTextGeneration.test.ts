@@ -21,36 +21,30 @@ import {
 import * as TextGeneration from "./TextGeneration.ts";
 import { sanitizeThreadTitle } from "@coop-code/provider-core/server/textGenerationUtils";
 import { makeClaudeTextGeneration } from "./ClaudeTextGeneration.ts";
-import { writeFakeCli } from "@coop-code/provider-testing/fakeCli";
+import { writeNodeCli } from "../cli/nodeCli.testFixture.ts";
 const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
 
 const layerClaudeTextGenerationTest = ServerConfig.ServerConfig.layerTest(process.cwd(), {
   prefix: "coop-claude-text-generation-test-",
 }).pipe(Layer.provideMerge(NodeServices.layer));
 
-// The stub behaviour lives in Node so the same implementation runs on Windows,
-// where a shebang file is not executable and would fall through to the real
-// Claude CLI on PATH; `writeFakeCli` picks the launcher shape per host.
 function makeFakeClaudeBinary(dir: string, lifecyclePort?: number) {
   return Effect.gen(function* () {
     const path = yield* Path.Path;
     const fs = yield* FileSystem.FileSystem;
-    const platform = yield* HostProcess.Platform;
     const binDir = path.join(dir, "bin");
     const fixturePath = yield* path.fromFileUrl(
       new URL("./testing/ClaudeTextGeneration.fixture.mjs", import.meta.url),
     );
     const source = yield* fs.readFileString(fixturePath);
-    writeFakeCli({
+    return writeNodeCli({
       directory: binDir,
       name: "claude",
-      platform,
       source:
         lifecyclePort === undefined
           ? source
           : `process.on("SIGTERM", () => {}); ${processProbeSource(lifecyclePort)}`,
     });
-    return binDir;
   });
 }
 
@@ -74,8 +68,7 @@ function withFakeClaudeEnv<A, E, R>(
   return Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-claude-text-" });
-    const binDir = yield* makeFakeClaudeBinary(tempDir, input.lifecyclePort);
-    const pathDelimiter = (yield* HostProcess.isWindows) ? ";" : ":";
+    const binaryPath = yield* makeFakeClaudeBinary(tempDir, input.lifecyclePort);
     const hostEnv = yield* HostProcess.Environment;
     const fakeClaudeEnv: Record<string, string | undefined> = {
       COOP_CODE_FAKE_CLAUDE_OUTPUT: input.output,
@@ -99,10 +92,9 @@ function withFakeClaudeEnv<A, E, R>(
       ...Object.fromEntries(
         Object.entries(fakeClaudeEnv).filter(([, value]) => value !== undefined),
       ),
-      PATH: `${binDir}${pathDelimiter}${hostEnv.PATH ?? ""}`,
     };
 
-    const config = decodeClaudeSettings(input.claudeConfig ?? {});
+    const config = decodeClaudeSettings({ ...input.claudeConfig, binaryPath });
     const textGeneration = yield* makeClaudeTextGeneration(
       config,
       environment,

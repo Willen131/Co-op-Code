@@ -61,10 +61,25 @@ import {
   type ServerProvider,
   type ServerProviderModel,
   ThreadId,
+  type AgentPreset,
+  formatMaxContextTokensThreadTag,
+  formatMaxTurnsFallbackThreadTag,
+  formatPresetThreadTag,
+  formatRelayIndexThreadTag,
+  formatRelayRootThreadTag,
+  hasQuotaFallbackThreadTag,
+  hasReadOnlyThreadTag,
+  hasRelayNeededThreadTag,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
+  parsePresetThreadTag,
+  parseQuotaFallbackModelThreadTag,
+  parseRelayIndexThreadTag,
+  parseRelayRootThreadTag,
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
+  THREAD_TAG_READ_ONLY,
+  THREAD_TAG_RELAY_NEEDED,
 } from "@coop-code/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@coop-code/shared/model";
 import { backgroundWorkHoldsCompletion } from "@coop-code/shared/orchestrationV2PendingBackgroundWork";
@@ -241,6 +256,21 @@ export class OrchestratorMcpService extends Context.Service<
 >()("@coop-code/server/mcp/OrchestratorMcpService") {}
 
 export const isThreadManagementError = Schema.is(ThreadManagementService.ThreadManagementError);
+
+export function mergePresetTaskPrompt(
+  preset: AgentPreset | undefined,
+  input: OrchestratorMcpDelegateTaskInput,
+): string {
+  const instructions = preset?.instructions.trim() ?? "";
+  const mergedSkills = [...new Set([...(preset?.skills ?? []), ...(input.skills ?? [])])];
+  const skillsLine =
+    mergedSkills.length > 0
+      ? `Activate and follow these skills: ${mergedSkills.map((skill) => `\`${skill}\``).join(", ")}.`
+      : "";
+  return [instructions, skillsLine, taskPrompt(input)]
+    .filter((section) => section.length > 0)
+    .join("\n\n");
+}
 
 function failure(code: OrchestratorMcpFailure["code"], message: string): OrchestratorMcpFailure {
   return new OrchestratorMcpFailure({ code, message });
@@ -1308,6 +1338,7 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const continuedFromByTaskId = new Map<NodeId, ThreadId>();
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -1945,6 +1976,14 @@ const make = Effect.gen(function* () {
         instanceId: task.providerInstanceId,
         model: task.model,
       };
+    const childTags = childControls.thread.tags;
+    const presetId = parsePresetThreadTag(childTags);
+    const readOnlyFlag = hasReadOnlyThreadTag(childTags);
+    const relayNeededFlag = hasRelayNeededThreadTag(childTags);
+    const relayIdx = parseRelayIndexThreadTag(childTags);
+    const continuedFromThreadId = continuedFromByTaskId.get(task.id);
+    const quotaFallbackFlag = hasQuotaFallbackThreadTag(childTags);
+    const quotaFallbackModel = parseQuotaFallbackModelThreadTag(childTags);
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -1984,6 +2023,17 @@ const make = Effect.gen(function* () {
           ? null
           : pendingTaskApproval(childControls, task.id, childRun),
       waitTimedOut,
+      ...(presetId === undefined ? {} : { presetId }),
+      ...(presetId !== undefined || readOnlyFlag ? { readOnly: readOnlyFlag } : {}),
+      ...(presetId !== undefined || relayIdx !== undefined || relayNeededFlag
+        ? { relayNeeded: relayNeededFlag }
+        : {}),
+      ...(relayIdx === undefined ? {} : { relayIndex: relayIdx }),
+      ...(continuedFromThreadId === undefined ? {} : { continuedFromThreadId }),
+      ...(presetId !== undefined || quotaFallbackFlag
+        ? { quotaFallbackUsed: quotaFallbackFlag }
+        : {}),
+      ...(quotaFallbackModel === undefined ? {} : { quotaFallbackModel }),
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
@@ -2844,9 +2894,80 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      const preset =
+        input.presetId === undefined
+          ? undefined
+          : yield* serverSettings.getSettings.pipe(
+              Effect.mapError(() =>
+                failure("orchestration_error", "Unable to read server settings."),
+              ),
+              Effect.flatMap((settings) => {
+                const found = (settings.agentPresets ?? []).find(
+                  (candidate) => candidate.id === input.presetId,
+                );
+                return found === undefined
+                  ? Effect.fail(
+                      failure("invalid_request", `Agent preset "${input.presetId}" was not found.`),
+                    )
+                  : Effect.succeed(found);
+              }),
+            );
+      const effectiveTarget: OrchestratorMcpTarget | undefined =
+        input.target ??
+        (preset === undefined
+          ? undefined
+          : {
+              providerInstanceId: preset.modelSelection.instanceId,
+              model: preset.modelSelection.model,
+              ...(preset.modelSelection.options ? { options: preset.modelSelection.options } : {}),
+            });
+      const relaySource =
+        input.continueFromThreadId === undefined
+          ? undefined
+          : yield* threadManagement
+              .getThreadShell(input.continueFromThreadId)
+              .pipe(Effect.mapError(threadManagementFailure));
+      if (
+        input.continueFromThreadId !== undefined &&
+        (relaySource == null ||
+          relaySource.deletedAt !== null ||
+          relaySource.projectId !== parent.thread.projectId ||
+          relaySource.lineage.parentThreadId !== parent.thread.id)
+      ) {
+        return yield* failure(
+          "invalid_request",
+          `Relay source thread ${input.continueFromThreadId} is unavailable in this project.`,
+        );
+      }
+      const nextRelayIndex =
+        relaySource == null ? 0 : (parseRelayIndexThreadTag(relaySource.tags) ?? 0) + 1;
+      const relayIndex = input.relayIndex ?? nextRelayIndex;
+      if (
+        !Number.isInteger(relayIndex) ||
+        relayIndex < 0 ||
+        relayIndex > 3 ||
+        (relaySource != null && relayIndex !== nextRelayIndex)
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "The relay index must advance by one and cannot exceed three.",
+        );
+      }
+      const readOnly =
+        preset?.readOnly === true ||
+        hasReadOnlyThreadTag(parent.thread.tags) ||
+        hasReadOnlyThreadTag(relaySource?.tags);
+      const inheritedRelayRoot =
+        relaySource == null
+          ? undefined
+          : (parseRelayRootThreadTag(relaySource.tags) ?? input.continueFromThreadId);
+      const inheritedWorktree =
+        !readOnly && relaySource != null && relaySource.worktreePath !== null
+          ? { worktreePath: relaySource.worktreePath, branch: relaySource.branch }
+          : undefined;
       const target = yield* resolveTargetRechecking({
         parent,
-        target: input.target,
+        target: effectiveTarget,
         providers,
         cwd: yield* parentWorkspaceCwd(parent),
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
@@ -2856,12 +2977,16 @@ const make = Effect.gen(function* () {
         input.runtimeMode,
         target,
       );
-      const interactionMode = yield* resolveInteractionMode(
-        parent.thread.interactionMode,
-        input.interactionMode,
-      );
+      const interactionMode = readOnly
+        ? "plan"
+        : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
-      if (input.isolation === "worktree" && !isRetryOfAcceptedDelegation) {
+      if (
+        !readOnly &&
+        inheritedWorktree === undefined &&
+        input.isolation === "worktree" &&
+        !isRetryOfAcceptedDelegation
+      ) {
         const project = yield* requireProject(parent.thread.projectId);
         const base = yield* gitDriver
           .resolveCommit({
@@ -2891,6 +3016,16 @@ const make = Effect.gen(function* () {
         workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
       }
       const parentNodeId = parentRun.rootNodeId;
+      const configured =
+        readOnly || preset !== undefined || relaySource != null || input.relayIndex !== undefined;
+      const sharedCheckout = inheritedWorktree ?? parent.thread;
+      if (configured && workspaceStrategy === undefined) {
+        const branch = sharedCheckout.branch == null ? {} : { branch: sharedCheckout.branch };
+        workspaceStrategy =
+          sharedCheckout.worktreePath == null
+            ? { type: "root", ...branch }
+            : { type: "existing_worktree", worktreePath: sharedCheckout.worktreePath, ...branch };
+      }
       // The command commits the child's preparing run, which only this call
       // prepares, so a caller that goes away must not stop it in between.
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -2907,7 +3042,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
-              task: taskPrompt(input),
+              task: mergePresetTaskPrompt(preset, input),
               ...(input.title === undefined ? {} : { title: input.title }),
               modelSelection: target.modelSelection,
               runtimeMode,
@@ -2941,20 +3076,103 @@ const make = Effect.gen(function* () {
           }
           const taskId = taskEvent.event.payload.id;
           const childThreadId = taskEvent.event.payload.childThreadId;
+          if (input.continueFromThreadId !== undefined) {
+            continuedFromByTaskId.set(taskId, input.continueFromThreadId);
+          }
           const childRunEvent = result.storedEvents.find(
             (stored) =>
               stored.event.type === "run.created" && stored.event.threadId === childThreadId,
           );
+          const childRun =
+            childRunEvent?.event.type === "run.created" ? childRunEvent.event.payload : undefined;
+          const preparation = childRun?.workspacePreparation;
           if (
             childThreadId !== null &&
-            childRunEvent?.event.type === "run.created" &&
-            childRunEvent.event.payload.workspacePreparation !== undefined
+            configured &&
+            (!isRetryOfAcceptedDelegation || preparation !== undefined)
           ) {
-            yield* threadLaunch.prepareRun({
-              commandId,
-              threadId: childThreadId,
-              runId: childRunEvent.event.payload.id,
-            });
+            if (preparation !== undefined && preparation.type !== "worktree") {
+              yield* threadManagement
+                .dispatch({
+                  type: "thread.metadata.update",
+                  commandId: stableCommandId({
+                    scope,
+                    requestKey: key,
+                    operation: "delegate-task-inherit-worktree",
+                  }),
+                  threadId: childThreadId,
+                  worktreePath:
+                    preparation.type === "existing_worktree" ? preparation.worktreePath : null,
+                  branch: preparation.branch ?? null,
+                })
+                .pipe(Effect.mapError(threadManagementFailure));
+            }
+            const tagsToApply = [
+              ...(preset === undefined ? [] : [formatPresetThreadTag(preset.id)]),
+              ...(readOnly ? [THREAD_TAG_READ_ONLY] : []),
+              ...(preset?.maxContextTokens != null
+                ? [formatMaxContextTokensThreadTag(preset.maxContextTokens)]
+                : []),
+              ...(preset === undefined
+                ? []
+                : [formatMaxTurnsFallbackThreadTag(preset.maxTurnsFallback)]),
+              ...(preset !== undefined ||
+              input.continueFromThreadId !== undefined ||
+              input.relayIndex !== undefined
+                ? [
+                    formatRelayRootThreadTag(inheritedRelayRoot ?? childThreadId),
+                    formatRelayIndexThreadTag(relayIndex),
+                  ]
+                : []),
+            ];
+            for (const [tagIndex, tag] of tagsToApply.entries()) {
+              yield* threadManagement
+                .dispatch({
+                  type: "thread.tag.set",
+                  commandId: stableCommandId({
+                    scope,
+                    requestKey: key,
+                    operation: `delegate-task-tag:${tagIndex}`,
+                  }),
+                  threadId: childThreadId,
+                  tag,
+                  tagged: true,
+                })
+                .pipe(Effect.mapError(threadManagementFailure));
+            }
+          }
+          if (childThreadId !== null && childRun && preparation) {
+            if (relaySource != null && hasRelayNeededThreadTag(relaySource.tags)) {
+              yield* threadManagement
+                .dispatch({
+                  type: "thread.tag.set",
+                  commandId: stableCommandId({
+                    scope,
+                    requestKey: key,
+                    operation: "delegate-task-relay-accepted",
+                  }),
+                  threadId: relaySource.id,
+                  tag: THREAD_TAG_RELAY_NEEDED,
+                  tagged: false,
+                })
+                .pipe(Effect.mapError(threadManagementFailure));
+            }
+            if (configured && preparation.type !== "worktree") {
+              yield* threadManagement
+                .dispatch({
+                  type: "prepared-run.release",
+                  commandId: CommandId.make(`${commandId}:release`),
+                  threadId: childThreadId,
+                  runId: childRun.id,
+                })
+                .pipe(Effect.mapError(threadManagementFailure));
+            } else {
+              yield* threadLaunch.prepareRun({
+                commandId,
+                threadId: childThreadId,
+                runId: childRun.id,
+              });
+            }
           }
           return yield* input.mode === "wait"
             ? awaitTask(scope, taskId, key, input.timeoutMs, restore)

@@ -1025,7 +1025,7 @@ export const ManageLocalSkillsRequest = Schema.Struct({
   environmentId: Schema.String,
   cwd: Schema.String,
   provider: Schema.optional(Schema.NullOr(Schema.String)),
-  action: Schema.Literals(["list", "enable", "disable", "trash"]),
+  action: Schema.Literals(["list", "enable", "disable", "trash", "detail", "reveal"]),
   skills: Schema.optional(Schema.Array(DesktopManageSkillsSkill)),
   skill: Schema.optional(DesktopManageSkillsSkill),
 });
@@ -1038,10 +1038,26 @@ export const DesktopManagedSkillRow = Schema.Struct({
   scope: Schema.String,
   manageable: Schema.Boolean,
   canToggle: Schema.Boolean,
+  updatedAtMs: Schema.optional(Schema.Number),
 });
 export type DesktopManagedSkillRow = typeof DesktopManagedSkillRow.Type;
+export const DesktopSkillDetail = Schema.Struct({
+  name: Schema.String,
+  agentId: Schema.optional(Schema.String),
+  description: Schema.String,
+  enabled: Schema.Boolean,
+  rawContent: Schema.String,
+  bodyMarkdown: Schema.String,
+  skillDirPath: Schema.optional(Schema.String),
+  updatedAtMs: Schema.optional(Schema.Number),
+  bundledFiles: Schema.Array(Schema.String),
+  scopeLabel: Schema.optional(Schema.String),
+});
+export type DesktopSkillDetail = typeof DesktopSkillDetail.Type;
+export type SkillDetailPayload = DesktopSkillDetail;
 export const ManageLocalSkillsResult = Schema.Union([
   Schema.Array(DesktopManagedSkillRow),
+  DesktopSkillDetail,
   Schema.Boolean,
   Schema.Null,
 ]);

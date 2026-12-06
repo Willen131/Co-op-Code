@@ -1,4 +1,8 @@
 import {
+  EnvironmentId,
+  formatQuotaFallbackModelThreadTag,
+  formatRelayIndexThreadTag,
+  formatRelayRootThreadTag,
   MessageId,
   NodeId,
   PlanId,
@@ -6,15 +10,23 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
+  THREAD_TAG_QUOTA_FALLBACK,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2PlanStep,
+  type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
 } from "@coop-code/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
-import { indexTaskProgress, taskActivityStatus } from "./taskProgress.logic";
+import {
+  deriveTaskPlanState,
+  groupRelayDelegatedSubagents,
+  indexTaskProgress,
+  isPlanManagementTool,
+  taskActivityStatus,
+} from "./taskProgress.logic";
 
 const threadId = ThreadId.make("thread");
 const runId = RunId.make("run");
@@ -664,4 +676,323 @@ describe("task progress", () => {
       );
     },
   );
+});
+
+describe("multi-source task plan normalization", () => {
+  function dynamicTool(
+    id: string,
+    time: number,
+    toolName: string,
+    input: unknown,
+    extra: Partial<Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }>> = {},
+  ): Extract<OrchestrationV2TurnItem, { type: "dynamic_tool" }> {
+    return {
+      ...base(id, time),
+      type: "dynamic_tool",
+      toolName,
+      input,
+      ...extra,
+    };
+  }
+
+  it("identifies plan management tool names and prefixed variants case-insensitively", () => {
+    for (const name of [
+      "TodoWrite",
+      "TaskCreate",
+      "TaskUpdate",
+      "TaskList",
+      "update_plan",
+      "task_plan",
+      "coop-code-direct/task_plan",
+      "mcp__coop-code__task_plan",
+      "coop-code:task_plan",
+      "COOP-CODE-DIRECT/TASK_PLAN",
+      "mcp__claude__TodoWrite",
+      "functions.update_plan",
+    ]) {
+      expect(isPlanManagementTool(name)).toBe(true);
+    }
+    for (const name of [null, undefined, "", "read_file", "my_task_plan", "api_delegate"]) {
+      expect(isPlanManagementTool(name)).toBe(false);
+    }
+  });
+
+  it("merges task_plan updates by id or 1-based index and filters plan tools from activities", () => {
+    const create = dynamicTool("tp-1", 10, "coop-code-direct/task_plan", {
+      mode: "replace",
+      steps: [
+        { title: "Inspect schema", status: "in_progress" },
+        { title: "Update parser", status: "pending" },
+      ],
+    });
+    const merge = dynamicTool(
+      "tp-2",
+      20,
+      "mcp__coop-code__task_plan",
+      {
+        mode: "merge",
+        steps: [
+          { id: "1", status: "completed" },
+          { id: "2", status: "in_progress", detail: "Editing taskProgress.logic.ts" },
+        ],
+      },
+      { status: "running" },
+    );
+    const progress = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run],
+        subagents: [],
+        nodes: [node("tp-1"), node("tp-2")],
+        turnItems: [create, merge],
+      },
+      "showAll",
+    ).forRun(runId, "running", null);
+    expect(progress?.activity).toBeNull();
+    expect(progress?.plan?.steps).toEqual([
+      { id: "1", title: "Inspect schema", status: "completed" },
+      {
+        id: "2",
+        title: "Update parser",
+        detail: "Editing taskProgress.logic.ts",
+        status: "in_progress",
+      },
+    ]);
+  });
+
+  it("normalizes TodoWrite, todo_list snapshots, TaskCreate/TaskUpdate, and Codex update_plan", () => {
+    const todoWrite = deriveTaskPlanState({
+      turnItems: [
+        dynamicTool("tw-1", 10, "TodoWrite", {
+          todos: [
+            { id: "t1", content: "Read config", status: "completed" },
+            { id: "t2", content: "Apply patch", status: "running", activeForm: "Applying patch" },
+          ],
+        }),
+      ],
+    });
+    expect(todoWrite.steps).toEqual([
+      { id: "t1", title: "Read config", status: "completed" },
+      { id: "t2", title: "Apply patch", activeForm: "Applying patch", status: "in_progress" },
+    ]);
+
+    const fromSnapshot = deriveTaskPlanState({
+      turnItems: [snapshot("snap-1", 12, [first, second])],
+    });
+    expect(fromSnapshot.steps).toEqual([
+      { id: "a", title: "Inspect", status: "in_progress" },
+      { id: "b", title: "Verify", status: "pending" },
+    ]);
+
+    const taskLifecycle = deriveTaskPlanState({
+      turnItems: [
+        dynamicTool("tc-1", 10, "TaskCreate", { subject: "Draft API" }),
+        dynamicTool("tc-2", 11, "TaskCreate", { subject: "Drop me" }),
+        dynamicTool("tc-3", 12, "TaskCreate", { subject: "Add tests" }),
+        dynamicTool("tu-1", 13, "TaskUpdate", { taskId: "1", status: "completed" }),
+        dynamicTool("tu-2", 14, "TaskUpdate", { taskId: "2", status: "deleted" }),
+        dynamicTool("tu-3", 15, "TaskUpdate", { taskId: "3", status: "in_progress" }),
+      ],
+    });
+    expect(taskLifecycle.steps).toEqual([
+      { id: "1", title: "Draft API", status: "completed" },
+      { id: "3", title: "Add tests", status: "in_progress" },
+    ]);
+
+    const codexPlan = deriveTaskPlanState({
+      turnItems: [
+        dynamicTool("up-1", 10, "update_plan", {
+          plan: [
+            { step: "Audit diff", status: "completed" },
+            { step: "Run vitest", status: "in_progress" },
+          ],
+        }),
+      ],
+    });
+    expect(codexPlan.steps).toEqual([
+      { id: "1", title: "Audit diff", status: "completed" },
+      { id: "2", title: "Run vitest", status: "in_progress" },
+    ]);
+  });
+
+  it("falls back to multi-way api_delegate/expert_api_activity only when >=2 exist without explicit plan", () => {
+    const delegateA = dynamicTool(
+      "del-1",
+      10,
+      "coop-code-direct/api_delegate",
+      { display_title: "Research backend" },
+      { status: "completed" },
+    );
+    const delegateB = dynamicTool("del-2", 11, "expert_api_activity", "reasoning_delta", {
+      status: "failed",
+      expertTitle: "Audit frontend",
+    });
+    const delegateC = dynamicTool(
+      "del-3",
+      12,
+      "api_delegate",
+      { title: "Benchmark runtime" },
+      { status: "running" },
+    );
+    expect(deriveTaskPlanState({ turnItems: [delegateA] }).steps).toEqual([]);
+    expect(deriveTaskPlanState({ turnItems: [delegateA, delegateB, delegateC] }).steps).toEqual([
+      { id: "del-1", title: "Research backend", status: "completed" },
+      { id: "del-2", title: "Audit frontend", status: "failed" },
+      { id: "del-3", title: "Benchmark runtime", status: "in_progress" },
+    ]);
+  });
+
+  it("compensates sequential in_progress transitions but preserves explicit concurrent markings", () => {
+    const sequential = deriveTaskPlanState({
+      turnItems: [
+        dynamicTool("s-1", 10, "task_plan", {
+          steps: [
+            { id: "1", title: "Step 1", status: "in_progress" },
+            { id: "2", title: "Step 2", status: "pending" },
+          ],
+        }),
+        dynamicTool("s-2", 20, "task_plan", {
+          mode: "merge",
+          steps: [{ id: "2", status: "in_progress" }],
+        }),
+      ],
+    });
+    expect(sequential.steps.map((s) => s.status)).toEqual(["completed", "in_progress"]);
+
+    const concurrent = deriveTaskPlanState({
+      turnItems: [
+        dynamicTool("c-1", 10, "task_plan", {
+          steps: [
+            { id: "1", title: "Step 1", status: "in_progress" },
+            { id: "2", title: "Step 2", status: "pending" },
+          ],
+        }),
+        dynamicTool("c-2", 20, "task_plan", {
+          mode: "merge",
+          steps: [
+            { id: "1", status: "in_progress" },
+            { id: "2", status: "in_progress" },
+          ],
+        }),
+      ],
+    });
+    expect(concurrent.steps.map((s) => s.status)).toEqual(["in_progress", "in_progress"]);
+  });
+
+  it("auto-closes lingering steps on clean completion but never on failed, interrupted, or streaming runs", () => {
+    const planCalls = [
+      dynamicTool("f-1", 10, "task_plan", {
+        steps: [
+          { id: "1", title: "Inspect logs", status: "completed" },
+          { id: "2", title: "Apply fix", status: "in_progress" },
+          { id: "3", title: "汇报分析结果", status: "pending" },
+        ],
+      }),
+    ];
+    const completed = deriveTaskPlanState({
+      turnItems: planCalls,
+      runStatus: "completed",
+      isStreaming: false,
+      hasFinalAssistantText: true,
+    });
+    expect(completed.steps.map((s) => s.status)).toEqual(["completed", "completed", "completed"]);
+
+    const completedWithoutText = deriveTaskPlanState({
+      turnItems: planCalls,
+      runStatus: "completed",
+      isStreaming: false,
+      hasFinalAssistantText: false,
+    });
+    expect(completedWithoutText.steps.map((s) => s.status)).toEqual([
+      "completed",
+      "completed",
+      "pending",
+    ]);
+
+    for (const badStatus of ["failed", "cancelled", "interrupted"] as const) {
+      const aborted = deriveTaskPlanState({
+        turnItems: planCalls,
+        runStatus: badStatus,
+        isStreaming: false,
+        hasFinalAssistantText: true,
+      });
+      expect(aborted.steps.map((s) => s.status)).toEqual(["completed", "in_progress", "pending"]);
+    }
+
+    const streaming = deriveTaskPlanState({
+      turnItems: planCalls,
+      runStatus: "completed",
+      isStreaming: true,
+      hasFinalAssistantText: true,
+    });
+    expect(streaming.steps.map((s) => s.status)).toEqual(["completed", "in_progress", "pending"]);
+  });
+
+  it("merges relay baton subagents into one row and flags quota fallback chains", () => {
+    const envId = EnvironmentId.make("env-1");
+    const makeSubagent = (
+      id: string,
+      childId: string,
+      status: OrchestrationV2Subagent["status"],
+      title: string | null,
+    ): OrchestrationV2Subagent => ({
+      id: NodeId.make(id),
+      threadId,
+      runId,
+      parentNodeId: root,
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: null,
+      childThreadId: ThreadId.make(childId),
+      nativeTaskRef: null,
+      prompt: "inspect",
+      title,
+      model: "gpt-5",
+      status,
+      result: null,
+      startedAt: at(10),
+      completedAt: status === "completed" ? at(20) : null,
+      updatedAt: at(20),
+    });
+
+    const tagsByChild = new Map<string, readonly string[]>([
+      ["child-baton-0", []],
+      [
+        "child-baton-1",
+        [
+          formatRelayRootThreadTag("child-baton-0"),
+          formatRelayIndexThreadTag(1),
+          THREAD_TAG_QUOTA_FALLBACK,
+          formatQuotaFallbackModelThreadTag("claude-haiku-4-5"),
+        ],
+      ],
+      ["child-independent", []],
+    ]);
+
+    const merged = groupRelayDelegatedSubagents(
+      [
+        makeSubagent("sub-0", "child-baton-0", "completed", "Deep repo audit"),
+        makeSubagent("sub-1", "child-baton-1", "completed", null),
+        makeSubagent("sub-2", "child-independent", "running", "Lint check"),
+      ],
+      envId,
+      (_env, child) => tagsByChild.get(child),
+    );
+
+    expect(merged).toHaveLength(2);
+    expect(merged[0]).toMatchObject({
+      title: "Deep repo audit",
+      relayCount: 2,
+      quotaFallbackUsed: true,
+      quotaFallbackModel: "claude-haiku-4-5",
+    });
+    expect(merged[0]?.primary.childThreadId).toBe(ThreadId.make("child-baton-1"));
+    expect(merged[1]).toMatchObject({
+      title: "Lint check",
+      relayCount: 1,
+      quotaFallbackUsed: false,
+    });
+  });
 });

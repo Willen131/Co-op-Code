@@ -226,7 +226,7 @@ describe("AddProviderInstanceDialog environment routing", () => {
   it("includes the explicitly added default accent color when creating a provider", async () => {
     setup();
     await using _screen = await render(dialog());
-    await click("Show more");
+    await click("ACP Registry");
     await click("Use Kilo Code");
     await act(async () =>
       document
@@ -243,15 +243,19 @@ describe("AddProviderInstanceDialog environment routing", () => {
     });
   });
 
-  it("keeps fx and the ACP Registry under Show more", async () => {
+  it("switches categories to reveal non-recommended drivers and the ACP Registry", async () => {
     setup();
     await using _screen = await render(dialog());
     expect(radio("Codex")).toBeDefined();
+    expect(radio("DeepSeek Harness")).toBeDefined();
+    expect(radio("ZCode")).toBeDefined();
     expect(radio("fx")).toBeUndefined();
     expect(document.body.textContent).not.toContain("Use Kilo Code");
 
-    await click("Show more");
+    await click("ACP Registry");
     button("Use Kilo Code");
+
+    await click("All");
     await act(async () => radio("fx")!.click());
     await click("Next");
     await click("Next");
@@ -263,12 +267,52 @@ describe("AddProviderInstanceDialog environment routing", () => {
     });
   });
 
+  it("configures curated ACP presets with dedicated API key fields and clean instance IDs", async () => {
+    setup();
+    await using _screen = await render(dialog());
+    await click("Domestic");
+    expect(radio("DeepSeek Harness")).toBeDefined();
+    expect(radio("ZCode")).toBeDefined();
+    expect(radio("Codex")).toBeUndefined();
+
+    await act(async () => radio("DeepSeek Harness")!.click());
+    await click("Next");
+    expect(input("#add-provider-label").value).toBe("DeepSeek Harness");
+    expect(input("#add-provider-instance-id").value).toBe("deepseek_harness");
+
+    await click("Next");
+    await type("#add-provider-preset-deepseek-harness-environment-DEEPSEEK_API_KEY", "sk-ds-test");
+    await click("Add instance");
+
+    expect(settingsHooks.mutate).toHaveBeenCalledWith({
+      operation: "create",
+      instanceId: "deepseek_harness",
+      instance: {
+        driver: "acpRegistry",
+        enabled: true,
+        displayName: "DeepSeek Harness",
+        config: {
+          agentId: "deepseek-harness",
+          distribution: "auto",
+        },
+        environment: [
+          {
+            name: "DEEPSEEK_API_KEY",
+            value: "sk-ds-test",
+            sensitive: true,
+          },
+        ],
+      },
+    });
+    expect(actions.onOpenChange).toHaveBeenCalledWith(false);
+  });
+
   it("awaits an atomic create before closing and retains prepared ACP metadata", async () => {
     setup();
     const mutation = deferred<{ readonly _tag: "Success"; readonly value: unknown }>();
     settingsHooks.mutate.mockReturnValueOnce(mutation.promise);
     await using _screen = await render(dialog());
-    await click("Show more");
+    await click("ACP Registry");
     await click("Use Kilo Code");
 
     expect(document.body.textContent).toContain("v4.2.0 · binary");
@@ -300,7 +344,7 @@ describe("AddProviderInstanceDialog environment routing", () => {
   it("creates a local command in the selected environment without a sign-in step", async () => {
     setup();
     await using _screen = await render(dialog());
-    await click("Show more");
+    await click("ACP Registry");
     await click("Use local command");
     await click("Next");
     expect(document.body.textContent).toContain("Executable is required.");

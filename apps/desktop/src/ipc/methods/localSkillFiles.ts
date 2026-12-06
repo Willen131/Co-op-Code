@@ -8,18 +8,70 @@ import {
   DesktopManageSkillsSkill,
   type DesktopManagedSkillRow,
   type DesktopManageSkillsRequest,
+  type DesktopSkillDetail,
 } from "@coop-code/contracts";
 import * as Schema from "effect/Schema";
+
+const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const BUNDLED_FILES_LIMIT = 50;
+const BUNDLED_SCAN_CAP = 500;
+
+function parseSkillMarkdown(rawContent: string) {
+  const match = rawContent.match(FRONTMATTER_PATTERN);
+  const frontmatter = match?.[1] ?? "";
+  const bodyMarkdown = match
+    ? rawContent.slice(match[0].length).trimStart()
+    : rawContent.trimStart();
+  const descMatch = frontmatter.match(/^description\s*:\s*(.+)$/m);
+  let fallbackDescription = descMatch?.[1]?.trim() ?? "";
+  if (
+    (fallbackDescription.startsWith('"') && fallbackDescription.endsWith('"')) ||
+    (fallbackDescription.startsWith("'") && fallbackDescription.endsWith("'"))
+  ) {
+    fallbackDescription = fallbackDescription.slice(1, -1).trim();
+  }
+  return { bodyMarkdown, fallbackDescription };
+}
+
+async function listBundledFiles(skillDirPath: string): Promise<string[]> {
+  const files: string[] = [];
+  const walk = async (currentDir: string, prefix: string, depth: number) => {
+    if (depth > 8 || files.length >= BUNDLED_SCAN_CAP) return;
+    let entries;
+    try {
+      entries = await NodeFSP.readdir(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (files.length >= BUNDLED_SCAN_CAP) break;
+      if (entry.isSymbolicLink()) continue;
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(NodePath.join(currentDir, entry.name), rel, depth + 1);
+      } else if (entry.isFile()) {
+        if (!prefix && /^skill\.md(?:\.coop-disabled)?$/i.test(entry.name)) continue;
+        files.push(rel);
+      }
+    }
+  };
+  await walk(skillDirPath, "", 0);
+  files.sort((a, b) => a.localeCompare(b));
+  return files.slice(0, BUNDLED_FILES_LIMIT);
+}
 
 export function createSkillManager({
   home,
   stateDir,
   trash,
+  reveal,
   confirm = async () => true,
 }: {
   home: string;
   stateDir: string;
   trash: (file: string) => Promise<void>;
+  reveal?: (file: string) => void | Promise<void>;
   confirm?: (
     owner: BrowserWindow | undefined,
     skill: DesktopManageSkillsSkill,
@@ -164,8 +216,17 @@ export function createSkillManager({
         if (!realDisabled || !isWithinRoot(realDisabled, realRoot)) return null;
       }
     }
-    return { target, active: !!active, disabled: !!disabled };
+    return { target, linked: !!linked, active: !!active, disabled: !!disabled };
   }
+  const resolveSkillLocation = (
+    file: string,
+    state: { target: string; linked: boolean; active: boolean; disabled: boolean },
+  ) => {
+    const entryPath = state.active ? state.target : state.target + suffix;
+    const actualFile = state.linked ? NodePath.join(entryPath, NodePath.basename(file)) : entryPath;
+    const skillDirPath = state.linked ? entryPath : NodePath.dirname(file);
+    return { actualFile, skillDirPath };
+  };
   async function manage(
     { action, cwd, provider, skills, skill }: DesktopManageSkillsRequest,
     owner?: BrowserWindow,
@@ -192,6 +253,12 @@ export function createSkillManager({
             if (state && !state.active && !state.disabled) return null;
             const manageable = !!state && state.active !== state.disabled;
             const enabled = state?.disabled ? false : s.enabled !== false;
+            let updatedAtMs: number | undefined;
+            if (state && (state.active || state.disabled)) {
+              const { actualFile } = resolveSkillLocation(file, state);
+              const fileStat = await stat(actualFile).catch(() => null);
+              if (fileStat) updatedAtMs = fileStat.mtimeMs;
+            }
             return {
               name: s.name,
               path: file,
@@ -200,12 +267,55 @@ export function createSkillManager({
               scope: s.scope ?? "",
               manageable,
               canToggle: manageable && (enabled || !!state?.disabled),
+              ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
             };
           }),
         );
         for (const row of batch) if (row) rows.set(row.path || row.name, row);
       }
       return [...rows.values()];
+    }
+    if (action === "detail") {
+      const file = skill?.path;
+      const state = file && skill ? await inspect(file, roots) : null;
+      if (!file || !skill || !state || (!state.active && !state.disabled)) return null;
+      const { actualFile, skillDirPath } = resolveSkillLocation(file, state);
+      let rawContent: string;
+      let fileStat;
+      try {
+        [rawContent, fileStat] = await Promise.all([
+          NodeFSP.readFile(actualFile, "utf8"),
+          stat(actualFile),
+        ]);
+      } catch {
+        return null;
+      }
+      const { bodyMarkdown, fallbackDescription } = parseSkillMarkdown(rawContent);
+      const bundledFiles = await listBundledFiles(skillDirPath);
+      const enabled = state.disabled ? false : skill.enabled !== false;
+      const description = skill.shortDescription || skill.description || fallbackDescription;
+      const detail: DesktopSkillDetail = {
+        name: skill.name,
+        ...(provider ? { agentId: provider } : {}),
+        description,
+        enabled,
+        rawContent,
+        bodyMarkdown,
+        skillDirPath,
+        ...(fileStat ? { updatedAtMs: fileStat.mtimeMs } : {}),
+        bundledFiles,
+        ...(skill.scope ? { scopeLabel: skill.scope } : {}),
+      };
+      return detail;
+    }
+    if (action === "reveal") {
+      const file = skill?.path;
+      const state = file && skill ? await inspect(file, roots) : null;
+      if (!file || !skill || !state || (!state.active && !state.disabled)) return false;
+      const { actualFile } = resolveSkillLocation(file, state);
+      if (!(await stat(actualFile))) return false;
+      await reveal?.(actualFile);
+      return true;
     }
     const file = skill?.path;
     const state = file && skill && !protectedScope(skill) ? await inspect(file, roots) : null;

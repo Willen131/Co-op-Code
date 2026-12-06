@@ -11,6 +11,7 @@ import {
   TrimmedNonEmptyString,
 } from "./baseSchemas.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { AgentPresetId } from "./agentPreset.ts";
 import {
   OrchestrationV2Actor,
   OrchestrationV2CreationSource,
@@ -190,12 +191,23 @@ const ScheduledTaskUpsertWebhookSchedule = Schema.Struct({
     "Run per webhook request. Prompt can use {{body.path}}, {{headers.name}}, {{query.name}}, {{body}}, {{request}}.",
 });
 
+export const ScheduledTaskLocalEventKind = Schema.Literal("git.commit");
+export type ScheduledTaskLocalEventKind = typeof ScheduledTaskLocalEventKind.Type;
+
+export const DEFAULT_SCHEDULED_TASK_IDLE_DELAY_SECONDS = 60;
+
+const ScheduledTaskLocalEventSchedule = Schema.Struct({
+  type: Schema.Literal("local_event"),
+  event: ScheduledTaskLocalEventKind,
+});
+
 /** Accept legacy sub-minute schedules so users can still manage them. */
 export const ScheduledTaskSchedule = Schema.Union([
   ScheduledTaskIntervalSchedule,
   ScheduledTaskFixedTimeSchedule,
   ScheduledTaskOnceSchedule,
   ScheduledTaskWebhookSchedule,
+  ScheduledTaskLocalEventSchedule,
 ]);
 export type ScheduledTaskSchedule = typeof ScheduledTaskSchedule.Type;
 
@@ -211,6 +223,7 @@ export const ScheduledTaskUpsertSchedule = Schema.Union([
   ScheduledTaskFixedTimeSchedule,
   ScheduledTaskOnceSchedule,
   ScheduledTaskUpsertWebhookSchedule,
+  ScheduledTaskLocalEventSchedule,
 ]);
 export type ScheduledTaskUpsertSchedule = typeof ScheduledTaskUpsertSchedule.Type;
 
@@ -261,6 +274,10 @@ export const ScheduledTask = Schema.Struct({
   lastRunError: Schema.NullOr(Schema.String),
   runCount: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   webhook: Schema.optional(ScheduledTaskWebhookEndpoint),
+  presetId: Schema.optional(Schema.NullOr(AgentPresetId)),
+  localEventKind: Schema.optional(Schema.NullOr(ScheduledTaskLocalEventKind)),
+  silentOnPass: Schema.optional(Schema.Boolean),
+  idleDelaySeconds: Schema.optional(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0))),
   /** Why the task cannot run regardless of `enabled`, such as a managed policy refusing webhooks. */
   blockedByPolicy: Schema.optionalKey(Schema.String),
 });
@@ -294,6 +311,12 @@ export const ScheduledTaskUpsertInput = Schema.Struct({
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  presetId: Schema.optional(Schema.NullOr(AgentPresetId)),
+  localEventKind: Schema.optional(Schema.NullOr(ScheduledTaskLocalEventKind)),
+  silentOnPass: Schema.optional(Schema.Boolean),
+  idleDelaySeconds: Schema.optional(
+    Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3600 })),
+  ),
   createdBy: Schema.optional(OrchestrationV2Actor),
   creationSource: Schema.optional(OrchestrationV2CreationSource),
 });

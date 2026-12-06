@@ -7,6 +7,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   PlanId,
   ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
   ThreadId,
   TurnItemId,
@@ -29,6 +30,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
+import * as layoutStorage from "~/components/sidebar/threadSidebarFusion.storage";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
@@ -524,6 +526,8 @@ function holdRpc<Input>(method: string, end: Effect.Effect<never, Error>) {
   return { calls, release, [Symbol.dispose]: () => answer[Symbol.dispose]() };
 }
 
+vi.mock("~/components/sidebar/threadSidebarFusion.storage", { spy: true });
+
 // The socket is the only fake layer; see test/appScenarios.renders.tsx.
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
   const [actual, { fakeDriver }, Layer] = await Promise.all([
@@ -540,6 +544,7 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
 }));
 
 it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
+  using _layout = vi.spyOn(layoutStorage, "readSidebarLayoutMode").mockReturnValue("status_stream");
   appAtomRegistry.reset();
   const style = document.createElement("style");
   style.textContent = stylesheet;
@@ -894,6 +899,70 @@ it("opens the thread actions menu for an older settled thread the shell leaves o
   await expect
     .element(page.getByRole("menuitem", { name: "Rename thread" }), { timeout: 5_000 })
     .toBeVisible();
+});
+
+it("opens presets from chat and reaches Appearance through General settings", async () => {
+  appAtomRegistry.reset();
+  using _registry = { [Symbol.dispose]: () => appAtomRegistry.reset() };
+  const style = document.head.appendChild(document.createElement("style"));
+  style.textContent = stylesheet;
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  const thread = threadWithHistory("preset-navigation", 1);
+  using _environment = installFakeEnvironment([thread], {
+    settings: {
+      agentPresets: [
+        {
+          id: "review",
+          name: "Code Review",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          readOnly: true,
+          maxContextTokens: null,
+          maxTurnsFallback: 15,
+          instructions: "",
+        },
+      ],
+    },
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  await page.viewport(1400, 900);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect
+    .element(
+      page.getByText(
+        "Ask anything. @ files, $ skills, / commands, & choose a model, * use a preset",
+        { exact: true },
+      ),
+    )
+    .toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  await editor.click();
+  await userEvent.keyboard("*rev");
+  const menu = page.getByRole("listbox", { name: "Agent presets" });
+  await expect
+    .element(menu.getByText("*Code Review", { exact: true }))
+    .toHaveTextContent("*Code Review");
+  await expect.element(page.getByRole("option", { name: /Code Review/ })).toBeVisible();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(editor.getByText("*Code Review", { exact: true })).toBeVisible();
+  await page.getByRole("link", { name: "Presets", exact: true }).click();
+  await expect
+    .element(page.getByRole("heading", { name: "Agent presets", exact: true }))
+    .toBeVisible();
+  expect(router.state.location.pathname).toBe("/settings/presets");
+  await page.getByRole("button", { name: "General & appearance", exact: true }).click();
+  await page.getByRole("link", { name: "Appearance", exact: true }).click();
+  await expect.element(page.getByRole("heading", { name: "Interface", exact: true })).toBeVisible();
+  expect(router.state.location.pathname).toBe("/settings/appearance");
 });
 
 it("retains each thread's diff selection when returning from another thread or Settings", async () => {

@@ -39,7 +39,7 @@ export default function PreviewImageContent(props: {
   if (failed) return <FileSurfaceFailure message={gt("Unable to load image.")} />;
   return (
     <>
-      <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-1 text-xs text-muted-foreground">
+      <div className="file-panel-toolbar flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border/60 px-3 py-1 text-xs text-muted-foreground">
         <span className="tabular-nums">
           {natural.width
             ? `${natural.width.toLocaleString()} × ${natural.height.toLocaleString()}`
@@ -77,7 +77,7 @@ export default function PreviewImageContent(props: {
           </FileSurfaceAction>
         </div>
       </div>
-      <div ref={ref} className="min-h-0 flex-1 overflow-auto">
+      <div ref={ref} className="min-h-0 flex-1 overflow-auto bg-muted/30">
         <div
           className="flex min-h-full min-w-full items-center justify-center p-4"
           style={{

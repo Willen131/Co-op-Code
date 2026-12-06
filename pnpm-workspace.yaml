@@ -58,7 +58,7 @@ catalog:
   undici: 8.12.4
   vite: npm:@voidzero-dev/vite-plus-core@1.4.0
   vite-plus: 1.4.0
-  ws: 8.22.0
+  ws: 8.23.0
   yaml: ^2.9.0
   # Markdown pipeline: the server counts find matches with the same parser the
   # web renders with, so both must resolve to one version.
@@ -146,6 +146,11 @@ overrides:
   "@types/ws@^8": "catalog:"
   "undici@^8": "catalog:"
   "ws@^8": "catalog:"
+  "ws@^7": 7.5.14
+  "cross-spawn@^7": 7.1.1
+  "terser@^5": 5.51.3
+  "dbus-next>xml2js": 0.6.2
+  "micromark-extension-llm-math>katex": 0.18.10
   vite: "catalog:"
   vite-plus: "catalog:"
   yaml: "catalog:"

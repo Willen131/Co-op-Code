@@ -18,6 +18,7 @@ import {
   CheckIcon,
   ChevronDownIcon,
   Columns2Icon,
+  FileDiffIcon,
   FlaskConicalOffIcon,
   FolderTreeIcon,
   PilcrowIcon,
@@ -28,7 +29,7 @@ import {
   ChevronsUpDownIcon,
 } from "lucide-react";
 import * as Schema from "effect/Schema";
-import { type MouseEvent, useEffect, useRef, useState } from "react";
+import { type MouseEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { useCodeViewFileReveal } from "./diffs/useCodeViewFileReveal";
 import { useCodeViewScrollRestore } from "./diffs/useCodeViewScrollRestore";
 import { useFilesystemReadAccess } from "~/state/filesystem";
@@ -123,6 +124,15 @@ const AUTOMATIC_BASE_REF = "__automatic_base_ref__";
 const DIFF_FILE_TREE_STORAGE_KEY = "coop.diffFileTreeOpen";
 
 const EMPTY_COLLAPSED_DIFF_FILE_KEYS: ReadonlySet<string> = new Set();
+
+function DiffEmptyState({ children }: { children: ReactNode }) {
+  return (
+    <div className="scrollbar-gutter-both flex min-h-0 flex-1 flex-col items-center justify-center-safe gap-2 overflow-auto px-5 py-3 text-center text-xs leading-relaxed text-muted-foreground">
+      <FileDiffIcon aria-hidden className="size-5 shrink-0" />
+      <p className="max-w-sm">{children}</p>
+    </div>
+  );
+}
 
 function DiffFileCollapseToggle({
   filePath,
@@ -852,7 +862,7 @@ export default function DiffPanel({
 
   const headerRow = (
     <>
-      <div className="@container/diff-refs flex min-w-0 flex-1 items-center gap-3 [-webkit-app-region:no-drag]">
+      <div className="file-panel-toolbar @container/diff-refs flex min-w-0 flex-1 items-center gap-3 [-webkit-app-region:no-drag]">
         <DropdownMenu>
           <DropdownMenuTrigger
             render={<Button size="xs" variant="secondary" />}
@@ -1190,7 +1200,7 @@ export default function DiffPanel({
       </div>
       <div
         className={cn(
-          "flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]",
+          "file-panel-toolbar flex shrink-0 items-center gap-1 [-webkit-app-region:no-drag]",
           headerCommitSha !== null && "gap-0",
         )}
       >
@@ -1365,24 +1375,24 @@ export default function DiffPanel({
   return (
     <DiffPanelShell mode={mode} header={headerRow}>
       {!activeThread ? (
-        <div className="flex flex-1 items-center justify-center px-5 text-center text-xs text-muted-foreground/70">
+        <DiffEmptyState>
           <T>Select a thread to inspect turn diffs.</T>
-        </div>
+        </DiffEmptyState>
       ) : !isGitRepo && !toolCallSelection ? (
-        <div className="flex flex-1 items-center justify-center px-5 text-center text-xs text-muted-foreground/70">
+        <DiffEmptyState>
           <T>Turn diffs are unavailable because this project is not a git repository.</T>
-        </div>
+        </DiffEmptyState>
       ) : selectedRunId !== null && orderedTurnDiffSummaries.length === 0 ? (
-        <div className="flex flex-1 items-center justify-center px-5 text-center text-xs text-muted-foreground/70">
+        <DiffEmptyState>
           <T>No completed turns yet.</T>
-        </div>
+        </DiffEmptyState>
       ) : isGitSelection && !canReadFiles ? (
         fileAccess.isPending ? (
           <DiffPanelLoadingState label={gt("Checking file access...")} />
         ) : (
-          <div className="flex flex-1 items-center justify-center px-5 text-center text-xs text-muted-foreground/70">
+          <DiffEmptyState>
             {fileAccess.error ?? gt("This connection cannot read local diffs.")}
-          </div>
+          </DiffEmptyState>
         )
       ) : (
         <>
@@ -1456,13 +1466,11 @@ export default function DiffPanel({
                   }
                 />
               ) : (
-                <div className="flex h-full items-center justify-center px-3 py-2 text-xs text-muted-foreground/70">
-                  <p>
-                    {hasNoNetChanges
-                      ? gt("No net changes in this selection.")
-                      : gt("No patch available for this selection.")}
-                  </p>
-                </div>
+                <DiffEmptyState>
+                  {hasNoNetChanges
+                    ? gt("No net changes in this selection.")
+                    : gt("No patch available for this selection.")}
+                </DiffEmptyState>
               )
             ) : lazySource || renderablePatch?.kind === "files" ? (
               <div className="flex min-h-0 flex-1 overflow-hidden">

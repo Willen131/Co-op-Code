@@ -1,6 +1,17 @@
 import { ThreadId } from "./baseSchemas.ts";
 import { CacheStorageError, CacheStorageId, CacheStorageItem } from "./cacheStorage.ts";
 import {
+  ProjectMemoryError,
+  ProjectMemoryExtractInput,
+  ProjectMemoryExtractResult,
+  ProjectMemoryGetInput,
+  ProjectMemoryGetResult,
+  ProjectMemoryPromoteToGlobalInput,
+  ProjectMemoryPromoteToGlobalResult,
+  ProjectMemorySaveInput,
+  ProjectMemorySaveResult,
+} from "./projectMemory.ts";
+import {
   OrchestrationV2SearchThreadError,
   OrchestrationV2SearchThreadInput,
   OrchestrationV2SearchThreadResult,
@@ -541,6 +552,10 @@ export const WS_METHODS = {
   secretsAnswerRequest: "secrets.answerRequest",
   scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
   scheduledTasksGetWebhookDelivery: "scheduledTasks.getWebhookDelivery",
+  projectMemoriesGet: "projectMemories.get",
+  projectMemoriesSave: "projectMemories.save",
+  projectMemoriesPromoteToGlobal: "projectMemories.promoteToGlobal",
+  projectMemoriesExtractFromThread: "projectMemories.extractFromThread",
 
   pullRequestsList: "pullRequests.list",
   pullRequestsListStats: "pullRequests.listStats",
@@ -2035,6 +2050,33 @@ const WsScheduledTasksSubscribeRpc = Rpc.make(WS_METHODS.scheduledTasksSubscribe
   stream: true,
 });
 
+const WsProjectMemoriesGetRpc = Rpc.make(WS_METHODS.projectMemoriesGet, {
+  payload: ProjectMemoryGetInput,
+  success: ProjectMemoryGetResult,
+  error: Schema.Union([ProjectMemoryError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectMemoriesSaveRpc = Rpc.make(WS_METHODS.projectMemoriesSave, {
+  payload: ProjectMemorySaveInput,
+  success: ProjectMemorySaveResult,
+  error: Schema.Union([ProjectMemoryError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectMemoriesPromoteToGlobalRpc = Rpc.make(WS_METHODS.projectMemoriesPromoteToGlobal, {
+  payload: ProjectMemoryPromoteToGlobalInput,
+  success: ProjectMemoryPromoteToGlobalResult,
+  error: Schema.Union([ProjectMemoryError, EnvironmentAuthorizationError]),
+});
+
+const WsProjectMemoriesExtractFromThreadRpc = Rpc.make(
+  WS_METHODS.projectMemoriesExtractFromThread,
+  {
+    payload: ProjectMemoryExtractInput,
+    success: ProjectMemoryExtractResult,
+    error: Schema.Union([ProjectMemoryError, EnvironmentAuthorizationError]),
+  },
+);
+
 const WsScheduledTasksUpsertRpc = Rpc.make(WS_METHODS.scheduledTasksUpsert, {
   payload: ScheduledTaskUpsertInput,
   success: ScheduledTaskMutationResult,
@@ -2230,6 +2272,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsProjectsCreateFromThreadRpc,
   WsProjectsWriteFileRpc,
   WsProjectsMutateRpc,
+  WsProjectMemoriesGetRpc,
+  WsProjectMemoriesSaveRpc,
+  WsProjectMemoriesPromoteToGlobalRpc,
+  WsProjectMemoriesExtractFromThreadRpc,
   WsShellOpenInEditorRpc,
   WsFilesystemBrowseRpc,
   WsFilesystemGetMetadataRpc,

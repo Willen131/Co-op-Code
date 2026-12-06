@@ -85,6 +85,7 @@ describe("V2 preview upgrade", () => {
         [103, "DeletedThreadIds"],
         [104, "ThreadCleanupOwnership"],
         [105, "MaintenanceIndexes"],
+        [106, "ScheduledTaskSilentChecks"],
       ]);
       assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(yield* sql`SELECT * FROM orchestration_v2_legacy_imports`, imports);
@@ -213,6 +214,7 @@ describe("V2 preview upgrade", () => {
         [103, "DeletedThreadIds"],
         [104, "ThreadCleanupOwnership"],
         [105, "MaintenanceIndexes"],
+        [106, "ScheduledTaskSilentChecks"],
       ]);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
