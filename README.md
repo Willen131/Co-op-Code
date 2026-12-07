@@ -14,6 +14,7 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 
 - Antigravity 子会话的工作以时间线展示，便于查看任务执行过程。
 - 主会话支持通过自然语言按预设名称委派任务。
+- Android 手机端更新至 **1.3.2**：新增有界 Office/ZIP/大文本/图片本地预览与设置页下载队列，加固 Tailscale 私网直连、WebView 同源与文件预览安全，并优化远程 ZIP、OOXML 流式解析与窄屏样式重算性能。
 
 ## v0.1.17 更新
 
@@ -51,9 +52,9 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 | 平台 | 版本 | 下载 |
 | --- | --- | --- |
 | Windows x64 电脑端 | **0.1.18** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.18/Co-op-Code-0.1.18-x64.exe) |
-| Android 手机端 | **1.3.1** | [下载 Android 安装包（APK）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.15/Co-op-Code-Mobile-1.3.1.apk) |
+| Android 手机端 | **1.3.2** | [下载 Android 安装包（APK）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.18/Co-op-Code-Mobile-1.3.2.apk) |
 
-Windows 安装包与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.18/SHA256SUMS.txt) 位于 [v0.1.18 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.18)。Android 安装包和对应校验值见 [v0.1.15 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.15)。
+Windows 安装包、Android 安装包与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.18/SHA256SUMS.txt) 均位于 [v0.1.18 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.18)。
 
 Windows 安装包由本项目自行构建，未使用商业代码签名证书。首次打开时，若 Windows SmartScreen 提示且你已核对下载来源和校验值，可点击「更多信息 → 仍要运行」。Code 模式所用的智能体需要在本机单独安装和配置。
 
