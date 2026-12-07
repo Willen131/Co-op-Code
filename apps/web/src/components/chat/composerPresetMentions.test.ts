@@ -1,15 +1,16 @@
 import { ProviderInstanceId, type AgentPreset } from "@coop-code/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  analyzeComposerPresetSubmission,
   expandComposerPresetDelegationPrompt,
   matchComposerPresetItems,
   resolveComposerPreset,
 } from "./composerPresetMentions";
 
-const PRESETS: readonly AgentPreset[] = [
-  {
-    id: "sec-audit",
-    name: "Security Audit",
+function makePreset(id: string, name: string, overrides: Partial<AgentPreset> = {}): AgentPreset {
+  return {
+    id,
+    name,
     modelSelection: {
       instanceId: ProviderInstanceId.make("claude"),
       model: "claude-sonnet-4-6",
@@ -18,19 +19,38 @@ const PRESETS: readonly AgentPreset[] = [
     maxContextTokens: 64_000,
     maxTurnsFallback: 15,
     instructions: "Focus on auth boundaries.",
-  },
-  {
-    id: "fast-fix",
-    name: "Fast Fix",
+    ...overrides,
+  };
+}
+
+const PRESETS: readonly AgentPreset[] = [
+  makePreset("sec-audit", "Security Audit"),
+  makePreset("fast-fix", "Fast Fix", {
     modelSelection: {
       instanceId: ProviderInstanceId.make("codex"),
       model: "gpt-5.4",
     },
     readOnly: false,
     maxContextTokens: null,
-    maxTurnsFallback: 15,
     instructions: "",
-  },
+  }),
+];
+
+const CN_PRESETS: readonly AgentPreset[] = [
+  makePreset("audit-basic", "代码体检", { instructions: "BASIC_AUDIT_SECRET_INSTRUCTIONS" }),
+  makePreset("ro-audit", "只读代码体检", { instructions: "RO_AUDIT_SECRET_INSTRUCTIONS" }),
+  makePreset("regex-helper", "正则", { instructions: "REGEX_SECRET_INSTRUCTIONS" }),
+  makePreset("test-runner", "测试", { readOnly: false, instructions: "TEST_SECRET_INSTRUCTIONS" }),
+  makePreset("frontend-dev", "前端", { readOnly: false, instructions: "FE_SECRET_INSTRUCTIONS" }),
+  makePreset("sec-audit", "Security Audit", { instructions: "SEC_SECRET_INSTRUCTIONS" }),
+  makePreset("fast-fix", "Fast Fix", {
+    modelSelection: {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5.4",
+    },
+    readOnly: false,
+    instructions: "FAST_SECRET_INSTRUCTIONS",
+  }),
 ];
 
 describe("composerPresetMentions", () => {
@@ -70,5 +90,207 @@ describe("composerPresetMentions", () => {
   it("leaves prompts without known presets untouched", () => {
     const raw = "2 * 3 = 6 and *unknown_token stays plain";
     expect(expandComposerPresetDelegationPrompt(raw, PRESETS)).toBe(raw);
+  });
+
+  it("prefers the longest complete preset name when names share a prefix", () => {
+    const result = analyzeComposerPresetSubmission("用只读代码体检检查当前提交", CN_PRESETS);
+    expect(result.kind).toBe("resolved");
+    if (result.kind !== "resolved") return;
+    expect(result.preset.id).toBe("ro-audit");
+    expect(result.expandedPrompt).toContain('`presetId: "ro-audit"`');
+    expect(result.expandedPrompt).toContain("检查当前提交");
+    expect(result.expandedPrompt).not.toContain("RO_AUDIT_SECRET_INSTRUCTIONS");
+  });
+
+  it("supports quoted names, polite prefixes, case-insensitive English names, and let-action phrases", () => {
+    const quoted = analyzeComposerPresetSubmission(
+      "请帮我用「只读代码体检」预设来 检查当前提交",
+      CN_PRESETS,
+    );
+    expect(quoted.kind).toBe("resolved");
+    if (quoted.kind === "resolved") {
+      expect(quoted.preset.id).toBe("ro-audit");
+      expect(quoted.expandedPrompt.startsWith("检查当前提交\n\n")).toBe(true);
+    }
+
+    const english = analyzeComposerPresetSubmission("用 security audit 检查鉴权", CN_PRESETS);
+    expect(english.kind).toBe("resolved");
+    if (english.kind === "resolved") {
+      expect(english.preset.id).toBe("sec-audit");
+    }
+
+    const letAction = analyzeComposerPresetSubmission("让只读代码体检帮我检查提交", CN_PRESETS);
+    expect(letAction.kind).toBe("resolved");
+    if (letAction.kind === "resolved") {
+      expect(letAction.preset.id).toBe("ro-audit");
+      expect(letAction.expandedPrompt.startsWith("帮我检查提交\n\n")).toBe(true);
+    }
+  });
+
+  it("excludes negations, conditionals, questions, comparisons, and mid-sentence triggers", () => {
+    const blockedCases = [
+      "不要用只读代码体检",
+      "先别用只读代码体检检查",
+      "请不要用只读代码体检检查当前提交",
+      "如果用只读代码体检检查会怎样",
+      "用只读代码体检会改文件吗？",
+      "使用只读代码体检能改代码吗",
+      "用只读代码体检好还是代码体检好？",
+      "用只读代码体检和代码体检有什么区别",
+      "这个预设怎么用",
+      "先解释报错，再用只读代码体检检查",
+      "用不存在的预设检查当前提交",
+    ];
+    for (const prompt of blockedCases) {
+      const result = analyzeComposerPresetSubmission(prompt, CN_PRESETS);
+      expect(result, prompt).toEqual({ kind: "passthrough", expandedPrompt: prompt });
+    }
+  });
+
+  it("prevents unquoted right-boundary hijacking and causative state clauses", () => {
+    const blockedCases = [
+      "用正则表达式提取邮箱",
+      "请使用测试数据验证",
+      "让前端页面居中",
+      "让「前端」页面居中",
+      "让测试通过",
+    ];
+    for (const prompt of blockedCases) {
+      const result = analyzeComposerPresetSubmission(prompt, CN_PRESETS);
+      expect(result, prompt).toEqual({ kind: "passthrough", expandedPrompt: prompt });
+    }
+  });
+
+  it("ignores leading inline code, fenced code blocks, and blockquotes, while tolerating code inside tasks", () => {
+    const ignored = [
+      "`用只读代码体检` 检查一下",
+      "```\n用只读代码体检检查\n```",
+      "> 用只读代码体检检查",
+    ];
+    for (const prompt of ignored) {
+      const result = analyzeComposerPresetSubmission(prompt, CN_PRESETS);
+      expect(result, prompt).toEqual({ kind: "passthrough", expandedPrompt: prompt });
+    }
+
+    const withCodeTask = analyzeComposerPresetSubmission(
+      "用只读代码体检检查：\n```ts\nconst x = ok ? a : b; // 会改文件吗？\n```",
+      CN_PRESETS,
+    );
+    expect(withCodeTask.kind).toBe("resolved");
+  });
+
+  it("keeps explicit *preset and preset:<id> behavior and resolves coexistence priority", () => {
+    const starOnly = analyzeComposerPresetSubmission("*只读代码体检 检查当前提交", CN_PRESETS);
+    expect(starOnly.kind).toBe("passthrough");
+    if (starOnly.kind === "passthrough") {
+      expect(starOnly.expandedPrompt).toContain("*只读代码体检 检查当前提交");
+      expect(starOnly.expandedPrompt).toContain('`presetId: "ro-audit"`');
+    }
+
+    const canonicalOnly = analyzeComposerPresetSubmission(
+      "preset:ro-audit 检查当前提交",
+      CN_PRESETS,
+    );
+    expect(canonicalOnly.kind).toBe("passthrough");
+    if (canonicalOnly.kind === "passthrough") {
+      expect(canonicalOnly.expandedPrompt).toContain("*只读代码体检 检查当前提交");
+      expect(canonicalOnly.expandedPrompt).toContain('`presetId: "ro-audit"`');
+    }
+
+    const sameCoexist = analyzeComposerPresetSubmission(
+      "用只读代码体检 preset:ro-audit 检查提交",
+      CN_PRESETS,
+    );
+    expect(sameCoexist.kind).toBe("resolved");
+    if (sameCoexist.kind === "resolved") {
+      expect(sameCoexist.expandedPrompt.match(/delegate_task/g)).toHaveLength(1);
+      expect(sameCoexist.expandedPrompt).toContain('`presetId: "ro-audit"`');
+    }
+
+    const diffCoexist = analyzeComposerPresetSubmission(
+      "用只读代码体检 preset:fast-fix 检查提交",
+      CN_PRESETS,
+    );
+    expect(diffCoexist.kind).toBe("passthrough");
+    if (diffCoexist.kind === "passthrough") {
+      expect(diffCoexist.expandedPrompt.match(/delegate_task/g)).toHaveLength(1);
+      expect(diffCoexist.expandedPrompt).toContain('`presetId: "fast-fix"`');
+      expect(diffCoexist.expandedPrompt).not.toContain('`presetId: "ro-audit"`');
+    }
+  });
+
+  it("preserves @file, $skill, model override, and multiline text losslessly without preset instructions", () => {
+    const prompt = [
+      "请用「只读代码体检」预设来 @src/app.ts $owasp model:codex/gpt-5.4-mini",
+      "检查鉴权边界",
+      "并给出修复建议",
+    ].join("\n");
+    const result = analyzeComposerPresetSubmission(prompt, CN_PRESETS);
+    expect(result.kind).toBe("resolved");
+    if (result.kind !== "resolved") return;
+    expect(result.preset.id).toBe("ro-audit");
+    expect(result.expandedPrompt).toContain(
+      "@src/app.ts $owasp model:codex/gpt-5.4-mini\n检查鉴权边界\n并给出修复建议",
+    );
+    expect(result.expandedPrompt).toContain('`presetId: "ro-audit"`');
+    expect(result.expandedPrompt).toContain(
+      '`target: { providerInstanceId: "codex", model: "gpt-5.4-mini" }`',
+    );
+    expect(result.expandedPrompt).toContain('`skills: ["owasp"]`');
+    expect(result.expandedPrompt).not.toContain("RO_AUDIT_SECRET_INSTRUCTIONS");
+  });
+
+  it("returns ambiguous for duplicate preset names and resolves once selectedPresetId is chosen", () => {
+    const duplicates: readonly AgentPreset[] = [
+      makePreset("ro-claude", "只读代码体检"),
+      makePreset("ro-codex", "只读代码体检", {
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "gpt-5.4",
+        },
+        readOnly: false,
+      }),
+    ];
+
+    const ambiguous = analyzeComposerPresetSubmission("用只读代码体检检查当前提交", duplicates);
+    expect(ambiguous.kind).toBe("ambiguous");
+    if (ambiguous.kind === "ambiguous") {
+      expect(ambiguous.presetName).toBe("只读代码体检");
+      expect(ambiguous.candidates.map((preset) => preset.id)).toEqual(["ro-claude", "ro-codex"]);
+    }
+
+    const resolved = analyzeComposerPresetSubmission("用只读代码体检检查当前提交", duplicates, {
+      selectedPresetId: "ro-codex",
+    });
+    expect(resolved.kind).toBe("resolved");
+    if (resolved.kind === "resolved") {
+      expect(resolved.preset.id).toBe("ro-codex");
+      expect(resolved.expandedPrompt).toContain('`presetId: "ro-codex"`');
+    }
+  });
+
+  it("blocks missing tasks unless an inline @file mention or attachment is present", () => {
+    expect(analyzeComposerPresetSubmission("请用只读代码体检", CN_PRESETS)).toEqual({
+      kind: "missing-task",
+      presetName: "只读代码体检",
+    });
+
+    const withFileMention = analyzeComposerPresetSubmission(
+      "请用只读代码体检 @src/app.ts",
+      CN_PRESETS,
+    );
+    expect(withFileMention.kind).toBe("resolved");
+    if (withFileMention.kind === "resolved") {
+      expect(withFileMention.expandedPrompt).toContain("@src/app.ts");
+      expect(withFileMention.expandedPrompt).toContain('`presetId: "ro-audit"`');
+    }
+
+    const withAttachment = analyzeComposerPresetSubmission("请用只读代码体检", CN_PRESETS, {
+      hasAttachments: true,
+    });
+    expect(withAttachment.kind).toBe("resolved");
+    if (withAttachment.kind === "resolved") {
+      expect(withAttachment.expandedPrompt).toContain('`presetId: "ro-audit"`');
+    }
   });
 });

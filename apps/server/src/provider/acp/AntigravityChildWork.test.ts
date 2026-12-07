@@ -38,12 +38,14 @@ const read = (
     readonly title: string | null;
     readonly prompt: string;
   }> = [],
+  subagentStatus?: string,
 ) =>
   readAntigravityChildWork({
     profileDirectory,
     rootSessionId: ROOT,
     nativeTaskId,
     launch,
+    ...(subagentStatus !== undefined ? { subagentStatus } : {}),
     siblings,
   });
 
@@ -224,17 +226,18 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         step_index: 0,
         type: "VIEW_FILE",
         status: "DONE",
-        content: "x".repeat(10_000),
+        content: "x".repeat(20_000),
       });
       const { profile } = yield* makeProfile({
         steps: autoApproved,
-        transcript: `${Array.from({ length: 40 }, () => filler).join("\n")}\n${JSON.stringify(transcriptLines[3])}\n`,
+        transcript: `${Array.from({ length: 20 }, () => filler).join("\n")}\n${JSON.stringify(transcriptLines[3])}\n`,
       });
       const [child] = yield* read(profile, `${ROOT}:1`);
       expect(child?.truncated).toBe(true);
-      expect(child?.steps?.length).toBeLessThan(40);
+      expect(child?.steps?.length).toBeLessThan(20);
       expect(child?.steps?.at(-1)?.text).toBe("marker 4242 found");
-      expect(child?.steps?.[0]?.text?.length).toBeLessThanOrEqual(4_001);
+      expect(child?.steps?.[0]?.text?.length).toBeLessThanOrEqual(16_001);
+      expect(child?.steps?.[0]?.textTruncated).toBe(true);
     }),
   );
 
@@ -453,6 +456,7 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
         prompt: "Count lines in README.md",
         steps: null,
         truncated: false,
+        status: "unknown",
       });
 
       // Unknown id and send_message id return nothing.
@@ -543,6 +547,168 @@ it.layer(NodeServices.layer)("readAntigravityChildWork", (it) => {
       expect(children).toHaveLength(16);
       expect(children.every((child) => child.truncated)).toBe(true);
       expect(JSON.stringify(children).length).toBeLessThan(600 * 1024);
+    }),
+  );
+
+  it.effect("separates thinking, planner content, error, ids, and truncation flags", () =>
+    Effect.gen(function* () {
+      const transcript = [
+        {
+          step_index: 1,
+          type: "THINKING",
+          status: "DONE",
+          content: "Initial reasoning",
+          truncated_fields: ["content"],
+        },
+        {
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          thinking: "Let me inspect README",
+          content: "Checking README now",
+          tool_calls: [{ id: "tc-1", name: "read_file", args: { Path: '"/project/README.md"' } }],
+        },
+        {
+          step_index: 3,
+          type: "GENERIC",
+          status: "DONE",
+          tool_call_id: "tc-1",
+          content: "short output",
+          truncated_fields: ["content"],
+        },
+        {
+          step_index: 4,
+          type: "ERROR_MESSAGE",
+          status: "ERROR",
+          error: "Permission denied",
+        },
+        {
+          step_index: 5,
+          type: "GENERIC",
+          status: "ERROR",
+          call_id: "tc-2",
+          content: "partial stdout",
+          error: "Command exited with 1",
+        },
+        {
+          step_index: 6,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "Plain assistant reply without thinking",
+        },
+      ]
+        .map((line) => JSON.stringify(line))
+        .join("\n");
+      const { profile } = yield* makeProfile({
+        steps: autoApproved,
+        transcript: `${transcript}\n`,
+      });
+      const [child] = yield* read(profile, `${ROOT}:1`);
+      expect(child?.status).toBe("completed");
+      expect(child?.steps).toEqual([
+        {
+          index: 1,
+          type: "THINKING",
+          status: "DONE",
+          text: null,
+          thinking: "Initial reasoning",
+          thinkingTruncated: true,
+          toolCalls: [],
+        },
+        {
+          index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          text: "Checking README now",
+          thinking: "Let me inspect README",
+          toolCalls: [{ id: "tc-1", name: "read_file", input: '{"Path":"/project/README.md"}' }],
+        },
+        {
+          index: 3,
+          type: "GENERIC",
+          status: "DONE",
+          text: "short output",
+          toolCallId: "tc-1",
+          textTruncated: true,
+          toolCalls: [],
+        },
+        {
+          index: 4,
+          type: "ERROR_MESSAGE",
+          status: "ERROR",
+          text: "Permission denied",
+          error: "Permission denied",
+          toolCalls: [],
+        },
+        {
+          index: 5,
+          type: "GENERIC",
+          status: "ERROR",
+          text: "partial stdout",
+          error: "Command exited with 1",
+          toolCallId: "tc-2",
+          toolCalls: [],
+        },
+        {
+          index: 6,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          text: "Plain assistant reply without thinking",
+          toolCalls: [],
+        },
+      ]);
+    }),
+  );
+
+  it.effect("infers running, completed, interrupted, and conservative child status", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fs.makeTempDirectoryScoped({ prefix: "coop-agy-status-" });
+      const writeJson = (segments: ReadonlyArray<string>, value: unknown) => {
+        const file = path.join(profile, "antigravity-acp", "brain", ...segments);
+        return fs
+          .makeDirectory(path.dirname(file), { recursive: true })
+          .pipe(Effect.andThen(fs.writeFileString(file, JSON.stringify(value))));
+      };
+      const setupDetached = (conversationId: string, state: string, callId: string) =>
+        Effect.all([
+          writeJson([ROOT, ".system_generated", "subagents", `${conversationId}.json`], {
+            conversationId,
+            subagentDescriptor: { typeName: "research", role: LAUNCH.role },
+            state,
+          }),
+          writeJson([conversationId, ".system_generated", "messages", "launch.json"], {
+            sender: ROOT,
+            content: LAUNCH.prompt,
+            sourceMetadata: {
+              tool: { conversationId: ROOT, toolCall: { id: callId, name: "invoke_subagent" } },
+            },
+          }),
+        ]);
+      const killedId = "0a591388-d9d9-439d-a2a0-90932fd25b39";
+      const reportedId = "b468c0e1-d2f3-4a5b-6c7d-8e9f0a1b2c3d";
+      yield* setupDetached(CHILD, "SUBAGENT_STATE_ALIVE", "call_alive");
+      yield* setupDetached(killedId, "SUBAGENT_STATE_KILLED", "call_killed");
+      yield* setupDetached(reportedId, "SUBAGENT_STATE_ALIVE", "call_reported");
+      yield* writeJson([ROOT, ".system_generated", "messages", "report.json"], {
+        sender: reportedId,
+        content: "Done",
+      });
+
+      const [running] = yield* read(profile, "call_alive", undefined, [], "running");
+      const [completedByStatus] = yield* read(profile, "call_alive", undefined, [], "completed");
+      const [failedByStatus] = yield* read(profile, "call_alive", undefined, [], "failed");
+      const [conservative] = yield* read(profile, "call_alive");
+      const [killed] = yield* read(profile, "call_killed", undefined, [], "running");
+      const [reported] = yield* read(profile, "call_reported", undefined, [], "running");
+
+      expect(running?.status).toBe("running");
+      expect(completedByStatus?.status).toBe("completed");
+      expect(failedByStatus?.status).toBe("interrupted");
+      expect(conservative?.status).toBe("unknown");
+      expect(killed?.status).toBe("interrupted");
+      expect(reported?.status).toBe("completed");
     }),
   );
 });

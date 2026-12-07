@@ -21,6 +21,7 @@ import {
   useQuestionAttachmentPreparation,
 } from "../../questionAttachments";
 import type {
+  AgentPreset,
   KeybindingCommand,
   AssistantCitation,
   ResponseContextRecord,
@@ -90,7 +91,9 @@ import {
 } from "../../composer-logic";
 import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
 import { useEnvironmentAgentPresets } from "../../state/projectMemories";
-import { expandComposerPresetDelegationPrompt } from "./composerPresetMentions";
+import { analyzeComposerPresetSubmission } from "./composerPresetMentions";
+import { formatMissingPresetTaskMessage } from "./composerPresetMentionsMessages";
+import { ComposerPresetMentionsPicker } from "./composerPresetMentionsPicker";
 import { deriveComposerSendState, getAntigravitySendBlockReason } from "../ChatView.logic";
 import { threadHasStarted } from "../../lib/chatThreadActions";
 import {
@@ -1022,6 +1025,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isSoftwareKeyboardOpen = useSoftwareKeyboardOpen();
   const [isComposerFocused, setIsComposerFocused] = useState(false);
   const [composerSubmissionError, setComposerSubmissionError] = useState<string | null>(null);
+  const [pendingAmbiguousPreset, setPendingAmbiguousPreset] = useState<{
+    readonly presetName: string;
+    readonly candidates: ReadonlyArray<AgentPreset>;
+    readonly dispatchMode?: ComposerDispatchMode;
+    readonly submissionIntent?: ComposerSubmissionIntent;
+  } | null>(null);
   const [providerInputSubmissionError, setProviderInputSubmissionError] = useState<string | null>(
     null,
   );
@@ -1420,10 +1429,29 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
   }
 
-  if (composerSubmissionError !== null) {
-    const nextError = getComposerPromptLengthValidationMessage(prompt, m);
-    if (nextError !== composerSubmissionError) {
-      setComposerSubmissionError(nextError);
+  const composerSubmissionValidationInputs = [
+    prompt,
+    composerImages,
+    composerFiles,
+    agentPresets,
+  ] as const;
+  const [composerSubmissionValidatedFor, setComposerSubmissionValidatedFor] = useState(
+    composerSubmissionValidationInputs,
+  );
+  if (
+    composerSubmissionValidationInputs.some(
+      (value, index) => value !== composerSubmissionValidatedFor[index],
+    )
+  ) {
+    setComposerSubmissionValidatedFor(composerSubmissionValidationInputs);
+    if (pendingAmbiguousPreset !== null) {
+      setPendingAmbiguousPreset(null);
+    }
+    if (composerSubmissionError !== null) {
+      const nextError = getComposerPromptLengthValidationMessage(prompt, m);
+      if (nextError !== composerSubmissionError) {
+        setComposerSubmissionError(nextError);
+      }
     }
   }
 
@@ -1523,6 +1551,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     setComposerHighlightedItemId(null);
     setComposerHighlightedSearchKey(null);
     setComposerSubmissionError(null);
+    setPendingAmbiguousPreset(null);
     setProviderInputSubmissionError(null);
     const pendingAnswer = activePendingProgress?.customAnswer;
     const { cursor, trigger } = composerStateAtPromptEnd(
@@ -2205,6 +2234,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     event?: { preventDefault: () => void },
     dispatchMode?: ComposerDispatchMode,
     submissionIntent?: ComposerSubmissionIntent,
+    selectedPresetId?: string,
   ) => {
     if (voiceInputActive) {
       event?.preventDefault();
@@ -2240,10 +2270,35 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       return true;
     }
     const rawPrompt = promptRef.current;
-    const expandedPrompt =
-      submissionTarget === "provider-turn" && !isEditingQueuedMessage
-        ? expandComposerPresetDelegationPrompt(rawPrompt, agentPresets)
-        : rawPrompt;
+    let expandedPrompt = rawPrompt;
+    if (submissionTarget === "provider-turn" && !isEditingQueuedMessage) {
+      const hasAttachments =
+        composerImages.length + composerFiles.length > 0 ||
+        composerImagesRef.current.length + composerFilesRef.current.length > 0;
+      const presetAnalysis = analyzeComposerPresetSubmission(rawPrompt, agentPresets, {
+        hasAttachments,
+        ...(selectedPresetId ? { selectedPresetId } : {}),
+      });
+      if (presetAnalysis.kind === "missing-task") {
+        event?.preventDefault();
+        setPendingAmbiguousPreset(null);
+        setComposerSubmissionError(formatMissingPresetTaskMessage(m, presetAnalysis.presetName));
+        return false;
+      }
+      if (presetAnalysis.kind === "ambiguous") {
+        event?.preventDefault();
+        setComposerSubmissionError(null);
+        setPendingAmbiguousPreset({
+          presetName: presetAnalysis.presetName,
+          candidates: presetAnalysis.candidates,
+          ...(dispatchMode ? { dispatchMode } : {}),
+          ...(submissionIntent ? { submissionIntent } : {}),
+        });
+        return false;
+      }
+      expandedPrompt = presetAnalysis.expandedPrompt;
+    }
+    setPendingAmbiguousPreset(null);
     const submission = submitComposerDraft({
       prompt: expandedPrompt,
       submissionTarget,
@@ -3515,6 +3570,21 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           onToggleMenu={toggleStashMenuStable}
         />
       </ComposerBanner.Dock>
+      {pendingAmbiguousPreset ? (
+        <ComposerPresetMentionsPicker
+          presetName={pendingAmbiguousPreset.presetName}
+          candidates={pendingAmbiguousPreset.candidates}
+          onSelect={(preset) => {
+            const pending = pendingAmbiguousPreset;
+            setPendingAmbiguousPreset(null);
+            submitComposer(undefined, pending.dispatchMode, pending.submissionIntent, preset.id);
+          }}
+          onCancel={() => {
+            setPendingAmbiguousPreset(null);
+            focusComposer();
+          }}
+        />
+      ) : null}
       <div className="relative">
         <ComposerSurface.Main
           ref={composerMainSurfaceRef}

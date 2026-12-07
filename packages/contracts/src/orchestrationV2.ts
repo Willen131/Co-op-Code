@@ -4447,14 +4447,34 @@ export const OrchestrationV2GetNativeChildWorkInput = Schema.Struct({
 export type OrchestrationV2GetNativeChildWorkInput =
   typeof OrchestrationV2GetNativeChildWorkInput.Type;
 
+export const OrchestrationV2NativeChildToolCall = Schema.Struct({
+  id: Schema.optional(Schema.NullOr(Schema.String)),
+  name: Schema.String,
+  input: Schema.String,
+});
+export type OrchestrationV2NativeChildToolCall = typeof OrchestrationV2NativeChildToolCall.Type;
+
 export const OrchestrationV2NativeChildStep = Schema.Struct({
   index: NonNegativeInt,
   type: Schema.String,
   status: Schema.NullOr(Schema.String),
   text: Schema.NullOr(Schema.String),
-  toolCalls: Schema.Array(Schema.Struct({ name: Schema.String, input: Schema.String })),
+  thinking: Schema.optional(Schema.NullOr(Schema.String)),
+  error: Schema.optional(Schema.NullOr(Schema.String)),
+  toolCallId: Schema.optional(Schema.NullOr(Schema.String)),
+  textTruncated: Schema.optional(Schema.Boolean),
+  thinkingTruncated: Schema.optional(Schema.Boolean),
+  toolCalls: Schema.Array(OrchestrationV2NativeChildToolCall),
 });
 export type OrchestrationV2NativeChildStep = typeof OrchestrationV2NativeChildStep.Type;
+
+export const OrchestrationV2NativeChildStatus = Schema.Literals([
+  "running",
+  "completed",
+  "interrupted",
+  "unknown",
+]);
+export type OrchestrationV2NativeChildStatus = typeof OrchestrationV2NativeChildStatus.Type;
 
 /** Read-only: native children cannot take messages. */
 export const OrchestrationV2NativeChildWork = Schema.Struct({
@@ -4465,6 +4485,8 @@ export const OrchestrationV2NativeChildWork = Schema.Struct({
   steps: Schema.NullOr(Schema.Array(OrchestrationV2NativeChildStep)),
   /** Earlier steps were left out to keep the read bounded. */
   truncated: Schema.Boolean,
+  /** Best-known child execution status for trailing unpaired tool calls. */
+  status: Schema.optional(OrchestrationV2NativeChildStatus),
 });
 export type OrchestrationV2NativeChildWork = typeof OrchestrationV2NativeChildWork.Type;
 
