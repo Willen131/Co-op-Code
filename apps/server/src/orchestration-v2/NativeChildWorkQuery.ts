@@ -102,6 +102,7 @@ const make = Effect.gen(function* () {
         rootSessionId,
         nativeTaskId,
         launch: { title: subagent.title, prompt: subagent.prompt },
+        subagentStatus: subagent.status,
         // Only batches from the same agent session can share its records.
         siblings: others.flatMap((other) => {
           const id = other.nativeTaskRef?.nativeId;

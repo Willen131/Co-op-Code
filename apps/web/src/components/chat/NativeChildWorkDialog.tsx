@@ -1,13 +1,11 @@
 import type {
   EnvironmentId,
   OrchestrationV2GetNativeChildWorkResult,
-  OrchestrationV2NativeChildStep,
-  OrchestrationV2NativeChildWork,
   ThreadId,
 } from "@coop-code/contracts";
-import { T, useGT } from "gt-react";
+import { T } from "gt-react";
 import { ListTreeIcon } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 
 import { orchestrationEnvironment } from "../../state/orchestration";
 import { useEnvironmentQuery } from "../../state/query";
@@ -21,10 +19,13 @@ import {
   DialogPopup,
   DialogTitle,
 } from "../ui/dialog";
+import { ExpandedImageDialog } from "./ExpandedImageDialog";
+import { expandedImageKey, type ExpandedImagePreview } from "./ExpandedImagePreview";
+import { NativeChildWorkTimeline } from "./nativeChildWorkTimeline";
 
-const stepLabel = (type: string) => {
-  const words = type.toLowerCase().replaceAll("_", " ");
-  return words.charAt(0).toUpperCase() + words.slice(1);
+const ownedPreviewUrl = (preview: ExpandedImagePreview | null): string | null => {
+  const item = preview?.images[preview.index];
+  return item?.ownsSrc === true ? item.src : null;
 };
 
 /** Read-only view of what a provider-native subagent's children did. Loads only while open. */
@@ -33,8 +34,45 @@ export function NativeChildWorkDialog(props: {
   readonly threadId: ThreadId;
 }) {
   const [open, setOpen] = useState(false);
+  const [expandedPreview, setExpandedPreview] = useState<ExpandedImagePreview | null>(null);
+  const previewRef = useRef<ExpandedImagePreview | null>(null);
+  const suppressOuterDismissRef = useRef(false);
+
+  const updateExpandedPreview = (next: ExpandedImagePreview | null) => {
+    const prevUrl = ownedPreviewUrl(previewRef.current);
+    previewRef.current = next;
+    setExpandedPreview(next);
+    if (prevUrl !== null && prevUrl !== ownedPreviewUrl(next)) {
+      URL.revokeObjectURL(prevUrl);
+    }
+  };
+
+  const handleClosePreview = () => {
+    suppressOuterDismissRef.current = true;
+    queueMicrotask(() => {
+      suppressOuterDismissRef.current = false;
+    });
+    updateExpandedPreview(null);
+  };
+
   return (
-    <Dialog open={open} onOpenChange={setOpen}>
+    <Dialog
+      open={open}
+      onOpenChange={(nextOpen, eventDetails) => {
+        if (
+          !nextOpen &&
+          (expandedPreview !== null || suppressOuterDismissRef.current) &&
+          (eventDetails.reason === "escape-key" || eventDetails.reason === "outside-press")
+        ) {
+          eventDetails.cancel();
+          return;
+        }
+        if (!nextOpen) {
+          updateExpandedPreview(null);
+        }
+        setOpen(nextOpen);
+      }}
+    >
       <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>
         <ListTreeIcon />
         <span className="@max-[420px]/composer-surface:sr-only">
@@ -50,8 +88,21 @@ export function NativeChildWorkDialog(props: {
             <T>Read only. These subagents cannot take messages.</T>
           </DialogDescription>
         </DialogHeader>
-        {open ? <NativeChildWorkContent {...props} /> : null}
+        {open ? (
+          <NativeChildWorkContent
+            environmentId={props.environmentId}
+            threadId={props.threadId}
+            onImageExpand={updateExpandedPreview}
+          />
+        ) : null}
       </DialogPopup>
+      {expandedPreview !== null ? (
+        <ExpandedImageDialog
+          key={expandedImageKey(expandedPreview)}
+          preview={expandedPreview}
+          onClose={handleClosePreview}
+        />
+      ) : null}
     </Dialog>
   );
 }
@@ -59,7 +110,9 @@ export function NativeChildWorkDialog(props: {
 function NativeChildWorkContent(props: {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
+  readonly onImageExpand: (preview: ExpandedImagePreview) => void;
 }) {
+  const [expandedKeys, setExpandedKeys] = useState<ReadonlySet<string>>(() => new Set());
   const query = useEnvironmentQuery<OrchestrationV2GetNativeChildWorkResult, unknown>(
     orchestrationEnvironment.nativeChildWork({
       environmentId: props.environmentId,
@@ -67,6 +120,16 @@ function NativeChildWorkContent(props: {
     }),
   );
   const children = query.data?.children;
+
+  const toggleKey = (key: string) => {
+    setExpandedKeys((previous) => {
+      const next = new Set(previous);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
   return (
     <>
       <DialogPanel>
@@ -81,7 +144,17 @@ function NativeChildWorkContent(props: {
             <T>The provider has no record of which subagents this call started.</T>
           </p>
         ) : (
-          children.map((child) => <NativeChild key={child.conversationId} child={child} />)
+          <div className="flex min-w-0 flex-col gap-6">
+            {children.map((child) => (
+              <NativeChildWorkTimeline
+                key={child.conversationId}
+                child={child}
+                expandedKeys={expandedKeys}
+                onToggleKey={toggleKey}
+                onImageExpand={props.onImageExpand}
+              />
+            ))}
+          </div>
         )}
       </DialogPanel>
       <DialogFooter variant="bare">
@@ -90,57 +163,5 @@ function NativeChildWorkContent(props: {
         </Button>
       </DialogFooter>
     </>
-  );
-}
-
-function NativeChild(props: { readonly child: OrchestrationV2NativeChildWork }) {
-  const { child } = props;
-  const gt = useGT();
-  const role = child.role || gt("Subagent");
-  return (
-    <section aria-label={role} className="flex min-w-0 flex-col gap-2">
-      <h3 className="text-sm font-medium text-foreground">{role}</h3>
-      <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
-        {child.prompt}
-      </p>
-      {child.truncated ? (
-        <p className="text-xs text-muted-foreground">
-          <T>Earlier steps are not shown.</T>
-        </p>
-      ) : null}
-      {child.steps === null ? (
-        <p className="text-xs text-muted-foreground">
-          <T>No transcript yet.</T>
-        </p>
-      ) : (
-        <ol className="m-0 flex list-none flex-col gap-2 border-s ps-3">
-          {child.steps.map((step) => (
-            <NativeChildStep key={step.index} step={step} />
-          ))}
-        </ol>
-      )}
-    </section>
-  );
-}
-
-function NativeChildStep(props: { readonly step: OrchestrationV2NativeChildStep }) {
-  const { step } = props;
-  return (
-    <li className="flex min-w-0 flex-col gap-1">
-      <span className="text-xs font-medium text-muted-foreground">
-        {stepLabel(step.type)}
-        {step.status !== null && step.status !== "DONE" ? ` · ${stepLabel(step.status)}` : ""}
-      </span>
-      {step.toolCalls.length === 0 ? null : (
-        <code className="whitespace-pre-wrap break-all text-xs text-foreground">
-          {step.toolCalls.map((call) => `${call.name} ${call.input}`).join("\n")}
-        </code>
-      )}
-      {step.text === null ? null : (
-        <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words font-mono text-xs text-foreground">
-          {step.text}
-        </pre>
-      )}
-    </li>
   );
 }

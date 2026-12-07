@@ -5,6 +5,7 @@ import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
 import type {
+  OrchestrationV2NativeChildStatus,
   OrchestrationV2NativeChildStep,
   OrchestrationV2NativeChildWork,
 } from "@coop-code/contracts";
@@ -33,8 +34,8 @@ const MAX_SCAN_BYTES = 8 * 1024 * 1024;
 const MAX_CHILDREN = 16;
 const TRANSCRIPT_BYTE_CAP = 256 * 1024;
 const BATCH_TRANSCRIPT_BYTES = 512 * 1024;
-const STEP_TEXT_CAP = 4_000;
-const TOOL_INPUT_CAP = 1_000;
+const STEP_TEXT_CAP = 16_000;
+const TOOL_INPUT_CAP = 2_000;
 const MAX_MESSAGE_FILES = 256;
 const MAX_DETACHED_CHILDREN = 64;
 
@@ -128,6 +129,7 @@ interface InvokeRecord {
   readonly children: ReadonlyArray<{
     readonly conversationId: string;
     readonly logUri?: string | undefined;
+    readonly detachedState?: string | undefined;
   }>;
 }
 
@@ -306,14 +308,28 @@ const complete = (record: InvokeRecord) =>
     ? record
     : undefined;
 
+const NullableOptionalString = Schema.optional(Schema.NullOr(Schema.String));
+
 const TranscriptLine = Schema.Struct({
   step_index: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
   type: Schema.String,
-  status: Schema.optional(Schema.String),
-  content: Schema.optional(Schema.String),
-  error: Schema.optional(Schema.String),
+  status: NullableOptionalString,
+  content: NullableOptionalString,
+  thinking: NullableOptionalString,
+  thought: NullableOptionalString,
+  error: NullableOptionalString,
+  truncated_fields: Schema.optional(Schema.Unknown),
+  tool_call_id: NullableOptionalString,
+  call_id: NullableOptionalString,
   tool_calls: Schema.optional(
-    Schema.Array(Schema.Struct({ name: Schema.String, args: Schema.optional(Schema.Unknown) })),
+    Schema.Array(
+      Schema.Struct({
+        id: NullableOptionalString,
+        call_id: NullableOptionalString,
+        name: Schema.String,
+        args: Schema.optional(Schema.Unknown),
+      }),
+    ),
   ),
 });
 const decodeTranscriptLine = Schema.decodeUnknownOption(Schema.fromJsonString(TranscriptLine));
@@ -330,8 +346,29 @@ const toolArguments = (args: unknown) =>
       )
     : (args ?? {});
 
-const capText = (value: string, limit: number) =>
-  value.length <= limit ? value : `${value.slice(0, limit)}…`;
+const capTextWithFlag = (value: string, limit: number) =>
+  value.length <= limit
+    ? { text: value, truncated: false }
+    : { text: `${value.slice(0, limit)}…`, truncated: true };
+
+const truncatedFieldNames = (raw: unknown): ReadonlySet<string> => {
+  if (Array.isArray(raw)) {
+    return new Set(raw.filter((item): item is string => typeof item === "string"));
+  }
+  if (Predicate.isObject(raw)) {
+    return new Set(
+      Object.entries(raw)
+        .filter(([, value]) => Boolean(value))
+        .map(([key]) => key),
+    );
+  }
+  return new Set();
+};
+
+const isThinkingStepType = (type: string) => {
+  const upper = type.toUpperCase();
+  return upper === "THINKING" || upper === "THOUGHT";
+};
 
 /** Skips the runtime's opening envelope around the launch prompt the view already shows. */
 function transcriptSteps(
@@ -342,27 +379,63 @@ function transcriptSteps(
   return contents.split("\n").flatMap((line) =>
     Option.match(decodeTranscriptLine(line), {
       onNone: () => [],
-      onSome: (step) =>
-        step.step_index === 0 &&
-        step.type === "SYSTEM_MESSAGE" &&
-        launchPrompt !== "" &&
-        step.content?.includes(launchPrompt) === true
-          ? []
-          : [
-              {
-                index: step.step_index,
-                type: step.type,
-                status: step.status ?? null,
-                text:
-                  step.content !== undefined || step.error !== undefined
-                    ? capText(step.content ?? step.error ?? "", STEP_TEXT_CAP)
-                    : null,
-                toolCalls: (step.tool_calls ?? []).map((call) => ({
-                  name: call.name,
-                  input: capText(JSON.stringify(toolArguments(call.args)), TOOL_INPUT_CAP),
-                })),
-              },
-            ],
+      onSome: (step) => {
+        if (
+          step.step_index === 0 &&
+          step.type === "SYSTEM_MESSAGE" &&
+          launchPrompt !== "" &&
+          step.content?.includes(launchPrompt) === true
+        ) {
+          return [];
+        }
+        const truncatedFields = truncatedFieldNames(step.truncated_fields);
+        const thinkingStep = isThinkingStepType(step.type);
+        const explicitThinking = step.thinking ?? step.thought ?? null;
+        const rawThinking = explicitThinking ?? (thinkingStep ? (step.content ?? null) : null);
+        const rawContent =
+          thinkingStep && explicitThinking === null ? null : (step.content ?? null);
+        const rawError = step.error ?? null;
+        const rawText = rawContent ?? rawError;
+        const cappedText = rawText === null ? null : capTextWithFlag(rawText, STEP_TEXT_CAP);
+        const cappedThinking =
+          rawThinking === null ? null : capTextWithFlag(rawThinking, STEP_TEXT_CAP);
+        const cappedError = rawError === null ? null : capTextWithFlag(rawError, STEP_TEXT_CAP);
+        const textTruncated = Boolean(
+          cappedText?.truncated ||
+          cappedError?.truncated ||
+          ((!thinkingStep || explicitThinking !== null) && truncatedFields.has("content")) ||
+          truncatedFields.has("error"),
+        );
+        const thinkingTruncated = Boolean(
+          cappedThinking?.truncated ||
+          truncatedFields.has("thinking") ||
+          truncatedFields.has("thought") ||
+          (thinkingStep && truncatedFields.has("content")),
+        );
+        const toolCallId = step.tool_call_id ?? step.call_id ?? null;
+        return [
+          {
+            index: step.step_index,
+            type: step.type,
+            status: step.status ?? null,
+            text: cappedText?.text ?? null,
+            ...(cappedThinking !== null ? { thinking: cappedThinking.text } : {}),
+            ...(cappedError !== null ? { error: cappedError.text } : {}),
+            ...(toolCallId !== null ? { toolCallId } : {}),
+            ...(textTruncated ? { textTruncated: true } : {}),
+            ...(thinkingTruncated ? { thinkingTruncated: true } : {}),
+            toolCalls: (step.tool_calls ?? []).map((call) => {
+              const id = call.id ?? call.call_id ?? null;
+              return {
+                ...(id !== null ? { id } : {}),
+                name: call.name,
+                input: capTextWithFlag(JSON.stringify(toolArguments(call.args)), TOOL_INPUT_CAP)
+                  .text,
+              };
+            }),
+          },
+        ];
+      },
     }),
   );
 }
@@ -418,6 +491,77 @@ async function readChildTranscript(
   }
 }
 
+const IN_PROGRESS_STEP_STATUSES = new Set([
+  "RUNNING",
+  "PENDING",
+  "IN_PROGRESS",
+  "WAITING",
+  "STREAMING",
+]);
+const INTERRUPTED_STEP_STATUSES = new Set([
+  "FAILED",
+  "ERROR",
+  "CANCELLED",
+  "CANCELED",
+  "INTERRUPTED",
+]);
+
+function inferChildStatus(input: {
+  readonly detachedState?: string | undefined;
+  readonly reportedToParent: boolean;
+  readonly subagentStatus?: string | undefined;
+  readonly steps: ReadonlyArray<OrchestrationV2NativeChildStep> | null;
+}): OrchestrationV2NativeChildStatus {
+  if (input.detachedState === "SUBAGENT_STATE_KILLED") return "interrupted";
+  if (input.reportedToParent) return "completed";
+  const normalized = input.subagentStatus?.trim().toLowerCase();
+  if (normalized === "completed" || normalized === "idle") return "completed";
+  if (
+    normalized === "failed" ||
+    normalized === "cancelled" ||
+    normalized === "canceled" ||
+    normalized === "interrupted" ||
+    normalized === "error"
+  ) {
+    return "interrupted";
+  }
+  if (normalized === "running" || normalized === "pending" || normalized === "waiting") {
+    return "running";
+  }
+  const detachedState = input.detachedState?.trim().toUpperCase();
+  if (
+    detachedState === "SUBAGENT_STATE_COMPLETED" ||
+    detachedState === "SUBAGENT_STATE_DONE" ||
+    detachedState === "SUBAGENT_STATE_FINISHED"
+  ) {
+    return "completed";
+  }
+  if (
+    detachedState === "SUBAGENT_STATE_FAILED" ||
+    detachedState === "SUBAGENT_STATE_CANCELLED" ||
+    detachedState === "SUBAGENT_STATE_ERROR"
+  ) {
+    return "interrupted";
+  }
+  const lastStep = input.steps?.at(-1);
+  const lastStatus = lastStep?.status?.trim().toUpperCase();
+  if (lastStatus && IN_PROGRESS_STEP_STATUSES.has(lastStatus)) return "running";
+  if (
+    lastStep?.type.toUpperCase() === "ERROR_MESSAGE" ||
+    (lastStatus && INTERRUPTED_STEP_STATUSES.has(lastStatus))
+  ) {
+    return "interrupted";
+  }
+  if (
+    lastStep?.type.toUpperCase() === "PLANNER_RESPONSE" &&
+    lastStatus === "DONE" &&
+    lastStep.toolCalls.length === 0
+  ) {
+    return "completed";
+  }
+  return "unknown";
+}
+
 class AntigravityChildWorkReadError extends Schema.TaggedError<AntigravityChildWorkReadError>()(
   "AntigravityChildWorkReadError",
   { cause: Schema.Defect() },
@@ -433,6 +577,7 @@ export const readAntigravityChildWork = Effect.fn("readAntigravityChildWork")(fu
   readonly rootSessionId: string;
   readonly nativeTaskId: string;
   readonly launch: BatchLaunch;
+  readonly subagentStatus?: string | undefined;
   /** The thread's other Antigravity batches from this instance. */
   readonly siblings: ReadonlyArray<BatchLaunch & { readonly nativeTaskId: string }>;
 }) {
@@ -446,6 +591,7 @@ export const readAntigravityChildWork = Effect.fn("readAntigravityChildWork")(fu
         input.rootSessionId,
         input.nativeTaskId,
       );
+      const isDetached = record !== undefined;
       if (record === undefined) {
         const databasePath = (
           await antigravityManagedPath(
@@ -463,6 +609,13 @@ export const readAntigravityChildWork = Effect.fn("readAntigravityChildWork")(fu
         }
       }
       if (record === undefined) return [];
+      const reported = isDetached
+        ? new Set(
+            (await readInbox(profileRoot, input.rootSessionId).catch(() => [])).map(
+              (message) => message.sender,
+            ),
+          )
+        : undefined;
       const { launches, children } = record;
       // One budget for the whole batch, so the response stays small however many children ran.
       const byteCap = Math.min(
@@ -477,12 +630,19 @@ export const readAntigravityChildWork = Effect.fn("readAntigravityChildWork")(fu
             launches[index]?.prompt ?? "",
             byteCap,
           ).catch(() => undefined);
+          const steps = transcript?.steps ?? null;
           return {
             conversationId: child.conversationId,
             role: launches[index]?.role ?? "",
             prompt: launches[index]?.prompt ?? "",
-            steps: transcript?.steps ?? null,
+            steps,
             truncated: transcript?.truncated ?? false,
+            status: inferChildStatus({
+              detachedState: child.detachedState,
+              reportedToParent: reported?.has(child.conversationId) ?? false,
+              subagentStatus: input.subagentStatus,
+              steps,
+            }),
           };
         }),
       );
@@ -638,7 +798,7 @@ async function findDetachedInvokeRecord(
           prompt: launchMessage.content ?? "",
         },
       ],
-      children: [{ conversationId: childId }],
+      children: [{ conversationId: childId, detachedState: subagent.state }],
     });
   }
   const [match] = matches;

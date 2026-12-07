@@ -1,0 +1,188 @@
+import type { OrchestrationV2NativeChildWork } from "@coop-code/contracts";
+import { T, useGT, useMessages } from "gt-react";
+
+import ChatMarkdown from "../ChatMarkdown";
+import { ActivityNestedCard, ActivityRowTrigger } from "./ActivityPrimitives";
+import "./claudeToolCards.css";
+import type { ExpandedImagePreview } from "./ExpandedImagePreview";
+import { buildNativeChildTimeline, type NativeChildTimelineItem } from "./nativeChildWork.logic";
+import { nativeChildWorkLabel } from "./nativeChildWorkMessages";
+import { NativeChildWorkOutputBlock } from "./nativeChildWorkOutputBlock";
+import { NativeChildWorkToolGroup } from "./nativeChildWorkToolGroup";
+
+function NativeChildTimelineEntry(props: {
+  readonly item: NativeChildTimelineItem;
+  readonly expandedKeys: ReadonlySet<string>;
+  readonly onToggleKey: (key: string) => void;
+  readonly onImageExpand: (preview: ExpandedImagePreview) => void;
+}) {
+  const { item, expandedKeys, onToggleKey, onImageExpand } = props;
+  const messages = useMessages();
+
+  switch (item.kind) {
+    case "thought": {
+      const expanded = expandedKeys.has(item.key);
+      const label = item.active
+        ? nativeChildWorkLabel(messages, "thinking")
+        : nativeChildWorkLabel(messages, "thought");
+      return (
+        <ActivityRowTrigger
+          label={label}
+          expanded={expanded}
+          canExpand
+          running={item.active}
+          onToggle={() => onToggleKey(item.key)}
+          v2ItemType="reasoning"
+        >
+          {expanded ? (
+            <div
+              data-claude-thinking-body
+              onClick={(event) => event.stopPropagation()}
+              onPointerDown={(event) => event.stopPropagation()}
+              className="my-1.5 max-h-96 cursor-auto space-y-2 overflow-y-auto ps-3 select-text [&_p]:text-inherit [&_li]:text-inherit [&_code]:text-inherit"
+            >
+              <ChatMarkdown
+                className="text-inherit"
+                text={item.text}
+                cwd={undefined}
+                onImageExpand={onImageExpand}
+                lineBreaks
+              />
+              {item.truncated ? (
+                <p className="text-2xs text-muted-foreground">
+                  {nativeChildWorkLabel(messages, "outputTruncated")}
+                </p>
+              ) : null}
+            </div>
+          ) : null}
+        </ActivityRowTrigger>
+      );
+    }
+    case "message":
+      return (
+        <div className="min-w-0 space-y-1">
+          <ChatMarkdown text={item.text} cwd={undefined} onImageExpand={onImageExpand} lineBreaks />
+          {item.truncated ? (
+            <p className="text-2xs text-muted-foreground">
+              {nativeChildWorkLabel(messages, "outputTruncated")}
+            </p>
+          ) : null}
+        </div>
+      );
+    case "error":
+      return (
+        <div data-claude-error-well role="alert" className="space-y-1 text-xs">
+          <div className="font-medium">{nativeChildWorkLabel(messages, "error")}</div>
+          <p className="whitespace-pre-wrap break-words">{item.text}</p>
+          {item.truncated ? (
+            <p className="text-2xs opacity-80">
+              {nativeChildWorkLabel(messages, "outputTruncated")}
+            </p>
+          ) : null}
+        </div>
+      );
+    case "system":
+      return (
+        <div className="rounded-md border border-border/60 bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
+          <span className="font-medium">{nativeChildWorkLabel(messages, "systemNote")}</span>
+          <p className="mt-0.5 whitespace-pre-wrap break-words">{item.text}</p>
+        </div>
+      );
+    case "tool-group":
+      return (
+        <NativeChildWorkToolGroup
+          group={item}
+          expandedKeys={expandedKeys}
+          onToggleKey={onToggleKey}
+        />
+      );
+    case "unattributed": {
+      const expanded = expandedKeys.has(item.key);
+      return (
+        <ActivityRowTrigger
+          label={`${nativeChildWorkLabel(messages, "unattributedOutput")} · ${item.stepType}`}
+          expanded={expanded}
+          canExpand
+          warning
+          failed={item.error !== null}
+          onToggle={() => onToggleKey(item.key)}
+        >
+          {expanded ? (
+            <ActivityNestedCard failed={item.error !== null}>
+              {item.error !== null ? (
+                <div
+                  data-claude-error-well
+                  role="alert"
+                  className="whitespace-pre-wrap break-words text-xs"
+                >
+                  {item.error}
+                </div>
+              ) : null}
+              {item.text !== null ? (
+                <NativeChildWorkOutputBlock text={item.text} truncated={item.truncated} />
+              ) : item.error === null ? (
+                <p className="text-xs text-muted-foreground">
+                  {nativeChildWorkLabel(messages, "noOutputRecorded")}
+                </p>
+              ) : null}
+            </ActivityNestedCard>
+          ) : null}
+        </ActivityRowTrigger>
+      );
+    }
+  }
+}
+
+export function NativeChildWorkTimeline(props: {
+  readonly child: OrchestrationV2NativeChildWork;
+  readonly expandedKeys: ReadonlySet<string>;
+  readonly onToggleKey: (key: string) => void;
+  readonly onImageExpand: (preview: ExpandedImagePreview) => void;
+}) {
+  const { child, expandedKeys, onToggleKey, onImageExpand } = props;
+  const gt = useGT();
+  const messages = useMessages();
+  const role = child.role || gt("Subagent");
+  const timeline = buildNativeChildTimeline(child);
+
+  return (
+    <section aria-label={role} className="flex min-w-0 flex-col gap-3">
+      <h3 className="text-sm font-medium text-foreground">{role}</h3>
+      <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2">
+        <div className="text-2xs font-medium text-muted-foreground">
+          {nativeChildWorkLabel(messages, "task")}
+        </div>
+        <p className="mt-1 whitespace-pre-wrap break-words text-sm text-muted-foreground">
+          {child.prompt}
+        </p>
+      </div>
+      {child.truncated ? (
+        <p className="text-xs text-muted-foreground">
+          <T>Earlier steps are not shown.</T>
+        </p>
+      ) : null}
+      {child.steps === null ? (
+        <p className="text-xs text-muted-foreground">
+          <T>No transcript yet.</T>
+        </p>
+      ) : timeline.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          {nativeChildWorkLabel(messages, "noStepsRecorded")}
+        </p>
+      ) : (
+        <ol className="m-0 flex list-none flex-col gap-2.5 border-s border-border/60 ps-3">
+          {timeline.map((item) => (
+            <li key={item.key} className="min-w-0">
+              <NativeChildTimelineEntry
+                item={item}
+                expandedKeys={expandedKeys}
+                onToggleKey={onToggleKey}
+                onImageExpand={onImageExpand}
+              />
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
+  );
+}
