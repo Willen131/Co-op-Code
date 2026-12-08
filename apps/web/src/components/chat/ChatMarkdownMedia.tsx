@@ -431,9 +431,15 @@ export const ChatMarkdownAssetImage = memo(function ChatMarkdownAssetImage(props
     assetUrl._tag === "Failure" &&
     assetUrl.reason === "missing-file-access" &&
     fallbackSrc === undefined;
+  const mobileSharedFileUnavailable =
+    assetUrl._tag === "Failure" &&
+    assetUrl.reason === "mobile-shared-file-unavailable" &&
+    fallbackSrc === undefined;
   const unavailableDetail = missingFileAccess
     ? gt("This connection cannot read host files. Pair again with a new link to view it.")
-    : undefined;
+    : mobileSharedFileUnavailable
+      ? gt("This file is not in a shared folder or is unavailable.")
+      : undefined;
   const src =
     assetUrl._tag === "Success"
       ? assetUrl.url + (props.srcFragment ?? "")

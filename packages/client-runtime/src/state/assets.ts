@@ -73,7 +73,7 @@ export type AssetUrlState =
   | { readonly _tag: "Loading" }
   | {
       readonly _tag: "Failure";
-      readonly reason?: "missing-file-access";
+      readonly reason?: "missing-file-access" | "mobile-shared-file-unavailable";
     }
   | {
       readonly _tag: "Success";
@@ -87,17 +87,28 @@ export type AssetUrlState =
 export const MISSING_FILE_ACCESS_MESSAGE =
   "This connection cannot read host files. Pair again with a new link to view it.";
 
+export function isMobileSharedAssetResource(resource: AssetResource | null): boolean {
+  return (
+    resource !== null &&
+    (resource._tag === "workspace-file" ||
+      resource._tag === "media-file" ||
+      resource._tag === "draft-workspace-file")
+  );
+}
+
 export function blockedAssetUrlState(
   resource: AssetResource | null,
   fileAccess: {
     readonly canReadFiles: boolean;
     readonly isPending: boolean;
     readonly error: string | null;
+    readonly mobileAccess?: boolean | undefined;
   },
 ): AssetUrlState | null {
   if (
     resource === null ||
     fileAccess.canReadFiles ||
+    (fileAccess.mobileAccess === true && isMobileSharedAssetResource(resource)) ||
     (resource._tag !== "workspace-file" &&
       resource._tag !== "media-file" &&
       resource._tag !== "draft-workspace-file" &&

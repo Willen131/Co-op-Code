@@ -3,6 +3,7 @@ import {
   type FilesystemBrowseEntry,
   WS_METHODS,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   sessionGrantsScope,
   type SessionGrantInput,
 } from "@coop-code/contracts";
@@ -42,7 +43,12 @@ export function resolveFilesystemReadAccess(
     readonly sessionError: string | null;
   },
   resolve: MFunctionType = mFallback,
-) {
+): {
+  readonly canReadFiles: boolean;
+  readonly isPending: boolean;
+  readonly error: string | null;
+  readonly mobileAccess?: boolean | undefined;
+} {
   if (input.sessionError !== null) {
     return { canReadFiles: false, isPending: false, error: input.sessionError };
   }
@@ -63,6 +69,9 @@ export function resolveFilesystemReadAccess(
           resolve(msg("This environment is not connected."))),
     };
   }
+  const mobileAccess =
+    input.session.mobileAccess === true &&
+    sessionGrantsScope(input.session, AuthOrchestrationReadScope);
   return {
     canReadFiles: sessionGrantsScope(
       input.session,
@@ -70,6 +79,7 @@ export function resolveFilesystemReadAccess(
         ? AuthOrchestrationOperateScope
         : AuthFilesystemReadScope,
     ),
+    ...(mobileAccess ? { mobileAccess: true as const } : {}),
     isPending: false,
     error: null,
   };

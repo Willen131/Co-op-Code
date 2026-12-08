@@ -282,9 +282,18 @@ const sendsProviderSignOutPrompt = (method: string, payload: unknown): boolean =
 const requiredScopesForRpcCall = (
   method: string,
   payload: unknown,
+  subject?: string,
 ): ReadonlyArray<AuthEnvironmentScope> => {
   if (method === WS_METHODS.assetsCreateUrl) {
     const { resource } = decodeAssetCreateUrlInput(payload);
+    if (
+      subject === MOBILE_ACCESS_SUBJECT &&
+      (resource._tag === "workspace-file" ||
+        resource._tag === "media-file" ||
+        resource._tag === "draft-workspace-file")
+    ) {
+      return [AuthOrchestrationReadScope];
+    }
     return [
       resource._tag === "workspace-file" ||
       resource._tag === "media-file" ||
@@ -365,7 +374,7 @@ export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>, subject?: str
       if (!scopeSet.has(mobileScope)) return Effect.fail(rpcAuthorizationError(mobileScope));
       if (mobileScope !== AuthSettingsWriteScope) return effect;
     }
-    const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
+    const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload, subject);
     for (let i = 0; i < requiredScopes.length; i += 1) {
       const scope = requiredScopes[i]!;
       if (!scopeSet.has(scope)) {

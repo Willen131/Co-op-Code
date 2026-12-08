@@ -94,6 +94,70 @@ it("resolves a linked file through the phone share and reads it without a filesy
   await expect.element(screen.getByText("Shared link content")).toBeVisible();
 });
 
+it("renders native bridge links alongside inline MobileSharedFiles preview on CoopMobileFiles/1 without horizontal overflow", async () => {
+  await page.viewport(390, 844);
+  using _ua = vi
+    .spyOn(navigator, "userAgent", "get")
+    .mockReturnValue("Mozilla/5.0 CoopMobileFiles/1");
+  const filePath = "/Users/example-developer/workspaces/very-long-repository-name/src/readme.md";
+  const dirPath = "/Users/example-developer/workspaces/very-long-repository-name/src";
+  using _http = stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    const request = JSON.parse(String(init.body));
+    if (request.action === "locate" && request.path === filePath)
+      return Response.json({
+        root: "/Users/example-developer/workspaces/very-long-repository-name",
+        path: "src/readme.md",
+        directory: false,
+      });
+    if (request.action === "locate" && request.path === dirPath)
+      return Response.json({
+        root: "/Users/example-developer/workspaces/very-long-repository-name",
+        path: "src",
+        directory: true,
+      });
+    if (request.action === "read" && request.path === "src/readme.md")
+      return new Response("Inline drawer preview content");
+    if (request.action === "list" && request.path === "src")
+      return Response.json({ entries: [{ name: "readme.md", directory: false }] });
+    return new Response(null, { status: 404 });
+  });
+
+  {
+    await using screen = await render(<MobileFileLink absolutePath={filePath} />);
+    await expect.element(screen.getByText("Inline drawer preview content")).toBeVisible();
+    await expect.element(screen.getByText(filePath)).toBeVisible();
+    const expectedQueryBase = new URLSearchParams({
+      root: "/Users/example-developer/workspaces/very-long-repository-name",
+      path: "src/readme.md",
+      kind: "file",
+    });
+    await expect
+      .element(screen.getByRole("link", { name: "Native preview" }))
+      .toHaveAttribute("href", `/mobile/shared-file?${expectedQueryBase}&mode=preview`);
+    await expect
+      .element(screen.getByRole("link", { name: "Reveal in Files" }))
+      .toHaveAttribute("href", `/mobile/shared-file?${expectedQueryBase}&mode=reveal`);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+      document.documentElement.clientWidth,
+    );
+  }
+
+  await using screen = await render(<MobileFileLink absolutePath={dirPath} />);
+  await expect.element(screen.getByRole("button", { name: "readme.md" })).toBeVisible();
+  const expectedDirQuery = new URLSearchParams({
+    root: "/Users/example-developer/workspaces/very-long-repository-name",
+    path: "src",
+    kind: "directory",
+    mode: "reveal",
+  });
+  await expect
+    .element(screen.getByRole("link", { name: "Open folder" }))
+    .toHaveAttribute("href", `/mobile/shared-file?${expectedDirQuery}`);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+    document.documentElement.clientWidth,
+  );
+});
+
 it("browses a shared directory, previews text and returns to its listing", async () => {
   const send = vi.fn(async (_url: string, init: RequestInit) => {
     const request = JSON.parse(String(init.body));

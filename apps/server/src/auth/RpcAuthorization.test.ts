@@ -834,6 +834,70 @@ it.effect("separates host file URLs from readable attachment URLs", () =>
       });
     }
     expect(handled).toBe(2);
+
+    const makeScopedClient = (
+      scopes: ReadonlyArray<typeof AuthOrchestrationReadScope>,
+      subject?: string,
+    ) =>
+      RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(WS_METHODS.assetsCreateUrl, () =>
+              Effect.sync(() => {
+                handled++;
+                return { relativeUrl: "/api/assets/file", expiresAt: 1 };
+              }),
+            ),
+            RpcAuthorization.layer(scopes, subject),
+          ),
+        ),
+      );
+    const phone = yield* makeScopedClient([AuthOrchestrationReadScope], MOBILE_ACCESS_SUBJECT);
+    for (const resource of [
+      { _tag: "workspace-file", threadId: ThreadId.make("thread"), path: "docs/diagram.png" },
+      { _tag: "media-file", threadId: ThreadId.make("thread"), path: "/repo/image.png" },
+      { _tag: "draft-workspace-file", cwd: "/repo", path: "draft.png" },
+    ] as const) {
+      yield* phone[WS_METHODS.assetsCreateUrl]({ resource });
+    }
+    expect(handled).toBe(5);
+    expect(
+      yield* phone[WS_METHODS.assetsCreateUrl]({
+        resource: {
+          _tag: "native-app-icon",
+          app: { _tag: "app-path", path: "/private/Secret.app" },
+        },
+      }).pipe(Effect.flip),
+    ).toMatchObject({
+      requiredScope: AuthOrchestrationReadScope,
+      requiredPermission: AuthFilesystemReadScope,
+    });
+    const ungrantedPhone = yield* makeScopedClient([], MOBILE_ACCESS_SUBJECT);
+    expect(
+      yield* ungrantedPhone[WS_METHODS.assetsCreateUrl]({
+        resource: {
+          _tag: "workspace-file",
+          threadId: ThreadId.make("thread"),
+          path: "docs/diagram.png",
+        },
+      }).pipe(Effect.flip),
+    ).toMatchObject({
+      requiredScope: AuthOrchestrationReadScope,
+      requiredPermission: AuthOrchestrationReadScope,
+    });
+    const reader = yield* makeScopedClient([AuthOrchestrationReadScope], "reader");
+    for (const resource of [
+      { _tag: "workspace-file", threadId: ThreadId.make("thread"), path: "docs/diagram.png" },
+      { _tag: "media-file", threadId: ThreadId.make("thread"), path: "/repo/image.png" },
+      { _tag: "draft-workspace-file", cwd: "/repo", path: "draft.png" },
+    ] as const) {
+      expect(
+        yield* reader[WS_METHODS.assetsCreateUrl]({ resource }).pipe(Effect.flip),
+      ).toMatchObject({
+        requiredScope: AuthOrchestrationReadScope,
+        requiredPermission: AuthFilesystemReadScope,
+      });
+    }
   }),
 );
 

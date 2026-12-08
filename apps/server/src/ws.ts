@@ -2,6 +2,8 @@ import { OrchestrationDispatchCommandError, ScratchFolderCleanupError } from "@c
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- A synchronous digest inside the pure provider mapping.
 import * as NodeCrypto from "node:crypto";
 import * as HostProcess from "@coop-code/shared/HostProcess";
+import { expandHomePath } from "@coop-code/provider-core/server/pathExpansion";
+import { toHostDrivePath } from "./workspace/hostDrivePath.ts";
 import * as Context from "effect/Context";
 import * as NodeHttpServerRequest from "@effect/platform-node/NodeHttpServerRequest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -3028,6 +3030,17 @@ export const layerWsRpc = (
                 });
               }
             });
+            const resolveMobileHostFile = Effect.fnUntraced(function* (
+              rawPath: string,
+              baseDir?: string,
+            ) {
+              const home = yield* HostProcess.HomeDirectory;
+              const hostPath = expandHomePath(yield* toHostDrivePath(rawPath), home);
+              if (path.isAbsolute(hostPath) || baseDir === undefined) {
+                return path.resolve(hostPath);
+              }
+              return path.resolve(expandHomePath(baseDir, home), hostPath);
+            });
             if (
               input.resource._tag === "attachment" ||
               input.resource._tag === "native-app-icon" ||
@@ -3039,8 +3052,11 @@ export const layerWsRpc = (
                 path.isAbsolute(input.resource.path) &&
                 !isNetworkPath(input.resource.path))
             ) {
-              if (input.resource._tag === "media-file") {
-                yield* assertMobileSharedFile(path.resolve(input.resource.path));
+              if (
+                input.resource._tag === "media-file" &&
+                currentSession.subject === MOBILE_ACCESS_SUBJECT
+              ) {
+                yield* assertMobileSharedFile(yield* resolveMobileHostFile(input.resource.path));
               }
               return yield* issueAssetUrl({ resource: input.resource });
             }
@@ -3048,12 +3064,13 @@ export const layerWsRpc = (
               if (currentSession.subject === MOBILE_ACCESS_SUBJECT) {
                 const home = yield* HostProcess.HomeDirectory;
                 const rawPath = input.resource.path;
-                const targetPath =
+                const hostPath =
                   rawPath.startsWith("~/") || rawPath.startsWith("~\\")
-                    ? path.resolve(home, rawPath.slice(2))
-                    : path.isAbsolute(rawPath)
-                      ? path.resolve(rawPath)
-                      : path.resolve(input.resource.cwd, rawPath);
+                    ? expandHomePath(rawPath, home)
+                    : yield* toHostDrivePath(rawPath);
+                const targetPath = path.isAbsolute(hostPath)
+                  ? path.resolve(hostPath)
+                  : path.resolve(expandHomePath(input.resource.cwd, home), hostPath);
                 yield* assertMobileSharedFile(targetPath);
               }
               return yield* issueAssetUrl({
@@ -3137,9 +3154,21 @@ export const layerWsRpc = (
                 resource: input.resource,
               });
             }
+            const workspaceRoot = thread.thread.worktreePath ?? project.value.workspaceRoot;
+            if (currentSession.subject === MOBILE_ACCESS_SUBJECT) {
+              const home = yield* HostProcess.HomeDirectory;
+              const expandedWorkspaceRoot = expandHomePath(workspaceRoot, home);
+              const targetPath =
+                input.resource._tag === "media-file"
+                  ? yield* resolveMobileHostFile(input.resource.path, expandedWorkspaceRoot)
+                  : path.isAbsolute(input.resource.path)
+                    ? path.resolve(input.resource.path)
+                    : path.resolve(expandedWorkspaceRoot, input.resource.path);
+              yield* assertMobileSharedFile(targetPath);
+            }
             return yield* issueAssetUrl({
               resource: input.resource,
-              workspaceRoot: thread.thread.worktreePath ?? project.value.workspaceRoot,
+              workspaceRoot,
             });
           }),
         [WS_METHODS.assetsPersistChatAttachments]: (input) =>
