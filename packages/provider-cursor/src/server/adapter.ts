@@ -15,6 +15,7 @@ import {
   isOrchestrationV2WorkActive,
   type ChatAttachment,
   type ModelSelection,
+  type MountedMcpProfile,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2PlanArtifact,
@@ -1007,6 +1008,8 @@ const addCursorTurnUsage = (
 
 interface CursorLiveAgent {
   readonly nativeThreadId: string;
+  readonly threadId: ThreadId;
+  readonly mcpBindingKey: string | undefined;
   readonly storeCwd: string;
   readonly session: CursorAgentSdk.CursorAgentSdkSession;
 }
@@ -2533,10 +2536,17 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 : input.resumeFromSession?.cwd
               : undefined) ??
             cwd;
+          const mcpSession = yield* mcpSessions.read(openInput.threadId);
+          const mcpBindingKey =
+            mcpSession === undefined
+              ? undefined
+              : `${mcpSession.endpoint}\0${mcpSession.authorizationHeader}`;
           if (
             existing !== null &&
             openInput.operation === "resume" &&
-            existing.nativeThreadId === openInput.agentId
+            existing.nativeThreadId === openInput.agentId &&
+            existing.threadId === openInput.threadId &&
+            existing.mcpBindingKey === mcpBindingKey
           ) {
             return existing;
           }
@@ -2552,7 +2562,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             runtimePolicy: openInput.runtimePolicy,
             platform,
             threadId: openInput.threadId,
-            mcpSession: yield* mcpSessions.read(openInput.threadId),
+            mcpSession,
           });
           if (
             platform === "win32" &&
@@ -2577,6 +2587,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             .pipe(Effect.mapError(classifyCursorModelRejection(openInput.modelSelection)));
           const next = {
             nativeThreadId: sdkSession.agentId,
+            threadId: openInput.threadId,
+            mcpBindingKey,
             storeCwd,
             session: sdkSession,
           } satisfies CursorLiveAgent;
@@ -2622,6 +2634,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           hasDeviceTools: boolean,
           delivered: { readonly orchestration: boolean; readonly device: boolean },
           interrupted: string | undefined,
+          mountedProfile: MountedMcpProfile | undefined,
         ) {
           const rawText = turnInput.message.text;
           if (rawText.trim() === "/compress" && turnInput.message.attachments.length === 0) {
@@ -2641,6 +2654,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             hasDeviceTools,
             orchestrationDelivered: delivered.orchestration,
             deviceInstructionsDelivered: delivered.device,
+            ...(mountedProfile === undefined ? {} : { mountedProfile }),
           });
           const userText =
             interrupted === undefined
@@ -2757,6 +2771,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                       hasDeviceTools,
                       delivered,
                       dropped?.text,
+                      mcpSession?.mountedProfile,
                     );
             const compacted = resume === undefined && prompt === undefined;
             const pendingUpdates: Array<InteractionUpdate> = [];

@@ -77,6 +77,71 @@ describe("Codex device context", () => {
     NodeAssert.ok(!tools(true).includes("ToolSearch"));
     NodeAssert.ok(!tools(false).includes("## Co-op Code devices"));
   });
+
+  it("omits unprewarmed extension tool sections for smart_tiered and readonly_leaf profiles", () => {
+    const smart = buildCodexAdditionalContext(
+      { model: "gpt-6.1-sol" },
+      { browser: true, device: true },
+      { tier: "smart_tiered", prewarmedGroups: [] },
+    );
+    const smartText = Object.values(smart)
+      .map((entry) => entry.value)
+      .join("\n");
+    NodeAssert.equal(smart.coop_code_tools, undefined);
+    NodeAssert.ok(!smartText.includes("### Visuals and preview"));
+    NodeAssert.ok(smartText.includes("coop_tool_help"));
+
+    const prewarmedBrowser = buildCodexAdditionalContext(
+      { model: "gpt-6.1-sol" },
+      { browser: true, device: true },
+      { tier: "smart_tiered", prewarmedGroups: ["browser", "preview"] },
+    );
+    const prewarmedBrowserText = Object.values(prewarmedBrowser)
+      .map((entry) => entry.value)
+      .join("\n");
+    NodeAssert.ok(prewarmedBrowser.coop_code_tools?.value.includes("## Co-op Code browser"));
+    NodeAssert.ok(!prewarmedBrowser.coop_code_tools?.value.includes("## Co-op Code devices"));
+    NodeAssert.ok(prewarmedBrowserText.includes("### Visuals and preview"));
+    NodeAssert.ok(prewarmedBrowserText.includes("`preview_status`"));
+    NodeAssert.ok(!prewarmedBrowserText.includes('"browser"'));
+    NodeAssert.ok(!prewarmedBrowserText.includes('"preview"'));
+    NodeAssert.ok(prewarmedBrowserText.includes('"devices"'));
+
+    const prewarmedPreviewOnly = buildCodexAdditionalContext(
+      { model: "gpt-6.1-sol" },
+      { browser: true, device: true },
+      { tier: "smart_tiered", prewarmedGroups: ["preview"] },
+    );
+    NodeAssert.deepEqual(prewarmedPreviewOnly, prewarmedBrowser);
+
+    const prewarmedAll = buildCodexAdditionalContext(
+      { model: "gpt-6.1-sol" },
+      { browser: true, device: true },
+      { tier: "smart_tiered", prewarmedGroups: ["browser", "preview", "devices"] },
+    );
+    const prewarmedAllText = Object.values(prewarmedAll)
+      .map((entry) => entry.value)
+      .join("\n");
+    NodeAssert.ok(prewarmedAll.coop_code_tools?.value.includes("## Co-op Code browser"));
+    NodeAssert.ok(prewarmedAll.coop_code_tools?.value.includes("## Co-op Code devices"));
+    NodeAssert.ok(!prewarmedAllText.includes('"browser"'));
+    NodeAssert.ok(!prewarmedAllText.includes('"preview"'));
+    NodeAssert.ok(!prewarmedAllText.includes('"devices"'));
+    NodeAssert.ok(prewarmedAllText.includes("threads, git/PR/issues"));
+
+    const readOnlyLeaf = buildCodexAdditionalContext(
+      { model: "gpt-6.1-sol" },
+      { browser: true, device: true },
+      { tier: "readonly_leaf", prewarmedGroups: [] },
+    );
+    const leafText = Object.values(readOnlyLeaf)
+      .map((entry) => entry.value)
+      .join("\n");
+    NodeAssert.equal(readOnlyLeaf.coop_code_tools, undefined);
+    NodeAssert.ok(!leafText.includes("delegate_task"));
+    NodeAssert.ok(!leafText.includes("coop_tool_help"));
+    NodeAssert.ok(leafText.includes("`task_plan`"));
+  });
 });
 
 function runtimeInstructions(runtime: Parameters<typeof buildCodexAdditionalContext>[0]) {

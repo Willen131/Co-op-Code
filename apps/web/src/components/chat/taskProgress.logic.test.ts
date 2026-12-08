@@ -22,9 +22,12 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import {
   deriveTaskPlanState,
+  extractTaskPlanToolSummary,
   groupRelayDelegatedSubagents,
   indexTaskProgress,
   isPlanManagementTool,
+  isSubagentInProgress,
+  serializeTaskProgressMessageSummary,
   taskActivityStatus,
 } from "./taskProgress.logic";
 
@@ -698,11 +701,19 @@ describe("multi-source task plan normalization", () => {
   it("identifies plan management tool names and prefixed variants case-insensitively", () => {
     for (const name of [
       "TodoWrite",
+      "todo_write",
+      "write_todos",
+      "Run todowrite",
+      "functions.write_todos",
       "TaskCreate",
       "TaskUpdate",
       "TaskList",
       "update_plan",
       "task_plan",
+      "Run mcp_coop-code_task_plan",
+      "mcp_coop-code_task_plan",
+      "Call coop-code:task_plan",
+      "coop-code/task_plan",
       "coop-code-direct/task_plan",
       "mcp__coop-code__task_plan",
       "coop-code:task_plan",
@@ -994,5 +1005,369 @@ describe("multi-source task plan normalization", () => {
       relayCount: 1,
       quotaFallbackUsed: false,
     });
+  });
+
+  it("replays historical Run mcp_coop-code_task_plan across object, JSON string, nested args, and ACP content blocks", () => {
+    const createObj = dynamicTool("hist-1", 10, "Run mcp_coop-code_task_plan", {
+      mode: "replace",
+      steps: [
+        { id: "1", title: "Load SQLite history", status: "in_progress" },
+        { id: "2", title: "Render task card", status: "pending" },
+      ],
+    });
+    const mergeJson = dynamicTool(
+      "hist-2",
+      20,
+      "Run mcp_coop-code_task_plan",
+      JSON.stringify({
+        mode: "merge",
+        steps: [
+          { id: "1", status: "completed" },
+          { id: "2", status: "in_progress", detail: "Hydrating progress card" },
+        ],
+      }),
+    );
+    const fromAcpContent = dynamicTool(
+      "hist-3",
+      30,
+      "mcp_coop-code_task_plan",
+      {
+        rawInput: { mode: "merge" },
+      },
+      {
+        toolName: null,
+        title: "Run mcp_coop-code_task_plan",
+        output: {
+          content: [
+            {
+              type: "content",
+              content: {
+                type: "text",
+                text: JSON.stringify({
+                  mode: "merge",
+                  toolSummary: "Finalizing replay check",
+                  steps: [
+                    { id: "2", status: "completed" },
+                    { id: "3", title: "Verify UI", status: "running" },
+                  ],
+                }),
+              },
+            },
+          ],
+        },
+      },
+    );
+
+    const indexed = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run],
+        subagents: [],
+        nodes: [node("hist-1"), node("hist-2"), node("hist-3")],
+        turnItems: [createObj, mergeJson, fromAcpContent],
+      },
+      "showAll",
+    ).forRun(runId, "running", null);
+
+    expect(indexed?.activity).toBeNull();
+    expect(indexed?.plan?.steps).toEqual([
+      { id: "1", title: "Load SQLite history", status: "completed" },
+      {
+        id: "2",
+        title: "Render task card",
+        detail: "Hydrating progress card",
+        status: "completed",
+      },
+      { id: "3", title: "Verify UI", status: "in_progress" },
+    ]);
+    expect(extractTaskPlanToolSummary(fromAcpContent)).toBe("Finalizing replay check");
+    expect(extractTaskPlanToolSummary(createObj)).toBe("Load SQLite history (0/2)");
+  });
+
+  it("orders authoritative ACP todo_list/planSteps with dynamic_tool by recency without regressions", () => {
+    const earlyTool = dynamicTool("dyn-1", 10, "task_plan", {
+      steps: [
+        { id: "a", title: "Inspect", status: "in_progress", detail: "Reading files" },
+        { id: "b", title: "Verify", status: "pending" },
+      ],
+    });
+    const newerAcpSnapshot = snapshot("acp-2", 25, [
+      { id: "a", text: "Inspect", status: "completed" },
+      { id: "b", text: "Verify", status: "running" },
+      { id: "c", text: "Report", status: "pending" },
+    ]);
+
+    const acpWins = deriveTaskPlanState({
+      turnItems: [earlyTool, newerAcpSnapshot],
+      planSteps: newerAcpSnapshot.steps,
+      updatedAt: DateTime.toEpochMillis(newerAcpSnapshot.updatedAt),
+    });
+    expect(acpWins.steps).toEqual([
+      { id: "a", title: "Inspect", detail: "Reading files", status: "completed" },
+      { id: "b", title: "Verify", status: "in_progress" },
+      { id: "c", title: "Report", status: "pending" },
+    ]);
+
+    const newerToolMerge = dynamicTool("dyn-3", 40, "Call coop-code:task_plan", {
+      mode: "merge",
+      steps: [
+        { id: "b", status: "completed" },
+        { id: "c", status: "in_progress", detail: "Drafting summary" },
+      ],
+    });
+    const toolWins = deriveTaskPlanState({
+      turnItems: [newerAcpSnapshot, newerToolMerge],
+      planSteps: newerAcpSnapshot.steps,
+      updatedAt: DateTime.toEpochMillis(newerAcpSnapshot.updatedAt),
+    });
+    expect(toolWins.steps).toEqual([
+      { id: "a", title: "Inspect", status: "completed" },
+      { id: "b", title: "Verify", status: "completed" },
+      { id: "c", title: "Report", detail: "Drafting summary", status: "in_progress" },
+    ]);
+  });
+
+  it("normalizes built-in todowrite/todo_write/write_todos and rejects malformed or unlisted tools", () => {
+    const writeTodos = deriveTaskPlanState({
+      turnItems: [
+        dynamicTool("wt-1", 10, "functions.write_todos", {
+          todos: [
+            { content: "Scan repo", status: "done" },
+            { content: "Patch logic", status: "in-progress" },
+            { content: "Fix lint", status: "error" },
+          ],
+        }),
+      ],
+    });
+    expect(writeTodos.steps).toEqual([
+      { id: "1", title: "Scan repo", status: "completed" },
+      { id: "2", title: "Patch logic", status: "in_progress" },
+      { id: "3", title: "Fix lint", status: "failed" },
+    ]);
+
+    const runTodoWriteSteps = deriveTaskPlanState({
+      turnItems: [
+        dynamicTool("wt-2", 12, "Run todo_write", {
+          steps: [{ title: "Run tests", status: "running" }],
+        }),
+      ],
+    });
+    expect(runTodoWriteSteps.steps).toEqual([
+      { id: "1", title: "Run tests", status: "in_progress" },
+    ]);
+
+    // Rejects empty list, invalid structure, and non-allowlisted custom tools
+    expect(
+      deriveTaskPlanState({
+        turnItems: [
+          dynamicTool("bad-1", 10, "todowrite", { todos: [] }),
+          dynamicTool("bad-2", 11, "write_todos", { foo: "bar" }),
+          dynamicTool("bad-3", 12, "custom_notes", { todos: [{ content: "Ignored" }] }),
+          dynamicTool("bad-4", 13, "my_task_plan", { steps: [{ title: "Ignored" }] }),
+        ],
+      }).steps,
+    ).toEqual([]);
+  });
+
+  it("isolates sidechain and child-scoped plan tool calls from the parent plan", () => {
+    const parentPlan = dynamicTool("parent-1", 10, "task_plan", {
+      steps: [
+        { id: "1", title: "Parent step A", status: "in_progress" },
+        { id: "2", title: "Parent step B", status: "pending" },
+      ],
+    });
+    const childByParentItem = dynamicTool(
+      "child-1",
+      20,
+      "Run mcp_coop-code_task_plan",
+      {
+        steps: [{ id: "1", title: "Subagent private step", status: "in_progress" }],
+      },
+      { parentItemId: TurnItemId.make("subagent-item-1") },
+    );
+    const childByToolUseId = dynamicTool("child-2", 25, "write_todos", {
+      parent_tool_use_id: "toolu_parent_subagent",
+      todos: [{ content: "Another child step", status: "in_progress" }],
+    });
+    const childTodoList = {
+      ...snapshot("child-snap", 30, [{ id: "x", text: "Child snapshot", status: "running" }]),
+      parentItemId: TurnItemId.make("subagent-item-1"),
+    };
+
+    const derived = deriveTaskPlanState({
+      turnItems: [parentPlan, childByParentItem, childByToolUseId, childTodoList],
+    });
+    expect(derived.steps).toEqual([
+      { id: "1", title: "Parent step A", status: "in_progress" },
+      { id: "2", title: "Parent step B", status: "pending" },
+    ]);
+
+    const indexed = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run],
+        subagents: [],
+        nodes: [node("parent-1"), node("child-1"), node("child-2"), node("child-snap")],
+        turnItems: [parentPlan, childByParentItem, childByToolUseId, childTodoList],
+      },
+      "showAll",
+    ).forRun(runId, "running", null);
+    expect(indexed?.plan?.steps).toEqual(derived.steps);
+  });
+
+  it("transitions parent waiting-for-subagents footer cleanly when children settle or Stop completes", () => {
+    const waitingRun = {
+      ...run,
+      status: "waiting" as const,
+      completedAt: null,
+    };
+    const makeChild = (
+      id: string,
+      status: OrchestrationV2Subagent["status"],
+      completedAt: OrchestrationV2Subagent["completedAt"],
+    ): OrchestrationV2Subagent => ({
+      id: NodeId.make(id),
+      threadId,
+      runId,
+      parentNodeId: root,
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      providerThreadId: null,
+      childThreadId: ThreadId.make(`child-${id}`),
+      nativeTaskRef: null,
+      prompt: "audit",
+      title: `Worker ${id}`,
+      model: "gpt-5",
+      status,
+      result: null,
+      startedAt: at(10),
+      completedAt,
+      updatedAt: at(20),
+    });
+
+    const liveChild = makeChild("1", "running", null);
+    expect(isSubagentInProgress(liveChild)).toBe(true);
+    const forceSettledChild = makeChild("1", "waiting", at(25));
+    expect(isSubagentInProgress(forceSettledChild)).toBe(false);
+
+    const activeProgress = indexTaskProgress(
+      {
+        plans: [],
+        runs: [waitingRun],
+        subagents: [liveChild],
+        nodes: [node("tp-w")],
+        turnItems: [
+          dynamicTool("tp-w", 10, "task_plan", {
+            steps: [{ id: "1", title: "Await subagents", status: "in_progress" }],
+          }),
+        ],
+      },
+      "showAll",
+    ).forRun(runId, "waiting", null);
+    expect(activeProgress?.status).toBe("waiting");
+
+    // Once Stop/force-settle populates completedAt on run and subagents, waiting immediately clears.
+    const settledProgress = indexTaskProgress(
+      {
+        plans: [],
+        runs: [{ ...waitingRun, completedAt: at(30) }],
+        subagents: [forceSettledChild],
+        nodes: [node("tp-w")],
+        turnItems: [
+          dynamicTool("tp-w", 10, "task_plan", {
+            steps: [{ id: "1", title: "Await subagents", status: "in_progress" }],
+          }),
+        ],
+      },
+      "showAll",
+    ).forRun(runId, "waiting", null);
+    expect(settledProgress?.status).toBe("completed");
+    expect(settledProgress?.plan?.steps).toEqual([
+      { id: "1", title: "Await subagents", status: "completed" },
+    ]);
+  });
+
+  it("closes out ACP/todo_list steps in TaskProgress.steps without leaving ghost running steps", () => {
+    const progress = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run],
+        subagents: [],
+        nodes: [node("snap-closeout")],
+        turnItems: [
+          snapshot("snap-closeout", 10, [first, { id: "b", text: "汇报结论", status: "pending" }]),
+        ],
+        messages: [
+          {
+            id: MessageId.make("a-final"),
+            role: "assistant",
+            runId,
+            streaming: false,
+            text: "All done.",
+          },
+        ],
+      },
+      "showAll",
+    ).forRun(runId, "completed", null);
+    expect(progress?.steps).toEqual([
+      { id: "a", text: "Inspect", status: "completed" },
+      { id: "b", text: "汇报结论", status: "completed" },
+    ]);
+    expect(progress?.plan?.steps.map((step) => step.status)).toEqual(["completed", "completed"]);
+  });
+
+  it("does not skip TaskCreate synthetic IDs on empty streaming inputs or explicit IDs", () => {
+    const derived = deriveTaskPlanState({
+      turnItems: [
+        dynamicTool("tc-partial", 10, "TaskCreate", {}),
+        dynamicTool("tc-explicit", 11, "TaskCreate", { id: "custom-1", subject: "Custom task" }),
+        dynamicTool("tc-1", 12, "TaskCreate", { subject: "First synthetic" }),
+        dynamicTool("tc-2", 13, "TaskCreate", { subject: "Second synthetic" }),
+        dynamicTool("tu-1", 14, "TaskUpdate", { taskId: "1", status: "completed" }),
+      ],
+    });
+    expect(derived.steps).toEqual([
+      { id: "custom-1", title: "Custom task", status: "pending" },
+      { id: "1", title: "First synthetic", status: "completed" },
+      { id: "2", title: "Second synthetic", status: "pending" },
+    ]);
+  });
+
+  it("keeps message summary key stable across streaming deltas and updates on completion or wake", () => {
+    const streamingA = serializeTaskProgressMessageSummary([
+      { id: MessageId.make("m1"), role: "assistant", runId, streaming: true, text: "Hel" },
+    ]);
+    const streamingB = serializeTaskProgressMessageSummary([
+      { id: MessageId.make("m1"), role: "assistant", runId, streaming: true, text: "Hello world" },
+    ]);
+    const blankFinal = serializeTaskProgressMessageSummary([
+      { id: MessageId.make("m1"), role: "assistant", runId, streaming: false, text: "   \n " },
+    ]);
+    const finalized = serializeTaskProgressMessageSummary([
+      { id: MessageId.make("m1"), role: "assistant", runId, streaming: false, text: "Done" },
+    ]);
+    const duplicateRunFinal = serializeTaskProgressMessageSummary([
+      { id: MessageId.make("m1"), role: "assistant", runId, streaming: false, text: "Done" },
+      { id: MessageId.make("m2"), role: "assistant", runId, streaming: false, text: "More" },
+    ]);
+    const withWake = serializeTaskProgressMessageSummary([
+      { id: MessageId.make("m1"), role: "assistant", runId, streaming: false, text: "Done" },
+      {
+        id: MessageId.make("wake-1"),
+        role: "user",
+        runId: null,
+        streaming: false,
+        text: "Wake",
+        delegatedCompletion: { parentRunId: runId },
+      },
+    ]);
+    expect(streamingA).toBe("");
+    expect(streamingB).toBe(streamingA);
+    expect(blankFinal).toBe(streamingA);
+    expect(finalized).not.toBe(streamingA);
+    expect(duplicateRunFinal).toBe(finalized);
+    expect(withWake).not.toBe(finalized);
   });
 });

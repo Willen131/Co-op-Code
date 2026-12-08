@@ -26,10 +26,6 @@ function useThreadGuestShare(threadRef: ScopedThreadRef | null): ThreadGuestShar
   return useQuietThreadProjection(threadRef)?.projection.thread.guestShare ?? null;
 }
 
-export function GuestShareDialogHost() {
-  return null;
-}
-
 /** Header status for a shared thread, with the way to end the share. */
 export function GuestShareIndicator({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const share = useThreadGuestShare(threadRef);

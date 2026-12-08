@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ProviderInstanceId } from "@coop-code/contracts";
+import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
 import { McpProviderSessions } from "@coop-code/provider-core/server/McpProviderSessions";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -15,12 +16,15 @@ import { ServerEnvironment } from "../environment/ServerEnvironment.ts";
 import { GitManager } from "../git/GitManager.ts";
 import { GitWorkflowService } from "../git/GitWorkflowService.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpTieredGateway from "../mcp/McpTieredGateway.ts";
 import { PreviewAutomationBroker } from "../mcp/PreviewAutomationBroker.ts";
 import {
   CLAUDE_PROVIDER,
   makeClaudeQueryOptions,
 } from "../orchestration-v2/Adapters/ClaudeAdapterV2.ts";
+import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import { OrchestratorV2 } from "../orchestration-v2/Orchestrator.ts";
+import { ProjectionStoreV2 } from "../orchestration-v2/ProjectionStore.ts";
 import { ProviderAdapterRegistryV2 } from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import { ThreadIssueService } from "../orchestration-v2/ThreadIssueService.ts";
 import { ThreadLaunchService } from "../orchestration-v2/ThreadLaunchService.ts";
@@ -48,6 +52,8 @@ import { VcsStatusBroadcaster } from "../vcs/VcsStatusBroadcaster.ts";
 import { buildCodexAdditionalContext } from "./CodexDeveloperInstructions.ts";
 import { DocumentText } from "./DocumentText.ts";
 import { EnvironmentThemeService } from "../environmentTheme.ts";
+import { ExpertTurnBroker } from "../textGeneration/ExpertTurnBroker.ts";
+import { TextGenerators } from "../textGeneration/TextGenerators.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
 
@@ -57,8 +63,11 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(DeviceService)({}),
   Layer.mock(DocumentText)({}),
   Layer.mock(EnvironmentThemeService)({}),
+  Layer.mock(EventSinkV2)({}),
+  Layer.mock(ExpertTurnBroker)({}),
   Layer.mock(GitVcsDriver)({}),
   Layer.mock(GitWorkflowService)({}),
+  IdAllocator.layer,
   Layer.mock(IssueService)({}),
   Layer.mock(ManagedProjectFolders)({ namedProjectsRoot: "" }),
   Layer.mock(McpProviderSessions)({}),
@@ -72,6 +81,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ProjectCloneTracker)({}),
   Layer.mock(ProjectService)({}),
   Layer.mock(ProjectSetupScriptRunner)({}),
+  Layer.mock(ProjectionStoreV2)({}),
   Layer.mock(ProviderAdapterRegistryV2)({}),
   Layer.mock(ProviderRegistry)({}),
   Layer.mock(PullRequestReviewGuideService)({}),
@@ -85,6 +95,7 @@ const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ServerSecretStore)({}),
   Layer.mock(ServerSettingsService)({}),
   Layer.mock(SourceControlRepositoryService)({}),
+  Layer.mock(TextGenerators)({}),
   Layer.mock(ThreadIssueService)({}),
   Layer.mock(ThreadLaunchService)({}),
   Layer.mock(ThreadManagementService)({}),
@@ -118,7 +129,12 @@ const codexAdditionalContext = () =>
     .map((entry) => entry.value)
     .join("");
 
-const layerAdvertisedTools = McpHttpServer.layerTools.pipe(
+const layerAdvertisedTools = Layer.mergeAll(
+  McpHttpServer.layerTools,
+  McpHttpServer.layerGatewayTools,
+  McpHttpServer.layerApiDelegation,
+  McpHttpServer.layerTaskPlanToolkit,
+).pipe(
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provide(toolHandlerServices),
 );
@@ -142,21 +158,57 @@ it.effect("only request_secret and send_to_user ask Claude Code to load them up 
 it.effect("agent context matches the committed budget", () =>
   Effect.gen(function* () {
     const mcp = yield* McpServer.McpServer;
-    const measured = {
-      claudeSystemAppendBytes: utf8Bytes(claudeSystemAppend()),
-      codexAdditionalContextBytes: utf8Bytes(codexAdditionalContext()),
-      // The model sees these fields. outputSchema and annotations are protocol metadata.
-      mcpToolListJsonBytes: utf8Bytes(
+    const advertisedToolsJsonBytes = (tools: ReadonlyArray<(typeof mcp.tools)[number]>) =>
+      utf8Bytes(
         JSON.stringify(
-          mcp.tools.map(({ tool }) => ({
+          tools.map(({ tool }) => ({
             name: tool.name,
             description: tool.description,
             inputSchema: tool.inputSchema,
           })),
         ),
-      ),
+      );
+    const fullCapabilities = new Set([
+      "orchestration",
+      "worktree",
+      "pull-requests",
+      "issues",
+      "preview",
+      "device",
+    ]);
+    const defaultSmartTools = McpTieredGateway.filterListedToolsForProfile(mcp.tools, {
+      capabilities: fullCapabilities,
+      hasThreadCaller: true,
+      mountedProfile: { tier: "smart_tiered", prewarmedGroups: [] },
+    });
+    const readOnlyLeafTools = McpTieredGateway.filterListedToolsForProfile(mcp.tools, {
+      capabilities: new Set(["orchestration", "worktree", "pull-requests", "issues"]),
+      hasThreadCaller: true,
+      readOnly: true,
+      mountedProfile: { tier: "readonly_leaf", prewarmedGroups: [] },
+    });
+    const fullCatalogTools = McpTieredGateway.filterListedToolsForProfile(mcp.tools, {
+      capabilities: fullCapabilities,
+      hasThreadCaller: true,
+      mountedProfile: { tier: "full_eager", prewarmedGroups: [] },
+    });
+    const measured = {
+      claudeSystemAppendBytes: utf8Bytes(claudeSystemAppend()),
+      codexAdditionalContextBytes: utf8Bytes(codexAdditionalContext()),
+      // The model sees these fields. outputSchema and annotations are protocol metadata.
+      defaultSmartMcpToolListJsonBytes: advertisedToolsJsonBytes(defaultSmartTools),
+      readOnlyLeafMcpToolListJsonBytes: advertisedToolsJsonBytes(readOnlyLeafTools),
+      fullCatalogMcpToolListJsonBytes: advertisedToolsJsonBytes(fullCatalogTools),
     };
 
+    expect(measured.defaultSmartMcpToolListJsonBytes).toBeLessThanOrEqual(11_500);
+    expect(measured.readOnlyLeafMcpToolListJsonBytes).toBeLessThanOrEqual(3_500);
+    expect(measured.defaultSmartMcpToolListJsonBytes).toBeLessThan(
+      measured.fullCatalogMcpToolListJsonBytes,
+    );
+    expect(measured.readOnlyLeafMcpToolListJsonBytes).toBeLessThan(
+      measured.defaultSmartMcpToolListJsonBytes,
+    );
     expect(
       measured,
       "Set agentContextBudget.json to the measured values. Before you cut text to fit, run the evals that cover it (evals/README.md).",

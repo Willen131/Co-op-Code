@@ -1,4 +1,6 @@
 import type { ProjectIconOverride } from "@coop-code/contracts";
+import { isWindowsAbsolutePath } from "@coop-code/shared/path";
+import { isWindowsPlatform } from "../../lib/utils";
 
 import type {
   SidebarProjectGroupMember,
@@ -50,4 +52,8 @@ export function hasDefaultProjectIcon(
     icon.name === SCRATCH_PROJECT_ICON.name &&
     icon.color === SCRATCH_PROJECT_ICON.color
   );
+}
+
+export function canPickExternalProjectFavicon(cwd: string, platform: string): boolean {
+  return !isWindowsPlatform(platform) || isWindowsAbsolutePath(cwd);
 }

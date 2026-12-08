@@ -22,6 +22,7 @@ import { InlineButton } from "../ui/button";
 import { localizeBuiltinToolLabel } from "./activityGroup.logic";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
 import { ClaudeToolCallCard } from "./ClaudeToolCallCard";
+import { isGatewayPlaceholderTitle, unwrapDynamicToolFields } from "./coopGatewayTool.logic";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
 import { workGroupImageGallery } from "./markdownImageGallery";
 import { workEntryDisplayLabel } from "./MessagesTimeline.logic";
@@ -161,7 +162,7 @@ export function TimelineClaudeToolEntryRow(props: {
   const pendingOutput = Boolean(fetchesDetail && resolvedItem === wireItem && detail.isPending);
   useInitialOutputReady(props.expanded && pendingOutput, props.onInitialOutputReady);
 
-  const toolName =
+  const rawToolName =
     resolvedItem?.type === "dynamic_tool"
       ? resolvedItem.toolName
       : props.workEntry.structuredPayload?.type === "dynamic_tool"
@@ -182,13 +183,21 @@ export function TimelineClaudeToolEntryRow(props: {
           ctx.onImageExpand(workGroupImageGallery(groupView.viewedImages, viewedImagePath, preview))
       : ctx.onImageExpand;
 
-  const rawInput = resolveToolRawInput(props.workEntry, resolvedItem, toolName);
+  const rawToolInput = resolveToolRawInput(props.workEntry, resolvedItem, rawToolName);
+  const unwrapped = unwrapDynamicToolFields(
+    rawToolName,
+    rawToolInput,
+    resolvedItem?.title ?? props.workEntry.toolTitle,
+  );
+  const toolName = unwrapped.toolName;
+  const rawInput = unwrapped.input;
   const resolvedRawOutput = resolveToolRawOutput(props.workEntry, resolvedItem, viewedImagePath);
   const rawOutput =
     toolName === "expert_context_preview"
       ? formatExpertContextPreviewOutput(resolvedRawOutput)
       : resolvedRawOutput;
-  const outputImages = resolvedItem ? turnItemOutputImages(resolvedItem) : [];
+  const outputSourceItem = resolvedItem ?? props.workEntry.structuredPayload;
+  const outputImages = outputSourceItem ? turnItemOutputImages(outputSourceItem) : [];
   const fetchError =
     resolvedItem !== wireItem
       ? null
@@ -196,13 +205,19 @@ export function TimelineClaudeToolEntryRow(props: {
         ? gt("Output is no longer available.")
         : detail.error;
 
+  const effectiveDisplayLabel =
+    props.displayLabel &&
+    !(unwrapped.isUnwrappedCall && isGatewayPlaceholderTitle(props.displayLabel, rawToolName))
+      ? props.displayLabel
+      : undefined;
   const rawHeading =
     props.labelTextOverride ??
     (toolName === "expert_context_preview"
       ? [gt("Expert context preview"), resolvedItem?.title].filter(Boolean).join(" · ")
       : toolName === "expert_api_activity"
         ? (resolvedItem?.title ?? gt("API delegation"))
-        : (props.displayLabel ?? workEntryDisplayLabel(props.workEntry, props.workspaceRoot, m)));
+        : (effectiveDisplayLabel ??
+          workEntryDisplayLabel(props.workEntry, props.workspaceRoot, m)));
   const localizedTitle = localizeBuiltinToolLabel(rawHeading, props.workspaceRoot, preferCjk);
 
   const showWarning =

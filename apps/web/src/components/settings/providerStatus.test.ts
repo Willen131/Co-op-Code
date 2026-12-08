@@ -2,6 +2,7 @@ import { ProviderDriverKind, ProviderInstanceId, type ServerProvider } from "@co
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  formatElapsedSeconds,
   getProviderSummary,
   getProviderVersionAdvisoryPresentation,
   getProviderStatusKey,
@@ -128,6 +129,110 @@ describe("Antigravity with unchecked sign-in", () => {
       expect.soft(getProviderSummary(candidate).headline, name).toBe(headline);
       expect.soft(getProviderStatusKey(candidate), name).toBe(status);
     }
+  });
+});
+
+describe("ACP installState presentation", () => {
+  const acpBase: ServerProvider = {
+    ...provider,
+    instanceId: ProviderInstanceId.make("acp_kimi"),
+    driver: ProviderDriverKind.make("acpRegistry"),
+    installed: false,
+    version: null,
+    status: "warning",
+    auth: { status: "unknown" },
+  };
+
+  it("maps installing, timeout, install failure, auth failure, probe failure, ready, and disabled states", () => {
+    const installing: ServerProvider = {
+      ...acpBase,
+      installState: { phase: "installing", startedAt: "2026-08-23T00:00:00.000Z" },
+    };
+    expect(getProviderStatusKey(installing)).toBe("neutral");
+    expect(getProviderSummary(installing)).toEqual({
+      headline: "Installing dependencies for the first time…",
+      detail: "First-time dependency installation may take 1–3 minutes.",
+    });
+
+    const timedOut: ServerProvider = {
+      ...acpBase,
+      status: "error",
+      installState: {
+        phase: "install_timeout",
+        message: "npx timed out after 180s.",
+        diagnostic: "npm error network timeout",
+      },
+    };
+    expect(getProviderStatusKey(timedOut)).toBe("error");
+    expect(getProviderSummary(timedOut)).toEqual({
+      headline: "Dependency installation timed out",
+      detail: "npx timed out after 180s.",
+    });
+
+    const failed: ServerProvider = {
+      ...acpBase,
+      status: "error",
+      message: "Fallback failure message.",
+      installState: { phase: "install_failed" },
+    };
+    expect(getProviderStatusKey(failed)).toBe("error");
+    expect(getProviderSummary(failed)).toEqual({
+      headline: "Dependency installation failed",
+      detail: "Fallback failure message.",
+    });
+
+    const authFailedDefault: ServerProvider = {
+      ...acpBase,
+      installed: true,
+      installState: { phase: "auth_failed" },
+    };
+    expect(getProviderStatusKey(authFailedDefault)).toBe("warning");
+    expect(getProviderSummary(authFailedDefault)).toEqual({
+      headline: "Authentication or configuration error",
+      detail: "Check your API key, environment variables, or launch arguments.",
+    });
+
+    const probeFailed: ServerProvider = {
+      ...acpBase,
+      installed: true,
+      installState: { phase: "probe_failed", message: "Handshake closed unexpectedly." },
+    };
+    expect(getProviderStatusKey(probeFailed)).toBe("warning");
+    expect(getProviderSummary(probeFailed)).toEqual({
+      headline: "Agent probe failed",
+      detail: "Handshake closed unexpectedly.",
+    });
+
+    const ready: ServerProvider = {
+      ...acpBase,
+      installed: true,
+      status: "ready",
+      auth: { status: "authenticated", label: "API key" },
+      installState: { phase: "ready" },
+    };
+    expect(getProviderStatusKey(ready)).toBe("ready");
+    expect(getProviderSummary(ready)).toEqual({
+      headline: "Authenticated · API key",
+      detail: null,
+    });
+
+    const disabled: ServerProvider = { ...timedOut, enabled: false };
+    expect(getProviderStatusKey(disabled)).toBe("disabled");
+    expect(getProviderSummary(disabled).headline).toBe("Disabled");
+  });
+});
+
+describe("formatElapsedSeconds", () => {
+  it("formats elapsed durations cleanly and ignores invalid timestamps", () => {
+    const start = "2026-08-23T00:00:00.000Z";
+    const startMs = Date.parse(start);
+    expect(formatElapsedSeconds(null, startMs)).toBeNull();
+    expect(formatElapsedSeconds(undefined, startMs)).toBeNull();
+    expect(formatElapsedSeconds("not-a-date", startMs)).toBeNull();
+    expect(formatElapsedSeconds(start, startMs - 5_000)).toBe("0s");
+    expect(formatElapsedSeconds(start, startMs + 12_400)).toBe("12s");
+    expect(formatElapsedSeconds(start, startMs + 65_000)).toBe("1m 05s");
+    expect(formatElapsedSeconds(start, startMs + 120_000)).toBe("2m 00s");
   });
 });
 

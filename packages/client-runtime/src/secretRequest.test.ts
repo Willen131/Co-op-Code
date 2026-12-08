@@ -56,6 +56,10 @@ describe("secretRequestLink", () => {
     ["(**https://a.dev/login**)", "https://a.dev/login"],
     ["Open ***https://a.dev/device***", "https://a.dev/device"],
     ["Open **_https://a.dev/device_**", "https://a.dev/device"],
+    ["Open *https://a.dev/device*", "https://a.dev/device"],
+    ["Open __https://a.dev/device__", "https://a.dev/device"],
+    ["Open ___https://a.dev/device___", "https://a.dev/device"],
+    ["**Bold** https://a.dev/x?k=v**", "https://a.dev/x?k=v**"],
     [
       "Open [https://a.dev/x?s=u7o_](https://a.dev/x?s=u7o_) and sign in.",
       "https://a.dev/x?s=u7o_",

@@ -5,6 +5,7 @@ import {
   CheckpointId,
   CheckpointRef,
   CheckpointScopeId,
+  formatDelegatedAttachmentIdThreadTag,
   MessageId,
   GitCommandError,
   type ModelSelection,
@@ -24,6 +25,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  THREAD_TAG_READ_ONLY,
   TurnItemId,
 } from "@coop-code/contracts";
 import * as Cause from "effect/Cause";
@@ -34,6 +36,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -2537,4 +2540,700 @@ it.effect.each([
     );
     assert.isEmpty(persisted);
   }).pipe(Effect.provide(layerFailingWrites(errors))),
+);
+
+it.effect(
+  "isolates parent plans from sidechain/subagent tool calls and deduplicates against authoritative task_plan",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const allocator = yield* IdAllocator.IdAllocatorV2;
+      const threadEvent = yield* threadCreatedEvent(now);
+      const threadId = threadEvent.threadId;
+      const runId = RunId.make("run:plan-isolation");
+      const rootNodeId = NodeId.make("node:root-plan");
+      const subagentNodeId = NodeId.make("node:subagent-plan");
+      const childToolNodeId = NodeId.make("node:subagent-tool");
+      yield* sink.write({
+        events: [
+          threadEvent,
+          {
+            id: yield* allocator.allocate.event({ threadId }),
+            type: "node.updated",
+            threadId,
+            runId,
+            nodeId: subagentNodeId,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: {
+              id: subagentNodeId,
+              threadId,
+              runId,
+              parentNodeId: rootNodeId,
+              rootNodeId,
+              kind: "subagent",
+              status: "running",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: null,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: null,
+            },
+          },
+          {
+            id: yield* allocator.allocate.event({ threadId }),
+            type: "node.updated",
+            threadId,
+            runId,
+            nodeId: childToolNodeId,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: {
+              id: childToolNodeId,
+              threadId,
+              runId,
+              parentNodeId: subagentNodeId,
+              rootNodeId,
+              kind: "tool_call",
+              status: "running",
+              countsForRun: false,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: null,
+              checkpointScopeId: null,
+              startedAt: now,
+              completedAt: null,
+            },
+          },
+        ],
+      });
+      const providerSessionId = yield* allocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+      const ingestDynamicTool = (input: {
+        readonly id: string;
+        readonly toolName: string;
+        readonly payload: unknown;
+        readonly parentItemId?: TurnItemId | null;
+        readonly nodeId?: NodeId;
+        readonly ordinal: number;
+      }) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          runId,
+          nodeId: input.nodeId ?? rootNodeId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              id: TurnItemId.make(input.id),
+              threadId,
+              runId,
+              nodeId: input.nodeId ?? rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: input.parentItemId ?? null,
+              ordinal: input.ordinal,
+              type: "dynamic_tool",
+              status: "completed",
+              title: input.toolName,
+              toolName: input.toolName,
+              input: input.payload,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        });
+
+      // Parent write_todos synthesizes todo_list plan.
+      const fromTodo = yield* ingestDynamicTool({
+        id: "item-parent-todo",
+        toolName: "write_todos",
+        payload: {
+          todos: [
+            { id: "1", content: "Inspect server", status: "completed" },
+            { id: "2", content: "Run tests", status: "in_progress" },
+          ],
+        },
+        ordinal: 1,
+      });
+      assert.isTrue(fromTodo.some((stored) => stored.event.type === "plan.updated"));
+
+      // Sidechain (parentItemId), parent_tool_use_id marker, and subagent node MUST be ignored.
+      const fromParentItem = yield* ingestDynamicTool({
+        id: "item-sidechain-1",
+        toolName: "todowrite",
+        parentItemId: TurnItemId.make("task-parent"),
+        payload: { todos: [{ id: "1", content: "Subagent hijack", status: "pending" }] },
+        ordinal: 2,
+      });
+      assert.isFalse(fromParentItem.some((stored) => stored.event.type === "plan.updated"));
+      const fromMarker = yield* ingestDynamicTool({
+        id: "item-sidechain-2",
+        toolName: "task_plan",
+        payload: {
+          parent_tool_use_id: "toolu_parent",
+          steps: [{ id: "1", title: "Marker hijack", status: "pending" }],
+        },
+        ordinal: 3,
+      });
+      assert.isFalse(fromMarker.some((stored) => stored.event.type === "plan.updated"));
+      const fromSubagentNode = yield* ingestDynamicTool({
+        id: "item-sidechain-3",
+        toolName: "task_plan",
+        nodeId: childToolNodeId,
+        payload: { steps: [{ id: "1", title: "Subagent node hijack", status: "pending" }] },
+        ordinal: 4,
+      });
+      assert.isFalse(fromSubagentNode.some((stored) => stored.event.type === "plan.updated"));
+
+      // Duplicate & regressing task_plan tool-stream echoes must be deduped / rejected.
+      const duplicate = yield* ingestDynamicTool({
+        id: "item-dup-plan",
+        toolName: "Run mcp_coop-code_task_plan",
+        payload: {
+          steps: [
+            { id: "1", title: "Inspect server", status: "completed" },
+            { id: "2", title: "Run tests", status: "in_progress" },
+          ],
+        },
+        ordinal: 5,
+      });
+      assert.isFalse(duplicate.some((stored) => stored.event.type === "plan.updated"));
+      const regressing = yield* ingestDynamicTool({
+        id: "item-stale-plan",
+        toolName: "Run mcp_coop-code_task_plan",
+        payload: {
+          steps: [
+            { id: "1", title: "Inspect server", status: "in_progress" },
+            { id: "2", title: "Run tests", status: "pending" },
+          ],
+        },
+        ordinal: 6,
+      });
+      assert.isFalse(regressing.some((stored) => stored.event.type === "plan.updated"));
+
+      const records = yield* projections.getThreadRecords(threadId, ["plans"]);
+      const todoPlan = records.plans.find((plan) => plan.kind === "todo_list");
+      assert.deepEqual(
+        todoPlan?.kind === "todo_list"
+          ? todoPlan.steps.map(({ id, text, status }) => ({ id, text, status }))
+          : [],
+        [
+          { id: "1", text: "Inspect server", status: "completed" },
+          { id: "2", text: "Run tests", status: "running" },
+        ],
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "unwraps coop_tool_call gateway items transparently including incremental ACP updates",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const threadEvent = yield* threadCreatedEvent(now);
+      const threadId = threadEvent.threadId;
+      const runId = RunId.make("run:coop-gateway-unwrap");
+      const nodeId = NodeId.make("node:coop-gateway-unwrap");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      });
+      yield* eventSink.write({ events: [threadEvent] });
+
+      const baseItem = {
+        threadId,
+        runId,
+        nodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        type: "dynamic_tool" as const,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+      };
+
+      const streamingItemId = TurnItemId.make("item:gateway-acp-open");
+      // Early ACP frame arrives before tool args are populated; must not crash.
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+        runId,
+        nodeId,
+        event: {
+          type: "turn_item.updated",
+          driver: CODEX_DRIVER,
+          turnItem: {
+            ...baseItem,
+            id: streamingItemId,
+            ordinal: 1,
+            status: "running",
+            title: "mcp__coop-code__coop_tool_call",
+            toolName: "mcp__coop-code__coop_tool_call",
+            input: {},
+          },
+        },
+      });
+      const earlyProjection = yield* projections.getThreadProjection(threadId);
+      const earlyItem = earlyProjection.turnItems.find((item) => item.id === streamingItemId);
+      assert.equal(
+        earlyItem?.type === "dynamic_tool" ? earlyItem.toolName : null,
+        "mcp__coop-code__coop_tool_call",
+      );
+
+      // Follow-up ACP update completes args; item transparently unwraps to preview_open.
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+        runId,
+        nodeId,
+        event: {
+          type: "turn_item.updated",
+          driver: CODEX_DRIVER,
+          turnItem: {
+            ...baseItem,
+            id: streamingItemId,
+            ordinal: 1,
+            status: "completed",
+            title: "mcp__coop-code__coop_tool_call",
+            toolName: "mcp__coop-code__coop_tool_call",
+            input: { tool: "preview_open", args: { url: "http://localhost:3000" } },
+            completedAt: now,
+          },
+        },
+      });
+
+      const snapshotItemId = TurnItemId.make("item:gateway-snapshot");
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+        runId,
+        nodeId,
+        event: {
+          type: "turn_item.updated",
+          driver: CODEX_DRIVER,
+          turnItem: {
+            ...baseItem,
+            id: snapshotItemId,
+            ordinal: 2,
+            status: "completed",
+            title: "coop-code.coop_tool_call",
+            toolName: "coop-code.coop_tool_call",
+            input: { tool: "preview_snapshot", args: { fullPage: true } },
+            completedAt: now,
+          },
+        },
+      });
+
+      const projection = yield* projections.getThreadProjection(threadId);
+      const opened = projection.turnItems.find((item) => item.id === streamingItemId);
+      const snapped = projection.turnItems.find((item) => item.id === snapshotItemId);
+      assert.equal(opened?.type, "dynamic_tool");
+      if (opened?.type === "dynamic_tool") {
+        assert.equal(opened.toolName, "preview_open");
+        assert.deepEqual(opened.input, { url: "http://localhost:3000" });
+        assert.equal(opened.title, "Open a page in the preview browser");
+      }
+      assert.equal(snapped?.type, "dynamic_tool");
+      if (snapped?.type === "dynamic_tool") {
+        assert.equal(snapped.toolName, "preview_snapshot");
+        assert.deepEqual(snapped.input, { fullPage: true });
+        assert.equal(snapped.title, "Snapshot the preview page");
+      }
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "unwraps coop_tool_call in read-only guard when evaluating pending runtime_request.updated",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const baseThreadEvent = yield* threadCreatedEvent(now);
+      if (baseThreadEvent.type !== "thread.created") {
+        throw new Error("Expected thread.created event");
+      }
+      const threadId = baseThreadEvent.threadId;
+      const runId = RunId.make("run:coop-gateway-ro");
+      const readNodeId = NodeId.make("node:coop-gateway-ro:read");
+      const writeNodeId = NodeId.make("node:coop-gateway-ro:write");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      });
+      const makeRawGatewayItem = (id: string, nodeId: NodeId, ordinal: number, input: unknown) =>
+        ({
+          id: TurnItemId.make(id),
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          type: "dynamic_tool",
+          status: "running",
+          title: "mcp__coop-code__coop_tool_call",
+          toolName: "mcp__coop-code__coop_tool_call",
+          input,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        }) satisfies OrchestrationV2TurnItem;
+
+      yield* eventSink.write({
+        events: [
+          {
+            ...baseThreadEvent,
+            payload: { ...baseThreadEvent.payload, tags: [THREAD_TAG_READ_ONLY] },
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "turn-item.updated",
+            threadId,
+            runId,
+            nodeId: readNodeId,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeRawGatewayItem("item:ro-read", readNodeId, 1, {
+              tool: "read_file",
+              args: { path: "README.md" },
+            }),
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "turn-item.updated",
+            threadId,
+            runId,
+            nodeId: writeNodeId,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeRawGatewayItem("item:ro-write", writeNodeId, 2, {
+              tool: "preview_open",
+              args: { url: "http://localhost:3000" },
+            }),
+          },
+        ],
+      });
+
+      const readReqId = RuntimeRequestId.make("req:ro-read");
+      const writeReqId = RuntimeRequestId.make("req:ro-write");
+      const ingestRequest = (id: RuntimeRequestId, nodeId: NodeId) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          runId,
+          nodeId,
+          event: {
+            type: "runtime_request.updated",
+            driver: CODEX_DRIVER,
+            threadId,
+            runtimeRequest: {
+              id,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "dynamic_tool_call",
+              status: "pending",
+              responseCapability: { type: "live", providerSessionId, supportsFeedback: true },
+              createdAt: now,
+              resolvedAt: null,
+            },
+          },
+        });
+
+      yield* ingestRequest(readReqId, readNodeId);
+      yield* ingestRequest(writeReqId, writeNodeId);
+
+      const projection = yield* projections.getThreadProjection(threadId);
+      const readReq = projection.runtimeRequests.find((req) => req.id === readReqId);
+      const writeReq = projection.runtimeRequests.find((req) => req.id === writeReqId);
+      assert.equal(readReq?.status, "pending");
+      assert.equal(writeReq?.status, "resolved");
+      assert.equal(writeReq?.decision, "decline");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "downgrades benign Claude CLI classifier announcements to info while preserving real error notices",
+  () =>
+    Effect.gen(function* () {
+      assert.isTrue(
+        ProviderEventIngestor.isBenignProviderAnnouncement(
+          "We are changing auto mode to no longer charge for classifier requests in Claude Code.",
+        ),
+      );
+      assert.isFalse(
+        ProviderEventIngestor.isBenignProviderAnnouncement(
+          "Unauthorized: invalid API key (401) while checking billing change.",
+        ),
+      );
+      assert.isFalse(
+        ProviderEventIngestor.isBenignProviderAnnouncement(
+          "Rate limit exceeded (429): quota exhausted.",
+        ),
+      );
+      assert.isFalse(
+        ProviderEventIngestor.isBenignProviderAnnouncement(
+          "Claude CLI crashed and exited with code 1.",
+        ),
+      );
+
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const baseThreadEvent = yield* threadCreatedEvent(now);
+      if (baseThreadEvent.type !== "thread.created") {
+        throw new Error("Expected thread.created event");
+      }
+      const threadId = baseThreadEvent.threadId;
+      const runId = RunId.make("run:notice-filter");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      });
+      yield* eventSink.write({ events: [baseThreadEvent] });
+
+      const ingestNotice = (
+        id: string,
+        ordinal: number,
+        message: string,
+        level: "warning" | "error",
+      ) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          runId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              id: TurnItemId.make(id),
+              threadId,
+              runId,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal,
+              type: "system_notice",
+              status: "completed",
+              title: null,
+              message,
+              level,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        });
+
+      yield* ingestNotice(
+        "item:notice-benign",
+        1,
+        "We're changing auto mode to no longer charge for classifier requests.",
+        "warning",
+      );
+      yield* ingestNotice("item:notice-auth", 2, "Unauthorized: invalid API key (401).", "error");
+      yield* ingestNotice("item:notice-quota", 3, "Quota exhausted (429 rate limit).", "warning");
+      yield* ingestNotice("item:notice-crash", 4, "CLI process exited with code 1.", "error");
+
+      const projection = yield* projections.getThreadProjection(threadId);
+      const byId = (id: string) =>
+        projection.turnItems.find((item) => item.id === TurnItemId.make(id));
+      const benign = byId("item:notice-benign");
+      const auth = byId("item:notice-auth");
+      const quota = byId("item:notice-quota");
+      const crash = byId("item:notice-crash");
+      assert.equal(benign?.type === "system_notice" ? benign.level : undefined, "info");
+      assert.equal(auth?.type === "system_notice" ? auth.level : undefined, "error");
+      assert.equal(quota?.type === "system_notice" ? quota.level : undefined, "warning");
+      assert.equal(crash?.type === "system_notice" ? crash.level : undefined, "error");
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "declines read-only attachment directory and unapproved file access while permitting allowlisted attachment",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+
+      yield* fs.makeDirectory(config.attachmentsDir, { recursive: true });
+      const allowedId = "parent-11111111-1111-4111-8111-111111111111-png";
+      const otherId = "other-22222222-2222-4222-8222-222222222222-png";
+      const allowedPath = path.join(config.attachmentsDir, `${allowedId}.png`);
+      const otherPath = path.join(config.attachmentsDir, `${otherId}.png`);
+      yield* fs.writeFileString(allowedPath, "allowed-png");
+      yield* fs.writeFileString(otherPath, "secret-png");
+
+      const baseThreadEvent = yield* threadCreatedEvent(now);
+      if (baseThreadEvent.type !== "thread.created") {
+        throw new Error("Expected thread.created event");
+      }
+      const threadId = baseThreadEvent.threadId;
+      const runId = RunId.make("run:ro-att");
+      const allowNode = NodeId.make("node:ro-att:allow");
+      const otherNode = NodeId.make("node:ro-att:other");
+      const dirNode = NodeId.make("node:ro-att:dir");
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        threadId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      });
+      const makeReadTool = (
+        id: string,
+        nodeId: NodeId,
+        ordinal: number,
+        toolName: string,
+        input: unknown,
+      ) =>
+        ({
+          id: TurnItemId.make(id),
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          type: "dynamic_tool",
+          status: "running",
+          title: toolName,
+          toolName,
+          input,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        }) satisfies OrchestrationV2TurnItem;
+
+      yield* eventSink.write({
+        events: [
+          {
+            ...baseThreadEvent,
+            payload: {
+              ...baseThreadEvent.payload,
+              tags: [THREAD_TAG_READ_ONLY, formatDelegatedAttachmentIdThreadTag(allowedId)],
+            },
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "turn-item.updated",
+            threadId,
+            runId,
+            nodeId: allowNode,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeReadTool("item:att-allow", allowNode, 1, "read_file", {
+              path: allowedPath,
+            }),
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "turn-item.updated",
+            threadId,
+            runId,
+            nodeId: otherNode,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeReadTool("item:att-other", otherNode, 2, "read_file", { path: otherPath }),
+          },
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "turn-item.updated",
+            threadId,
+            runId,
+            nodeId: dirNode,
+            providerInstanceId: modelSelection.instanceId,
+            occurredAt: now,
+            payload: makeReadTool("item:att-dir", dirNode, 3, "glob", {
+              path: config.attachmentsDir,
+            }),
+          },
+        ],
+      });
+
+      const ingestReq = (id: RuntimeRequestId, nodeId: NodeId) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          runId,
+          nodeId,
+          event: {
+            type: "runtime_request.updated",
+            driver: CODEX_DRIVER,
+            threadId,
+            runtimeRequest: {
+              id,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "dynamic_tool_call",
+              status: "pending",
+              responseCapability: { type: "live", providerSessionId, supportsFeedback: true },
+              createdAt: now,
+              resolvedAt: null,
+            },
+          },
+        });
+
+      const allowReqId = RuntimeRequestId.make("req:att-allow");
+      const otherReqId = RuntimeRequestId.make("req:att-other");
+      const dirReqId = RuntimeRequestId.make("req:att-dir");
+      yield* ingestReq(allowReqId, allowNode);
+      yield* ingestReq(otherReqId, otherNode);
+      yield* ingestReq(dirReqId, dirNode);
+
+      const projection = yield* projections.getThreadProjection(threadId);
+      const byReq = (id: RuntimeRequestId) => projection.runtimeRequests.find((r) => r.id === id);
+      assert.equal(byReq(allowReqId)?.status, "pending");
+      assert.equal(byReq(otherReqId)?.status, "resolved");
+      assert.equal(byReq(otherReqId)?.decision, "decline");
+      assert.equal(byReq(dirReqId)?.status, "resolved");
+      assert.equal(byReq(dirReqId)?.decision, "decline");
+    }).pipe(
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "ingestor-ro-att-" }).pipe(
+          Layer.provideMerge(layerTest),
+        ),
+      ),
+    ),
 );

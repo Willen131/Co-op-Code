@@ -1,4 +1,10 @@
 import type { ToolLifecycleItemType } from "@coop-code/contracts";
+import {
+  extractPlanPayload,
+  formatPlanToolSummary,
+  isPlanManagementToolName,
+  parsePlanRecord,
+} from "./planToolNormalizer.ts";
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -55,6 +61,24 @@ export function describeDynamicToolTitle(
   input: unknown,
   retainedTitle?: string | null,
 ): DynamicToolTitle | undefined {
+  const planPayload = extractPlanPayload({
+    toolName,
+    title: retainedTitle,
+    input,
+  });
+  if (planPayload) {
+    return { kind: "title", title: planPayload.toolSummary };
+  }
+  if (isPlanManagementToolName(toolName) || isPlanManagementToolName(retainedTitle)) {
+    const record = parsePlanRecord(input);
+    const explicitSummary =
+      asTrimmedString(record?.toolSummary) ??
+      asTrimmedString(record?.summary) ??
+      asTrimmedString(record?.explanation) ??
+      asTrimmedString(record?.subject) ??
+      asTrimmedString(record?.title);
+    return { kind: "title", title: explicitSummary ?? formatPlanToolSummary([]) };
+  }
   if (isJavaScriptReplTool(toolName)) {
     const title = asTrimmedString(retainedTitle);
     const meaningfulTitle =
@@ -450,6 +474,22 @@ export function deriveToolActivityPresentation(
   const detail = stripTrailingExitCode(asTrimmedString(input.detail));
   const fallbackSummary = asTrimmedString(input.fallbackSummary) ?? "Tool";
   const data = asRecord(input.data);
+  const planToolName =
+    asTrimmedString(data?.toolName) ?? asTrimmedString(asRecord(data?.item)?.tool);
+  const planPayload = extractPlanPayload({
+    toolName: planToolName,
+    title,
+    input: data,
+    rawInput: data?.rawInput,
+    output: data?.output ?? data?.result ?? data?.rawOutput,
+    content: data?.content,
+  });
+  if (planPayload) {
+    return { summary: planPayload.toolSummary };
+  }
+  if (isPlanManagementToolName(planToolName) || isPlanManagementToolName(title)) {
+    return { summary: formatPlanToolSummary([]) };
+  }
   const command = extractToolCommand(data, title);
   const primaryPath = extractPrimaryPath(data);
   const action = classifyToolActivity({

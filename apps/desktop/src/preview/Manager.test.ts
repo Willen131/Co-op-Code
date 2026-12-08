@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Windows directory junctions require the Node symlink type parameter.
+import * as NodeFSP from "node:fs/promises";
 import { it as effectIt } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -114,7 +116,7 @@ describe("previewWindowOpenAction", () => {
     }
   });
 
-  it("denies local and inline schemes that no page could open in place itself", () => {
+  it("denies local, inline, and high-risk OS schemes that no page could open in place itself", () => {
     for (const url of [
       "data:text/html,<h1>hi</h1>",
       "DaTa:text/html,<h1>hi</h1>",
@@ -125,6 +127,15 @@ describe("previewWindowOpenAction", () => {
       "about:srcdoc",
       "devtools://devtools/bundled/inspector.html",
       "filesystem:https://example.com/temporary/page.html",
+      "cmd:/c calc",
+      "ms-msdt:/id PCWDiagnostic",
+      "search-ms:query=secret",
+      "smb://attacker/share",
+      "ms-officecmd:oof",
+      "vbscript:msgbox(1)",
+      "shell:Desktop",
+      "hcp://system",
+      "ftp://example.com/file",
       "not a url",
     ]) {
       for (const disposition of ["new-window", "foreground-tab", "background-tab"] as const) {
@@ -140,6 +151,34 @@ describe("previewWindowOpenAction", () => {
       }
     }
   });
+});
+
+describe("sanitizeDownloadFileName", () => {
+  effectIt.effect("sanitizes dot names, reserved Windows DOS names, and trailing dots/spaces", () =>
+    Effect.gen(function* () {
+      const pathService = yield* Path.Path;
+      for (const [input, expected] of [
+        ["report.txt", { stem: "report", extension: ".txt" }],
+        [".", { stem: "download", extension: "" }],
+        ["..", { stem: "download", extension: "" }],
+        ["   .  ", { stem: "download", extension: "" }],
+        ["CON", { stem: "download", extension: "" }],
+        ["con.txt", { stem: "download", extension: ".txt" }],
+        ["PRN.pdf", { stem: "download", extension: ".pdf" }],
+        ["AUX", { stem: "download", extension: "" }],
+        ["NUL.tar.gz", { stem: "download", extension: ".gz" }],
+        ["COM1.log", { stem: "download", extension: ".log" }],
+        ["LPT9", { stem: "download", extension: "" }],
+        ["report.txt...  ", { stem: "report", extension: ".txt" }],
+        ["foo. ", { stem: "foo", extension: "" }],
+        ["..\\..\\CON .txt", { stem: "download", extension: ".txt" }],
+      ] as const) {
+        expect(PreviewManager.sanitizeDownloadFileName(pathService, input), input).toEqual(
+          expected,
+        );
+      }
+    }).pipe(Effect.provide(Path.layer)),
+  );
 });
 
 const {
@@ -1113,7 +1152,61 @@ describe("PreviewManager", () => {
                 altKey: true,
               },
             );
-            expect(send).toHaveBeenCalledTimes(usesMeta ? 2 : 1);
+            const expectedCount = usesMeta ? 2 : 1;
+            expect(send).toHaveBeenCalledTimes(expectedCount);
+
+            // Reject subframe senders, bare unmodified keys, pure modifiers, and malformed payloads.
+            pageUnhandledShortcut(
+              { senderFrame: { processId: 1, routingId: 2 } },
+              {
+                key: "f",
+                code: "KeyF",
+                metaKey: usesMeta,
+                ctrlKey: !usesMeta,
+                shiftKey: false,
+                altKey: false,
+              },
+            );
+            yield* manager.setForwardedShortcuts([
+              { command: "preview.find", shortcut: parseKeybindingShortcut("f")! },
+            ]);
+            for (const badPayload of [
+              {
+                key: "f",
+                code: "KeyF",
+                metaKey: false,
+                ctrlKey: false,
+                shiftKey: false,
+                altKey: false,
+              },
+              {
+                key: "Meta",
+                code: "MetaLeft",
+                metaKey: true,
+                ctrlKey: false,
+                shiftKey: false,
+                altKey: false,
+              },
+              {
+                key: "f\n",
+                code: "KeyF",
+                metaKey: true,
+                ctrlKey: false,
+                shiftKey: false,
+                altKey: false,
+              },
+              {
+                key: "f",
+                code: "bad code!",
+                metaKey: true,
+                ctrlKey: false,
+                shiftKey: false,
+                altKey: false,
+              },
+            ]) {
+              pageUnhandledShortcut({ senderFrame: mainFrame }, badPayload);
+            }
+            expect(send).toHaveBeenCalledTimes(expectedCount);
           }),
         platform,
       ),
@@ -3649,27 +3742,72 @@ describe("PreviewManager", () => {
     );
   });
 
-  effectIt.effect("reveals only files inside the configured browser artifact directory", () =>
-    withManager((manager) =>
+  effectIt.effect(
+    "reveals only real regular files inside the browser artifact directory and blocks UNC/junction escapes",
+    () =>
       Effect.gen(function* () {
-        yield* manager.revealArtifact(
-          "/tmp/coop/dev/browser-artifacts/browser-screenshot-test.png",
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const rootDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-artifact-test-" });
+        const artifactsDir = path.join(rootDir, "browser-artifacts");
+        const outsideDir = path.join(rootDir, "outside");
+        const nestedDir = path.join(artifactsDir, "nested");
+        const junctionDir = path.join(artifactsDir, "linked-outside");
+        const validArtifact = path.join(artifactsDir, "browser-screenshot-test.png");
+        const outsideFile = path.join(outsideDir, "settings.json");
+        yield* fs.makeDirectory(nestedDir, { recursive: true });
+        yield* fs.makeDirectory(outsideDir, { recursive: true });
+        yield* fs.writeFileString(validArtifact, "png");
+        yield* fs.writeFileString(outsideFile, "{}");
+        yield* Effect.promise(() => NodeFSP.symlink(outsideDir, junctionDir, "junction"));
+
+        const manager = yield* PreviewManager.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              Layer.succeed(
+                DesktopEnvironment.DesktopEnvironment,
+                DesktopEnvironment.DesktopEnvironment.of({
+                  browserArtifactsDir: artifactsDir,
+                  dirname: rootDir,
+                  path,
+                } as DesktopEnvironment.DesktopEnvironment["Service"]),
+              ),
+              layerBrowserSession,
+              DesktopBrowserHost.layer,
+              Layer.mock(PreviewPasskeys.PreviewPasskeys)({
+                bridgeEnabled: false,
+                installSessionHandlers: () => {},
+                attachGuest: () => () => {},
+              }),
+              Layer.mock(DesktopRendererHistory.DesktopRendererHistory)({}),
+              Layer.succeed(HostProcess.Platform, "win32"),
+            ),
+          ),
         );
 
-        expect(showItemInFolder).toHaveBeenCalledWith(
-          "/tmp/coop/dev/browser-artifacts/browser-screenshot-test.png",
-        );
-        const exit = yield* Effect.exit(manager.revealArtifact("/tmp/coop/dev/settings.json"));
-        expect(Exit.isFailure(exit)).toBe(true);
-        if (Exit.isSuccess(exit)) return;
-        const error = Option.getOrThrow(Cause.findErrorOption(exit.cause));
-        expect(error).toMatchObject({
-          _tag: "PreviewArtifactPathOutsideDirectoryError",
-          artifactPath: "/tmp/coop/dev/settings.json",
-          artifactDirectory: "/tmp/coop/dev/browser-artifacts",
-        });
-        expect("cause" in error).toBe(false);
-      }),
-    ),
+        const realArtifact = yield* fs.realPath(validArtifact);
+        yield* manager.revealArtifact(validArtifact);
+        expect(showItemInFolder).toHaveBeenCalledWith(realArtifact);
+
+        for (const deniedPath of [
+          outsideFile,
+          "\\\\attacker\\share\\shot.png",
+          "//attacker/share/shot.png",
+          nestedDir,
+          path.join(junctionDir, "settings.json"),
+          path.join(artifactsDir, "missing.png"),
+        ]) {
+          const exit = yield* Effect.exit(manager.revealArtifact(deniedPath));
+          expect(Exit.isFailure(exit), deniedPath).toBe(true);
+          if (Exit.isSuccess(exit)) continue;
+          const error = Option.getOrThrow(Cause.findErrorOption(exit.cause));
+          expect(error).toMatchObject({
+            _tag: "PreviewArtifactPathOutsideDirectoryError",
+            artifactPath: deniedPath,
+            artifactDirectory: path.resolve(artifactsDir),
+          });
+          expect("cause" in error).toBe(false);
+        }
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });

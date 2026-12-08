@@ -17,11 +17,18 @@ import {
   turnItemOutputText,
 } from "@coop-code/client-runtime/work-log/item-detail";
 import { containsActivityCredential } from "@coop-code/shared/activityPrivacy";
+import { resolveCoopMcpToolPresentation } from "@coop-code/shared/coopMcpToolPresentation";
 import { commandIndicatesFailure } from "@coop-code/shared/toolOutput";
 import { scopeThreadRef } from "@coop-code/client-runtime/environment";
 import { formatSubagentDisplayTitle } from "@coop-code/client-runtime/state/subagent-display";
 import { derivePendingThreadRequests } from "@coop-code/client-runtime/state/thread-requests";
-import type { EnvironmentId, OrchestrationV2Subagent, ThreadId } from "@coop-code/contracts";
+import {
+  hasToolBudgetWrapThreadTag,
+  parseModelFallbackNoticeThreadTag,
+  type EnvironmentId,
+  type OrchestrationV2Subagent,
+  type ThreadId,
+} from "@coop-code/contracts";
 import * as Predicate from "effect/Predicate";
 import { useGT, useMessages } from "gt-react";
 import {
@@ -41,8 +48,11 @@ import { useClientSettings } from "../../hooks/useSettings";
 import { useEnvironmentQuery } from "../../state/query";
 import { InlineButton } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
+import { unwrapDynamicToolFields } from "./coopGatewayTool.logic";
 import {
+  extractTaskPlanToolSummary,
   groupRelayDelegatedSubagents,
+  isSubagentInProgress,
   useTaskProgress,
   isTaskInProgress,
   taskActivityStatus,
@@ -197,6 +207,7 @@ function DelegatedProgressRow({
   status,
   statusSuffix,
   trailingNote,
+  metaNote,
   detail,
   waitingForApproval,
 }: {
@@ -204,6 +215,7 @@ function DelegatedProgressRow({
   readonly status: TaskProgressStatus;
   readonly statusSuffix?: ReactNode;
   readonly trailingNote?: ReactNode;
+  readonly metaNote?: ReactNode;
   readonly detail: ReactNode;
   readonly waitingForApproval?: boolean;
 }) {
@@ -218,10 +230,18 @@ function DelegatedProgressRow({
             <ProgressStatus status={status} waitingForApproval={waitingForApproval ?? false} />
             {statusSuffix ? <span className="text-muted-foreground">· {statusSuffix}</span> : null}
             {trailingNote ? (
-              <span className="text-xs text-muted-foreground">{trailingNote}</span>
+              <span className="text-2xs text-muted-foreground">{trailingNote}</span>
             ) : null}
           </div>
         </div>
+        {metaNote ? (
+          <p
+            className="mt-0.5 text-2xs text-muted-foreground [overflow-wrap:anywhere]"
+            data-delegated-fallback-notice=""
+          >
+            {metaNote}
+          </p>
+        ) : null}
         {detail && (
           <p className="mt-0.5 line-clamp-2 [overflow-wrap:anywhere]">
             {typeof detail === "string" && containsActivityCredential(detail)
@@ -240,26 +260,35 @@ function ChildProgress({
   group,
   environmentId,
   onOpenThread,
+  modelFallbackNotice,
+  toolBudgetWrapped = false,
 }: {
   readonly group: MergedDelegatedSubagentGroup;
   readonly environmentId: EnvironmentId;
   readonly onOpenThread: OpenThread;
+  readonly modelFallbackNotice?: string | undefined;
+  readonly toolBudgetWrapped?: boolean | undefined;
 }) {
   const child = group.primary;
   const gt = useGT();
   const m = useMessages();
   const childId = child.remoteChild?.threadId ?? child.childThreadId;
   const childEnvironment = child.remoteChild?.environmentId ?? environmentId;
+  const childActive = isSubagentInProgress(child);
   const childProjection = useQuietThreadProjection(
-    childId !== null && isTaskInProgress(child.status)
-      ? scopeThreadRef(childEnvironment, childId)
-      : null,
+    childId !== null && childActive ? scopeThreadRef(childEnvironment, childId) : null,
   )?.projection;
   const run = childProjection ? deriveThreadActivityRun(childProjection) : null;
-  const childTurnStatus =
-    run?.status ?? (childProjection && deriveProviderSubagentStatus(childProjection)?.status);
-  const status =
-    childTurnStatus && isTaskInProgress(childTurnStatus) ? childTurnStatus : child.status;
+  const providerStatus = childProjection ? deriveProviderSubagentStatus(childProjection) : null;
+  const childTurnStatus = run?.status ?? providerStatus?.status;
+  const childTurnCompletedAt = run?.completedAt ?? providerStatus?.completedAt ?? null;
+  const status: TaskProgressStatus = !childActive
+    ? isTaskInProgress(child.status)
+      ? "completed"
+      : child.status
+    : childTurnStatus && (isTaskInProgress(childTurnStatus) || childTurnCompletedAt !== null)
+      ? childTurnStatus
+      : child.status;
   const waitingForApproval = childProjection
     ? derivePendingThreadRequests(childProjection).approvals.length > 0
     : false;
@@ -282,6 +311,17 @@ function ChildProgress({
   const title = formatSubagentDisplayTitle(
     rawTitle && !containsActivityCredential(rawTitle) ? rawTitle : gt("Subagent"),
   );
+  const safeFallbackNotice =
+    modelFallbackNotice && !containsActivityCredential(modelFallbackNotice)
+      ? modelFallbackNotice
+      : undefined;
+  const trailingNotes: string[] = [];
+  if (group.quotaFallbackUsed || modelFallbackNotice !== undefined) {
+    trailingNotes.push(status === "completed" ? gt("Completed via fallback") : gt("Via fallback"));
+  }
+  if (toolBudgetWrapped) {
+    trailingNotes.push(gt("Step budget reached"));
+  }
   return (
     <DelegatedProgressRow
       title={
@@ -299,13 +339,8 @@ function ChildProgress({
       }
       status={status}
       statusSuffix={group.relayCount > 1 ? gt("{count} relays", { count: group.relayCount }) : null}
-      trailingNote={
-        group.quotaFallbackUsed
-          ? status === "completed"
-            ? gt("Completed via fallback")
-            : gt("Via fallback")
-          : null
-      }
+      trailingNote={trailingNotes.length > 0 ? trailingNotes.join(" · ") : null}
+      metaNote={safeFallbackNotice}
       waitingForApproval={waitingForApproval}
       detail={
         isTaskInProgress(child.status) && child.connectionRetry
@@ -385,20 +420,35 @@ function ActivitySummary({
       action = [gt("Web search"), item.patterns?.[0]].filter(Boolean).join(" · ");
       break;
     case "dynamic_tool": {
+      const unwrapped = unwrapDynamicToolFields(item.toolName, item.input, item.title);
+      const planSummary = extractTaskPlanToolSummary({
+        ...item,
+        toolName: unwrapped.toolName,
+        input: unwrapped.input,
+        title: unwrapped.title,
+      });
+      if (planSummary !== null) {
+        action = planSummary;
+        break;
+      }
+      const coopPresentation = resolveCoopMcpToolPresentation(unwrapped.toolName, unwrapped.input);
       const tool =
         (running
-          ? (dynamicToolTitle(item.toolName, item.input, item.title) ?? item.title)
-          : null) ??
-        (item.toolName === "expert_api_activity" ? gt("API delegation") : null) ??
-        item.toolName ??
+          ? (dynamicToolTitle(unwrapped.toolName, unwrapped.input, unwrapped.title) ??
+            coopPresentation?.displayName ??
+            unwrapped.title)
+          : (coopPresentation?.displayName ??
+            dynamicToolTitle(unwrapped.toolName, unwrapped.input, unwrapped.title))) ??
+        (unwrapped.toolName === "expert_api_activity" ? gt("API delegation") : null) ??
+        unwrapped.toolName ??
         gt("Tool");
       const { query, glob } = searchToolLabelParts(
-        Predicate.isObject(item.input) ? item.input : undefined,
+        Predicate.isObject(unwrapped.input) ? unwrapped.input : undefined,
       );
-      const subject = query ?? glob ?? collectToolFilePaths(item.input)[0];
+      const subject = query ?? glob ?? collectToolFilePaths(unwrapped.input)[0];
       action =
-        (item.toolName === "expert_api_activity" &&
-          item.input === "tool_activity" &&
+        (unwrapped.toolName === "expert_api_activity" &&
+          unwrapped.input === "tool_activity" &&
           typeof item.output === "string" &&
           running &&
           item.output) ||
@@ -460,12 +510,18 @@ function hasActivityOutput(item: Activity): item is OutputActivity {
     case "file_search":
     case "web_search":
       return Boolean(item.results?.length);
-    case "dynamic_tool":
+    case "dynamic_tool": {
+      const effectiveToolName = unwrapDynamicToolFields(
+        item.toolName,
+        item.input,
+        item.title,
+      ).toolName;
       return (
-        item.toolName !== "expert_context_preview" &&
-        item.toolName !== "expert_api_activity" &&
+        effectiveToolName !== "expert_context_preview" &&
+        effectiveToolName !== "expert_api_activity" &&
         (item.outputOmitted === true || item.output != null)
       );
+    }
     default:
       return false;
   }
@@ -479,8 +535,10 @@ function withholdsOutput(item: OutputActivity) {
       return credentialFile.test(item.fileName);
     case "command_execution":
       return containsActivityCredential(item.input) || credentialFile.test(item.input);
-    case "dynamic_tool":
-      return collectToolFilePaths(item.input).some((path) => credentialFile.test(path));
+    case "dynamic_tool": {
+      const effectiveInput = unwrapDynamicToolFields(item.toolName, item.input, item.title).input;
+      return collectToolFilePaths(effectiveInput).some((path) => credentialFile.test(path));
+    }
     default:
       return false;
   }
@@ -797,14 +855,29 @@ function DelegatedTasksSection({
   const pastGroups = groups.filter((group) => isPastAttempt(group.primary));
   const pastExperts = experts.filter(isPastAttempt);
   const attempts = pastGroups.length + pastExperts.length;
-  const renderGroup = (group: MergedDelegatedSubagentGroup) => (
-    <ChildProgress
-      key={group.key}
-      group={group}
-      environmentId={environmentId}
-      onOpenThread={onOpenThread}
-    />
-  );
+  const renderGroup = (group: MergedDelegatedSubagentGroup) => {
+    let modelFallbackNotice: string | undefined;
+    let toolBudgetWrapped = false;
+    for (const member of group.members) {
+      const memberId = member.remoteChild?.threadId ?? member.childThreadId;
+      if (memberId === null) continue;
+      const memberEnv = member.remoteChild?.environmentId ?? environmentId;
+      const tags = shellTagsByKey.get(`${memberEnv}:${memberId}`);
+      const notice = parseModelFallbackNoticeThreadTag(tags);
+      if (notice !== undefined) modelFallbackNotice = notice;
+      if (hasToolBudgetWrapThreadTag(tags)) toolBudgetWrapped = true;
+    }
+    return (
+      <ChildProgress
+        key={group.key}
+        group={group}
+        environmentId={environmentId}
+        onOpenThread={onOpenThread}
+        modelFallbackNotice={modelFallbackNotice}
+        toolBudgetWrapped={toolBudgetWrapped}
+      />
+    );
+  };
   const renderExpert = (expert: TaskProgress["experts"][number], index: number) => (
     <DelegatedProgressRow
       key={expert.id}
@@ -863,22 +936,28 @@ export const TaskProgressCard = memo(function TaskProgressCard({
   const headlineStep =
     activeStep ?? planSteps.find((step) => step.status === "pending") ?? planSteps.at(-1);
   const completed = planSteps.filter((step) => step.status === "completed").length;
+  const hasActiveSubagents = subagents.some(isSubagentInProgress);
+  const effectiveStatus: TaskProgressStatus | null =
+    status === "waiting" && !waitingForApproval && subagents.length > 0 && !hasActiveSubagents
+      ? "completed"
+      : status;
   const activeStepStatus = progress.previousPlan
     ? "idle"
     : waitingForApproval
       ? "waiting"
-      : status === "completed"
-        ? subagents.some((child) => isTaskInProgress(child.status))
+      : effectiveStatus === "completed"
+        ? hasActiveSubagents
           ? "waiting"
           : "idle"
-        : (status ?? "pending");
+        : (effectiveStatus ?? "pending");
   const hasDelegations = subagents.length > 0 || experts.length > 0;
   const hasDetails = planSteps.length > 0 || hasDelegations;
   const showStatus =
-    waitingForApproval || (status !== null && status !== "running" && status !== "completed");
+    waitingForApproval ||
+    (effectiveStatus !== null && effectiveStatus !== "running" && effectiveStatus !== "completed");
   if (!hasDetails && !progress.activity && !progress.phase && !waitingForApproval) return null;
   const activeExpert = experts.find((expert) => expert.id === progress.activity?.id);
-  const delegation = subagents.find((child) => isTaskInProgress(child.status)) ?? subagents[0];
+  const delegation = subagents.find(isSubagentInProgress) ?? subagents[0];
   const expertTitleCounts = new Map<string | null, number>();
   for (const expert of experts) {
     expertTitleCounts.set(expert.title, (expertTitleCounts.get(expert.title) ?? 0) + 1);
@@ -931,12 +1010,14 @@ export const TaskProgressCard = memo(function TaskProgressCard({
       {!open &&
         headlineStep &&
         delegation &&
-        isTaskInProgress(delegation.status) &&
+        isSubagentInProgress(delegation) &&
         delegation.title &&
         !containsActivityCredential(delegation.title) && (
           <span className="min-w-0 truncate">{formatSubagentDisplayTitle(delegation.title)}</span>
         )}
-      {showStatus && <ProgressStatus status={status} waitingForApproval={waitingForApproval} />}
+      {showStatus && (
+        <ProgressStatus status={effectiveStatus} waitingForApproval={waitingForApproval} />
+      )}
     </>
   );
   return (

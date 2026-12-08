@@ -1,7 +1,7 @@
 import { AuthSettingsWriteScope, type AgentPreset, type EnvironmentId } from "@coop-code/contracts";
 import { useAtomValue } from "@effect/atom-react";
 import { LockIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
-import { useState } from "react";
+import { lazy, Suspense, useState } from "react";
 import { T, useGT } from "gt-react";
 
 import { requestConfirmDialog } from "../../confirmDialog";
@@ -14,7 +14,6 @@ import { EMPTY_SERVER_PROVIDERS, serverEnvironment } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
-import { PresetEditorDialog } from "./PresetEditorDialog";
 import {
   createEmptyPresetDraft,
   isModelSelectionInstanceDisabled,
@@ -25,6 +24,10 @@ import { QuotaFallbackChainSection } from "./QuotaFallbackChainSection";
 import { useSettingsScope } from "./SettingsScopeContext";
 import { SettingsPageContainer, SettingsRow, SettingsSection } from "./settingsLayout";
 import { useSearchableSetting } from "./settingsSearch";
+
+const PresetEditorDialog = lazy(() =>
+  import("./PresetEditorDialog").then((module) => ({ default: module.PresetEditorDialog })),
+);
 
 export function PresetsSettingsPanel() {
   const setting = useSearchableSetting();
@@ -194,18 +197,20 @@ function EnvironmentPresetsContent({ environmentId }: { readonly environmentId: 
       />
 
       {editingDraft ? (
-        <PresetEditorDialog
-          environmentId={environmentId}
-          initialDraft={editingDraft}
-          existingPresets={presets}
-          instanceEntries={instanceEntries}
-          enabledInstanceIds={enabledInstanceIds}
-          settings={settings}
-          providers={providers}
-          defaultCandidate={defaultCandidate}
-          onSave={handleSavePreset}
-          onClose={() => setEditingDraft(null)}
-        />
+        <Suspense fallback={null}>
+          <PresetEditorDialog
+            environmentId={environmentId}
+            initialDraft={editingDraft}
+            existingPresets={presets}
+            instanceEntries={instanceEntries}
+            enabledInstanceIds={enabledInstanceIds}
+            settings={settings}
+            providers={providers}
+            defaultCandidate={defaultCandidate}
+            onSave={handleSavePreset}
+            onClose={() => setEditingDraft(null)}
+          />
+        </Suspense>
       ) : null}
     </>
   );

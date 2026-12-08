@@ -55,6 +55,7 @@ import type {
   OrchestrationV2ConversationMessage,
   OrchestrationV2ExecutionNode,
   ModelSelection,
+  MountedMcpProfile,
   OrchestrationV2PlanArtifact,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderFailure,
@@ -799,6 +800,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
     readonly hasCoopMcp?: boolean;
     readonly browserToolsAvailable?: boolean;
     readonly deviceToolsAvailable?: boolean;
+    readonly mountedProfile?: MountedMcpProfile;
     /** ChatGPT token sharing does not accept service tiers. */
     readonly omitServiceTier?: boolean;
     readonly appContext?: ProviderAdapter.ProviderAdapterV2TurnInput["appContext"];
@@ -848,6 +850,7 @@ export const buildCodexTurnStartParams = Effect.fn("CodexAdapterV2.buildCodexTur
               browser: input.browserToolsAvailable ?? true,
               device: input.deviceToolsAvailable ?? false,
             },
+            input.mountedProfile,
           )
         : undefined;
     const additionalContext =
@@ -1640,6 +1643,32 @@ function readCodexProtocolPath(value: unknown, ...path: ReadonlyArray<string>): 
 /** Codex sets this on every command it starts, to that command's item id. */
 const CODEX_COMMAND_ITEM_ENV = "CODEX_TOOL_CALL_ID";
 const CODEX_THREAD_ENV_CONFIG_KEY = `shell_environment_policy.set.${PortScanner.AGENT_THREAD_ENV}`;
+const CODEX_BOUNDED_CACHE_MAX = 4_096;
+
+function setBoundedCodexMap<K, V>(
+  map: Map<K, V>,
+  key: K,
+  value: V,
+  max = CODEX_BOUNDED_CACHE_MAX,
+): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+function addBoundedCodexSet<V>(set: Set<V>, value: V, max = CODEX_BOUNDED_CACHE_MAX): void {
+  if (set.has(value)) set.delete(value);
+  set.add(value);
+  while (set.size > max) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
 
 /**
  * One app-server serves every Codex thread on an instance, so each frame is routed to the
@@ -1662,7 +1691,7 @@ function makeCodexProtocolThreadRouter() {
       threadIdsByRequest.delete(requestKey);
       const nativeThreadId = readCodexProtocolPath(frame, "result", "thread", "id");
       if (threadId !== undefined && typeof nativeThreadId === "string") {
-        threadIdsByNativeId.set(nativeThreadId, threadId);
+        setBoundedCodexMap(threadIdsByNativeId, nativeThreadId, threadId);
       }
       return threadId ?? null;
     }
@@ -1690,10 +1719,10 @@ function makeCodexProtocolThreadRouter() {
         typeof parentNativeThreadId === "string"
           ? threadIdsByNativeId.get(parentNativeThreadId)
           : undefined;
-      if (threadId !== undefined) threadIdsByNativeId.set(nativeThreadId, threadId);
+      if (threadId !== undefined) setBoundedCodexMap(threadIdsByNativeId, nativeThreadId, threadId);
     }
     if (threadId !== undefined && requestKey !== undefined) {
-      threadIdsByRequest.set(requestKey, threadId);
+      setBoundedCodexMap(threadIdsByRequest, requestKey, threadId);
     }
     return threadId ?? null;
   };
@@ -2196,7 +2225,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           const renamed = yield* client
             .request("thread/name/set", { threadId, name })
             .pipe(Effect.timeout("10 seconds"), Effect.isSuccess);
-          if (renamed) appliedThreadNames.set(threadId, name);
+          if (renamed) setBoundedCodexMap(appliedThreadNames, threadId, name);
           else appliedThreadNames.delete(threadId);
         });
         /** Bind answers to the request's approval set so mode changes invalidate late answers. */
@@ -6747,8 +6776,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   const updated = new Set(current);
                   for (const turn of continuedRuns.get(input.context.providerTurnId) ?? [
                     input.context,
-                  ])
-                    updated.add(turn.nativeTurnId);
+                  ]) {
+                    addBoundedCodexSet(updated, turn.nativeTurnId);
+                  }
                   return updated;
                 });
               }
@@ -7502,6 +7532,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               hasCoopMcp: mcpSession !== undefined,
               browserToolsAvailable: mcpSession?.browserToolsAvailable ?? true,
               deviceToolsAvailable: mcpSession?.capabilities?.has("device") ?? false,
+              ...(mcpSession?.mountedProfile === undefined
+                ? {}
+                : { mountedProfile: mcpSession.mountedProfile }),
               omitServiceTier: adapterOptions.resolveRuntime !== undefined,
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),

@@ -1,15 +1,19 @@
 import { describe, expect, it } from "vite-plus/test";
 import {
+  NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  TurnItemId,
   type OrchestrationV2Subagent,
   type OrchestrationV2SubagentWorkflow,
+  type OrchestrationV2TurnItem,
 } from "@coop-code/contracts";
 import * as DateTime from "effect/DateTime";
 
 import {
   deriveWorkflowGroups,
+  isLiveSubagentTurnItem,
   isWorkflowScriptMessage,
   projectedSubagentsToRuntime,
   resolveWorkflowOpening,
@@ -327,6 +331,39 @@ describe("resolveWorkflowOpening", () => {
     expect(isWorkflowScriptMessage({ role: "user", text: `${dividers}const x = 1;` })).toBe(false);
     expect(
       isWorkflowScriptMessage({ role: "user", text: `${"/**/".repeat(200)}const x = 1;` }),
+    ).toBe(false);
+  });
+});
+
+describe("isLiveSubagentTurnItem", () => {
+  it("treats a subagent turn item with completedAt populated as settled", () => {
+    const baseItem = {
+      id: TurnItemId.make("sub-item-1"),
+      threadId: ThreadId.make("parent-thread"),
+      runId: null,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "waiting" as const,
+      title: "Subagent",
+      startedAt: at("2026-08-01T10:00:00.000Z"),
+      completedAt: null,
+      updatedAt: at("2026-08-01T10:00:05.000Z"),
+      type: "subagent" as const,
+      subagentId: NodeId.make("sub-1"),
+      origin: "app_owned" as const,
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: null,
+      prompt: "inspect",
+      result: null,
+    } satisfies OrchestrationV2TurnItem;
+    expect(isLiveSubagentTurnItem(baseItem)).toBe(true);
+    expect(
+      isLiveSubagentTurnItem({ ...baseItem, completedAt: at("2026-08-01T10:00:10.000Z") }),
     ).toBe(false);
   });
 });

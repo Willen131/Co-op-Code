@@ -10,6 +10,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  THREAD_TAG_READ_ONLY,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ThreadProjection,
@@ -180,6 +181,7 @@ it.effect(
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            hasRunInterruptRequest: () => Effect.succeed(false),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             commitCommand: (input) => {
@@ -360,64 +362,164 @@ it.effect(
   },
 );
 
-it.effect("cancels a stale waiting run when no checkpoint capture can finish it", () => {
-  const threadId = ThreadId.make("thread_stale_waiting");
-  const runId = RunId.make("run_stale_waiting");
-  let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
-    null;
-  const projection = {
-    thread: { id: threadId },
-    runtimeRequests: [],
-    providerSessions: [],
-    providerThreads: [],
-    providerTurns: [],
-    runs: [
-      {
-        id: runId,
-        status: "waiting",
-        providerInstanceId: ProviderInstanceId.make("codex"),
-      },
-    ],
-    attempts: [],
-    nodes: [],
-    subagents: [],
-    messages: [],
-    turnItems: [],
-  } as unknown as OrchestrationV2ThreadProjection;
-  const layer = ProviderRuntimeRecovery.layer.pipe(
-    Layer.provide(ServerSettings.layerTest()),
-    Layer.provide(
-      Layer.mergeAll(
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getRecoveryThreadIds: () => Effect.succeed([threadId]),
-          getRuntimeRecoveryProjection: () => Effect.succeed(projection),
-        }),
-        Layer.mock(EventSink.EventSinkV2)({
-          commitCommand: (input) => {
-            committedInput = input;
-            return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
-          },
-        }),
-        IdAllocator.layer,
-        Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
-          runRecoveryOnce: Effect.succeed(false),
-        }),
-        Layer.mock(EffectOutbox.EffectOutboxV2)({
-          listByCommandId: () => Effect.succeed([]),
-          reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
-        }),
+it.effect(
+  "heals a stale waiting run to interrupted with completedAt when no checkpoint can finish it",
+  () => {
+    const threadId = ThreadId.make("thread_stale_waiting");
+    const runId = RunId.make("run_stale_waiting");
+    const rootNodeId = NodeId.make("node_stale_waiting");
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: { id: threadId },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [],
+      providerTurns: [],
+      runs: [
+        {
+          id: runId,
+          status: "waiting",
+          completedAt: null,
+          rootNodeId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+      ],
+      attempts: [],
+      nodes: [{ id: rootNodeId, runId, status: "waiting", completedAt: null }],
+      subagents: [],
+      messages: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            hasRunInterruptRequest: () => Effect.succeed(false),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: () => Effect.succeed([]),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
       ),
-    ),
-  );
+    );
 
-  return Effect.gen(function* () {
-    const summary =
-      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
-    assert.equal(summary.terminalizedRuns, 1);
-    const runEvent = committedInput?.events.find((event) => event.type === "run.updated");
-    assert.equal(runEvent?.type === "run.updated" ? runEvent.payload.status : null, "cancelled");
-  }).pipe(Effect.provide(layer));
-});
+    return Effect.gen(function* () {
+      const summary =
+        yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      assert.equal(summary.terminalizedRuns, 1);
+      const runEvent = committedInput?.events.find((event) => event.type === "run.updated");
+      assert.equal(
+        runEvent?.type === "run.updated" ? runEvent.payload.status : null,
+        "interrupted",
+      );
+      assert.isNotNull(runEvent?.type === "run.updated" ? runEvent.payload.completedAt : null);
+      const nodeEvent = committedInput?.events.find((event) => event.type === "node.updated");
+      assert.equal(
+        nodeEvent?.type === "node.updated" ? nodeEvent.payload.status : null,
+        "interrupted",
+      );
+      assert.isNotNull(nodeEvent?.type === "node.updated" ? nodeEvent.payload.completedAt : null);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect.each([
+  { name: "interrupt-requested", tags: [] as ReadonlyArray<string>, interruptRequested: true },
+  {
+    name: "read-only",
+    tags: [THREAD_TAG_READ_ONLY] as ReadonlyArray<string>,
+    interruptRequested: false,
+  },
+])(
+  "heals a $name zombie waiting run on startup even when a checkpoint effect exists",
+  ({ tags, interruptRequested }) => {
+    const threadId = ThreadId.make(`thread_zombie_waiting_${tags.length}_${interruptRequested}`);
+    const runId = RunId.make(`run_zombie_waiting_${tags.length}_${interruptRequested}`);
+    const rootNodeId = NodeId.make(`node_zombie_waiting_${tags.length}_${interruptRequested}`);
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: { id: threadId, tags },
+      runtimeRequests: [],
+      providerSessions: [],
+      providerThreads: [],
+      providerTurns: [],
+      runs: [
+        {
+          id: runId,
+          status: "waiting",
+          completedAt: null,
+          rootNodeId,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+      ],
+      attempts: [],
+      nodes: [{ id: rootNodeId, runId, status: "waiting", completedAt: null }],
+      subagents: [],
+      messages: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            hasRunInterruptRequest: () => Effect.succeed(interruptRequested),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 1 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: () =>
+              Effect.succeed([
+                { request: { type: "checkpoint.capture", runId }, status: "pending" },
+              ] as never),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      const summary =
+        yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      assert.equal(summary.terminalizedRuns, 1);
+      const runEvent = committedInput?.events.find((event) => event.type === "run.updated");
+      assert.equal(
+        runEvent?.type === "run.updated" ? runEvent.payload.status : null,
+        "interrupted",
+      );
+      assert.isNotNull(runEvent?.type === "run.updated" ? runEvent.payload.completedAt : null);
+      assert.isTrue(
+        committedInput?.cancelUnsettledEffects?.effectTypes.includes("checkpoint.capture") ?? false,
+      );
+    }).pipe(Effect.provide(layer));
+  },
+);
 
 it.effect("recovery closes a secret card but leaves a link card and an unread steer open", () => {
   const threadId = ThreadId.make("thread_secret_recovery");
@@ -1683,3 +1785,187 @@ it.effect("leaves delegated tasks to their own child threads after process loss"
     assert.deepEqual(noted, [`subagent ${nativeSubagentId}`]);
   }).pipe(Effect.provide(layer));
 });
+
+it.effect(
+  "does not auto-continue an orphan waiting run whose interrupt request is stored in projection",
+  () => {
+    const threadId = ThreadId.make("thread_recovery_orphan_stopped_waiting");
+    const runId = RunId.make("run_recovery_orphan_stopped_waiting");
+    const providerThreadId = ProviderThreadId.make("pthread_recovery_orphan_stopped");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    const rootNodeId = NodeId.make("node_recovery_orphan_stopped");
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: { id: threadId, activeProviderThreadId: providerThreadId, tags: [] },
+      runs: [
+        {
+          id: runId,
+          status: "waiting",
+          ordinal: 1,
+          providerInstanceId,
+          providerThreadId,
+          rootNodeId,
+          completedAt: null,
+        },
+      ],
+      attempts: [],
+      nodes: [{ id: rootNodeId, runId, status: "waiting", completedAt: null }],
+      subagents: [],
+      messages: [],
+      providerThreads: [
+        {
+          id: providerThreadId,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId,
+          providerSessionId: null,
+          status: "active",
+          nativeThreadRef: {
+            driver: "codex",
+            nativeId: "native-orphan-stopped",
+            strength: "strong",
+          },
+        },
+      ],
+      providerSessions: [],
+      providerTurns: [],
+      runtimeRequests: [],
+      // Production getRuntimeRecoveryProjection filters out completed run_interrupt_request items.
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true })),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            hasRunInterruptRequest: () => Effect.succeed(true),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: () => Effect.succeed([]),
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      const continued = (committedInput?.effects ?? []).filter(
+        (effect) => effect.request.type === "provider-runtime.continue",
+      );
+      assert.deepEqual(continued, []);
+      assert.isTrue(
+        (committedInput?.events ?? []).some(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === runId &&
+            event.payload.status === "interrupted",
+        ),
+      );
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "cancels only the interrupted waiting run checkpoint effect when another waiting run is preserved",
+  () => {
+    const threadId = ThreadId.make("thread_recovery_mixed_waiting");
+    const preservedRunId = RunId.make("run_recovery_waiting_preserved");
+    const interruptedRunId = RunId.make("run_recovery_waiting_interrupted");
+    const providerThreadId = ProviderThreadId.make("pthread_recovery_mixed_waiting");
+    const providerInstanceId = ProviderInstanceId.make("codex");
+    let committedInput: Parameters<EventSink.EventSinkV2["Service"]["commitCommand"]>[0] | null =
+      null;
+    const projection = {
+      thread: { id: threadId, activeProviderThreadId: providerThreadId, tags: [] },
+      runs: [
+        {
+          id: preservedRunId,
+          status: "waiting",
+          ordinal: 1,
+          providerInstanceId,
+          providerThreadId,
+          completedAt: null,
+        },
+        {
+          id: interruptedRunId,
+          status: "waiting",
+          ordinal: 2,
+          providerInstanceId,
+          providerThreadId,
+          completedAt: null,
+        },
+      ],
+      attempts: [],
+      nodes: [],
+      subagents: [],
+      messages: [],
+      providerThreads: [],
+      providerSessions: [],
+      providerTurns: [],
+      runtimeRequests: [],
+      turnItems: [],
+    } as unknown as OrchestrationV2ThreadProjection;
+    const layer = ProviderRuntimeRecovery.layer.pipe(
+      Layer.provide(ServerSettings.layerTest()),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getRecoveryThreadIds: () => Effect.succeed([threadId]),
+            getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            hasRunInterruptRequest: (_threadId, targetRunId) =>
+              Effect.succeed(targetRunId === interruptedRunId),
+          }),
+          Layer.mock(EventSink.EventSinkV2)({
+            commitCommand: (input) => {
+              committedInput = input;
+              return Effect.succeed({ committed: true, cancelledEffectCount: 1 } as never);
+            },
+          }),
+          IdAllocator.layer,
+          Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({
+            runRecoveryOnce: Effect.succeed(false),
+          }),
+          Layer.mock(EffectOutbox.EffectOutboxV2)({
+            listByCommandId: (cmdId) => {
+              const runId = String(cmdId).endsWith(preservedRunId)
+                ? preservedRunId
+                : interruptedRunId;
+              return Effect.succeed([
+                {
+                  id: `effect:checkpoint.capture:${runId}`,
+                  status: "pending",
+                  request: { type: "checkpoint.capture", runId },
+                },
+              ] as never);
+            },
+            reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
+          }),
+        ),
+      ),
+    );
+
+    return Effect.gen(function* () {
+      yield* (yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService).reconcile("startup");
+      assert.notInclude(
+        committedInput?.cancelUnsettledEffects?.effectTypes ?? [],
+        "checkpoint.capture",
+      );
+      assert.deepEqual(committedInput?.cancelUnsettledEffects?.effectIds, [
+        `effect:checkpoint.capture:${interruptedRunId}`,
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);

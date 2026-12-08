@@ -68,12 +68,12 @@ export function deriveThreadTurnSubagents(
     eligible.some((subagent) => subagent.runId === latestStartedRun.id);
   const runId =
     activeRun?.id ?? (latestStartedRunHasAgents ? latestStartedRun.id : latestUpdated.runId);
+  const isLiveSubagent = (subagent: Subagent) =>
+    isActiveSubagentStatus(subagent.status) && subagent.completedAt === null;
   const subagents = copySorted(
     eligible.filter(
       (subagent) =>
-        subagent.runId === runId ||
-        isActiveSubagentStatus(subagent.status) ||
-        subagent.workflow !== undefined,
+        subagent.runId === runId || isLiveSubagent(subagent) || subagent.workflow !== undefined,
     ),
     (left, right) => orderKey(left) - orderKey(right) || left.id.localeCompare(right.id),
   );
@@ -82,8 +82,10 @@ export function deriveThreadTurnSubagents(
   let liveCount = 0;
   let settledCount = 0;
   for (const subagent of subagents) {
-    if (isActiveSubagentStatus(subagent.status)) liveCount += 1;
-    else if (isTerminalSubagentStatus(subagent.status)) settledCount += 1;
+    if (isLiveSubagent(subagent)) liveCount += 1;
+    else if (isTerminalSubagentStatus(subagent.status) || subagent.completedAt !== null) {
+      settledCount += 1;
+    }
   }
   return {
     runId,

@@ -9,6 +9,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2Run,
+  parseDelegatedAttachmentIdsThreadTags,
   parsePresetThreadTag,
   type ProviderInstanceId,
   resolveProjectProviderInstanceEnabled,
@@ -16,6 +17,7 @@ import {
   type ThreadId,
 } from "@coop-code/contracts";
 import * as KeyedLock from "@coop-code/shared/KeyedLock";
+import { modelSupportsVisionInput } from "@coop-code/shared/visionOffload";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -38,6 +40,17 @@ const EXPLICIT_QUOTA_PATTERN =
 const NETWORK_OR_CODE_EXCLUSION_PATTERN =
   /\b(econnreset|econnrefused|enotfound|etimedout|ehostunreach|socket hang up|network error|syntaxerror|typeerror|referenceerror)\b/i;
 const QUOTA_MODEL_TAG_PREFIX = "coop:quota-fallback-model:";
+const MAX_HANDLED_RUN_KEYS = 4_096;
+
+function addBoundedSet<T>(set: Set<T>, value: T, limit: number): void {
+  if (set.has(value)) set.delete(value);
+  set.add(value);
+  while (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
 
 export interface QuotaFallbackServiceShape {
   readonly start: () => Effect.Effect<void, never, Scope.Scope>;
@@ -68,6 +81,34 @@ export function isExplicitQuotaRateLimitFailure(
   return EXPLICIT_QUOTA_PATTERN.test(combined);
 }
 
+export interface SelectCompatibleFallbackCandidateInput {
+  readonly candidates: ReadonlyArray<ModelSelection>;
+  readonly isCoolingDown: (instanceId: ProviderInstanceId) => boolean;
+  readonly isCandidateAvailable?: (candidate: ModelSelection) => boolean;
+  readonly requireVision?: boolean;
+}
+
+export function selectCompatibleFallbackCandidate(
+  input: SelectCompatibleFallbackCandidateInput,
+): ModelSelection | undefined {
+  const eligible = input.candidates.filter(
+    (candidate) =>
+      !input.isCoolingDown(candidate.instanceId) &&
+      (input.isCandidateAvailable === undefined || input.isCandidateAvailable(candidate)),
+  );
+  if (eligible.length === 0) return undefined;
+  if (input.requireVision === true) {
+    const visionCandidate = eligible.find((candidate) =>
+      modelSupportsVisionInput({
+        model: candidate.model,
+        providerInstanceId: candidate.instanceId,
+      }),
+    );
+    if (visionCandidate !== undefined) return visionCandidate;
+  }
+  return eligible[0];
+}
+
 const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -79,6 +120,11 @@ const make = Effect.gen(function* () {
 
   const cooldownUntilMs = new Map<ProviderInstanceId, number>();
   const handledRunKeys = new Set<string>();
+  const pruneExpiredCooldowns = (nowMs: number) => {
+    for (const [id, untilMs] of cooldownUntilMs) {
+      if (untilMs <= nowMs) cooldownUntilMs.delete(id);
+    }
+  };
 
   const captureDiskSnapshot = Effect.fnUntraced(function* (cwd: string) {
     const [statusOut, diffStatOut] = yield* Effect.all([
@@ -118,12 +164,7 @@ const make = Effect.gen(function* () {
       const runKey = `${event.threadId}:${failedRun.id}`;
       if (handledRunKeys.has(runKey)) return;
 
-      const projection = yield* projections.getThreadRecords(event.threadId, [
-        "runs",
-        "providerThreads",
-        "turnItems",
-      ]);
-      const { thread } = projection;
+      const thread = yield* projections.getThread(event.threadId);
       if (
         thread.lineage.relationshipToParent !== "subagent" ||
         thread.lineage.parentThreadId === null ||
@@ -133,15 +174,20 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const errorItem = projection.turnItems
+      const errorRecords = yield* projections.getThreadRecords(event.threadId, ["turnItems"], {
+        turnItemTypes: ["error"],
+        turnItemRunIds: [failedRun.id],
+      });
+      const errorItem = errorRecords.turnItems
         .filter((item) => item.runId === failedRun.id && item.type === "error")
         .at(-1);
       const failure = errorItem?.type === "error" ? errorItem.failure : undefined;
       if (!isExplicitQuotaRateLimitFailure(failure, failedRun.status)) return;
 
-      handledRunKeys.add(runKey);
+      addBoundedSet(handledRunKeys, runKey, MAX_HANDLED_RUN_KEYS);
       const now = yield* DateTime.now;
       const nowMs = DateTime.toEpochMillis(now);
+      pruneExpiredCooldowns(nowMs);
       const settings = yield* settingsService.getSettings;
       const cooldownMinutes = Math.max(
         1,
@@ -159,25 +205,39 @@ const make = Effect.gen(function* () {
       if (chain.length === 0) return;
 
       const providers = yield* providerRegistry.getProviders;
-      const nextSelection = chain.find((candidate) => {
-        if ((cooldownUntilMs.get(candidate.instanceId) ?? 0) > nowMs) return false;
-        const provider = providers.find((entry) => entry.instanceId === candidate.instanceId);
-        if (provider === undefined || !provider.enabled || !isProviderAvailable(provider)) {
-          return false;
-        }
-        const projectOverride =
-          settings.projectSettingsOverrides?.[thread.projectId]?.providerInstances?.[
-            candidate.instanceId
-          ]?.enabled;
-        if (projectOverride !== undefined) return projectOverride;
-        return settings.providerInstances !== undefined &&
-          Object.hasOwn(settings.providerInstances, candidate.instanceId)
-          ? resolveProjectProviderInstanceEnabled(settings, thread.projectId, candidate.instanceId)
-          : true;
+      const requireVision = parseDelegatedAttachmentIdsThreadTags(thread.tags).length > 0;
+      const nextSelection = selectCompatibleFallbackCandidate({
+        candidates: chain,
+        isCoolingDown: (instanceId) => (cooldownUntilMs.get(instanceId) ?? 0) > nowMs,
+        requireVision,
+        isCandidateAvailable: (candidate) => {
+          const provider = providers.find((entry) => entry.instanceId === candidate.instanceId);
+          if (provider === undefined || !provider.enabled || !isProviderAvailable(provider)) {
+            return false;
+          }
+          const projectOverride =
+            settings.projectSettingsOverrides?.[thread.projectId]?.providerInstances?.[
+              candidate.instanceId
+            ]?.enabled;
+          if (projectOverride !== undefined) return projectOverride;
+          return settings.providerInstances !== undefined &&
+            Object.hasOwn(settings.providerInstances, candidate.instanceId)
+            ? resolveProjectProviderInstanceEnabled(
+                settings,
+                thread.projectId,
+                candidate.instanceId,
+              )
+            : true;
+        },
       });
       // Exhausted fallback chain: preserve the thread's original limited state.
       if (nextSelection === undefined) return;
 
+      const projection = yield* projections.getThreadRecords(event.threadId, [
+        "runs",
+        "providerThreads",
+        "turnItems",
+      ]);
       const providerThreadId =
         failedRun.providerThreadId ??
         thread.activeProviderThreadId ??
@@ -299,7 +359,11 @@ const make = Effect.gen(function* () {
     "QuotaFallbackService.isInstanceCoolingDown",
   )((instanceId) =>
     DateTime.now.pipe(
-      Effect.map((now) => (cooldownUntilMs.get(instanceId) ?? 0) > DateTime.toEpochMillis(now)),
+      Effect.map((now) => {
+        const nowMs = DateTime.toEpochMillis(now);
+        pruneExpiredCooldowns(nowMs);
+        return (cooldownUntilMs.get(instanceId) ?? 0) > nowMs;
+      }),
     ),
   );
 

@@ -1,8 +1,8 @@
 import { THEME_COLOR_ROLES, getThemeColorVariable, type ThemeColorRole } from "../../themePalette";
 
-export type ThemePaintKind = "background" | "border" | "foreground";
+type ThemePaintKind = "background" | "border" | "foreground";
 
-export type ThemePaintSnapshot = Readonly<Record<ThemePaintKind, string>>;
+type ThemePaintSnapshot = Readonly<Record<ThemePaintKind, string>>;
 export type ThemeElementInspection = Readonly<{
   element: Element;
   role: ThemeColorRole;

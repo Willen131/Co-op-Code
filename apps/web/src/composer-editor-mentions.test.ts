@@ -194,6 +194,23 @@ describe("splitPromptIntoComposerSegments", () => {
       { type: "text", text: " please" },
     ]);
   });
+
+  it("drops model mentions overlapping math ranges while keeping surrounding models and links", () => {
+    const source = serializeAssistantCitation(citation);
+    expect(
+      splitPromptIntoComposerSegments(
+        `model:codex/gpt-5.4 $a + model:codex/gpt-5.4 + b$ model:opencode/opus ${source} ${terminalReference}`,
+      ),
+    ).toEqual([
+      { type: "model", instanceId: "codex", model: "gpt-5.4", source: "model:codex/gpt-5.4" },
+      { type: "text", text: " $a + model:codex/gpt-5.4 + b$ " },
+      { type: "model", instanceId: "opencode", model: "opus", source: "model:opencode/opus" },
+      { type: "text", text: " " },
+      { type: "citation", citation, source },
+      { type: "text", text: " " },
+      terminalSegment,
+    ]);
+  });
 });
 
 describe("selectionTouchesMentionBoundary", () => {

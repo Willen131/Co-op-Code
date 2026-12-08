@@ -184,6 +184,7 @@ it.effect("recovers an admitted continuation after another crash before provider
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(running),
             getThreadRecords: () => Effect.succeed(running),
+            hasRunInterruptRequest: () => Effect.succeed(false),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             commitCommand: (input) =>
@@ -307,6 +308,7 @@ it.effect.each([
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getRecoveryThreadIds: () => Effect.succeed([threadId]),
               getRuntimeRecoveryProjection: () => Effect.succeed(makeProjection()),
+              hasRunInterruptRequest: () => Effect.succeed(false),
             }),
             Layer.mock(EventSink.EventSinkV2)({
               commitCommand: (input) => {
@@ -371,6 +373,7 @@ it.effect("lets a cut blocking delegate_task wake its parent like an async task"
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            hasRunInterruptRequest: () => Effect.succeed(false),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             commitCommand: (input) => {
@@ -436,6 +439,7 @@ it.effect.each(["running", "waiting"])(
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getRecoveryThreadIds: () => Effect.succeed([threadId]),
               getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+              hasRunInterruptRequest: () => Effect.succeed(false),
             }),
             Layer.mock(EventSink.EventSinkV2)({
               commitCommand: (input) => {
@@ -561,6 +565,7 @@ it.effect("prepares no continuation for background work another provider thread 
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            hasRunInterruptRequest: () => Effect.succeed(false),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             writeWithEffects: (input) =>
@@ -588,6 +593,7 @@ it.effect("prepares no continuation for background work another provider thread 
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(ownWork),
+            hasRunInterruptRequest: () => Effect.succeed(false),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             writeWithEffects: (input) =>
@@ -704,6 +710,7 @@ it.effect.each([
                 getRecoveryThreadIds: () => Effect.succeed([threadId]),
                 getRuntimeRecoveryProjection: () => Effect.succeed(projection),
                 getThreadRecords: () => Effect.succeed(projection),
+                hasRunInterruptRequest: () => Effect.succeed(false),
                 getMessagesById: () =>
                   Effect.succeed(
                     new Map([
@@ -874,6 +881,7 @@ it.effect("does not cancel or resume a run that completes while shutdown intent 
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.sync(() => projection),
+            hasRunInterruptRequest: () => Effect.succeed(false),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             writeWithEffects: (input) =>
@@ -983,6 +991,7 @@ it.effect.each([
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getRecoveryThreadIds: () => Effect.succeed([threadId]),
             getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            hasRunInterruptRequest: () => Effect.succeed(false),
           }),
           Layer.mock(EventSink.EventSinkV2)({
             commitCommand: (input) => {

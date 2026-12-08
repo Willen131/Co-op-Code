@@ -72,7 +72,7 @@ export interface SettingsSearchItem {
   readonly requiresThreadAutoSettlement?: boolean;
 }
 
-export interface SettingsSearchAvailability {
+interface SettingsSearchAvailability {
   readonly hasEnvironment: boolean;
   readonly hasProviderSettingsEnvironment: boolean;
   readonly hasThreadAutoSettlement: boolean;
@@ -906,6 +906,17 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("queue steer running turn send default behavior composer")],
   },
   {
+    id: "mcp-tool-loading-mode",
+    title: msg("Built-in tool loading strategy"),
+    to: "/settings/chat",
+    scope: "environment-defaults",
+    searchTerms: [
+      msg(
+        "mcp built-in tools smart on-demand eager preload context tokens extension browser preview devices",
+      ),
+    ],
+  },
+  {
     id: "continue-threads-after-server-update",
     title: msg("Continue threads after restarts"),
     to: "/settings/maintenance",
@@ -1413,7 +1424,7 @@ export const SETTINGS_SEARCH_ITEMS = [
   },
 ] as const satisfies ReadonlyArray<SettingsSearchItem>;
 
-export type SettingsSearchItemId = (typeof SETTINGS_SEARCH_ITEMS)[number]["id"];
+type SettingsSearchItemId = (typeof SETTINGS_SEARCH_ITEMS)[number]["id"];
 
 const SEARCH_ITEMS_BY_ID = new Map(SETTINGS_SEARCH_ITEMS.map((item) => [item.id, item] as const));
 

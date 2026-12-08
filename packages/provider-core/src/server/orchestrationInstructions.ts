@@ -1,6 +1,7 @@
 import {
   type AgentPreset,
   DEFAULT_MEMORY_MAX_BYTES,
+  type MountedMcpProfile,
   type ProviderInteractionMode,
   truncateUtf8LinesToMaxBytes,
   truncateUtf8ToMaxBytes,
@@ -35,6 +36,74 @@ export const COOP_CODE_ORCHESTRATION_INSTRUCTIONS = `
 
 ${COOP_CODE_ORCHESTRATION_SECTIONS.join("\n\n")}
 `;
+
+const COOP_CODE_READONLY_LEAF_ORCHESTRATION_SECTION = `## Co-op Code read-only task
+
+This session is locked to read-only inspection. Do not spawn subagents, create threads, or invoke browser/device tools. Use \`task_plan\` for 3+ step plans and \`send_to_user\` only when a direct status report is needed.`;
+
+export const COOP_CODE_TIERED_GATEWAY_INSTRUCTIONS = `## Co-op Code extension tools
+Extended Co-op Code tools (browser \`preview_*\`, HTML visuals \`html_preview\`/\`html_render\`, devices \`device_*\`, threads, git/PR/issues) stay behind the compact gateway unless pre-mounted: call \`coop_tool_help\` with a group (\`"browser"\`, \`"preview"\`, \`"devices"\`, \`"all"\`) or tool names for compact TypeScript signatures, or invoke directly via \`coop_tool_call({ tool, args })\`.`;
+
+export function coopTieredGatewayInstructionsForProfile(profile: MountedMcpProfile): string {
+  const hasBrowserOrPreview =
+    profile.prewarmedGroups.includes("browser") || profile.prewarmedGroups.includes("preview");
+  const hasDevices = profile.prewarmedGroups.includes("devices");
+  if (!hasBrowserOrPreview && !hasDevices) {
+    return COOP_CODE_TIERED_GATEWAY_INSTRUCTIONS;
+  }
+  if (hasBrowserOrPreview && hasDevices) {
+    return `## Co-op Code extension tools
+Top-level \`preview_*\`, \`html_preview\`/\`html_render\`, and \`device_*\` tools are already mounted: call \`preview_status\`, \`preview_open\`, \`device_list\`, \`device_open\`, etc. directly instead of \`coop_tool_help\` or \`coop_tool_call\`. For remaining unmounted tools (threads, git/PR/issues), call \`coop_tool_help({ group: "all" })\` or \`coop_tool_call({ tool, args })\`.`;
+  }
+  if (hasBrowserOrPreview) {
+    return `## Co-op Code extension tools
+Browser \`preview_*\` and HTML \`html_preview\`/\`html_render\` tools are already mounted as top-level tools: call \`preview_status\`, \`preview_open\`, \`html_preview\`, or \`html_render\` directly, and do not call \`coop_tool_help\` or \`coop_tool_call\` for them. Other unmounted Co-op Code tools (devices \`device_*\`, threads, git/PR/issues) stay behind the gateway: call \`coop_tool_help\` with \`"devices"\`, \`"all"\`, or tool names for compact TypeScript signatures, or invoke via \`coop_tool_call({ tool, args })\`.`;
+  }
+  return `## Co-op Code extension tools
+Device \`device_*\` tools are already mounted as top-level tools: call \`device_list\`, \`device_open\`, \`device_screenshot\`, or \`device_close\` directly, and do not call \`coop_tool_help\` or \`coop_tool_call\` for them. Other unmounted Co-op Code tools (browser \`preview_*\`, HTML visuals \`html_preview\`/\`html_render\`, threads, git/PR/issues) stay behind the gateway: call \`coop_tool_help\` with \`"browser"\`, \`"preview"\`, \`"all"\`, or tool names for compact TypeScript signatures, or invoke via \`coop_tool_call({ tool, args })\`.`;
+}
+
+export function coopOrchestrationSectionsForProfile(
+  profile?: MountedMcpProfile,
+): ReadonlyArray<string> {
+  if (profile === undefined || profile.tier === "full_eager") {
+    return COOP_CODE_ORCHESTRATION_SECTIONS;
+  }
+  if (profile.tier === "readonly_leaf") {
+    return [COOP_CODE_READONLY_LEAF_ORCHESTRATION_SECTION];
+  }
+  const hasBrowserOrPreview =
+    profile.prewarmedGroups.includes("browser") || profile.prewarmedGroups.includes("preview");
+  return [
+    COOP_CODE_ORCHESTRATION_SECTIONS[0]!,
+    COOP_CODE_ORCHESTRATION_SECTIONS[1]!,
+    ...(hasBrowserOrPreview ? [COOP_CODE_ORCHESTRATION_SECTIONS[2]!] : []),
+    coopTieredGatewayInstructionsForProfile(profile),
+  ];
+}
+
+export function shouldIncludeBrowserInstructionsForProfile(
+  browserToolsAvailable: boolean,
+  mountedProfile?: MountedMcpProfile,
+): boolean {
+  if (!browserToolsAvailable) return false;
+  if (mountedProfile === undefined || mountedProfile.tier === "full_eager") return true;
+  if (mountedProfile.tier === "readonly_leaf") return false;
+  return (
+    mountedProfile.prewarmedGroups.includes("browser") ||
+    mountedProfile.prewarmedGroups.includes("preview")
+  );
+}
+
+export function shouldIncludeDeviceInstructionsForProfile(
+  deviceToolsAvailable: boolean,
+  mountedProfile?: MountedMcpProfile,
+): boolean {
+  if (!deviceToolsAvailable) return false;
+  if (mountedProfile === undefined || mountedProfile.tier === "full_eager") return true;
+  if (mountedProfile.tier === "readonly_leaf") return false;
+  return mountedProfile.prewarmedGroups.includes("devices");
+}
 
 export const COOP_CODE_BROWSER_TOOL_INSTRUCTIONS = `
 
@@ -80,11 +149,15 @@ export const COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS = `## Co-op Code read-only 
 
 This thread is locked in strict read-only mode. Inspect files and run read-only checks only; never create, edit, move, or delete files, stage or commit Git changes, or execute mutating shell commands.`;
 
+export const COOP_CODE_FOLDERLESS_SANDBOX_INSTRUCTIONS =
+  "This is a folderless empty sandbox workspace; do not enumerate or scan host drives outside it.";
+
 export interface CoopOrchestrationDynamicContext {
   readonly availablePresets?: ReadonlyArray<AgentPreset>;
   readonly globalMemoryMarkdown?: string;
   readonly projectMemoryMarkdown?: string;
   readonly memoryMaxBytes?: number;
+  readonly mountedProfile?: MountedMcpProfile | undefined;
 }
 
 export function formatAvailablePresetsCatalogSection(
@@ -106,12 +179,23 @@ export function formatAvailablePresetsCatalogSection(
     : truncateUtf8ToMaxBytes(section, CODEX_ENTRY_SAFE_MAX_BYTES);
 }
 
+function hasSubstantiveMemoryContent(markdown: string): boolean {
+  const withoutComments = markdown.replace(/<!--[\s\S]*?-->/g, "");
+  return withoutComments.split(/\r?\n/).some((line) => {
+    const trimmed = line.trim();
+    if (trimmed.length === 0) return false;
+    if (/^#{1,6}(?:\s|$)/.test(trimmed)) return false;
+    if (/^[-*+]\s*$/.test(trimmed)) return false;
+    return true;
+  });
+}
+
 export function formatGlobalMemorySection(
   globalMemoryMarkdown: string | undefined,
   memoryMaxBytes?: number,
 ): string | undefined {
   const trimmed = globalMemoryMarkdown?.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || !hasSubstantiveMemoryContent(trimmed)) return undefined;
   const body = truncateUtf8LinesToMaxBytes(trimmed, memoryMaxBytes ?? DEFAULT_MEMORY_MAX_BYTES);
   if (!body) return undefined;
   return `## Global Memory\n\n${body}`;
@@ -122,7 +206,7 @@ export function formatProjectMemorySection(
   memoryMaxBytes?: number,
 ): string | undefined {
   const trimmed = projectMemoryMarkdown?.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || !hasSubstantiveMemoryContent(trimmed)) return undefined;
   const body = truncateUtf8LinesToMaxBytes(trimmed, memoryMaxBytes ?? DEFAULT_MEMORY_MAX_BYTES);
   if (!body) return undefined;
   return `## Project Memory\n\n${body}`;
@@ -132,7 +216,10 @@ function dynamicOrchestrationSections(
   context: CoopOrchestrationDynamicContext | undefined,
 ): ReadonlyArray<string> {
   if (!context) return [];
-  const presets = formatAvailablePresetsCatalogSection(context.availablePresets);
+  const presets =
+    context.mountedProfile?.tier === "readonly_leaf"
+      ? undefined
+      : formatAvailablePresetsCatalogSection(context.availablePresets);
   const globalMemory = formatGlobalMemorySection(
     context.globalMemoryMarkdown,
     context.memoryMaxBytes,
@@ -152,6 +239,18 @@ export interface CoopAcpInstructionState {
   readonly interactionMode: ProviderInteractionMode;
   readonly hasCoopMcp: boolean;
   readonly hasDeviceTools: boolean;
+  readonly mountedProfile?: MountedMcpProfile | undefined;
+}
+
+function sameMountedProfile(
+  a: MountedMcpProfile | undefined,
+  b: MountedMcpProfile | undefined,
+): boolean {
+  return (
+    a?.tier === b?.tier &&
+    (a?.prewarmedGroups.length ?? 0) === (b?.prewarmedGroups.length ?? 0) &&
+    (a?.prewarmedGroups.every((group, index) => group === b?.prewarmedGroups[index]) ?? true)
+  );
 }
 
 /** ACP lacks system/developer fields; inject context on first prompt and tool/mode changes. */
@@ -164,29 +263,69 @@ export function coopAcpPromptWithInstructions(
 ): string {
   // Native slash commands must remain at the start of the prompt.
   if (input.prompt.trimStart().startsWith("/")) return input.prompt;
-  const dynamicSections = dynamicOrchestrationSections(input);
+  const mountedProfile = input.state.mountedProfile ?? input.mountedProfile;
+  const previousMountedProfile = input.previousState?.mountedProfile ?? input.mountedProfile;
+  const dynamicSections = dynamicOrchestrationSections({ ...input, mountedProfile });
   if (
     input.previousState?.interactionMode === input.state.interactionMode &&
     input.previousState.hasCoopMcp === input.state.hasCoopMcp &&
     input.previousState.hasDeviceTools === input.state.hasDeviceTools &&
+    sameMountedProfile(input.previousState.mountedProfile, input.state.mountedProfile) &&
     (input.previousState !== undefined || dynamicSections.length === 0)
   ) {
     return input.prompt;
   }
-  const instructions = [
-    input.state.interactionMode === "plan"
-      ? COOP_CODE_ACP_PLAN_MODE_INSTRUCTIONS
-      : COOP_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
-    ...(input.state.hasCoopMcp
-      ? [
-          COOP_CODE_BROWSER_TOOL_INSTRUCTIONS.trim(),
-          ...(input.state.hasDeviceTools ? [COOP_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
-          COOP_CODE_ORCHESTRATION_INSTRUCTIONS.trim(),
-          ...dynamicSections,
-          COOP_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS,
-        ]
-      : dynamicSections),
-  ];
+  const includeBrowser = shouldIncludeBrowserInstructionsForProfile(true, mountedProfile);
+  const includeDevice = shouldIncludeDeviceInstructionsForProfile(
+    input.state.hasDeviceTools,
+    mountedProfile,
+  );
+  const prevIncludeDevice =
+    input.previousState !== undefined &&
+    shouldIncludeDeviceInstructionsForProfile(
+      input.previousState.hasDeviceTools,
+      previousMountedProfile,
+    );
+  const orchestrationBody = coopOrchestrationSectionsForProfile(mountedProfile).join("\n\n");
+  const fallback =
+    mountedProfile?.tier === "readonly_leaf" ? [] : [COOP_CODE_ACP_MCP_FALLBACK_INSTRUCTIONS];
+  const instructions: Array<string> = [];
+  if (input.previousState === undefined) {
+    instructions.push(
+      input.state.interactionMode === "plan"
+        ? COOP_CODE_ACP_PLAN_MODE_INSTRUCTIONS
+        : COOP_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
+      ...(input.state.hasCoopMcp
+        ? [
+            ...(includeBrowser ? [COOP_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
+            ...(includeDevice ? [COOP_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+            orchestrationBody,
+            ...dynamicSections,
+            ...fallback,
+          ]
+        : dynamicSections),
+    );
+  } else {
+    if (input.previousState.interactionMode !== input.state.interactionMode) {
+      instructions.push(
+        input.state.interactionMode === "plan"
+          ? COOP_CODE_ACP_PLAN_MODE_INSTRUCTIONS
+          : COOP_CODE_ACP_DEFAULT_MODE_INSTRUCTIONS,
+      );
+    }
+    if (!input.previousState.hasCoopMcp && input.state.hasCoopMcp) {
+      instructions.push(
+        ...(includeBrowser ? [COOP_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()] : []),
+        ...(includeDevice ? [COOP_CODE_DEVICE_TOOL_INSTRUCTIONS] : []),
+        orchestrationBody,
+        ...dynamicSections,
+        ...fallback,
+      );
+    } else if (input.state.hasCoopMcp && !prevIncludeDevice && includeDevice) {
+      instructions.push(COOP_CODE_DEVICE_TOOL_INSTRUCTIONS);
+    }
+    if (instructions.length === 0) return input.prompt;
+  }
   return `<coop_code_instructions>\n${instructions.join("\n\n")}\n</coop_code_instructions>\n\n<user_request>\n${input.prompt}\n</user_request>`;
 }
 
@@ -195,9 +334,21 @@ const orchestrationInstructions = (
   context?: CoopOrchestrationDynamicContext,
 ) => {
   const dynamic = dynamicOrchestrationSections(context);
-  const base = hasDeviceTools
-    ? `${COOP_CODE_ORCHESTRATION_INSTRUCTIONS}\n${COOP_CODE_DEVICE_TOOL_INSTRUCTIONS}\n`
-    : COOP_CODE_ORCHESTRATION_INSTRUCTIONS;
+  const sections = coopOrchestrationSectionsForProfile(context?.mountedProfile);
+  const includeBrowser =
+    context?.mountedProfile?.tier === "smart_tiered" &&
+    shouldIncludeBrowserInstructionsForProfile(true, context.mountedProfile);
+  const includeDevice = shouldIncludeDeviceInstructionsForProfile(
+    hasDeviceTools,
+    context?.mountedProfile,
+  );
+  const core = `\n\n${sections.join("\n\n")}\n`;
+  const withBrowser = includeBrowser
+    ? `${core}\n${COOP_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n`
+    : core;
+  const base = includeDevice
+    ? `${withBrowser}\n${COOP_CODE_DEVICE_TOOL_INSTRUCTIONS}\n`
+    : withBrowser;
   return dynamic.length === 0 ? base : `${base.trimEnd()}\n\n${dynamic.join("\n\n")}\n`;
 };
 
@@ -227,7 +378,8 @@ export function coopOrchestrationPrompt(
       orchestrationInstructions(input.hasDeviceTools, input),
     );
   }
-  return input.hasDeviceTools && !input.deviceInstructionsDelivered
+  return shouldIncludeDeviceInstructionsForProfile(input.hasDeviceTools, input.mountedProfile) &&
+    !input.deviceInstructionsDelivered
     ? prependCoopOrchestrationInstructions(input.prompt, COOP_CODE_DEVICE_TOOL_INSTRUCTIONS)
     : input.prompt;
 }

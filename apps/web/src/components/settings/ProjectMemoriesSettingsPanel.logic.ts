@@ -14,7 +14,7 @@ import {
 } from "@coop-code/contracts";
 
 export type ProjectMemoryEditorMode = "cards" | "markdown";
-export type ProjectMemoryBudgetStatus = "normal" | "near_limit" | "exceeded";
+type ProjectMemoryBudgetStatus = "normal" | "near_limit" | "exceeded";
 
 export const GLOBAL_MEMORY_SELECT_VALUE = "__global__";
 export const MEMORY_CAPACITY_PRESETS = [2_048, 4_096, 8_192, 16_384, 32_768, 65_536] as const;

@@ -6,6 +6,7 @@ import {
   cleanThreadDisplayTitle,
   isMeaningfulGitBranch,
   resolveThreadLiveAttention,
+  resolveVisibleFolderThreads,
 } from "./threadSidebarFusion.logic";
 import { DRAFT_FOLDER_ID, type SidebarFusionInputThread } from "./threadSidebarFusion.types";
 
@@ -357,5 +358,91 @@ describe("buildSidebarViewModel folders & search", () => {
       "silent-guest-only",
     ]);
     expect(stream.streamArchivedThreads.map((t) => t.id)).toEqual(["silent-settled-pass"]);
+  });
+});
+
+describe("resolveVisibleFolderThreads", () => {
+  it("bypasses slicing during search and expands slice floors to include deep active threads", () => {
+    const activeInputs = Array.from({ length: 12 }, (_, index) =>
+      makeThread({
+        id: `act-${index}`,
+        folderId: "p1",
+        folderName: "Core",
+        updatedAt: 1000 - index,
+      }),
+    );
+    const archivedInputs = Array.from({ length: 35 }, (_, index) =>
+      makeThread({
+        id: `arc-${index}`,
+        folderId: "p1",
+        folderName: "Core",
+        isArchived: true,
+        updatedAt: 500 - index,
+      }),
+    );
+
+    const vm = buildSidebarViewModel({
+      mode: "project_tree",
+      threads: [...activeInputs, ...archivedInputs],
+    });
+    const folder = vm.folders[0]!;
+
+    const defaultSlice = resolveVisibleFolderThreads({
+      folder,
+      activeThreadId: null,
+      showAllActive: false,
+      activeLimit: 8,
+      archivedPages: 1,
+      archivedPageSize: 12,
+    });
+    expect(defaultSlice.visibleActiveThreads.map((t) => t.id)).toHaveLength(8);
+    expect(defaultSlice.remainingActiveCount).toBe(4);
+    expect(defaultSlice.visibleArchivedThreads).toHaveLength(12);
+    expect(defaultSlice.remainingArchivedCount).toBe(23);
+    expect(defaultSlice.nextArchivedPages).toBe(2);
+
+    const deepActiveSlice = resolveVisibleFolderThreads({
+      folder,
+      activeThreadId: "act-10",
+      showAllActive: false,
+      activeLimit: 8,
+      archivedPages: 1,
+      archivedPageSize: 12,
+    });
+    expect(deepActiveSlice.visibleActiveThreads.map((t) => t.id)).toContain("act-10");
+    expect(deepActiveSlice.visibleActiveThreads).toHaveLength(11);
+    expect(deepActiveSlice.remainingActiveCount).toBe(1);
+
+    const deepArchivedSlice = resolveVisibleFolderThreads({
+      folder,
+      activeThreadId: "arc-29",
+      showAllActive: false,
+      activeLimit: 8,
+      archivedPages: 1,
+      archivedPageSize: 12,
+    });
+    expect(deepArchivedSlice.visibleArchivedThreads.map((t) => t.id)).toContain("arc-29");
+    expect(deepArchivedSlice.visibleArchivedThreads).toHaveLength(30);
+    expect(deepArchivedSlice.remainingArchivedCount).toBe(5);
+    expect(deepArchivedSlice.nextArchivedPages).toBe(3);
+
+    const searchVm = buildSidebarViewModel({
+      mode: "project_tree",
+      threads: [...activeInputs, ...archivedInputs],
+      searchQuery: "Core",
+    });
+    const searchFolder = searchVm.folders[0]!;
+    const searchSlice = resolveVisibleFolderThreads({
+      folder: searchFolder,
+      activeThreadId: null,
+      showAllActive: false,
+      activeLimit: 8,
+      archivedPages: 1,
+      archivedPageSize: 12,
+    });
+    expect(searchSlice.visibleActiveThreads).toHaveLength(12);
+    expect(searchSlice.remainingActiveCount).toBe(0);
+    expect(searchSlice.visibleArchivedThreads).toHaveLength(35);
+    expect(searchSlice.remainingArchivedCount).toBe(0);
   });
 });

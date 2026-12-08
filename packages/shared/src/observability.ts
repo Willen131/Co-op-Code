@@ -394,12 +394,24 @@ function spanToTraceRecord(span: SerializableSpan): EffectTraceRecord {
   };
 }
 
-// WebSocket tickets and their DPoP proofs ride in URL queries and stay valid after the request.
+// Scrub URL credentials, Authorization Bearer tokens, signed route tokens, userinfo, and API keys.
 const URL_CREDENTIAL_PARAMS =
-  /(^|[?&"\s])(wsTicket|dpop|token|pairingUrl|code|state|challenge)=[^&#"\\\s]*/g;
+  /(^|[?&"\s])(wsTicket|dpop|token|pairingUrl|code|state|challenge|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|client_secret|clientSecret|password)=[^&#"\\\s]*/g;
+const BEARER_CREDENTIAL_PATTERN =
+  /(\b(?:Authorization(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)?Bearer\s+)[^\s"',;\\}]+/gi;
+const SIGNED_PATH_CREDENTIAL_PATTERN =
+  /(\/api\/(?:assets|attachments\/upload|webhooks)\/|\/api\/hooks\/[^/?#"'\\\s]+\/)([^/?#"'\\\s]+)/g;
+const URL_USERINFO_PATTERN = /(\b[a-zA-Z][a-zA-Z\d+.-]*:\/\/)([^/\s:@"'\\]+):([^/\s@"'\\]+)@/g;
+const PROVIDER_API_KEY_PATTERN =
+  /(?<![A-Za-z0-9_-])(?:sk-ant-[A-Za-z0-9_-]{6,}|sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[A-Za-z0-9_-]{8,})/g;
 
-const redactUrlCredentials = (text: string) =>
-  text.replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>");
+const redactCredentials = (text: string) =>
+  text
+    .replace(URL_CREDENTIAL_PARAMS, "$1$2=<redacted>")
+    .replace(BEARER_CREDENTIAL_PATTERN, "$1<redacted>")
+    .replace(SIGNED_PATH_CREDENTIAL_PATTERN, "$1<redacted>")
+    .replace(URL_USERINFO_PATTERN, "$1<redacted>:<redacted>@")
+    .replace(PROVIDER_API_KEY_PATTERN, "<redacted>");
 
 export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: TraceSinkOptions) {
   const sink = yield* makeAsyncRotatingFileSink({
@@ -518,7 +530,7 @@ export const makeTraceSink = Effect.fn("makeTraceSink")(function* (options: Trac
     filePath: options.filePath,
     push(record) {
       try {
-        const text = `${redactUrlCredentials(JSON.stringify(record))}\n`;
+        const text = `${redactCredentials(JSON.stringify(record))}\n`;
         const bytes = Buffer.byteLength(text);
         if (bytes > options.maxBytes) return;
         if (bufferBytes + bytes > maxBufferBytes) {
@@ -556,7 +568,7 @@ export function redactCauseCredentials(cause: Cause.Cause<unknown>): Cause.Cause
     return cause;
   }
   const pretty = Cause.pretty(cause);
-  const redacted = redactUrlCredentials(pretty);
+  const redacted = redactCredentials(pretty);
   return redacted === pretty ? cause : Cause.die(new Error(redacted));
 }
 
@@ -625,22 +637,31 @@ class LocalFileSpan implements Tracer.Span {
   }
 
   attribute(key: string, value: unknown): void {
-    const recorded =
-      (key === "url.full" || key === "url.query") && typeof value === "string"
-        ? redactUrlCredentials(value)
-        : value;
+    const recorded = typeof value === "string" ? redactCredentials(value) : value;
     this.attributes.set(key, recorded);
     this.delegate.attribute(key, recorded);
   }
 
   event(name: string, startTime: bigint, attributes?: Record<string, unknown>): void {
-    const cause = attributes?.["effect.cause"];
-    const nextAttributes =
-      typeof cause === "string"
-        ? { ...attributes, "effect.cause": redactUrlCredentials(cause) }
-        : (attributes ?? {});
-    this.events.push([name, startTime, nextAttributes]);
-    this.delegate.event(name, startTime, nextAttributes);
+    const redactedName = redactCredentials(name);
+    let nextAttributes = attributes ?? {};
+    if (attributes) {
+      let copied: Record<string, unknown> | undefined;
+      for (const [key, value] of Object.entries(attributes)) {
+        if (typeof value === "string") {
+          const redacted = redactCredentials(value);
+          if (redacted !== value) {
+            copied ??= { ...attributes };
+            copied[key] = redacted;
+          }
+        }
+      }
+      if (copied) {
+        nextAttributes = copied;
+      }
+    }
+    this.events.push([redactedName, startTime, nextAttributes]);
+    this.delegate.event(redactedName, startTime, nextAttributes);
   }
 
   addLinks(links: ReadonlyArray<Tracer.SpanLink>): void {

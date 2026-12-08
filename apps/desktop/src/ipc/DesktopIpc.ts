@@ -5,6 +5,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 
+import { getDesktopUrl } from "../electron/ElectronProtocol.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 
 export interface DesktopIpcInvokeEvent {
@@ -66,12 +67,6 @@ export class DesktopIpcUntrustedSenderError extends Schema.TaggedError<DesktopIp
     return `Rejected ${this.channel} from a sender that is not the app window.`;
   }
 }
-
-export const DesktopIpcError = Schema.Union([
-  DesktopIpcRegistrationError,
-  DesktopIpcUnregistrationError,
-]);
-export type DesktopIpcError = typeof DesktopIpcError.Type;
 
 export interface DesktopIpcMethod<E, R> {
   readonly channel: string;
@@ -179,19 +174,54 @@ export const make = (
     }),
   });
 
-export const layer = (ipcMain: DesktopIpcMain) =>
+const TRUSTED_DESKTOP_URLS = [getDesktopUrl(false), getDesktopUrl(true)] as const;
+
+const readSenderFrameUrl = (senderFrame: unknown): string | null =>
+  typeof senderFrame === "object" &&
+  senderFrame !== null &&
+  "url" in senderFrame &&
+  typeof senderFrame.url === "string"
+    ? senderFrame.url
+    : null;
+
+const isSameOriginRendererUrl = (applicationUrl: string, senderUrl: string): boolean => {
+  try {
+    const appUrl = new URL(applicationUrl);
+    const frameUrl = new URL(senderUrl);
+    // Node serializes custom-scheme origins as "null", even for different hosts and schemes.
+    return (
+      appUrl.host !== "" && frameUrl.protocol === appUrl.protocol && frameUrl.host === appUrl.host
+    );
+  } catch {
+    return false;
+  }
+};
+
+export const layer = (
+  ipcMain: DesktopIpcMain,
+  allowedApplicationUrls: ReadonlyArray<string> = TRUSTED_DESKTOP_URLS,
+) =>
   Layer.effect(
     DesktopIpc,
     Effect.gen(function* () {
       const electronWindow = yield* ElectronWindow.ElectronWindow;
       return make(ipcMain, (event) =>
-        Effect.map(
-          electronWindow.main,
-          (main) =>
-            Option.isSome(main) &&
-            main.value.webContents.id === event.sender.id &&
-            main.value.webContents.mainFrame === event.senderFrame,
-        ),
+        Effect.map(electronWindow.main, (main) => {
+          if (
+            Option.isNone(main) ||
+            main.value.webContents.id !== event.sender.id ||
+            main.value.webContents.mainFrame !== event.senderFrame
+          ) {
+            return false;
+          }
+          const senderUrl = readSenderFrameUrl(event.senderFrame);
+          return (
+            senderUrl !== null &&
+            allowedApplicationUrls.some((applicationUrl) =>
+              isSameOriginRendererUrl(applicationUrl, senderUrl),
+            )
+          );
+        }),
       );
     }),
   );

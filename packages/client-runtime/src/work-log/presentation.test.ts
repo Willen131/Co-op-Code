@@ -4,6 +4,7 @@ import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@coop-code/c
 import * as DateTime from "effect/DateTime";
 
 import {
+  resolvePlanToolWorkEntrySummary,
   resolveWorkEntryToolPresentation,
   summarizeToolGroup,
   toolItemForDisplay,
@@ -258,5 +259,107 @@ describe("summarizeToolGroup", () => {
       },
     };
     expect(summarizeToolGroup([externalLinear]).summary).toBe("Used Linear integration");
+  });
+
+  it("unwraps coop_tool_call targets and prioritizes real work over coop_tool_help", () => {
+    const gatewayHelp: WorkLogPresentationEntry = {
+      id: "gw-help",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      tone: "tool",
+      label: "coop-code.coop_tool_help",
+      itemType: "dynamic_tool",
+      toolLifecycleStatus: "completed",
+      toolData: { arguments: { group: "browser" } },
+    };
+    const gatewayPreview: WorkLogPresentationEntry = {
+      id: "gw-browser",
+      createdAt: "2026-09-19T00:00:01.000Z",
+      tone: "tool",
+      label: "coop-code.coop_tool_call",
+      itemType: "dynamic_tool",
+      toolLifecycleStatus: "completed",
+      toolData: { arguments: { tool: "preview_open", args: { url: "http://localhost:3000" } } },
+    };
+    const gatewayPr: WorkLogPresentationEntry = {
+      id: "gw-pr",
+      createdAt: "2026-09-19T00:00:02.000Z",
+      tone: "tool",
+      label: "coop-code.coop_tool_call",
+      itemType: "dynamic_tool",
+      toolLifecycleStatus: "completed",
+      toolData: {
+        arguments: {
+          tool: "link_pull_request",
+          args: { url: "https://github.com/acme/web/pull/7" },
+        },
+      },
+    };
+    const commandEntry: WorkLogPresentationEntry = {
+      id: "cmd-gw",
+      createdAt: "2026-09-19T00:00:03.000Z",
+      tone: "tool",
+      label: "Ran pnpm test",
+      itemType: "command_execution",
+      toolLifecycleStatus: "completed",
+      command: "pnpm test",
+    };
+
+    expect(resolveWorkEntryToolPresentation(gatewayPreview)).toEqual({
+      displayName: "Opened a page in the preview browser",
+      icon: "browser",
+    });
+    expect(resolveWorkEntryToolPresentation(gatewayPr)?.displayName).toMatch(/ PR #7$/);
+    expect(summarizeToolGroup([gatewayHelp, gatewayPreview, commandEntry]).summary).toBe(
+      "Used browser 1 time, ran 1 command, and performed 1 other action",
+    );
+    expect(summarizeToolGroup([gatewayPr]).summary).toBe("Linked 1 pull request");
+  });
+});
+
+describe("resolvePlanToolWorkEntrySummary", () => {
+  it("resolves normalized toolSummary for prefixed task_plan and todo work entries", () => {
+    expect(
+      resolvePlanToolWorkEntrySummary({
+        itemType: "dynamic_tool",
+        label: "Run mcp_coop-code_task_plan",
+        toolTitle: "Run mcp_coop-code_task_plan",
+        toolData: {
+          rawInput: {
+            steps: [
+              { title: "Inspect auth", status: "completed" },
+              { title: "Run checks", status: "in_progress" },
+            ],
+          },
+        },
+      }),
+    ).toBe("Run checks (1/2)");
+
+    expect(
+      resolvePlanToolWorkEntrySummary({
+        itemType: "dynamic_tool",
+        label: "write_todos",
+        toolTitle: "write_todos",
+        toolData: {
+          arguments: {
+            todos: [{ content: "Audit routes", status: "pending" }],
+          },
+        },
+      }),
+    ).toBe("Audit routes (0/1)");
+
+    expect(
+      resolvePlanToolWorkEntrySummary({
+        itemType: "dynamic_tool",
+        label: "Run mcp_coop-code_task_plan",
+        toolTitle: "Run mcp_coop-code_task_plan",
+      }),
+    ).toBe("Task plan");
+
+    expect(
+      resolvePlanToolWorkEntrySummary({
+        itemType: "command_execution",
+        label: "Ran rg",
+      }),
+    ).toBeNull();
   });
 });

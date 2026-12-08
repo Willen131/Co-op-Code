@@ -12,17 +12,22 @@ import * as TestProviderHost from "@coop-code/provider-testing/TestProviderHost"
 import { toCustomModelSetting } from "@coop-code/shared/model";
 import { AcpRegistrySettings } from "../settings.ts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import * as ProviderHost from "@coop-code/provider-core/server/ProviderHost";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
+import { modelCapabilitiesCacheKey, readModelCapabilitiesCache } from "./modelCapabilitiesCache.ts";
 import {
   AcpRegistryDriver,
   applyAcpRegistryAvailableCommands,
@@ -1186,6 +1191,140 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
       expect(effortBySlug(yield* instance.snapshot.getSnapshot)).toBe(
         "model-a:effort,model-b:effort",
       );
+
+      // Verify runtime live learning also persisted model-b into version-scoped disk cache.
+      const host = yield* ProviderHost.ProviderHost;
+      const persisted = yield* readModelCapabilitiesCache(host.paths.providerStatusCacheDir);
+      const keyB = modelCapabilitiesCacheKey({
+        agentPackageOrId: "test-agent",
+        resolvedVersion: "1.0.0",
+        modelId: "model-b",
+      });
+      expect(persisted[keyB]?.capabilitiesProbed).toBe(true);
+      expect(persisted[keyB]?.optionDescriptors.map((o) => o.id)).toEqual(["effort"]);
     }),
   );
+
+  it.effect("publishes installing state then immediately probes ready once install finishes", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "acp-driver-install-",
+      });
+      const agentPath = path.join(directory, "agent.mjs");
+      const modelsPath = path.join(directory, "models.json");
+      yield* fileSystem.writeFileString(agentPath, fakeAgentSource);
+      yield* fileSystem.writeFileString(modelsPath, JSON.stringify(["m-ready-1", "m-ready-2"]));
+
+      const releaseInstall = yield* Deferred.make<void>();
+      const installPubSub = yield* PubSub.unbounded<NonNullable<ServerProvider["installState"]>>();
+      const currentInstallState = yield* Ref.make<
+        Option.Option<NonNullable<ServerProvider["installState"]>>
+      >(Option.none());
+      const installStarted = yield* Deferred.make<void>();
+      let installRuns = 0;
+
+      const mockEnsureInstalled = () =>
+        Effect.gen(function* () {
+          installRuns += 1;
+          if (installRuns === 1) {
+            const installing = {
+              phase: "installing" as const,
+              startedAt: "2026-08-13T10:00:00.000Z",
+              packageId: "slow-install-agent@1.0.0",
+            };
+            yield* Ref.set(currentInstallState, Option.some(installing));
+            yield* PubSub.publish(installPubSub, installing);
+            yield* Deferred.succeed(installStarted, undefined).pipe(Effect.ignore);
+          }
+          yield* Deferred.await(releaseInstall);
+          return {
+            distribution: "npx" as const,
+            spawn: { command: process.execPath, args: [agentPath, modelsPath] },
+          };
+        });
+
+      const instance = yield* AcpRegistryDriver.create({
+        instanceId: identity.instanceId,
+        displayName: identity.displayName,
+        enabled: true,
+        environment: [],
+        config: decodeSettings({ agentId: "slow-install-agent" }),
+      }).pipe(
+        Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, {
+          ...catalogWithInspection({
+            status: "ready",
+            agentId: "slow-install-agent",
+            version: "1.0.0",
+            distribution: "npx",
+          }),
+          getInstallState: () => Ref.get(currentInstallState),
+          subscribeInstallState: (_settings, onUpdate) =>
+            Effect.scoped(
+              Effect.gen(function* () {
+                const sub = yield* PubSub.subscribe(installPubSub);
+                const cur = yield* Ref.get(currentInstallState);
+                if (Option.isSome(cur)) yield* onUpdate(cur.value);
+                yield* Stream.fromSubscription(sub).pipe(Stream.runForEach(onUpdate));
+              }),
+            ),
+          ensureInstalled: mockEnsureInstalled,
+          resolve: mockEnsureInstalled,
+        }),
+      );
+
+      const sawInstalling = yield* instance.snapshot.streamChanges.pipe(
+        Stream.filter((s) => s.installState?.phase === "installing"),
+        Stream.runHead,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      const sawReady = yield* instance.snapshot.streamChanges.pipe(
+        Stream.filter(
+          (s) =>
+            s.installState?.phase === "ready" &&
+            s.models.map((m) => m.slug).join(",") === "m-ready-1,m-ready-2",
+        ),
+        Stream.runHead,
+        Effect.forkScoped({ startImmediately: true }),
+      );
+
+      yield* instance.snapshot.refresh;
+      yield* Deferred.await(installStarted);
+      expect(Option.isSome(yield* Fiber.join(sawInstalling))).toBe(true);
+
+      // Complete install -> snapshot must immediately probe and become ready.
+      yield* Deferred.succeed(releaseInstall, undefined);
+      const readySnap = yield* Fiber.join(sawReady);
+      expect(Option.isSome(readySnap)).toBe(true);
+      if (Option.isSome(readySnap)) {
+        expect(readySnap.value.status).toBe("ready");
+        expect(readySnap.value.installState?.phase).toBe("ready");
+      }
+    }),
+  );
+
+  it("maps install_timeout to error status with diagnostic instead of empty ready", () => {
+    const snapshot = buildCheckedAcpRegistrySnapshot({
+      ...identity,
+      settings: decodeSettings({ agentId: "timeout-agent" }),
+      checkedAt: "2026-08-13T10:00:00.000Z",
+      inspection: {
+        status: "ready",
+        agentId: "timeout-agent",
+        version: "1.0.0",
+        distribution: "npx",
+      },
+      probeError: new AcpRegistryOperationError({
+        reason: "install_timeout",
+        message: "Timed out installing package.",
+        diagnostic: "npm warn network slow",
+      }),
+    });
+    expect(snapshot.status).toBe("error");
+    expect(snapshot.installState).toMatchObject({
+      phase: "install_timeout",
+      diagnostic: "npm warn network slow",
+    });
+  });
 });

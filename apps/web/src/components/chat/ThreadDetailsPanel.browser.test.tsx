@@ -1,3 +1,4 @@
+import type { ContextWindowSnapshot } from "@coop-code/client-runtime/state/context-window";
 import {
   EnvironmentId,
   ProjectId,
@@ -88,6 +89,7 @@ import { PopoverCreateHandle } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
 import { ThreadDetailsPanel } from "./ThreadDetailsPanel";
+import type { ThreadDetailsUsageInput } from "./ThreadDetailsUsage";
 
 vi.mock(import("~/hooks/useCopyToClipboard"), { spy: true });
 
@@ -106,6 +108,29 @@ const linkedPullRequest: ThreadPullRequestLink = {
   linkedAt: "2026-10-30T00:00:00.000Z",
   snapshot: null,
   stack: null,
+};
+const contextWindowSnapshot: ContextWindowSnapshot = {
+  usedTokens: 49_600,
+  totalProcessedTokens: null,
+  maxTokens: 1_000_000,
+  inputTokens: null,
+  cachedInputTokens: null,
+  outputTokens: null,
+  reasoningOutputTokens: null,
+  lastUsedTokens: null,
+  lastInputTokens: null,
+  lastCachedInputTokens: null,
+  lastOutputTokens: null,
+  lastReasoningOutputTokens: null,
+  toolUses: null,
+  durationMs: null,
+  compactsAutomatically: null,
+  autoCompactThreshold: null,
+  cost: null,
+  remainingTokens: 950_400,
+  usedPercentage: 5,
+  remainingPercentage: 95,
+  updatedAt: "2026-12-08T00:00:00.000Z",
 };
 
 function setup(input: {
@@ -129,7 +154,13 @@ function setup(input: {
   };
 }
 
-function Panel({ fixture }: { fixture: ReturnType<typeof setup> }) {
+function Panel({
+  fixture,
+  usage,
+}: {
+  fixture: ReturnType<typeof setup>;
+  usage?: Partial<ThreadDetailsUsageInput>;
+}) {
   const noop = () => {};
   const scriptResult = async () => ({ ok: true }) as never;
   return (
@@ -176,7 +207,7 @@ function Panel({ fixture }: { fixture: ReturnType<typeof setup> }) {
         onAddProjectScript={scriptResult}
         onUpdateProjectScript={scriptResult}
         onDeleteProjectScript={scriptResult}
-        usage={{} as never}
+        usage={(usage ?? {}) as never}
       />
     </ChatCanvasContext>
   );
@@ -231,4 +262,44 @@ it("offers no Initialize Git before the server config says where No project live
   await expect
     .element(page.getByRole("button", { name: "Initialize Git" }))
     .not.toBeInTheDocument();
+});
+
+it("shows preset context cap budget and model window caption when tagged with coop:max-tokens", async () => {
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain" });
+  await using _screen = await render(
+    <Panel
+      fixture={fixture}
+      usage={{
+        providerInstanceId: null,
+        providers: [],
+        sources: [],
+        contextWindow: contextWindowSnapshot,
+        threadTags: ["coop:max-tokens:128000"],
+      }}
+    />,
+  );
+  const contextSection = page.getByRole("region", { name: "Context" });
+  await expect.element(contextSection.getByText("39% used")).toBeVisible();
+  await expect.element(contextSection.getByText("49.6k / 128k")).toBeVisible();
+  await expect.element(contextSection.getByText("78.4k")).toBeVisible();
+  await expect.element(contextSection.getByText("Preset cap 128k · Model window 1M")).toBeVisible();
+});
+
+it("keeps model window budget when no preset context cap is set", async () => {
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain" });
+  await using _screen = await render(
+    <Panel
+      fixture={fixture}
+      usage={{
+        providerInstanceId: null,
+        providers: [],
+        sources: [],
+        contextWindow: contextWindowSnapshot,
+      }}
+    />,
+  );
+  const contextSection = page.getByRole("region", { name: "Context" });
+  await expect.element(contextSection.getByText("5% used")).toBeVisible();
+  await expect.element(contextSection.getByText("49.6k / 1M")).toBeVisible();
+  await expect.element(contextSection.getByText(/Preset cap/)).not.toBeInTheDocument();
 });

@@ -1,12 +1,15 @@
 import type { ContextMenuSource } from "@coop-code/contracts";
 import { ChevronDownIcon, ChevronRightIcon, PlusIcon } from "lucide-react";
 import { useGT } from "gt-react";
-import { memo, useState, type ReactNode } from "react";
+import { memo, useState, type MouseEvent as ReactMouseEvent } from "react";
 
 import { cn } from "~/lib/utils";
 import { contextMenuSourceOf } from "../../contextMenuSource";
+import { SidebarFusionThreadRow } from "./SidebarFusionThreadRow";
+import { resolveVisibleFolderThreads } from "./threadSidebarFusion.logic";
 import type {
   SidebarFolderGroupViewModel,
+  SidebarLayoutMode,
   SidebarThreadViewModel,
 } from "./threadSidebarFusion.types";
 
@@ -17,6 +20,12 @@ export interface SidebarFolderSectionProps {
   readonly folder: SidebarFolderGroupViewModel;
   readonly expanded: boolean;
   readonly archivedExpanded: boolean;
+  readonly layoutMode: SidebarLayoutMode;
+  readonly forkRowKeys: ReadonlySet<string>;
+  readonly jumpLabels: ReadonlyMap<string, string> | null;
+  readonly activeThreadId?: string | null | undefined;
+  readonly renamingThreadKey?: string | null | undefined;
+  readonly renamingTitle?: string | undefined;
   readonly onToggleFolder: (folderId: string) => void;
   readonly onToggleArchived: (folderId: string) => void;
   readonly onNewThreadInFolder: (folder: SidebarFolderGroupViewModel) => void;
@@ -27,7 +36,23 @@ export interface SidebarFolderSectionProps {
         source: ContextMenuSource,
       ) => void)
     | undefined;
-  readonly renderThreadRow: (thread: SidebarThreadViewModel, navigationParent: string) => ReactNode;
+  readonly onSelectThread: (event: ReactMouseEvent, thread: SidebarThreadViewModel) => void;
+  readonly onStartRename: (event: ReactMouseEvent, thread: SidebarThreadViewModel) => void;
+  readonly onToggleArchive: (thread: SidebarThreadViewModel) => void;
+  readonly onThreadContextMenu: (
+    thread: SidebarThreadViewModel,
+    position: { x: number; y: number },
+    source: ContextMenuSource,
+  ) => void;
+  readonly onMoreClick: (
+    thread: SidebarThreadViewModel,
+    event: ReactMouseEvent<HTMLButtonElement>,
+  ) => void;
+  readonly onCommitRename: (thread: SidebarThreadViewModel, title: string) => void;
+  readonly onCancelRename: () => void;
+  readonly revealActiveRow?:
+    | ((row: HTMLElement, threadKey: string) => (() => void) | undefined)
+    | undefined;
   readonly activeLimit?: number | undefined;
   readonly archivedPageSize?: number | undefined;
 }
@@ -40,11 +65,24 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
   folder,
   expanded,
   archivedExpanded,
+  layoutMode,
+  forkRowKeys,
+  jumpLabels,
+  activeThreadId = null,
+  renamingThreadKey = null,
+  renamingTitle = "",
   onToggleFolder,
   onToggleArchived,
   onNewThreadInFolder,
   onFolderContextMenu,
-  renderThreadRow,
+  onSelectThread,
+  onStartRename,
+  onToggleArchive,
+  onThreadContextMenu,
+  onMoreClick,
+  onCommitRename,
+  onCancelRename,
+  revealActiveRow,
   activeLimit = DEFAULT_ACTIVE_LIMIT,
   archivedPageSize = DEFAULT_ARCHIVED_PAGE_SIZE,
 }: SidebarFolderSectionProps) {
@@ -53,14 +91,42 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
   const [archivedPages, setArchivedPages] = useState(1);
   const rowId = sidebarFusionFolderRowId(folder.id);
 
-  const visibleActiveThreads = showAllActive
-    ? folder.activeThreads
-    : folder.activeThreads.slice(0, activeLimit);
-  const remainingActiveCount = folder.activeThreads.length - visibleActiveThreads.length;
+  const {
+    visibleActiveThreads,
+    remainingActiveCount,
+    visibleArchivedThreads,
+    remainingArchivedCount,
+    nextArchivedPages,
+  } = resolveVisibleFolderThreads({
+    folder,
+    activeThreadId,
+    showAllActive,
+    activeLimit,
+    archivedPages,
+    archivedPageSize,
+  });
 
-  const visibleArchivedCount = archivedPages * archivedPageSize;
-  const visibleArchivedThreads = folder.archivedThreads.slice(0, visibleArchivedCount);
-  const remainingArchivedCount = folder.archivedThreads.length - visibleArchivedThreads.length;
+  const renderThreadRow = (thread: SidebarThreadViewModel) => (
+    <SidebarFusionThreadRow
+      key={thread.id}
+      thread={thread}
+      isFork={forkRowKeys.has(thread.id)}
+      layoutMode={layoutMode}
+      jumpLabel={jumpLabels?.get(thread.id)}
+      onStartRename={onStartRename}
+      isActive={thread.id === activeThreadId}
+      isRenaming={thread.id === renamingThreadKey}
+      renamingTitle={thread.id === renamingThreadKey ? renamingTitle : ""}
+      onSelect={onSelectThread}
+      onToggleArchive={onToggleArchive}
+      onContextMenu={onThreadContextMenu}
+      onMoreClick={onMoreClick}
+      onCommitRename={onCommitRename}
+      onCancelRename={onCancelRename}
+      navigationParent={rowId}
+      revealRef={thread.id === activeThreadId ? revealActiveRow : undefined}
+    />
+  );
 
   return (
     <div data-sidebar-folder={folder.id} className="mt-3.5 first:mt-0">
@@ -110,7 +176,7 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
       </div>
       {expanded ? (
         <div className="mt-0.5 flex flex-col gap-0.5">
-          {visibleActiveThreads.map((thread) => renderThreadRow(thread, rowId))}
+          {visibleActiveThreads.map(renderThreadRow)}
           {remainingActiveCount > 0 ? (
             <button
               type="button"
@@ -144,12 +210,12 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
                   data-sidebar-folder-archived-list=""
                   className="mt-0.5 ml-2.5 flex flex-col gap-0.5 pl-2"
                 >
-                  {visibleArchivedThreads.map((thread) => renderThreadRow(thread, rowId))}
+                  {visibleArchivedThreads.map(renderThreadRow)}
                   {remainingArchivedCount > 0 ? (
                     <button
                       type="button"
                       data-sidebar-folder-more=""
-                      onClick={() => setArchivedPages((pages) => pages + 1)}
+                      onClick={() => setArchivedPages(nextArchivedPages)}
                       className="mt-0.5 w-full cursor-pointer rounded-md px-2 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
                       {gt("Show {count} more", { count: remainingArchivedCount })}

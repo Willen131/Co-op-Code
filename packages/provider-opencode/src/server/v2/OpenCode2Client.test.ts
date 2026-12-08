@@ -157,6 +157,17 @@ describe("OpenCode2Client message history", () => {
     }),
   );
 
+  it.effect("leaves responses without compaction messages untouched", () =>
+    Effect.gen(function* () {
+      const history = yield* listHistory([previous]);
+
+      assert.deepStrictEqual(
+        history.data.map((message) => message.id),
+        [previous.id],
+      );
+    }),
+  );
+
   it.effect.each([
     { field: "recent", fields: { status: "completed", recent: 42 } },
     { field: "reason", fields: { status: "completed", reason: "scheduled", recent: previous.id } },

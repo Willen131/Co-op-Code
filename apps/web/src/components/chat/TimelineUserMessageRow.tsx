@@ -95,6 +95,7 @@ import {
 } from "./TimelineRowParts";
 import { UserMessageContextReferenceChip } from "./UserMessageContextChips";
 import {
+  extractFoldedMessageSummary,
   resolvePreviewAnnotationImage,
   userMessageFileLabel,
 } from "./TimelineUserMessageRow.logic";
@@ -306,8 +307,7 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
   const { text, scheduledTaskId } = resolveUserMessagePresentation(row.message);
   const summary =
     useScheduledTaskTitle(ctx.activeThreadEnvironmentId, scheduledTaskId) ??
-    text.trim().split(/\r?\n/, 1)[0] ??
-    "";
+    extractFoldedMessageSummary(text);
 
   const revertTurnCount = row.revertTurnCount;
   const promptLink = promptLinkFor(text);
@@ -349,7 +349,11 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
           <div
             ref={revealRef}
             hidden={!expanded}
-            className={cn("px-3 pb-3", !ctx.findActive && "max-h-96 overflow-auto")}
+            className={cn(
+              "px-3 pb-3",
+              expanded ? "pt-1" : "overflow-hidden",
+              !ctx.findActive && "max-h-96 overflow-auto",
+            )}
             data-thread-find-text="true"
           >
             <UserMessageBody text={text} skills={ctx.skills} markdownCwd={ctx.markdownCwd} />
@@ -421,7 +425,7 @@ export function FoldedMessageHeader(props: {
       aria-expanded={props.expanded}
       data-scroll-anchor-ignore
       onClick={props.onToggle}
-      className="flex w-full min-w-0 items-center gap-1.5 rounded-2xl px-3 py-2 text-left text-sm focus-visible:outline-2 focus-visible:outline-ring"
+      className="flex w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-2xl px-3 py-2 text-left text-sm leading-normal focus-visible:outline-2 focus-visible:outline-ring"
     >
       <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />
       <span
@@ -432,7 +436,13 @@ export function FoldedMessageHeader(props: {
       >
         {props.label}
       </span>
-      <span className="min-w-0 flex-1 truncate">{props.summary}</span>
+      {props.expanded ? (
+        <span className="min-w-0 flex-1" aria-hidden="true" />
+      ) : (
+        <span data-folded-header-summary="true" className="min-w-0 flex-1 truncate">
+          {props.summary}
+        </span>
+      )}
       <ChevronDownIcon
         className={cn(
           "size-3.5 shrink-0 text-muted-foreground transition-transform",
@@ -600,11 +610,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
     (reference) => reference.label,
   );
   const promptLink = promptLinkFor(plainText);
-  const foldSummary =
-    plainText
-      .split(/\r?\n/)
-      .find((line) => line.trim().length > 0)
-      ?.trim() ?? "";
+  const foldSummary = folded ? extractFoldedMessageSummary(plainText) : "";
   const mediaCopyRecords = mediaOnly
     ? resolvedContext.records.flatMap((record) => {
         const known = asKnownContextRecord(record);
@@ -980,6 +986,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
             dir={markdownProseDirection(resolvedContext.text)}
             className={cn(
               folded && "px-3 pb-3",
+              folded && (expanded ? "pt-1" : "overflow-hidden"),
               folded && !ctx.findActive && "max-h-96 overflow-auto",
             )}
           >

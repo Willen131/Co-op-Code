@@ -28,7 +28,9 @@ import {
   AcpRegistryOperationError,
   CommandId,
   MOBILE_ACCESS_SUBJECT,
+  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   type AuthEnvironmentScope,
   type ScheduledTaskListResult,
@@ -206,7 +208,6 @@ import * as PortScanner from "./preview/PortScanner.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
-import { readWorkflowScript } from "./orchestration-v2/workflowScriptQuery.ts";
 import * as WorkspacePaths from "./workspace/WorkspacePaths.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
@@ -230,7 +231,11 @@ import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
-import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
+import {
+  isDevOrTestMode,
+  requiredScopeForDeviceList,
+  rpcAuthorizationError,
+} from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
@@ -1952,8 +1957,6 @@ export const layerWsRpc = (
         [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: (input) => threadManagement.stopWorkflow(input),
         [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: (input) =>
           threadManagement.forceStopThread(input),
-        [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: (input) =>
-          readWorkflowScript({ scriptPath: input.scriptPath }),
         [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: (input) =>
           nativeChildWork.getNativeChildWork(input),
         [ORCHESTRATION_V2_WS_METHODS.getTurnItem]: (input) =>
@@ -2263,11 +2266,18 @@ export const layerWsRpc = (
           projectMemories.extractFromThread(input),
         [WS_METHODS.serverProbe]: (_input) => Effect.succeed({}),
         [WS_METHODS.serverGetConfig]: (_input) =>
-          loadServerConfig({
-            usageLimitsCommand: false,
-            workspaceSnapshotsOnDemand: false,
-            deferNetworkDiscovery: false,
-          }),
+          isDevOrTestMode(config)
+            ? loadServerConfig({
+                usageLimitsCommand: false,
+                workspaceSnapshotsOnDemand: false,
+                deferNetworkDiscovery: false,
+              })
+            : Effect.fail(
+                new EnvironmentAuthorizationError({
+                  message: "server.getConfig is only available in development or test mode.",
+                  requiredScope: AuthOrchestrationReadScope,
+                }),
+              ),
         [WS_METHODS.serverSearchAcpRegistry]: (input) =>
           acpRegistryCatalog
             .search(input)
@@ -2412,7 +2422,8 @@ export const layerWsRpc = (
                     (provider) =>
                       provider.instanceId === instance.instanceId &&
                       provider.enabled &&
-                      provider.installed,
+                      provider.installed &&
+                      provider.installState?.phase !== "installing",
                   )
                 )
                   continue;
@@ -2609,7 +2620,15 @@ export const layerWsRpc = (
         [WS_METHODS.serverReclaimDatabaseSpace]: () => databaseStorage.requestReclaim,
         [WS_METHODS.peerLinksList]: (_input) =>
           peerLinks.list.pipe(Effect.map((links) => ({ links }))),
-        [WS_METHODS.peerLinksLink]: (input) => peerLinks.link(input),
+        [WS_METHODS.peerLinksLink]: (input) =>
+          isDevOrTestMode(config)
+            ? peerLinks.link(input)
+            : Effect.fail(
+                new EnvironmentAuthorizationError({
+                  message: "peerLinks.link is only available in development or test mode.",
+                  requiredScope: AuthAccessWriteScope,
+                }),
+              ),
         [WS_METHODS.peerLinksAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input)),

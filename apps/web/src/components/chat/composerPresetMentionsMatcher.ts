@@ -157,7 +157,9 @@ export function matchNaturalLanguagePresetPrefix(
     isQuoted = true;
     afterNameIdx = closeIdx + 1;
   } else {
-    const candidateSlice = prompt.slice(cursor).toLowerCase();
+    const maxPresetNameLen = sortedByLengthDesc[0]?.displayName.length ?? 0;
+    if (maxPresetNameLen === 0) return null;
+    const candidateSlice = prompt.slice(cursor, cursor + maxPresetNameLen).toLowerCase();
     for (const group of sortedByLengthDesc) {
       if (candidateSlice.startsWith(group.lowerName)) {
         matchedGroup = group;

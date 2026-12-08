@@ -28,6 +28,8 @@ it.layer(layerTest)("serverInternalPaths", (it) => {
 
         yield* fs.makeDirectory(config.secretsDir, { recursive: true });
         yield* fs.makeDirectory(config.logsDir, { recursive: true });
+        yield* fs.makeDirectory(path.join(config.stateDir, "device", "hosts"), { recursive: true });
+        yield* fs.makeDirectory(path.join(config.stateDir, "memories"), { recursive: true });
 
         const blockedPaths = [
           config.stateDir,
@@ -42,6 +44,8 @@ it.layer(layerTest)("serverInternalPaths", (it) => {
           path.join(config.secretsDir, "token.json"),
           config.logsDir,
           path.join(config.logsDir, "server.trace.ndjson"),
+          path.join(config.stateDir, "device", "hosts", "x.json"),
+          path.join(config.stateDir, "memories", "x.md"),
           "/dev/fd/3",
           "/proc/self/environ",
         ];

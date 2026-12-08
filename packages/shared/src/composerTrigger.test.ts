@@ -142,6 +142,13 @@ describe("detectComposerTrigger", () => {
     ["*audit", "audit", 0],
     ["请用 *安全体检", "安全体检", 3],
     ["line1\n*fast-review", "fast-review", 6],
+    ["*vision *", "", 8],
+    ["*vision *sc", "sc", 8],
+    ["*vision-2 *", "", 10],
+    ["&gpt-5.4 *", "", 9],
+    ["&gpt-5.4 *vi", "vi", 9],
+    ["model:codex/gpt-5.4 *", "", 20],
+    ["model:claude/claude-sonnet-4-6 *vision *sc", "sc", 39],
   ])("detects preset trigger for %j", (text, query, rangeStart) => {
     expect(detectComposerTrigger(text, text.length)).toEqual({
       kind: "preset",

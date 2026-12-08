@@ -270,6 +270,12 @@ export const AcpRegistryProbeModel = Schema.Struct({
   description: AcpRegistryProbeDescription,
   // The reasoning control the agent advertises for this model; null when it has none.
   reasoningEffort: Schema.optionalKey(Schema.NullOr(ProviderOptionDescriptor)),
+  // Full model-specific or probed option descriptors for this model when available.
+  optionDescriptors: Schema.optionalKey(
+    Schema.Array(ProviderOptionDescriptor).check(Schema.isMaxLength(16)),
+  ),
+  // False when this model has not been probed yet; true when declared via _meta, cached, or probed.
+  capabilitiesProbed: Schema.optionalKey(Schema.Boolean),
 });
 export type AcpRegistryProbeModel = typeof AcpRegistryProbeModel.Type;
 
@@ -317,6 +323,7 @@ export const AcpRegistryOperationErrorReason = Schema.Literals([
   "checksum_mismatch",
   "download_failed",
   "install_failed",
+  "install_timeout",
   "instance_not_found",
   "logout_unsupported",
   "logout_failed",
@@ -346,6 +353,7 @@ export class AcpRegistryOperationError extends Schema.TaggedError<AcpRegistryOpe
       Schema.Array(AcpRegistryProbeAuthMethod).check(Schema.isMaxLength(32)),
     ),
     authAction: Schema.optionalKey(AcpRegistryUrlAuthAction),
+    diagnostic: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(4_000))),
     cause: Schema.optionalKey(Schema.Defect()),
   },
 ) {}

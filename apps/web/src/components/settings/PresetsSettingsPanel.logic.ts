@@ -1,7 +1,9 @@
 import {
   DEFAULT_AGENT_PRESET_MAX_TURNS_FALLBACK,
+  MCP_EXTENSION_TOOL_GROUPS,
   MIN_AGENT_PRESET_CONTEXT_TOKENS,
   type AgentPreset,
+  type McpExtensionToolGroup,
   type ModelSelection,
 } from "@coop-code/contracts";
 
@@ -28,6 +30,27 @@ export interface PresetDraft {
   readonly instructions: string;
   readonly skills?: ReadonlyArray<string>;
   readonly fallbackChain: ReadonlyArray<ModelSelection>;
+  readonly preloadToolGroups: ReadonlyArray<McpExtensionToolGroup>;
+}
+
+function normalizePresetPreloadToolGroups(
+  groups: ReadonlyArray<McpExtensionToolGroup>,
+): McpExtensionToolGroup[] {
+  const selected = new Set(groups);
+  return MCP_EXTENSION_TOOL_GROUPS.filter((group) => selected.has(group));
+}
+
+export function togglePresetPreloadToolGroup(
+  groups: ReadonlyArray<McpExtensionToolGroup>,
+  group: McpExtensionToolGroup,
+): McpExtensionToolGroup[] {
+  const selected = new Set(groups);
+  if (selected.has(group)) {
+    selected.delete(group);
+  } else {
+    selected.add(group);
+  }
+  return MCP_EXTENSION_TOOL_GROUPS.filter((candidate) => selected.has(candidate));
 }
 
 export function slugifyPresetId(name: string, existingIds: ReadonlySet<string>): string {
@@ -61,6 +84,7 @@ export function createEmptyPresetDraft(
     maxTurnsFallbackInput: String(DEFAULT_AGENT_PRESET_MAX_TURNS_FALLBACK),
     instructions: "",
     fallbackChain: [],
+    preloadToolGroups: [],
   };
 }
 
@@ -78,6 +102,7 @@ export function presetToDraft(preset: AgentPreset): PresetDraft {
     instructions: preset.instructions,
     ...(preset.skills ? { skills: preset.skills } : {}),
     fallbackChain: preset.fallbackChain ?? [],
+    preloadToolGroups: preset.preloadToolGroups ? [...preset.preloadToolGroups] : [],
   };
 }
 
@@ -126,6 +151,10 @@ export function validatePresetDraft(
     return { ok: false, reason: "invalid_max_turns" };
   }
 
+  const preloadToolGroups = draft.readOnly
+    ? []
+    : normalizePresetPreloadToolGroups(draft.preloadToolGroups);
+
   return {
     ok: true,
     preset: {
@@ -138,6 +167,7 @@ export function validatePresetDraft(
       instructions: draft.instructions,
       ...(draft.skills && draft.skills.length > 0 ? { skills: [...draft.skills] } : {}),
       ...(draft.fallbackChain.length > 0 ? { fallbackChain: [...draft.fallbackChain] } : {}),
+      ...(preloadToolGroups.length > 0 ? { preloadToolGroups } : {}),
     },
   };
 }

@@ -628,3 +628,25 @@ it.effect.each(["high-water", "replay"] as const)(
       }),
     ).pipe(Effect.provide(Layer.fresh(layerTest))),
 );
+
+it.effect("readShellEventHeaders uses idx_orchestration_events_application_high_water", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const plan = yield* sql<{ readonly detail: string }>`
+      EXPLAIN QUERY PLAN
+      SELECT sequence, aggregate_kind, stream_id, event_type
+      FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
+      WHERE sequence > 0
+        AND sequence <= 100
+        AND (
+          aggregate_kind = 'project'
+          OR (application_event_version = 2 AND aggregate_kind = 'thread')
+        )
+      ORDER BY sequence ASC
+      LIMIT 500
+    `;
+    const details = plan.map((row) => row.detail).join(" | ");
+    assert.include(details, "idx_orchestration_events_application_high_water");
+    assert.notInclude(details, "SCAN orchestration_events");
+  }).pipe(Effect.provide(Layer.fresh(layerTest))),
+);

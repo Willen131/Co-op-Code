@@ -195,39 +195,33 @@ export const makeAcpRegistryAdapterV2 = Effect.fn("makeAcpRegistryAdapterV2")(fu
   const registryAgentId = options.settings.source === "local" ? "" : options.settings.agentId;
   const startupKey =
     options.settings.source === "local" ? `local:${options.instanceId}` : registryAgentId;
+  const commandBasename =
+    options.settings.source === "local"
+      ? (options.settings.commandPath.split(/[\\/]/).pop() ?? "")
+      : "";
   const isDevin = registryAgentId === "devin";
   const isAntigravityCli =
-    options.settings.source === "local" &&
-    /^agy(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? "");
+    options.settings.source === "local" && /^agy(\.exe|\.cmd)?$/i.test(commandBasename);
   const isHermesConfigured =
     registryAgentId === "hermes" ||
-    (options.settings.source === "local" &&
-      /^hermes(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? ""));
-  const isOmp =
-    options.settings.source === "local" &&
-    /^omp(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? "");
+    (options.settings.source === "local" && /^hermes(\.exe|\.cmd)?$/i.test(commandBasename));
+  const isOmp = options.settings.source === "local" && /^omp(\.exe|\.cmd)?$/i.test(commandBasename);
   const isOpenCode =
     registryAgentId === "opencode" ||
     registryAgentId === "opencode-v2" ||
     (options.settings.source === "local" &&
-      /^opencode(?:-v2)?(\.exe|\.cmd)?$/i.test(
-        options.settings.commandPath.split(/[\\/]/).pop() ?? "",
-      ));
+      /^opencode(?:-v2)?(\.exe|\.cmd)?$/i.test(commandBasename));
   // Local installs launch the `copilot` binary directly with no registry id.
   const isCopilot =
     registryAgentId === "github-copilot-cli" ||
-    (options.settings.source === "local" &&
-      /^copilot(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? ""));
+    (options.settings.source === "local" && /^copilot(\.exe|\.cmd)?$/i.test(commandBasename));
   const isKimi =
     registryAgentId === "kimi-code" ||
-    (options.settings.source === "local" &&
-      /^kimi(\.exe|\.cmd)?$/i.test(options.settings.commandPath.split(/[\\/]/).pop() ?? ""));
+    (options.settings.source === "local" && /^kimi(\.exe|\.cmd)?$/i.test(commandBasename));
   const isClaude =
     registryAgentId === "claude-acp" ||
     (options.settings.source === "local" &&
-      /^claude-agent-acp(\.exe|\.cmd)?$/i.test(
-        options.settings.commandPath.split(/[\\/]/).pop() ?? "",
-      ));
+      /^claude-agent-acp(\.exe|\.cmd)?$/i.test(commandBasename));
   const runtimeOptions = isClaude
     ? {
         ...options,

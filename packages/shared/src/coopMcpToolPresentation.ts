@@ -1,3 +1,5 @@
+import { unwrapCoopGatewayToolCall } from "./mcpToolPrewarm.ts";
+
 export type CoopMcpToolLogo = "coop-code";
 
 export interface CoopMcpToolPresentation {
@@ -88,7 +90,9 @@ export type CoopMcpToolSummaryAction =
   | "device"
   | "html-preview"
   | "html-render"
-  | "send-to-user";
+  | "send-to-user"
+  | "tool-help"
+  | "tool-call";
 
 export interface CoopMcpToolDefinition {
   readonly displayName: string;
@@ -460,6 +464,11 @@ const COOP_MCP_TOOLS: Readonly<Record<string, CoopMcpToolDefinition>> = {
   html_preview: tool(["Preview", "Previewing", "Previewed", "an HTML page"], "html-preview"),
   html_render: tool(["Render", "Rendering", "Rendered", "an HTML page"], "html-render"),
   send_to_user: tool(["Send", "Sending", "Sent", "a message"], "send-to-user"),
+  coop_tool_help: tool(
+    ["Inspect", "Inspecting", "Inspected", "available Co-op Code tools"],
+    "tool-help",
+  ),
+  coop_tool_call: tool(["Run", "Running", "Ran", "a Co-op Code tool"], "tool-call"),
 };
 
 export const COOP_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(COOP_MCP_TOOLS));
@@ -540,11 +549,16 @@ const ACTION_TOOLS: Readonly<Record<string, (action: string) => string | undefin
     })[action],
 };
 
-/** Pass the call's input so an action tool resolves to the labels and summary of its action. */
+/** Pass the call's input so an action or gateway tool resolves to the labels and summary of its target. */
 export function resolveCoopMcpToolDefinition(
   toolName: string | null | undefined,
   input?: unknown,
 ): CoopMcpToolDefinition | null {
+  const unwrapped = unwrapCoopGatewayToolCall(toolName, input);
+  if (unwrapped && !unwrapped.isHelp && unwrapped.tool !== "coop_tool_call") {
+    const inner = resolveCoopMcpToolDefinition(unwrapped.tool, unwrapped.args);
+    if (inner !== null) return inner;
+  }
   const name = toolName == null ? null : resolveCoopMcpToolName(toolName);
   if (name === null || !Object.hasOwn(COOP_MCP_TOOLS, name)) return null;
   const action = asSummaryInput(input)?.action;
@@ -568,6 +582,11 @@ export function resolveCoopMcpSummaryAction(
   toolName: string | null | undefined,
   input: unknown,
 ): CoopMcpToolSummaryAction | null {
+  const unwrapped = unwrapCoopGatewayToolCall(toolName, input);
+  if (unwrapped && !unwrapped.isHelp && unwrapped.tool !== "coop_tool_call") {
+    const inner = resolveCoopMcpSummaryAction(unwrapped.tool, unwrapped.args);
+    if (inner !== null) return inner;
+  }
   const definition = resolveCoopMcpToolDefinition(toolName, input);
   if (definition === null) return null;
   const summarize = ACTION_SUMMARIES[resolveCoopMcpToolName(toolName!) ?? ""];

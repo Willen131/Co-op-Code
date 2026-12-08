@@ -1,4 +1,4 @@
-import { ProviderInstanceId, ThreadId } from "@coop-code/contracts";
+import { type MountedMcpProfile, ProviderInstanceId, ThreadId } from "@coop-code/contracts";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -20,6 +20,8 @@ export interface McpCredentialRequest {
   readonly browserToolsAvailable?: boolean;
   readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
   readonly subagent?: boolean;
+  readonly mountedProfile?: MountedMcpProfile;
+  readonly readOnly?: boolean;
 }
 
 export interface McpIssuedCredential {
@@ -125,6 +127,21 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
       const rawToken = yield* random.randomBytes(32).pipe(Effect.map(tokenFromBytes), Effect.orDie);
       const tokenHash = yield* hashToken(rawToken);
       const browserToolsAvailable = request.browserToolsAvailable ?? true;
+      const readOnly = request.readOnly === true;
+      const mountedProfile: MountedMcpProfile = readOnly
+        ? { tier: "readonly_leaf", prewarmedGroups: [] }
+        : (request.mountedProfile ?? { tier: "smart_tiered", prewarmedGroups: [] });
+      const capabilities = new Set<McpInvocationContext.McpCapability>([
+        "orchestration",
+        "worktree",
+        "pull-requests",
+        "issues",
+        ...(request.capabilities ?? (browserToolsAvailable ? (["preview"] as const) : [])),
+      ]);
+      if (readOnly) {
+        capabilities.delete("preview");
+        capabilities.delete("device");
+      }
       const scope: McpInvocationContext.McpThreadInvocationScope = {
         environmentId,
         requestNamespace: providerSessionId,
@@ -133,15 +150,11 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           providerSessionId,
           providerInstanceId: ProviderInstanceId.make(request.providerInstanceId),
           subagent: request.subagent === true,
+          mountedProfile,
+          readOnly,
         },
         client: undefined,
-        capabilities: new Set<McpInvocationContext.McpCapability>([
-          "orchestration",
-          "worktree",
-          "pull-requests",
-          "issues",
-          ...(request.capabilities ?? (browserToolsAvailable ? (["preview"] as const) : [])),
-        ]),
+        capabilities,
         issuedAt: issuedAlive.wallMs,
       };
       yield* SynchronizedRef.update(state, ({ records }) => {
@@ -159,6 +172,8 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
           authorizationHeader: `Bearer ${rawToken}`,
           browserToolsAvailable: scope.capabilities.has("preview"),
           capabilities: scope.capabilities,
+          mountedProfile,
+          readOnly,
         },
       };
     },

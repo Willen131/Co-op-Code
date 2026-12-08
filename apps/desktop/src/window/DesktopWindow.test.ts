@@ -1851,34 +1851,45 @@ describe("DesktopWindow", () => {
         const desktopWindow = yield* DesktopWindow.DesktopWindow;
         yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
 
-        const willNavigate = fakeWindow.webContentsListeners.get("will-navigate");
-        if (!willNavigate) {
-          return yield* Effect.die("will-navigate listener was not registered");
-        }
-        for (const [url, expectedPrevented] of [
-          ["coop-code-dev://app/threads?id=1#latest", false],
-          ["coop-code-dev://other/", true],
-          ["coop-code://app/", true],
-        ] as const) {
-          const preventDefault = vi.fn();
-          willNavigate({ preventDefault }, url);
-          assert.equal(preventDefault.mock.calls.length, expectedPrevented ? 1 : 0, url);
+        for (const eventName of ["will-navigate", "will-redirect"] as const) {
+          const listener = fakeWindow.webContentsListeners.get(eventName);
+          if (!listener) {
+            return yield* Effect.die(`${eventName} listener was not registered`);
+          }
+          for (const [url, expectedPrevented] of [
+            ["coop-code-dev://app/threads?id=1#latest", false],
+            ["coop-code-dev://other/", true],
+            ["coop-code://app/", true],
+          ] as const) {
+            const preventDefault = vi.fn();
+            listener({ preventDefault }, url);
+            assert.equal(
+              preventDefault.mock.calls.length,
+              expectedPrevented ? 1 : 0,
+              `${eventName} ${url}`,
+            );
+          }
         }
         assert.deepEqual(openedExternalUrls, []);
 
-        let prevented = false;
-        willNavigate(
-          {
-            preventDefault: () => {
-              prevented = true;
+        for (const eventName of ["will-navigate", "will-redirect"] as const) {
+          const listener = fakeWindow.webContentsListeners.get(eventName)!;
+          let prevented = false;
+          listener(
+            {
+              preventDefault: () => {
+                prevented = true;
+              },
             },
-          },
+            "https://accounts.microsoft.com/oauth",
+          );
+          yield* Effect.promise(() => Promise.resolve());
+          assert.isTrue(prevented, eventName);
+        }
+        assert.deepEqual(openedExternalUrls, [
           "https://accounts.microsoft.com/oauth",
-        );
-        yield* Effect.promise(() => Promise.resolve());
-
-        assert.isTrue(prevented);
-        assert.deepEqual(openedExternalUrls, ["https://accounts.microsoft.com/oauth"]);
+          "https://accounts.microsoft.com/oauth",
+        ]);
       }).pipe(Effect.provide(layer));
     }),
   );

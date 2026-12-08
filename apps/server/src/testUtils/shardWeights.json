@@ -116,7 +116,6 @@
   "src/orchestration-v2/legacy/LegacyV1ThreadImporter.test.ts": 0.5,
   "src/orchestration-v2/runtimeLayer.test.ts": 2.8,
   "src/orchestration-v2/testkit/ProviderSwitch.integration.test.ts": 16.1,
-  "src/orchestration-v2/workflowScriptQuery.test.ts": 0.9,
   "src/persistence/Migrations.test.ts": 0.5,
   "src/persistence/Migrations/024_BackfillProjectionThreadShellSummary.test.ts": 1.1,
   "src/persistence/Migrations/049_ProjectionThreadsActiveOrderKey.test.ts": 0.6,

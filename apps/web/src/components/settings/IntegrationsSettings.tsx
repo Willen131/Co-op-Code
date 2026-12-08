@@ -41,7 +41,7 @@ import { isValidSearchUrlTemplate } from "@coop-code/shared/preview";
 import { PREVIEW_VIEWPORT_PRESETS } from "@coop-code/shared/previewViewport";
 import { MoreVertical, Plus as PlusIcon } from "lucide-react";
 import * as Schema from "effect/Schema";
-import { useRef, useState } from "react";
+import { lazy, Suspense, useRef, useState } from "react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m as resolveNow, type MessageResolver } from "../../i18n/messages";
 
@@ -118,8 +118,12 @@ import {
 import { useSearchableSetting } from "./settingsSearch";
 import { AdvancedSettings } from "./AdvancedSettings";
 import { useSettingsScope } from "./SettingsScopeContext";
-import { BrowserImportWizard, type WizardTarget } from "./BrowserImportWizard";
+import type { WizardTarget } from "./BrowserImportWizard";
 import type { ImportOutcome } from "./browserImportWizard.logic";
+
+const BrowserImportWizard = lazy(() =>
+  import("./BrowserImportWizard").then((module) => ({ default: module.BrowserImportWizard })),
+);
 
 const FILL_VALUE = "fill";
 const RESPONSIVE_VALUE = "responsive";
@@ -129,7 +133,7 @@ type BrowserProfileDataBridge = Pick<
   "clearCookies" | "clearCache"
 >;
 
-export interface ServerProfileData {
+interface ServerProfileData {
   readonly environmentIds: ReadonlyArray<EnvironmentId>;
   readonly clear: (environmentId: EnvironmentId, profileId: string) => Promise<void>;
 }
@@ -1628,33 +1632,38 @@ function BrowserProfilesSetting({ disabled }: { readonly disabled: boolean }) {
         </AlertDialogPopup>
       </AlertDialog>
       {importSession ? (
-        <BrowserImportWizard
-          source={importSession.source}
-          destinationEnvironmentName={importSession.environmentName}
-          targetProfiles={listedProfiles.map((profile) => ({ id: profile.id, name: profile.name }))}
-          canCreateProfile={settingsHydrated && !atProfileLimit}
-          onImport={(input) =>
-            runWizardImport(importSession.source, importSession.environmentId, input)
-          }
-          onRefreshSource={() => refreshImportSource(importSession.source.id)}
-          onCheckFullDiskAccess={
-            window.desktopBridge
-              ? () => window.desktopBridge!.checkSystemPermission("full-disk-access")
-              : undefined
-          }
-          onOpenFullDiskAccessSettings={async () => {
-            await readLocalApi()
-              ?.shell.openSystemSettings("full-disk-access")
-              .catch(() => {
-                toastManager.add({
-                  type: "error",
-                  title: gt("Could not open System Settings"),
-                  description: gt("Open Privacy & Security → Full Disk Access manually."),
+        <Suspense fallback={null}>
+          <BrowserImportWizard
+            source={importSession.source}
+            destinationEnvironmentName={importSession.environmentName}
+            targetProfiles={listedProfiles.map((profile) => ({
+              id: profile.id,
+              name: profile.name,
+            }))}
+            canCreateProfile={settingsHydrated && !atProfileLimit}
+            onImport={(input) =>
+              runWizardImport(importSession.source, importSession.environmentId, input)
+            }
+            onRefreshSource={() => refreshImportSource(importSession.source.id)}
+            onCheckFullDiskAccess={
+              window.desktopBridge
+                ? () => window.desktopBridge!.checkSystemPermission("full-disk-access")
+                : undefined
+            }
+            onOpenFullDiskAccessSettings={async () => {
+              await readLocalApi()
+                ?.shell.openSystemSettings("full-disk-access")
+                .catch(() => {
+                  toastManager.add({
+                    type: "error",
+                    title: gt("Could not open System Settings"),
+                    description: gt("Open Privacy & Security → Full Disk Access manually."),
+                  });
                 });
-              });
-          }}
-          onClose={() => setImportSession(null)}
-        />
+            }}
+            onClose={() => setImportSession(null)}
+          />
+        </Suspense>
       ) : null}
     </SettingsRow>
   );

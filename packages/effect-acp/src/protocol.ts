@@ -183,6 +183,22 @@ const decodeSessionUpdate = Schema.decodeUnknownEffect(
         command_result: Schema.Json,
       }),
     }),
+    // Standard ACP plan notifications may omit optional priority or use v2 statuses.
+    Schema.Struct({
+      ...AcpSchema.UpdateSessionNotification.fields,
+      update: Schema.Struct({
+        sessionUpdate: Schema.Literal("plan"),
+        entries: Schema.Array(
+          Schema.Struct({
+            content: Schema.String,
+            priority: Schema.optionalKey(Schema.NullOr(AcpSchema.PlanEntryPriority)),
+            status: AcpSchema.PlanEntryStatus,
+            _meta: AcpSchema.UpdateSessionNotification.fields._meta,
+          }),
+        ),
+        _meta: AcpSchema.UpdateSessionNotification.fields._meta,
+      }),
+    }),
     AcpSchema.UpdateSessionNotification,
     AcpSchemaV1.SessionNotification,
   ]),
@@ -198,6 +214,7 @@ const MAX_NDJSON_LINE_CHARS = 64 * 1024 * 1024;
 const makeStrictNdJsonRpcParser = () => {
   const codec = RpcSerialization.jsonRpc().makeUnsafe();
   const decoder = new TextDecoder();
+  const encodeDecoder = new TextDecoder();
   let bufferChunks: string[] = [];
   let bufferLength = 0;
   const decodeLine = (line: string): ReadonlyArray<AcpDecodedWireMessage> =>
@@ -246,7 +263,10 @@ const makeStrictNdJsonRpcParser = () => {
         const newlineIndex = combined.indexOf("\n", lineStart);
         const lineEnd = newlineIndex === -1 ? combined.length : newlineIndex;
         const line = combined.slice(lineStart, lineEnd);
-        if (line.length > 0 && line.trim() !== "") {
+        if (
+          line.length > 0 &&
+          (line.charCodeAt(0) === 0x7b || line.charCodeAt(0) === 0x5b || line.trim() !== "")
+        ) {
           if (line.length > MAX_NDJSON_LINE_CHARS) {
             throw new Error(`ACP NDJSON line exceeded ${MAX_NDJSON_LINE_CHARS} characters`);
           }
@@ -273,7 +293,7 @@ const makeStrictNdJsonRpcParser = () => {
     encode: (response: Parameters<typeof codec.encode>[0]) => {
       const encoded = codec.encode(response);
       if (encoded === undefined) return undefined;
-      const json = typeof encoded === "string" ? encoded : new TextDecoder().decode(encoded);
+      const json = typeof encoded === "string" ? encoded : encodeDecoder.decode(encoded);
       if (!json.includes('"_tag":"Cause"')) return `${json}\n`;
       return `${JSON.stringify(normalizeOutgoingFrame(JSON.parse(json)))}\n`;
     },

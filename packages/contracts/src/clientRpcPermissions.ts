@@ -25,7 +25,10 @@ export function pairedPhoneRpcScope(method: string): AuthEnvironmentScope | unde
     case WS_METHODS.scheduledTasksUpsert:
     case WS_METHODS.scheduledTasksSetEnabled:
     case WS_METHODS.scheduledTasksDelete:
+    case WS_METHODS.scheduledTasksRunNow:
     case WS_METHODS.scheduledTasksRotateWebhookToken:
+    case WS_METHODS.scheduledTasksListWebhookDeliveries:
+    case WS_METHODS.scheduledTasksGetWebhookDelivery:
       return AuthSettingsWriteScope;
     case WS_METHODS.filesystemBrowse:
     case WS_METHODS.serverRefreshUsageMonitor:

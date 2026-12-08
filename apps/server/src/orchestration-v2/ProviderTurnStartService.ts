@@ -1,9 +1,27 @@
 import { modelSelectionsEqual } from "@coop-code/shared/model";
+import {
+  formatOffloadedImagePlaceholder,
+  modelSupportsVisionInput,
+  presetSupportsVisionInput,
+  shouldOffloadMainTurnImages,
+} from "@coop-code/shared/visionOffload";
 import { projectComposerContextForProvider } from "@coop-code/shared/composerContextReferences";
 import { expandAssistantCitationsForProvider } from "@coop-code/shared/assistantCitations";
 import {
+  detectPrewarmToolGroupsFromPrompt,
+  hasVisualContextRecords,
+  mergePrewarmToolGroups,
+} from "@coop-code/shared/mcpToolPrewarm";
+import {
+  type AgentPreset,
+  type ChatAttachment,
   CommandId,
+  formatVisionOffloadedMessageThreadTag,
   hasReadOnlyThreadTag,
+  parseDelegatedAttachmentIdsThreadTags,
+  parsePresetThreadTag,
+  parseRelayRootThreadTag,
+  parseVisionOffloadedMessageIdsThreadTags,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   latestProviderTurnForAttempt,
   withMessageSenderNote,
@@ -61,11 +79,15 @@ import {
 } from "@coop-code/provider-core/server/handoffBudget";
 import { deliverContextHandoffs, withInlineContext } from "./ContextHandoffDelivery.ts";
 import {
+  COOP_CODE_FOLDERLESS_SANDBOX_INSTRUCTIONS,
   COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS,
   formatAvailablePresetsCatalogSection,
   formatGlobalMemorySection,
   formatProjectMemorySection,
 } from "@coop-code/provider-core/server/orchestrationInstructions";
+import { resolveAuthorizedDelegationAttachments } from "./DelegatedAttachmentAuth.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import { ensureReadOnlyEmptyWorkspace } from "./ReadOnlySandboxWorkspace.ts";
 import * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -84,6 +106,24 @@ import {
   pendingRestartCancelledBackgroundWork,
   restartCancelledBackgroundWorkNote,
 } from "./RestartBackgroundNote.ts";
+
+const INLINE_PRESET_ID_REGEX = /\bpresetId\s*:\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_.-]+))/g;
+
+function extractDelegatedPresetIds(
+  contextPresetIds: ReadonlyArray<string> | undefined,
+  text: string,
+): ReadonlyArray<string> {
+  const ids = new Set<string>();
+  for (const id of contextPresetIds ?? []) {
+    const trimmed = id.trim();
+    if (trimmed.length > 0) ids.add(trimmed);
+  }
+  for (const match of text.matchAll(INLINE_PRESET_ID_REGEX)) {
+    const value = (match[1] ?? match[2] ?? match[3] ?? "").trim();
+    if (value.length > 0) ids.add(value);
+  }
+  return Array.from(ids);
+}
 
 export class ProviderTurnStartError extends Schema.TaggedError<ProviderTurnStartError>()(
   "ProviderTurnStartError",
@@ -257,6 +297,19 @@ export class ProviderTurnStartServiceV2 extends Context.Service<
   ProviderTurnStartServiceV2Shape
 >()("@coop-code/server/orchestration-v2/ProviderTurnStartService/ProviderTurnStartServiceV2") {}
 
+const readOptionalServerConfigString = (
+  opt: Option.Option<ServerConfig.ServerConfig["Service"]>,
+  key: "attachmentsDir" | "stateDir" | "memoriesDir",
+): string | undefined => {
+  if (Option.isNone(opt)) return undefined;
+  try {
+    const value = opt.value[key];
+    return typeof value === "string" ? value : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
 export const layer: Layer.Layer<
   ProviderTurnStartServiceV2,
   never,
@@ -285,6 +338,7 @@ export const layer: Layer.Layer<
     const path = yield* Path.Path;
     const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const serverSettingsOpt = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    const orchestratorOpt = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
     const projects = yield* ProjectService.ProjectService;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
     const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
@@ -802,7 +856,147 @@ export const layer: Layer.Layer<
           return;
         }
       }
-      const isReadOnlyThread = hasReadOnlyThreadTag(projection.thread.tags);
+      const effectiveModelSelection =
+        providerMessage.context?.oneOffModelSelection ?? run.modelSelection;
+      const serverSettings = Option.isSome(serverSettingsOpt)
+        ? yield* serverSettingsOpt.value.getSettings.pipe(Effect.orElseSucceed(() => undefined))
+        : undefined;
+      const agentPresets: ReadonlyArray<AgentPreset> = serverSettings?.agentPresets ?? [];
+      const threadPresetId = parsePresetThreadTag(projection.thread.tags);
+      const boundPreset =
+        threadPresetId === undefined
+          ? undefined
+          : agentPresets.find((candidate) => candidate.id === threadPresetId);
+      const isReadOnlyThread =
+        hasReadOnlyThreadTag(projection.thread.tags) || boundPreset?.readOnly === true;
+      const delegatedAttachmentIds =
+        projection.thread.lineage.parentThreadId !== null
+          ? parseDelegatedAttachmentIdsThreadTags(projection.thread.tags)
+          : [];
+      const attachmentsDir = readOptionalServerConfigString(serverConfigOpt, "attachmentsDir");
+      let effectiveAttachments: ReadonlyArray<ChatAttachment> = providerMessage.attachments;
+      let visionTextPrefix = "";
+      let visionTextSuffix = "";
+      let allowedAttachmentPaths: ReadonlyArray<string> = [];
+      const mainModelSupportsVision =
+        effectiveModelSelection === undefined
+          ? true
+          : modelSupportsVisionInput({
+              model: effectiveModelSelection.model,
+              providerInstanceId: effectiveModelSelection.instanceId,
+            });
+
+      if (
+        projection.thread.lineage.parentThreadId !== null &&
+        run.ordinal === 1 &&
+        delegatedAttachmentIds.length > 0 &&
+        attachmentsDir !== undefined
+      ) {
+        const parentThreadId = projection.thread.lineage.parentThreadId;
+        const relayRootIdRaw = parseRelayRootThreadTag(projection.thread.tags);
+        const parentRecord = yield* projectionStore
+          .getThreadRecords(parentThreadId, ["messages"])
+          .pipe(Effect.orElseSucceed(() => undefined));
+        const parentRelayRootIdRaw =
+          relayRootIdRaw ?? parseRelayRootThreadTag(parentRecord?.thread.tags);
+        const allowedAncestorThreadIds =
+          parentRelayRootIdRaw !== undefined && parentRelayRootIdRaw !== parentThreadId
+            ? [parentRelayRootIdRaw]
+            : [];
+        const relayRootRecord =
+          allowedAncestorThreadIds.length > 0
+            ? yield* projectionStore
+                .getThreadRecords(ThreadId.make(allowedAncestorThreadIds[0]!), ["messages"])
+                .pipe(Effect.orElseSucceed(() => undefined))
+            : undefined;
+        const parentMessages = [
+          ...(parentRecord?.messages ?? []),
+          ...(relayRootRecord?.messages ?? []),
+        ];
+        const authResult = resolveAuthorizedDelegationAttachments({
+          attachmentsDir,
+          parentThreadId,
+          allowedAncestorThreadIds,
+          parentMessages,
+          attachmentIds: delegatedAttachmentIds,
+        });
+        allowedAttachmentPaths = Array.from(authResult.allowedAttachmentPaths);
+        if (authResult.authorized.length > 0) {
+          if (mainModelSupportsVision) {
+            const existingIds = new Set(effectiveAttachments.map((attachment) => attachment.id));
+            const injected = authResult.authorized
+              .map((entry) => entry.attachment)
+              .filter((attachment) => !existingIds.has(attachment.id));
+            effectiveAttachments = [...effectiveAttachments, ...injected];
+          } else {
+            effectiveAttachments = effectiveAttachments.filter(
+              (attachment) => attachment.type !== "image",
+            );
+            const names = authResult.authorized.map((entry) => entry.attachment.name).join(", ");
+            visionTextPrefix = `[Vision capability mismatch] Delegated image attachment(s) (${names}) were withheld because the active model (${effectiveModelSelection.model}) does not support direct image input.`;
+          }
+        }
+      } else {
+        const imageAttachments = effectiveAttachments.filter(
+          (attachment) => attachment.type === "image",
+        );
+        const delegatedPresetIds = extractDelegatedPresetIds(
+          providerMessage.context?.delegatedPresetIds,
+          providerMessage.text,
+        );
+        const matchedDelegatedPresets = delegatedPresetIds
+          .map((id) => agentPresets.find((candidate) => candidate.id === id))
+          .filter((preset): preset is AgentPreset => preset !== undefined);
+        const delegatedPresetsSupportVision =
+          matchedDelegatedPresets.some(presetSupportsVisionInput);
+        const previouslyOffloadedIds = parseVisionOffloadedMessageIdsThreadTags(
+          projection.thread.tags,
+        );
+        const alreadyOffloaded = previouslyOffloadedIds.has(providerMessage.id);
+        const shouldOffloadImages =
+          imageAttachments.length > 0 &&
+          (alreadyOffloaded ||
+            providerMessage.context?.visionOffloadedForMain === true ||
+            shouldOffloadMainTurnImages({
+              hasImageAttachments: true,
+              mainModelSupportsVision,
+              delegatedPresetsSupportVision,
+            }));
+        if (shouldOffloadImages) {
+          effectiveAttachments = effectiveAttachments.filter(
+            (attachment) => attachment.type !== "image",
+          );
+          const visionDelegatedPresetIds = matchedDelegatedPresets
+            .filter(presetSupportsVisionInput)
+            .map((preset) => preset.id);
+          const availableVisionPresetIds = agentPresets
+            .filter(presetSupportsVisionInput)
+            .map((preset) => preset.id);
+          visionTextSuffix = formatOffloadedImagePlaceholder({
+            images: imageAttachments.map((image) => ({
+              attachmentId: image.id,
+              name: image.name,
+              mimeType: image.mimeType,
+            })),
+            mainModelSupportsVision,
+            visionDelegatedPresetIds,
+            availableVisionPresetIds,
+          });
+          if (!alreadyOffloaded && Option.isSome(orchestratorOpt)) {
+            yield* orchestratorOpt.value
+              .dispatch({
+                type: "thread.tag.set",
+                commandId: CommandId.make(
+                  `vision-offload:tag:${projection.thread.id}:${providerMessage.id}`,
+                ),
+                threadId: projection.thread.id,
+                tag: formatVisionOffloadedMessageThreadTag(providerMessage.id),
+                tagged: true,
+              })
+              .pipe(Effect.catchCause(() => Effect.void));
+          }
+        }
+      }
       if (!isReadOnlyThread) {
         const recreateResult = yield* Effect.result(restoreMissingWorktree(projection.thread));
         if (recreateResult._tag === "Failure") {
@@ -854,7 +1048,7 @@ export const layer: Layer.Layer<
       const resolvedPolicy = yield* runtimePolicy
         .resolve({
           thread: projection.thread,
-          modelSelection: run.modelSelection,
+          modelSelection: effectiveModelSelection,
         })
         .pipe(Effect.result);
       if (resolvedPolicy._tag === "Failure") {
@@ -868,14 +1062,36 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      const needsFolderlessSandbox =
+        resolvedPolicy.success.cwd === null &&
+        (isReadOnlyThread || projection.thread.lineage.relationshipToParent === "subagent");
+      const stateDir = readOptionalServerConfigString(serverConfigOpt, "stateDir");
+      const folderlessSandboxCwd =
+        needsFolderlessSandbox && stateDir !== undefined
+          ? yield* ensureReadOnlyEmptyWorkspace({
+              stateDir,
+              threadId: projection.thread.id,
+            })
+          : null;
+      const isFolderlessSandbox = folderlessSandboxCwd !== null;
+      const effectiveCwd = folderlessSandboxCwd ?? resolvedPolicy.success.cwd;
       const resolvedRuntimePolicy = isReadOnlyThread
         ? ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
             ...resolvedPolicy.success,
+            cwd: effectiveCwd,
             interactionMode: "plan",
             approvalPolicy: "never",
-            sandboxPolicy: { type: "readOnly" },
+            sandboxPolicy: {
+              type: "readOnly",
+              ...(allowedAttachmentPaths.length > 0 ? { allowedAttachmentPaths } : {}),
+            },
           })
-        : resolvedPolicy.success;
+        : isFolderlessSandbox
+          ? ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+              ...resolvedPolicy.success,
+              cwd: effectiveCwd,
+            })
+          : resolvedPolicy.success;
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
@@ -946,12 +1162,37 @@ export const layer: Layer.Layer<
         brokenNativeThread &&
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
+      const presetPrewarmToolGroups =
+        !isReadOnlyThread && boundPreset !== undefined && !boundPreset.readOnly
+          ? boundPreset.preloadToolGroups
+          : undefined;
+      const promptTextForPrewarm =
+        providerMessage.text.trim().length > 0 ? providerMessage.text : message.text;
+      const rawPrewarmToolGroups = isReadOnlyThread
+        ? []
+        : mergePrewarmToolGroups(
+            providerMessage.context?.prewarmToolGroups,
+            hasVisualContextRecords(providerMessage.context?.records)
+              ? (["browser", "preview"] as const)
+              : undefined,
+            presetPrewarmToolGroups,
+            detectPrewarmToolGroupsFromPrompt(promptTextForPrewarm),
+          );
+      const prewarmToolGroups =
+        !isReadOnlyThread &&
+        (rawPrewarmToolGroups.includes("browser") || rawPrewarmToolGroups.includes("preview"))
+          ? mergePrewarmToolGroups(rawPrewarmToolGroups, ["browser", "preview"])
+          : rawPrewarmToolGroups;
       const sessionResult = yield* Effect.result(
         providerSessions.open({
           threadId: projection.thread.id,
           providerSessionId,
-          modelSelection: run.modelSelection,
+          modelSelection: effectiveModelSelection,
           runtimePolicy: resolvedRuntimePolicy,
+          mcpLaunchContext: {
+            readOnly: isReadOnlyThread,
+            prewarmToolGroups,
+          },
           ...(existingSessionProjection === undefined
             ? {}
             : { resumeFromSession: existingSessionProjection }),
@@ -997,13 +1238,16 @@ export const layer: Layer.Layer<
       });
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
-      const userText = withMessageSenderNote(
+      const baseUserText = withMessageSenderNote(
         providerMessage,
         projectComposerContextForProvider({
           text: providerMessage.text,
           records: providerMessage.context?.records ?? [],
         }),
       );
+      const userText = [visionTextPrefix, baseUserText, visionTextSuffix]
+        .filter((part) => part.length > 0)
+        .join("\n\n");
       // Native goal commands go verbatim; handoff history waits a turn.
       const goalDriver =
         session.driver === "codex" ||
@@ -1052,7 +1296,7 @@ export const layer: Layer.Layer<
           )?.modelSelection;
         const sameSelection =
           previousSelection === undefined ||
-          modelSelectionsEqual(previousSelection, run.modelSelection);
+          modelSelectionsEqual(previousSelection, effectiveModelSelection);
         const sameNativeThread =
           loadedProviderThread.nativeThreadRef?.nativeId ===
           providerThread.nativeThreadRef?.nativeId;
@@ -1063,9 +1307,9 @@ export const layer: Layer.Layer<
         const reuseTelemetry =
           sameSelection ||
           (previousSelection !== undefined &&
-            session.canReuseContextUsage?.(previousSelection, run.modelSelection) === true);
+            session.canReuseContextUsage?.(previousSelection, effectiveModelSelection) === true);
         const knownModelWindow = session.getModelContextWindow?.(
-          run.modelSelection,
+          effectiveModelSelection,
           resolvedRuntimePolicy.cwd,
         );
         const handoffUsage = contextUsageForHandoff({
@@ -1180,7 +1424,7 @@ export const layer: Layer.Layer<
               tokenCap,
               modelContextWindow,
               userText: restartNote === "" ? userText : `${restartNote}\n\n${userText}`,
-              attachments: providerMessage.attachments,
+              attachments: effectiveAttachments,
               providerThread: budgetProviderThread,
               nativeContextEstimate:
                 budgetProviderThread.contextUsage?.usedTokens === undefined
@@ -1374,7 +1618,7 @@ export const layer: Layer.Layer<
                     turn.runAttemptId === null || !rolledBackAttemptIds.has(turn.runAttemptId),
                 ),
                 targetThreadId: projection.thread.id,
-                modelSelection: run.modelSelection,
+                modelSelection: effectiveModelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 ...(sourceProviderTurn === undefined
                   ? {}
@@ -1433,7 +1677,7 @@ export const layer: Layer.Layer<
             session.ensureThread({
               threadId: projection.thread.id,
               title: projection.thread.title,
-              modelSelection: run.modelSelection,
+              modelSelection: effectiveModelSelection,
               runtimePolicy: resolvedRuntimePolicy,
               providerSessionId,
               existingProviderThread: nativeForkFailed
@@ -1522,7 +1766,7 @@ export const layer: Layer.Layer<
             session.ensureThread({
               threadId: projection.thread.id,
               title: projection.thread.title,
-              modelSelection: run.modelSelection,
+              modelSelection: effectiveModelSelection,
               runtimePolicy: resolvedRuntimePolicy,
               providerSessionId,
               existingProviderThread: providerThread,
@@ -1564,7 +1808,7 @@ export const layer: Layer.Layer<
             : session.resumeThread({
                 providerThread,
                 threadId: projection.thread.id,
-                modelSelection: run.modelSelection,
+                modelSelection: effectiveModelSelection,
                 runtimePolicy: resolvedRuntimePolicy,
                 importedNativeSession,
               }),
@@ -1650,7 +1894,7 @@ export const layer: Layer.Layer<
           session.ensureThread({
             threadId: projection.thread.id,
             title: projection.thread.title,
-            modelSelection: run.modelSelection,
+            modelSelection: effectiveModelSelection,
             runtimePolicy: resolvedRuntimePolicy,
             providerSessionId,
             // Clear the native ref to force a fresh session while preserving row identity.
@@ -1673,7 +1917,7 @@ export const layer: Layer.Layer<
             providerSessionId: session.providerSessionId,
             threadId: projection.thread.id,
             providerThread: replacement,
-            modelSelection: run.modelSelection,
+            modelSelection: effectiveModelSelection,
             runtimePolicy: resolvedRuntimePolicy,
           });
           yield* settleStartFailure({
@@ -1728,7 +1972,7 @@ export const layer: Layer.Layer<
           fromProviderInstanceIds: [providerThread.providerInstanceId],
           toProviderInstanceId: run.providerInstanceId,
           fromModelSelections: previousRun === undefined ? [] : [previousRun.modelSelection],
-          toModel: run.modelSelection.model,
+          toModel: effectiveModelSelection.model,
           strategy: handoff.strategy,
           summary: handoff.summaryText,
         };
@@ -1986,37 +2230,55 @@ export const layer: Layer.Layer<
         nativeThreadHasPriorTurns || isCompactionCommandMessage(providerMessage) || goalCommand
           ? ""
           : yield* Effect.gen(function* () {
-              const settings = Option.isSome(serverSettingsOpt)
-                ? yield* serverSettingsOpt.value.getSettings.pipe(
-                    Effect.orElseSucceed(() => undefined),
-                  )
-                : undefined;
-              const availablePresets = settings?.agentPresets ?? [];
-              const memoryMaxBytes = settings?.memoryMaxBytes;
-              const memoriesDir =
-                Option.isSome(serverConfigOpt) &&
-                typeof serverConfigOpt.value.memoriesDir === "string"
-                  ? serverConfigOpt.value.memoriesDir
-                  : undefined;
+              const availablePresets = agentPresets;
+              const memoryMaxBytes = serverSettings?.memoryMaxBytes;
+              const memoriesDir = readOptionalServerConfigString(serverConfigOpt, "memoriesDir");
+              const readContainedMemoryFile = (
+                scope: Parameters<typeof resolveMemoryFilePath>[2],
+              ) =>
+                resolveMemoryFilePath(path, memoriesDir!, scope).pipe(
+                  Effect.flatMap(({ dirPath, filePath }) =>
+                    Effect.gen(function* () {
+                      const dirInfo = yield* fileSystem.lstat(dirPath);
+                      if (dirInfo.type !== "Directory") return undefined;
+                      const realDir = yield* fileSystem.realPath(dirPath);
+                      const fileInfo = yield* fileSystem.lstat(filePath);
+                      if (fileInfo.type !== "File") return undefined;
+                      const realFile = yield* fileSystem.realPath(filePath);
+                      const relative = path.relative(realDir, realFile);
+                      if (
+                        relative.length === 0 ||
+                        relative === "." ||
+                        relative.startsWith("..") ||
+                        path.isAbsolute(relative) ||
+                        relative.includes("/") ||
+                        relative.includes("\\")
+                      ) {
+                        return undefined;
+                      }
+                      return yield* fileSystem.readFileString(realFile);
+                    }),
+                  ),
+                  Effect.orElseSucceed(() => undefined),
+                );
               const [globalMemoryMarkdown, projectMemoryMarkdown] =
                 memoriesDir === undefined
                   ? [undefined, undefined]
                   : yield* Effect.all([
-                      resolveMemoryFilePath(path, memoriesDir, { kind: "global" }).pipe(
-                        Effect.flatMap(({ filePath }) => fileSystem.readFileString(filePath)),
-                        Effect.orElseSucceed(() => undefined),
-                      ),
-                      resolveMemoryFilePath(path, memoriesDir, {
+                      readContainedMemoryFile({ kind: "global" }),
+                      readContainedMemoryFile({
                         kind: "project",
                         projectId: projection.thread.projectId,
-                      }).pipe(
-                        Effect.flatMap(({ filePath }) => fileSystem.readFileString(filePath)),
-                        Effect.orElseSucceed(() => undefined),
-                      ),
+                      }),
                     ]);
+              const isSubagentThread =
+                projection.thread.lineage.relationshipToParent === "subagent";
               return [
                 ...(isReadOnlyThread ? [COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS] : []),
-                formatAvailablePresetsCatalogSection(availablePresets),
+                ...(isFolderlessSandbox ? [COOP_CODE_FOLDERLESS_SANDBOX_INSTRUCTIONS] : []),
+                ...(isSubagentThread
+                  ? []
+                  : [formatAvailablePresetsCatalogSection(availablePresets)]),
                 formatGlobalMemorySection(globalMemoryMarkdown, memoryMaxBytes),
                 formatProjectMemorySection(projectMemoryMarkdown, memoryMaxBytes),
               ]
@@ -2189,7 +2451,7 @@ export const layer: Layer.Layer<
         message: {
           messageId: message.id,
           text: userText,
-          attachments: providerMessage.attachments,
+          attachments: effectiveAttachments,
           createdBy: message.createdBy,
           creationSource: message.creationSource,
           ...(message.scheduledTaskId === undefined
@@ -2199,7 +2461,7 @@ export const layer: Layer.Layer<
             ? {}
             : { senderThreadId: message.senderThreadId }),
         },
-        modelSelection: run.modelSelection,
+        modelSelection: effectiveModelSelection,
         runtimePolicy: resolvedRuntimePolicy,
       });
     });
@@ -2215,7 +2477,21 @@ export const layer: Layer.Layer<
             // Storage cleanup removes worktrees under the same lease. Only startup
             // holds it; the provider turn runs after it is released.
             const { thread } = yield* projectionStore.getThreadRecords(input.threadId, []);
-            const readOnly = hasReadOnlyThreadTag(thread.tags);
+            const outerPresetId = parsePresetThreadTag(thread.tags);
+            const outerReadOnlyPreset =
+              !hasReadOnlyThreadTag(thread.tags) &&
+              outerPresetId !== undefined &&
+              Option.isSome(serverSettingsOpt)
+                ? yield* serverSettingsOpt.value.getSettings.pipe(
+                    Effect.map(
+                      (settings) =>
+                        settings.agentPresets.find((candidate) => candidate.id === outerPresetId)
+                          ?.readOnly === true,
+                    ),
+                    Effect.orElseSucceed(() => false),
+                  )
+                : false;
+            const readOnly = hasReadOnlyThreadTag(thread.tags) || outerReadOnlyPreset;
             const cwd =
               thread.worktreePath ??
               (yield* projects

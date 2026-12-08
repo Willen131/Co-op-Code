@@ -1,6 +1,10 @@
 import type { OrchestrationV2TurnItem } from "@coop-code/contracts";
 import { HTML_RENDER_TOOL_NAME } from "@coop-code/shared/htmlRender";
 import { resolveCoopMcpToolId } from "@coop-code/shared/coopMcpToolPresentation";
+import {
+  isPlanManagementToolName,
+  mergePlanInputPayloads,
+} from "@coop-code/shared/planToolNormalizer";
 import { formatReadToolLabel, formatSearchToolLabel } from "@coop-code/shared/toolActivity";
 import {
   MAX_TOOL_OUTPUT_IMAGES,
@@ -37,7 +41,11 @@ type ToolItemBase = Omit<
 function openCodeToolProjectionKind(
   toolName: string,
 ): "command_execution" | "file_change" | "file_search" | "web_search" | "dynamic_tool" {
-  if (toolName.startsWith("mcp__") || resolveCoopMcpToolId(toolName) !== null)
+  if (
+    toolName.startsWith("mcp__") ||
+    resolveCoopMcpToolId(toolName) !== null ||
+    isPlanManagementToolName(toolName)
+  )
     return "dynamic_tool";
   const normalized = toolName.toLowerCase();
   if (normalized === "todowrite") {
@@ -221,6 +229,9 @@ export function openCodeToolTurnItem(
     }
     case "dynamic_tool": {
       const readPath = recordString(input, "filePath", "path", "file");
+      const structuredInput = isPlanManagementToolName(tool.name)
+        ? (mergePlanInputPayloads(input) ?? input)
+        : input;
       const cleanedOutput =
         tool.name === "read" && output !== undefined ? nativeReadOutput(output) : output;
       return {
@@ -231,7 +242,7 @@ export function openCodeToolTurnItem(
             : base.title,
         type: "dynamic_tool",
         toolName: tool.name,
-        input,
+        input: structuredInput,
         ...(cleanedOutput === undefined && !tool.files?.length
           ? {}
           : { output: openCodeToolOutput(cleanedOutput, tool.files) }),

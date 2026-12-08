@@ -9,6 +9,12 @@ import { useTheme } from "~/hooks/useTheme";
 import { FILE_PREVIEW_CARD_CLASS, FileSurfaceLoading } from "./fileSurfaceChrome";
 
 const MAX_FONT_BYTES = 10 * 1024 * 1024;
+const UNSAFE_CSS_VALUE_RE = /[<>;"'\\{}]/;
+
+function safeCssValue(value: string): string {
+  const trimmed = value.trim();
+  return UNSAFE_CSS_VALUE_RE.test(trimmed) ? "" : trimmed;
+}
 
 async function readFont(src: string, signal: AbortSignal) {
   const response = await fetch(src, { signal });
@@ -83,8 +89,8 @@ export default function FontViewer(props: { readonly src: string; readonly name:
     );
   if (!data) return <FileSurfaceLoading />;
   const tokens = getComputedStyle(document.documentElement);
-  const background = tokens.getPropertyValue("--background");
-  const foreground = tokens.getPropertyValue("--foreground");
+  const background = safeCssValue(tokens.getPropertyValue("--background"));
+  const foreground = safeCssValue(tokens.getPropertyValue("--foreground"));
   const escapeHtml = (text: string) =>
     text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   const heading = escapeHtml(gt("Font preview"));

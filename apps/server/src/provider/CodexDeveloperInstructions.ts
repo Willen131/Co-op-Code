@@ -1,10 +1,13 @@
+import type { MountedMcpProfile } from "@coop-code/contracts";
 import type { V2TurnStartParams__AdditionalContextEntry } from "effect-codex-app-server/schema";
 import { buildRuntimeInstructions } from "@coop-code/provider-core/server/runtimeInstructions";
 
 import {
   COOP_CODE_BROWSER_TOOL_INSTRUCTIONS,
   COOP_CODE_DEVICE_TOOL_INSTRUCTIONS,
-  COOP_CODE_ORCHESTRATION_SECTIONS,
+  coopOrchestrationSectionsForProfile,
+  shouldIncludeBrowserInstructionsForProfile,
+  shouldIncludeDeviceInstructionsForProfile,
 } from "@coop-code/provider-core/server/orchestrationInstructions";
 
 /** Codex silently truncates additionalContext values over 1,000 tokens, counted as UTF-8 bytes / 4. */
@@ -21,11 +24,18 @@ const normalizeAvailability = (
   typeof availability === "boolean" ? { browser: availability, device: false } : availability;
 
 /** Instructions for unavailable tools would steer the model away from its remaining automation. */
-const toolInstructions = (availability: boolean | CoopCodeToolAvailability): string => {
+const toolInstructions = (
+  availability: boolean | CoopCodeToolAvailability,
+  mountedProfile?: MountedMcpProfile,
+): string => {
   const tools = normalizeAvailability(availability);
   return [
-    tools.browser ? COOP_CODE_BROWSER_TOOL_INSTRUCTIONS : "",
-    tools.device ? COOP_CODE_DEVICE_TOOL_INSTRUCTIONS : "",
+    shouldIncludeBrowserInstructionsForProfile(tools.browser, mountedProfile)
+      ? COOP_CODE_BROWSER_TOOL_INSTRUCTIONS
+      : "",
+    shouldIncludeDeviceInstructionsForProfile(tools.device, mountedProfile)
+      ? COOP_CODE_DEVICE_TOOL_INSTRUCTIONS
+      : "",
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -41,12 +51,14 @@ export interface CodexRuntimeInfo {
 export function buildCodexAdditionalContext(
   runtime: CodexRuntimeInfo,
   toolsAvailable: boolean | CoopCodeToolAvailability = true,
+  mountedProfile?: MountedMcpProfile,
 ): Record<string, V2TurnStartParams__AdditionalContextEntry> {
-  const tools = toolInstructions(toolsAvailable);
+  const tools = toolInstructions(toolsAvailable, mountedProfile);
+  const sections = coopOrchestrationSectionsForProfile(mountedProfile);
   // Split values to fit per-entry caps; number keys because Codex emits them in key order.
   return {
     ...Object.fromEntries(
-      COOP_CODE_ORCHESTRATION_SECTIONS.map((section, index) => [
+      sections.map((section, index) => [
         `coop_code_orchestration_${String(index + 1).padStart(2, "0")}`,
         { kind: "application" as const, value: section },
       ]),

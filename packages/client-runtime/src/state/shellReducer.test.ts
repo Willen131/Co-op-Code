@@ -407,15 +407,23 @@ describe("applyShellStreamEvents", () => {
   });
 
   it("keeps collection identities for equal rows and rejects stale deltas without indexing", () => {
-    const seed = { ...v2ShellSnapshot, threads: [a, b], snapshotSequence: 4 };
-    const next = applyShellStreamEvents(seed, [update(5, { ...a }), update(6, { ...b })]);
-    expect(next).toEqual(
-      [update(5, { ...a }), update(6, { ...b })].reduce(applyShellStreamEvent, seed),
-    );
+    const seed = {
+      ...v2ShellSnapshot,
+      projects: [{ ...v2Project, repositoryIdentity }],
+      threads: [a, b],
+      snapshotSequence: 4,
+    };
+    const equalBatch: Array<ShellStreamEvent> = [
+      update(5, { ...a }),
+      update(6, { ...b }),
+      { kind: "project.updated", sequence: 7, project: { ...v2Project, repositoryIdentity: null } },
+    ];
+    const next = applyShellStreamEvents(seed, equalBatch);
+    expect(next).toEqual(equalBatch.reduce(applyShellStreamEvent, seed));
     expect(next.threads).toBe(seed.threads);
     expect(next.projects).toBe(seed.projects);
     expect(next.archivedThreads).toBe(seed.archivedThreads);
-    expect(next.snapshotSequence).toBe(6);
+    expect(next.snapshotSequence).toBe(7);
     expect(applyShellStreamEvents(seed, [remove(3, a), update(4, b)])).toBe(seed);
     expect(applyShellStreamEvents(seed, [])).toBe(seed);
   });

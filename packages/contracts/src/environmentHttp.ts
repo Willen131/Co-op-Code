@@ -109,10 +109,7 @@ export const EnvironmentAuthInvalidReason = Schema.Literals([
 ]);
 export type EnvironmentAuthInvalidReason = typeof EnvironmentAuthInvalidReason.Type;
 
-export const EnvironmentOperationForbiddenReason = Schema.Literals([
-  "current_session_revoke_not_allowed",
-]);
-export type EnvironmentOperationForbiddenReason = typeof EnvironmentOperationForbiddenReason.Type;
+const EnvironmentOperationForbiddenReason = Schema.Literals(["current_session_revoke_not_allowed"]);
 
 export const EnvironmentInternalErrorReason = Schema.Literals([
   "bootstrap_validation_failed",
@@ -363,20 +360,13 @@ export class EnvironmentAuthenticatedAuth extends HttpApiMiddleware.Service<
   error: EnvironmentAuthenticationErrors,
 }) {}
 
-export const AuthPairingLinkRevokeResult = Schema.Struct({
+const AuthPairingLinkRevokeResult = Schema.Struct({
   revoked: Schema.Boolean,
 });
-export type AuthPairingLinkRevokeResult = typeof AuthPairingLinkRevokeResult.Type;
 
-export const AuthClientSessionRevokeResult = Schema.Struct({
+const AuthClientSessionRevokeResult = Schema.Struct({
   revoked: Schema.Boolean,
 });
-export type AuthClientSessionRevokeResult = typeof AuthClientSessionRevokeResult.Type;
-
-export const AuthOtherClientSessionsRevokeResult = Schema.Struct({
-  revokedCount: Schema.Number,
-});
-export type AuthOtherClientSessionsRevokeResult = typeof AuthOtherClientSessionsRevokeResult.Type;
 
 class EnvironmentMetadataHttpApi extends HttpApiGroup.make("metadata").add(
   HttpApiEndpoint.get("descriptor", "/.well-known/coop/environment", {

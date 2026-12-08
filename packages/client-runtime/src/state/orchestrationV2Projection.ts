@@ -314,10 +314,16 @@ function restoreQueuedUserItems(
   runId: OrchestrationV2Run["id"],
 ): OrchestrationV2ThreadProjection["visibleTurnItems"] {
   let visibleTurnItems = projection.visibleTurnItems;
+  let isVisible: ReturnType<typeof createOrchestrationV2TurnItemVisibility> | undefined;
   for (const item of projection.turnItems) {
     if (item.runId !== runId || item.type !== "user_message" || item.inputIntent !== "queued_turn")
       continue;
-    if (!shouldShowLocalTurnItem(projection, item)) continue;
+    isVisible ??= createOrchestrationV2TurnItemVisibility({
+      runs: projection.runs,
+      attempts: projection.attempts,
+      items: projection.turnItems,
+    });
+    if (!isVisible(item)) continue;
     visibleTurnItems = upsertVisibleTurnItem(
       { ...projection, visibleTurnItems },
       item,

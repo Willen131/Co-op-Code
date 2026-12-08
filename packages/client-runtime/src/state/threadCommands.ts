@@ -22,6 +22,7 @@ import {
 import { waitForTitleRegenerationOutcome } from "./threadTitleRegeneration.ts";
 import {
   type InterruptThreadTurnInput,
+  type StartThreadTurnInput,
   type UpdateThreadMetadataInput,
   archiveThread,
   closeGuestShare,
@@ -324,7 +325,25 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     startTurn: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:start-turn",
-      execute: startThreadTurn,
+      execute: (input: StartThreadTurnInput, registry, environmentId) => {
+        const snapshot = registry.get(snapshotAtom(environmentId));
+        const threadShell =
+          snapshot?.threads.find((thread) => thread.id === input.threadId) ??
+          snapshot?.archivedThreads.find((thread) => thread.id === input.threadId);
+        const isFirstTurn =
+          input.bootstrap?.createThread !== undefined ||
+          input.freshContext === true ||
+          threadShell === undefined ||
+          (threadShell.latestRunId === null &&
+            threadShell.activeRunId === null &&
+            threadShell.latestUserMessageAt === null &&
+            threadShell.itemCount === 0);
+        return startThreadTurn({
+          ...input,
+          ...(input.environmentId === undefined ? { environmentId } : {}),
+          ...(input.isFirstTurn === undefined ? { isFirstTurn } : {}),
+        });
+      },
       scheduler,
       concurrency,
     }),

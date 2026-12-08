@@ -245,10 +245,18 @@ const fillCompactionRecents = HttpClient.transformResponse(
       return response;
     }
     const text = yield* response.text;
+    if (!text.includes('"compaction"')) return response;
     const page = decodePage(text);
     // The response caches its body, so the untouched one still decodes downstream.
     if (Option.isNone(page)) return response;
-    const filled = encodePage({ ...page.value, data: page.value.data.map(fillCompactionRecent) });
+    let changed = false;
+    const data = page.value.data.map((message) => {
+      const next = fillCompactionRecent(message);
+      if (next !== message) changed = true;
+      return next;
+    });
+    if (!changed) return response;
+    const filled = encodePage({ ...page.value, data });
     // The filled body is longer than the one the server measured.
     const { "content-length": _, ...headers } = response.headers;
     return HttpClientResponse.fromWeb(

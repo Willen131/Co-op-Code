@@ -42,7 +42,7 @@ import * as Arr from "effect/Array";
 import * as Duration from "effect/Duration";
 import * as Result from "effect/Result";
 import { PlusIcon } from "lucide-react";
-import { useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useRef, useState, type ReactNode } from "react";
 import { msg, T, useGT, useMessages, Var } from "gt-react";
 import { m as resolveNow, type MessageResolver } from "../../i18n/messages";
 
@@ -98,7 +98,6 @@ import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { stackedThreadToast, toastManager } from "../ui/toast";
-import { AddProviderInstanceDialog } from "./AddProviderInstanceDialog";
 import { useManagedPolicy } from "~/state/managedPolicy";
 import { ExpandableText } from "./ExpandableText";
 import { IntervalSecondsField } from "./IntervalSecondsField";
@@ -111,7 +110,7 @@ import { CodexSetupSection, CodexManagedRuntimeFields } from "./CodexSetupSectio
 import { readCodexSetupMode } from "./CodexSetupSection.logic";
 import { providerClients } from "./providerDriverMeta";
 import { useSearchableSetting } from "./settingsSearch";
-import { CompactIdleThreadsRow } from "./SettingsPanels";
+import { CompactIdleThreadsRow } from "./CompactIdleThreadsRow";
 import {
   backgroundActivityOverrideSettings,
   buildProviderInstanceUpdatePatch,
@@ -136,6 +135,12 @@ import {
   resolveRemoteOperateAccess,
   resolveSelectedProviderEnvironmentId,
 } from "./ProviderSettingsPanel.logic";
+
+const AddProviderInstanceDialog = lazy(() =>
+  import("./AddProviderInstanceDialog").then((module) => ({
+    default: module.AddProviderInstanceDialog,
+  })),
+);
 
 function providerInstanceName(instance: ProviderInstanceConfig): string {
   return (
@@ -612,8 +617,12 @@ export function EnvironmentProviderSettings({
   const [updatingProviderInstanceIds, setUpdatingProviderInstanceIds] = useState<
     ReadonlySet<ProviderInstanceId>
   >(() => new Set());
+  const [retryingProviderInstanceIds, setRetryingProviderInstanceIds] = useState<
+    ReadonlySet<ProviderInstanceId>
+  >(() => new Set());
   const refreshingRef = useRef(false);
   const updatingInstanceIdsRef = useRef<Set<ProviderInstanceId>>(new Set());
+  const retryingInstanceIdsRef = useRef<Set<ProviderInstanceId>>(new Set());
 
   const acceptUrlAuthentication = useStableCallback(
     (instanceId: ProviderInstanceId, action: AcpRegistryUrlAuthAction) => {
@@ -682,6 +691,36 @@ export function EnvironmentProviderSettings({
       }
     })();
   };
+
+  const retryProviderInstall = useStableCallback(async (instanceId: ProviderInstanceId) => {
+    if (readOnly || !readEnvironmentScope(environmentId, AuthOrchestrationReadScope)) return;
+    if (retryingInstanceIdsRef.current.has(instanceId)) return;
+    retryingInstanceIdsRef.current.add(instanceId);
+    setRetryingProviderInstanceIds((previous) => new Set(previous).add(instanceId));
+    await refreshServerProviders({
+      environmentId,
+      input: { instanceId, refreshModels: true, reloadSecrets: true },
+    })
+      .then((result) => {
+        if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+          console.warn("Failed to refresh provider instance", {
+            operation: "retry-provider-install",
+            environmentId,
+            instanceId,
+            ...safeErrorLogAttributes(squashAtomCommandFailure(result)),
+          });
+        }
+      })
+      .finally(() => {
+        retryingInstanceIdsRef.current.delete(instanceId);
+        setRetryingProviderInstanceIds((previous) => {
+          if (!previous.has(instanceId)) return previous;
+          const next = new Set(previous);
+          next.delete(instanceId);
+          return next;
+        });
+      });
+  });
 
   const runProviderUpdate = useStableCallback(
     async (
@@ -962,6 +1001,7 @@ export function EnvironmentProviderSettings({
   const stableToggleModelFavorite = useStableCallback(toggleModelFavorite);
   const actions: ProviderInstanceRowActions = {
     acceptUrlAuthentication,
+    retryProviderInstall,
     runProviderUpdate,
     updateInstance,
     enableInstance,
@@ -993,8 +1033,10 @@ export function EnvironmentProviderSettings({
         selected={mode === "list" && selectedRow?.instanceId === row.instanceId}
         readOnly={readOnly}
         canWriteSettings={canWriteSettings}
+        canRefreshProviders={canRefreshProviders}
         liveProvider={serverProviders.find((candidate) => candidate.instanceId === row.instanceId)}
         isUpdateDispatching={updatingProviderInstanceIds.has(row.instanceId)}
+        isRetryDispatching={retryingProviderInstanceIds.has(row.instanceId)}
         showProjectOverride={showProjectOverride}
         projectOverrideValue={
           showProjectOverride
@@ -1248,13 +1290,15 @@ export function EnvironmentProviderSettings({
       </SettingsSection>
 
       {isAddInstanceDialogOpen && !readOnly ? (
-        <AddProviderInstanceDialog
-          open
-          environmentId={environmentId}
-          environmentLabel={environmentLabel}
-          onOpenChange={setIsAddInstanceDialogOpen}
-          onCreated={setSelectedInstanceId}
-        />
+        <Suspense fallback={null}>
+          <AddProviderInstanceDialog
+            open
+            environmentId={environmentId}
+            environmentLabel={environmentLabel}
+            onOpenChange={setIsAddInstanceDialogOpen}
+            onCreated={setSelectedInstanceId}
+          />
+        </Suspense>
       ) : null}
     </>
   );
@@ -1265,6 +1309,7 @@ interface ProviderInstanceRowActions {
     instanceId: ProviderInstanceId,
     action: AcpRegistryUrlAuthAction,
   ) => void;
+  readonly retryProviderInstall: (instanceId: ProviderInstanceId) => Promise<void>;
   readonly runProviderUpdate: (
     candidate: Pick<ProviderSettingsUpdateCandidate, "driver" | "instanceId">,
     targetVersion?: string,
@@ -1307,8 +1352,10 @@ function ProviderInstanceRow({
   selected,
   readOnly,
   canWriteSettings,
+  canRefreshProviders,
   liveProvider,
   isUpdateDispatching,
+  isRetryDispatching,
   showProjectOverride,
   projectOverrideValue,
   projectOverrideEffectiveEnabled,
@@ -1327,8 +1374,10 @@ function ProviderInstanceRow({
   readonly selected: boolean;
   readonly readOnly: boolean;
   readonly canWriteSettings: boolean;
+  readonly canRefreshProviders: boolean;
   readonly liveProvider: ServerProvider | undefined;
   readonly isUpdateDispatching: boolean;
+  readonly isRetryDispatching: boolean;
   readonly showProjectOverride: boolean;
   readonly projectOverrideValue: boolean | undefined;
   readonly projectOverrideEffectiveEnabled: boolean;
@@ -1524,6 +1573,14 @@ function ProviderInstanceRow({
           : undefined
       }
       isUpdating={isInstanceUpdateRunning}
+      onRetryInstall={
+        !readOnly && canRefreshProviders
+          ? () => {
+              void actions.retryProviderInstall(instanceId);
+            }
+          : undefined
+      }
+      isRetryingInstall={isRetryDispatching}
     />
   );
 }

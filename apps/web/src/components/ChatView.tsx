@@ -34,6 +34,7 @@ import {
 import { useTimelineRewind } from "./chat/useTimelineRewind";
 import { useThreadLifecycle } from "./chat/useThreadLifecycle";
 import { useRightPanelActions } from "./chat/useRightPanelActions";
+import { useAutoRevealBrowserPanel } from "./chat/useAutoRevealBrowserPanel";
 import { type TerminalLaunchContext, useChatTerminalActions } from "./chat/useChatTerminalActions";
 import { useComposerSend } from "./chat/useComposerSend";
 import { useComposerResume } from "./chat/useComposerResume";
@@ -327,6 +328,7 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { resolveThreadPresetMaxContextTokens } from "./chat/threadDetailsContext.logic";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
   resolveEffectiveEnvMode,
@@ -2148,7 +2150,6 @@ export default function ChatView(props: ChatViewProps) {
     threadRef: activeThreadRef,
     terminalLabelsById: activeTerminalLabelsById,
   });
-  const closeRightPanelSurfaceStable = closeRightPanelSurface;
   const persistThreadSettingsForNextTurn = async (input: {
     threadId: ThreadId;
     createdAt: string;
@@ -2479,6 +2480,7 @@ export default function ChatView(props: ChatViewProps) {
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
     closePreviewPanelStable,
+    closeRightPanelSurfaceStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,
     createBrowserSurfaceStable,
@@ -2493,6 +2495,7 @@ export default function ChatView(props: ChatViewProps) {
     shortcuts: rightPanelShortcuts,
   } = useRightPanelActions({
     activeThreadRef,
+    activeRunId: activeRunningTurnId,
     activeProject,
     activeRightPanelSurface,
     activePreviewState,
@@ -2516,6 +2519,18 @@ export default function ChatView(props: ChatViewProps) {
     activeProjectCwd,
     onDiffPanelOpen,
     closeRightPanelSurface,
+  });
+  useAutoRevealBrowserPanel({
+    embedded,
+    activeThreadRef,
+    threadTags: serverProjection?.thread.tags,
+    browserAvailable,
+    canOperatePreview,
+    previewPanelOpen,
+    activeRunId: activeRunningTurnId,
+    activeTabId: activePreviewState.activeTabId,
+    visibleTurnItems: serverVisibleTurnItems,
+    createBrowserSurface: createBrowserSurfaceStable,
   });
   const pullRequestSurfaceAvailable = supportsPullRequests && pullRequestPanelTarget !== null;
   const {
@@ -2898,7 +2913,7 @@ export default function ChatView(props: ChatViewProps) {
   });
 
   const closeActiveRightPanelSurfaceStable = useStableCallback(() => {
-    if (activeRightPanelSurface) closeRightPanelSurface(activeRightPanelSurface);
+    if (activeRightPanelSurface) closeRightPanelSurfaceStable(activeRightPanelSurface);
   });
 
   // A focused desktop browser page forwards these chords as menu actions.
@@ -3397,7 +3412,7 @@ export default function ChatView(props: ChatViewProps) {
       workspaceMutationId={workspaceMutationId}
       getShortcutContext={getShortcutContextStable}
       onSendAnnotation={sendPreviewAnnotationStable}
-      onCloseSurface={closeRightPanelSurface}
+      onCloseSurface={closeRightPanelSurfaceStable}
       sideChatParentPanel={sideChatParentPanel}
       terminal={{
         launchContext: activeTerminalLaunchContext ?? null,
@@ -4155,6 +4170,11 @@ export default function ChatView(props: ChatViewProps) {
                         (model) => model.slug === activeThread.modelSelection.model,
                       ) as { maxContextTokens?: number } | undefined) ?? null,
                     skills: timelineSkills,
+                    threadTags: serverProjection?.thread.tags,
+                    presetMaxContextTokens: resolveThreadPresetMaxContextTokens(
+                      serverProjection?.thread.tags,
+                      serverConfig?.settings.agentPresets,
+                    ),
                     onCompactContext: onComposerCompactContextStable,
                     compactDisabled,
                     threadRef: activeThreadRef,

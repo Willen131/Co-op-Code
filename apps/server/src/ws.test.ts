@@ -7,6 +7,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
+  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
@@ -1390,6 +1391,7 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
     const providerChanges = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
     const pulled = yield* Queue.unbounded<void>();
     const responses = yield* Queue.unbounded<unknown>();
+    const refreshOrder: Array<string> = [];
     const configRpcServices = Layer.mergeAll(
       layerUnusedConfigRpcServices,
       Layer.mock(ExternalLauncher.ExternalLauncher)({
@@ -1402,6 +1404,15 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
           Stream.tap(() => Queue.offer(pulled, undefined)),
         ),
         refresh: () => Effect.sync(() => registryProviders),
+        invalidateModelCaches: () =>
+          Effect.sync(() => {
+            refreshOrder.push("invalidateModelCaches");
+          }),
+        refreshInstance: () =>
+          Effect.sync(() => {
+            refreshOrder.push("refreshInstance");
+            return registryProviders;
+          }),
         refreshWorkspaceSnapshot: () => Effect.sync(() => registryProviders),
       }),
       Layer.mock(ProjectService.ProjectService)({
@@ -1409,9 +1420,14 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
       }),
       Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
         listInstances: Effect.sync(() => [
-          (scansCwd
-            ? { instanceId, snapshotForCwd: () => Effect.die("unused") }
-            : { instanceId }) as never,
+          {
+            instanceId,
+            refreshModels: () =>
+              Effect.sync(() => {
+                refreshOrder.push("refreshModels");
+              }),
+            ...(scansCwd ? { snapshotForCwd: () => Effect.die("unused") } : {}),
+          } as never,
         ]),
         getInstance: () =>
           Effect.sync(
@@ -1693,6 +1709,27 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
       enabled: true,
     });
     assert.lengthOf(loaded.providers[0]?.workspaceSnapshots ?? [], 1);
+
+    // Retry-install refresh invalidates caches before refreshing and skips refreshModels while installing.
+    registryProviders = [
+      {
+        ...provider,
+        installed: true,
+        installState: { phase: "installing", packageId: "@demo/acp" },
+      },
+    ];
+    yield* server.write(0, {
+      _tag: "Request",
+      id: RpcMessage.RequestId("retry-install"),
+      tag: WS_METHODS.serverRefreshProviders,
+      payload: { instanceId, refreshModels: true },
+      headers: Headers.empty,
+    });
+    const retryResponse = (yield* Queue.take(responses)) as {
+      readonly providers: ReadonlyArray<ServerProvider>;
+    };
+    assert.deepEqual(refreshOrder, ["invalidateModelCaches", "refreshInstance"]);
+    assert.strictEqual(retryResponse.providers[0]?.installState?.phase, "installing");
     yield* server.write(0, { _tag: "Interrupt", requestId: lightRequest, interruptors: [] });
   }).pipe(
     Effect.provide(
@@ -2766,4 +2803,75 @@ it.live(
         ),
       ),
     ),
+);
+
+it.live("gates server.getConfig and peerLinks.link outside dev/test mode", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-ws-prod-gate-" });
+    const realRoot = yield* fs.realPath(root);
+    const stateDir = path.join(realRoot, "state");
+    yield* fs.makeDirectory(stateDir, { recursive: true });
+
+    const dependencies = Layer.mergeAll(
+      layerUnusedConfigRpcServices,
+      ServerConfigService.layerTest(realRoot, stateDir),
+      Layer.succeed(HostProcess.HomeDirectory, realRoot),
+      Layer.mock(MobileAccess.MobileAccess)({}),
+      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      Layer.mock(PeerLinks.PeerLinks)({
+        link: () => Effect.die("peerLinks.link must not run in production"),
+      }),
+    ).pipe(Layer.provideMerge(Layer.fresh(layerConfigSources)));
+
+    const scopes = [AuthOrchestrationReadScope, AuthAccessWriteScope] as const;
+    const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+      Effect.provide(
+        layerWsRpc(
+          {
+            sessionId: AuthSessionId.make("prod-gate-ws"),
+            subject: "prod-gate",
+            method: "bearer-access-token",
+            scopes: [...scopes],
+          },
+          yield* ServerBrowser.ServerBrowser,
+          () => Effect.void,
+          { secretReferences: false },
+        ).pipe(Layer.merge(RpcAuthorization.layer([...scopes])), Layer.provide(dependencies)),
+      ),
+    );
+
+    yield* Effect.acquireRelease(
+      Effect.sync(RpcAuthorization.enterProductionModeForTest),
+      (previous) => Effect.sync(() => RpcAuthorization.restoreProductionModeForTest(previous)),
+    );
+
+    const getConfigError = yield* client[WS_METHODS.serverGetConfig]({}).pipe(Effect.flip);
+    assert.equal(getConfigError._tag, "EnvironmentAuthorizationError");
+
+    const peerLinkError = yield* client[WS_METHODS.peerLinksLink]({
+      url: "https://peer.example",
+      pairingCode: "code-1234",
+      access: "read-only",
+    }).pipe(Effect.flip);
+    assert.equal(peerLinkError._tag, "EnvironmentAuthorizationError");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+        Layer.mock(ServerBrowser.ServerBrowser)({}),
+      ),
+    ),
+  ),
 );

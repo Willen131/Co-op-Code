@@ -1120,4 +1120,211 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
       assert.equal(checkpoint?.status, "missing");
     }),
   );
+
+  it.effect(
+    "skipCheckpoint completes a waiting run with completedAt without touching git and is idempotent",
+    () =>
+      Effect.gen(function* () {
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const roThreadId = ThreadId.make("thread:checkpoint-capture-readonly");
+        const roRunId = RunId.make("run:checkpoint-capture-readonly");
+        const roScopeId = CheckpointScopeId.make("scope:checkpoint-capture-readonly");
+        const roRootNodeId = NodeId.make("node:checkpoint-capture-readonly-root");
+        const roProviderThreadId = ProviderThreadId.make("provider-thread:checkpoint-capture-ro");
+        const event = { threadId: roThreadId, occurredAt: now };
+        const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
+          {
+            ...event,
+            id: EventId.make("event:ro:thread"),
+            type: "thread.created",
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: roThreadId,
+              projectId,
+              title: "Read-only",
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "approval-required",
+              interactionMode: "plan",
+              branch: null,
+              worktreePath: "/repo",
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: roThreadId,
+              },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          },
+          {
+            ...event,
+            id: EventId.make("event:ro:provider-thread"),
+            type: "provider-thread.updated",
+            driver,
+            providerInstanceId,
+            payload: {
+              id: roProviderThreadId,
+              driver,
+              providerInstanceId,
+              providerSessionId: null,
+              appThreadId: roThreadId,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status: "idle",
+              firstRunOrdinal: 1,
+              lastRunOrdinal: 1,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            ...event,
+            id: EventId.make("event:ro:run"),
+            type: "run.created",
+            runId: roRunId,
+            nodeId: roRootNodeId,
+            providerInstanceId,
+            payload: {
+              id: roRunId,
+              threadId: roThreadId,
+              ordinal: 1,
+              userMessageId: MessageId.make("message:ro-1"),
+              providerInstanceId,
+              modelSelection,
+              providerThreadId: roProviderThreadId,
+              rootNodeId: roRootNodeId,
+              activeAttemptId: null,
+              status: "waiting",
+              queuePosition: null,
+              contextHandoffId: null,
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+            },
+          },
+          {
+            ...event,
+            id: EventId.make("event:ro:node"),
+            type: "node.updated",
+            runId: roRunId,
+            nodeId: roRootNodeId,
+            providerInstanceId,
+            payload: {
+              id: roRootNodeId,
+              threadId: roThreadId,
+              runId: roRunId,
+              parentNodeId: null,
+              rootNodeId: roRootNodeId,
+              kind: "root_turn",
+              status: "waiting",
+              countsForRun: true,
+              providerThreadId: roProviderThreadId,
+              providerTurnId: null,
+              nativeItemRef: null,
+              runtimeRequestId: null,
+              checkpointScopeId: roScopeId,
+              startedAt: now,
+              completedAt: null,
+            },
+          },
+          {
+            ...event,
+            id: EventId.make("event:ro:scope"),
+            type: "checkpoint-scope.created",
+            runId: roRunId,
+            nodeId: roRootNodeId,
+            providerInstanceId,
+            payload: {
+              id: roScopeId,
+              threadId: roThreadId,
+              runId: roRunId,
+              nodeId: roRootNodeId,
+              parentScopeId: null,
+              providerThreadId: roProviderThreadId,
+              kind: "root_run",
+              ordinalWithinParent: 0,
+              advancesAppRunCount: true,
+              cwd: "/repo",
+              createdAt: now,
+            },
+          },
+        ];
+        for (const item of events) {
+          yield* projectionStore.apply(item);
+        }
+        let commits = 0;
+        const gitForbidden = () => Effect.die("skipCheckpoint must never touch git");
+        const layerCapture = CheckpointCaptureService.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              Layer.mock(CheckpointService.CheckpointServiceV2)({
+                capture: gitForbidden,
+                materializeBaselineCheckpoint: gitForbidden,
+              }),
+              Layer.mock(EventSink.EventSinkV2)({
+                commitCommand: (input) =>
+                  Effect.forEach(input.events, (committed) =>
+                    projectionStore.apply(committed),
+                  ).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        commits += 1;
+                      }),
+                    ),
+                    Effect.as({ committed: true } as never),
+                    Effect.orDie,
+                  ),
+              }),
+            ),
+          ),
+        );
+        yield* CheckpointCaptureService.CheckpointCaptureServiceV2.use((service) =>
+          service
+            .execute({
+              threadId: roThreadId,
+              runId: roRunId,
+              scopeId: roScopeId,
+              skipCheckpoint: true,
+            })
+            .pipe(
+              Effect.andThen(
+                service.execute({
+                  threadId: roThreadId,
+                  runId: roRunId,
+                  scopeId: roScopeId,
+                  skipCheckpoint: true,
+                }),
+              ),
+            ),
+        ).pipe(Effect.provide(layerCapture));
+
+        const { runs, nodes, checkpoints } = yield* projectionStore.getThreadRecords(roThreadId, [
+          "runs",
+          "nodes",
+          "checkpoints",
+        ]);
+        assert.equal(commits, 1);
+        assert.equal(runs[0]?.status, "completed");
+        assert.isNotNull(runs[0]?.completedAt);
+        assert.isNull(runs[0]?.checkpointId);
+        assert.equal(nodes[0]?.status, "completed");
+        assert.isNotNull(nodes[0]?.completedAt);
+        assert.equal(checkpoints.length, 0);
+      }),
+  );
 });

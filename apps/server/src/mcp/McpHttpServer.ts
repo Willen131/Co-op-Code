@@ -40,9 +40,12 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as McpTieredGateway from "./McpTieredGateway.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
+import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@coop-code/provider-core/server/mcpSession";
+import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
@@ -89,6 +92,10 @@ import {
 import * as HtmlHandlers from "./toolkits/html/handlers.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import * as MessageHandlers from "./toolkits/message/handlers.ts";
+import {
+  ReadonlyWebFetchToolkit,
+  layerReadonlyWebFetchHandlers,
+} from "./toolkits/readonlyWebFetch.ts";
 import { HtmlPreviewTool, HtmlPreviewToolkit, HtmlRenderToolkit } from "./toolkits/html/tools.ts";
 import { MCP_HTTP_PATH } from "../httpCors.ts";
 import { requestUrl } from "../requestUrl.ts";
@@ -536,7 +543,7 @@ const boundSnapshotMetadata = (metadata: SnapshotMetadata) => {
   return { value: value(), text, omitted };
 };
 
-export class PreviewScreenshotSaveError extends Schema.TaggedError<PreviewScreenshotSaveError>()(
+class PreviewScreenshotSaveError extends Schema.TaggedError<PreviewScreenshotSaveError>()(
   "PreviewScreenshotSaveError",
   { screenshotPath: Schema.String, cause: Schema.Defect() },
 ) {
@@ -1115,9 +1122,39 @@ const layerPreviewSnapshotRegistration = imageToolRegistration(
   PreviewHandlers.layerSnapshot,
 );
 
+const layerScopedToolListing = (
+  toolNames: ReadonlySet<string>,
+  predicate: (scope: McpInvocationContext.McpInvocationScope) => boolean,
+) =>
+  McpServer.visibility(
+    // Untraced: it runs once per tool on every list request.
+    Effect.fnUntraced(function* ({ method, target }: McpServer.MiddlewareOptions) {
+      if (method !== "tools/list" || !toolNames.has(target)) return true;
+      const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+      return Option.isNone(scope) || predicate(scope.value);
+    }),
+    { global: true },
+  );
+
+const PREVIEW_TOOL_NAMES: ReadonlySet<string> = new Set([
+  ...Object.keys(PreviewStandardToolkit.tools),
+  ...Object.keys(PreviewSnapshotToolkit.tools),
+]);
+const PREVIEW_CONTROLS_TOOL_NAMES: ReadonlySet<string> = new Set(
+  Object.keys(PreviewControlsToolkit.tools),
+);
+const DEVICE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  ...Object.keys(DeviceStandardToolkit.tools),
+  ...Object.keys(DeviceScreenshotToolkit.tools),
+]);
+const API_DELEGATION_TOOL_NAMES: ReadonlySet<string> = new Set(
+  Object.keys(ApiDelegationToolkit.tools),
+);
+
 export const layerPreviewToolkit = Layer.mergeAll(
   layerPreviewStandardToolkitRegistration,
   layerPreviewSnapshotRegistration,
+  layerScopedToolListing(PREVIEW_TOOL_NAMES, (scope) => scope.capabilities.has("preview")),
 );
 
 export const layerOrchestratorToolkit = toolkitRegistration(
@@ -1129,6 +1166,11 @@ export const layerThreadToolkit = toolkitRegistration(ThreadToolkit, ThreadHandl
 
 const layerMessageToolkit = toolkitRegistration(MessageToolkit, MessageHandlers.layer);
 
+export const layerReadonlyWebFetchToolkit = toolkitRegistration(
+  ReadonlyWebFetchToolkit,
+  layerReadonlyWebFetchHandlers,
+);
+
 export const layerTaskPlanToolkit = toolkitRegistration(TaskPlanToolkit, TaskPlanHandlers.layer);
 
 const layerWorktreeToolkitRegistration = toolkitRegistration(
@@ -1136,9 +1178,9 @@ const layerWorktreeToolkitRegistration = toolkitRegistration(
   WorktreeHandlers.layer,
 ).pipe(Layer.provide(WorktreeMcpService.layer));
 
-const layerPreviewControlsRegistration = toolkitRegistration(
-  PreviewControlsToolkit,
-  PreviewControlsHandlers.layer,
+const layerPreviewControlsRegistration = Layer.mergeAll(
+  toolkitRegistration(PreviewControlsToolkit, PreviewControlsHandlers.layer),
+  layerScopedToolListing(PREVIEW_CONTROLS_TOOL_NAMES, (scope) => scope.capabilities.has("preview")),
 );
 
 const layerEnvironmentToolkit = toolkitRegistration(
@@ -1177,6 +1219,7 @@ const layerDeviceScreenshotRegistration = imageToolRegistration(
 export const layerDeviceToolkit = Layer.mergeAll(
   layerDeviceStandardToolkitRegistration,
   layerDeviceScreenshotRegistration,
+  layerScopedToolListing(DEVICE_TOOL_NAMES, (scope) => scope.capabilities.has("device")),
 );
 
 /**
@@ -1208,6 +1251,155 @@ export const layerMcpTransport = <RA, RE, RR>(registrations: Layer.Layer<RA, RE,
     registrations,
   }).pipe(Layer.provide(layerMcpAuthMiddleware));
 
+const synthesizeMcpServerClient = (
+  requestContext: McpSchema.McpRequestContext["Service"] | undefined,
+) =>
+  McpSchema.McpServerClient.of({
+    clientId: requestContext?.clientId ?? 0,
+    protocolVersion: "2025-06-18",
+    clientCapabilities: requestContext?.clientCapabilities ?? {},
+    clientInfo: requestContext?.clientInfo ?? { name: "coop-gateway", version: "1.0.0" },
+    initializePayload: {
+      protocolVersion: "2025-06-18",
+      capabilities: requestContext?.clientCapabilities ?? {},
+      clientInfo: requestContext?.clientInfo ?? { name: "coop-gateway", version: "1.0.0" },
+    },
+    getClient: Effect.die("McpServerClient.getClient is unavailable in gateway calls"),
+  });
+
+const handleCoopToolHelp = (server: McpServer.McpServer["Service"], payload: unknown) =>
+  Effect.withFiber((fiber) => {
+    const scope = Context.getOrUndefined(fiber.context, McpInvocationContext.McpInvocationContext);
+    if (scope?.thread === undefined) {
+      return Effect.succeed(
+        McpTieredGateway.makeGatewayErrorResult(
+          "thread_credential_required",
+          "coop_tool_help requires a Co-op Code thread credential.",
+        ),
+      );
+    }
+    if (McpTieredGateway.isReadOnlyLeafScope(scope)) {
+      return Effect.succeed(
+        McpTieredGateway.makeGatewayErrorResult(
+          "capability_denied",
+          "Read-only leaf sessions cannot access coop_tool_help.",
+        ),
+      );
+    }
+    const parsed = McpTieredGateway.parseCoopToolHelpArgs(payload);
+    if (!parsed.ok) {
+      return Effect.succeed(
+        McpTieredGateway.makeGatewayErrorResult("invalid_request", parsed.message),
+      );
+    }
+    const helpText = McpTieredGateway.formatToolHelpOutput(server.tools, parsed.query, scope);
+    return Effect.succeed(
+      new McpSchema.CallToolResult({
+        isError: false,
+        structuredContent: {
+          group: parsed.query.group ?? (parsed.query.tools ? "tools" : "all"),
+          text: helpText,
+        },
+        content: [{ type: "text", text: helpText }],
+      }),
+    );
+  });
+
+const handleCoopToolCall = (server: McpServer.McpServer["Service"], payload: unknown) =>
+  Effect.withFiber((fiber) => {
+    const scope = Context.getOrUndefined(fiber.context, McpInvocationContext.McpInvocationContext);
+    if (scope?.thread === undefined) {
+      return Effect.succeed(
+        McpTieredGateway.makeGatewayErrorResult(
+          "thread_credential_required",
+          "coop_tool_call requires a Co-op Code thread credential.",
+        ),
+      );
+    }
+    if (McpTieredGateway.isReadOnlyLeafScope(scope)) {
+      return Effect.succeed(
+        McpTieredGateway.makeGatewayErrorResult(
+          "capability_denied",
+          "Read-only leaf sessions cannot invoke tools through coop_tool_call.",
+        ),
+      );
+    }
+    const parsed = McpTieredGateway.parseCoopToolCallArgs(payload);
+    if (!parsed.ok) {
+      const entry =
+        parsed.targetName === undefined
+          ? undefined
+          : server.tools.find(({ tool }) => tool.name === parsed.targetName);
+      const message =
+        entry !== undefined &&
+        McpTieredGateway.checkGatewayTargetAccess(entry.tool.name, scope, entry.annotations) ===
+          undefined
+          ? McpTieredGateway.formatValidationErrorWithSignature(parsed.message, entry.tool)
+          : parsed.message;
+      return Effect.succeed(McpTieredGateway.makeGatewayErrorResult("invalid_request", message));
+    }
+    const targetEntry = server.tools.find(({ tool }) => tool.name === parsed.targetName);
+    const accessError = McpTieredGateway.checkGatewayTargetAccess(
+      parsed.targetName,
+      scope,
+      targetEntry?.annotations,
+    );
+    if (accessError !== undefined) {
+      return Effect.succeed(
+        McpTieredGateway.makeGatewayErrorResult(accessError.code, accessError.message),
+      );
+    }
+    if (targetEntry === undefined) {
+      const permittedTools = server.tools
+        .filter(
+          ({ tool, annotations }) =>
+            !McpTieredGateway.MCP_GATEWAY_TOOL_NAMES.has(tool.name) &&
+            tool.name !== McpToolExposure.TOOL_SEARCH &&
+            McpTieredGateway.isToolPermittedForScope({
+              toolName: tool.name,
+              scope,
+              annotations,
+            }),
+        )
+        .map(({ tool }) => tool);
+      return Effect.succeed(
+        McpTieredGateway.makeGatewayErrorResult(
+          "tool_not_found",
+          McpTieredGateway.formatUnknownToolMessage(parsed.targetName, permittedTools),
+        ),
+      );
+    }
+    const serverClient =
+      Context.getOrUndefined(fiber.context, McpSchema.McpServerClient) ??
+      synthesizeMcpServerClient(Context.getOrUndefined(fiber.context, McpSchema.McpRequestContext));
+    return server.callTool({ name: targetEntry.tool.name, arguments: parsed.args }).pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+      Effect.provideService(McpSchema.McpServerClient, serverClient),
+      Effect.map((result) =>
+        McpTieredGateway.enhanceValidationErrorResult(result, targetEntry.tool),
+      ),
+      Effect.catch((error) => {
+        const baseMessage =
+          Predicate.isObject(error) && typeof error.message === "string"
+            ? error.message
+            : `Tool "${targetEntry.tool.name}" failed.`;
+        const isParamError =
+          (Predicate.hasProperty(error, "_tag") && error._tag === "InvalidParams") ||
+          (Predicate.hasProperty(error, "code") && error.code === -32602) ||
+          /Unknown argument|Missing key|Expected |Invalid input|Invalid params/i.test(baseMessage);
+        const text = isParamError
+          ? McpTieredGateway.formatValidationErrorWithSignature(baseMessage, targetEntry.tool)
+          : baseMessage;
+        return Effect.succeed(
+          McpTieredGateway.makeGatewayErrorResult(
+            isParamError ? "invalid_params" : "tool_error",
+            text,
+          ),
+        );
+      }),
+    );
+  });
+
 /** Every tool the Co-op Code MCP server advertises. AgentContextBudget.test.ts measures this set. */
 export const layerTools = Layer.mergeAll(
   layerPreviewToolkit,
@@ -1224,6 +1416,7 @@ export const layerTools = Layer.mergeAll(
   layerDeviceToolkit,
   layerHtmlToolkit,
   layerMessageToolkit,
+  layerReadonlyWebFetchToolkit,
 );
 
 const layerToolExposure = Layer.effect(
@@ -1238,6 +1431,52 @@ const layerToolExposure = Layer.effect(
   }),
 );
 
+const registerGatewayTools = Effect.fn("McpHttpServer.registerGatewayTools")(function* () {
+  const server = yield* McpServer.McpServer;
+  const gatewayAnnotations = Context.make(
+    McpSchema.EnabledWhen,
+    McpInvocationContext.hiddenFromOutsideClients,
+  );
+  yield* server.addTool({
+    tool: McpTieredGateway.makeCoopToolHelpDescriptor(),
+    annotations: gatewayAnnotations,
+    handle: (payload) => handleCoopToolHelp(server, payload),
+  });
+  yield* server.addTool({
+    tool: McpTieredGateway.makeCoopToolCallDescriptor(),
+    annotations: gatewayAnnotations,
+    handle: (payload) => handleCoopToolCall(server, payload),
+  });
+});
+
+export const layerGatewayTools = Layer.effectDiscard(withToolSpans(registerGatewayTools()));
+
+export const layerTieredToolVisibility = McpServer.visibility(
+  // Untraced: runs once per tool on every list/call request.
+  Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
+    if (method !== "tools/list" && method !== "tools/call") return true;
+    const scopeOption = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+    if (Option.isNone(scopeOption)) {
+      return method === "tools/call" || !McpTieredGateway.MCP_GATEWAY_TOOL_NAMES.has(target);
+    }
+    const scope = scopeOption.value;
+    if (method === "tools/call") {
+      return McpTieredGateway.isReadOnlyLeafScope(scope)
+        ? McpTieredGateway.MCP_READONLY_LEAF_TOOL_NAMES.has(target)
+        : true;
+    }
+    if (
+      headers[MCP_TOOL_EXPOSURE_HEADER] === "deferred" &&
+      scope.thread?.mountedProfile === undefined &&
+      scope.thread?.readOnly !== true
+    ) {
+      return !McpTieredGateway.MCP_GATEWAY_TOOL_NAMES.has(target);
+    }
+    return McpTieredGateway.isToolVisibleForProfile({ toolName: target, scope });
+  }),
+  { global: true },
+);
+
 /**
  * A provider session that sends `MCP_TOOL_EXPOSURE_HEADER: deferred` lists only
  * the direct tools and what its `tool_search` calls loaded. Calls are never
@@ -1249,9 +1488,16 @@ const layerDeferredListing = McpServer.visibility(
     // Untraced: it runs once per tool on every list request.
     return Effect.fnUntraced(function* ({ method, target, headers }: McpServer.MiddlewareOptions) {
       if (method !== "tools/list") return true;
-      const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
-      const providerSessionId = Option.getOrUndefined(scope)?.thread?.providerSessionId;
-      if (headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" || providerSessionId === undefined) {
+      const scope = Option.getOrUndefined(
+        yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
+      );
+      const providerSessionId = scope?.thread?.providerSessionId;
+      if (
+        headers[MCP_TOOL_EXPOSURE_HEADER] !== "deferred" ||
+        providerSessionId === undefined ||
+        scope?.thread?.mountedProfile !== undefined ||
+        scope?.thread?.readOnly === true
+      ) {
         return target !== McpToolExposure.TOOL_SEARCH;
       }
       return exposure.isListed(providerSessionId, target);
@@ -1266,11 +1512,21 @@ export const layerToolSearch = Layer.mergeAll(
   layerDeferredListing,
 ).pipe(Layer.provide(layerToolExposure));
 
-export const layerApiDelegation = toolkitRegistration(
-  ApiDelegationToolkit,
-  ApiDelegationHandlers.layer,
+export const layerApiDelegation = Layer.mergeAll(
+  toolkitRegistration(ApiDelegationToolkit, ApiDelegationHandlers.layer),
+  layerScopedToolListing(API_DELEGATION_TOOL_NAMES, (scope) => scope.thread?.subagent !== true),
 );
 
 export const layer = layerMcpTransport(
-  Layer.mergeAll(layerTools, layerToolSearch, layerApiDelegation, layerTaskPlanToolkit),
+  Layer.mergeAll(
+    layerTools,
+    layerGatewayTools,
+    layerTieredToolVisibility,
+    layerToolSearch,
+    layerApiDelegation,
+    layerTaskPlanToolkit.pipe(
+      Layer.provide(RuntimeLayer.layerEventSink),
+      Layer.provide(IdAllocator.layer),
+    ),
+  ),
 );

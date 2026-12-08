@@ -366,6 +366,18 @@ describe("AcpRuntimeModel", () => {
     const repeated = mergeToolCallState(relocated, toolCall([{ path: "/workspace/src/app.ts" }]));
     expect(emits(relocated, repeated)).toBe(false);
     expect(toolCallVisibleOutputChanged(relocated, repeated)).toBe(false);
+    const withLine = mergeToolCallState(
+      repeated,
+      toolCall([{ path: "/workspace/src/app.ts", line: 12 }]),
+    );
+    expect(emits(repeated, withLine)).toBe(true);
+    expect(toolCallVisibleOutputChanged(repeated, withLine)).toBe(true);
+    const sameLine = mergeToolCallState(
+      withLine,
+      toolCall([{ path: "/workspace/src/app.ts", line: 12 }]),
+    );
+    expect(emits(withLine, sameLine)).toBe(false);
+    expect(toolCallVisibleOutputChanged(withLine, sameLine)).toBe(false);
   });
 
   it("clears explicitly nulled ACP v2 tool call fields and replaces raw input", () => {
@@ -1753,6 +1765,89 @@ describe("extractMcpToolCallIdentity", () => {
     });
 
     expect(extractMcpToolCallIdentity(toolCall)).toBeUndefined();
+  });
+
+  it("recognizes task_plan MCP aliases and merges staged tool_call_update payloads", () => {
+    const started = toolCallFromUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "plan-call-1",
+      kind: "other",
+      title: "Run mcp_coop-code_task_plan",
+      status: "in_progress",
+      rawInput: { mode: "merge" },
+    });
+    expect(extractMcpToolCallIdentity(started)).toEqual({
+      server: "coop-code",
+      tool: "task_plan",
+    });
+
+    const withJsonString = mergeToolCallState(
+      started,
+      toolCallFromUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "plan-call-1",
+        status: "in_progress",
+        rawInput: JSON.stringify({
+          steps: [{ id: "s1", title: "Audit ACP", status: "in_progress" }],
+        }),
+      }),
+    );
+    expect(withJsonString.data.rawInput).toEqual({
+      mode: "merge",
+      steps: [{ id: "s1", title: "Audit ACP", status: "in_progress" }],
+    });
+    expect(
+      decideToolCallUpdateEmission({
+        previous: started,
+        next: withJsonString,
+        lastEmittedDetailLength: 0,
+        skippedSinceEmit: 0,
+      }).emit,
+    ).toBe(true);
+
+    const afterEmptyUpdate = mergeToolCallState(
+      withJsonString,
+      toolCallFromUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "plan-call-1",
+        status: "completed",
+        rawInput: {},
+      }),
+    );
+    expect(afterEmptyUpdate.data.rawInput).toEqual({
+      mode: "merge",
+      steps: [{ id: "s1", title: "Audit ACP", status: "in_progress" }],
+    });
+
+    const todoStart = toolCallFromUpdate({
+      sessionUpdate: "tool_call",
+      toolCallId: "todo-call-1",
+      kind: "other",
+      title: "todowrite",
+      status: "pending",
+    });
+    const todoFromContent = mergeToolCallState(
+      todoStart,
+      toolCallFromUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "todo-call-1",
+        status: "completed",
+        content: [
+          {
+            type: "content",
+            content: {
+              type: "text",
+              text: JSON.stringify({
+                todos: [{ content: "Run tests", status: "completed" }],
+              }),
+            },
+          },
+        ],
+      }),
+    );
+    expect(todoFromContent.data.rawInput).toEqual({
+      todos: [{ content: "Run tests", status: "completed" }],
+    });
   });
 });
 

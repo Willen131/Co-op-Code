@@ -27,7 +27,7 @@ import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
 import { createOrchestrationV2TurnItemVisibility } from "@coop-code/shared/orchestrationV2Timeline";
 import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
 
-export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
+class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandoffPrepareError>()(
   "ContextHandoffPrepareError",
   {
     threadId: ThreadId,
@@ -42,8 +42,8 @@ export class ContextHandoffPrepareError extends Schema.TaggedError<ContextHandof
   }
 }
 
-export const ContextHandoffServiceV2Error = Schema.Union([ContextHandoffPrepareError]);
-export type ContextHandoffServiceV2Error = typeof ContextHandoffServiceV2Error.Type;
+const ContextHandoffServiceV2Error = Schema.Union([ContextHandoffPrepareError]);
+type ContextHandoffServiceV2Error = typeof ContextHandoffServiceV2Error.Type;
 
 export interface ContextHandoffServiceV2Shape {
   readonly prepareLegacyImport: (input: {
@@ -85,6 +85,8 @@ export interface ContextHandoffServiceV2Shape {
     >;
     readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
     readonly createdAt: DateTime.Utc;
+    readonly relayOriginBaseCommit?: string | undefined;
+    readonly relayOriginDirtySummary?: string | undefined;
   }) => Effect.Effect<OrchestrationV2ContextHandoff, ContextHandoffServiceV2Error>;
   /** Parent activity after the fork point, prepended to a side chat's first provider turn. */
   readonly prepareSideChatContext: (input: {
@@ -114,6 +116,20 @@ function compactText(text: string, maxLength = 240): string {
   const end = maxLength - 3;
   const last = compacted.charCodeAt(end - 1);
   return `${compacted.slice(0, last >= 0xd800 && last <= 0xdbff ? end - 1 : end)}...`;
+}
+
+function formatRelayDiffBaselineLine(input: {
+  readonly relayOriginBaseCommit?: string | undefined;
+  readonly relayOriginDirtySummary?: string | undefined;
+}): string | null {
+  const originBaseCommit = input.relayOriginBaseCommit?.trim();
+  if (!originBaseCommit) return null;
+  const dirtySummary = input.relayOriginDirtySummary?.trim();
+  const dirtyClause =
+    dirtySummary && dirtySummary.length > 0
+      ? ` Pre-existing dirty files: ${compactText(dirtySummary, 240)}.`
+      : "";
+  return `[Relay Diff Baseline] Hop 1 anchor commit: ${originBaseCommit}. Preserve cumulative diff from ${originBaseCommit} alongside the previous hop's incremental delta.${dirtyClause}`;
 }
 
 export function visibleDeltaRunOrdinals(
@@ -504,6 +520,8 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
       >;
       readonly items: ReadonlyArray<OrchestrationV2TurnItem>;
       readonly createdAt: DateTime.Utc;
+      readonly relayOriginBaseCommit?: string | undefined;
+      readonly relayOriginDirtySummary?: string | undefined;
     }) {
       const handoffId = yield* idAllocator.allocate
         .contextHandoff({
@@ -543,6 +561,10 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         coverage,
         budget: tokenCap,
       });
+      const renderedSummary = renderHistory(selected.messages, selected.context);
+      const relayBaselineLine = formatRelayDiffBaselineLine(input);
+      const summaryText =
+        relayBaselineLine === null ? renderedSummary : `${relayBaselineLine}\n\n${renderedSummary}`;
       return {
         id: handoffId,
         transferId: input.transferId,
@@ -554,7 +576,7 @@ const makeContextHandoffService = Effect.fn("orchestrationV2.ContextHandoffServi
         strategy: input.strategy,
         status: "ready",
         summaryMessageId: null,
-        summaryText: renderHistory(selected.messages, selected.context),
+        summaryText,
         history: {
           messages: selected.messages,
           coverage,

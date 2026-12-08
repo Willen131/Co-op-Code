@@ -312,7 +312,7 @@ export const PersistedComposerFileAttachment = Schema.Struct({
 export type PersistedComposerFileAttachment = typeof PersistedComposerFileAttachment.Type;
 
 /** File handles cannot serialize; metadata-only markers hydrate as needs-reattach rows. */
-export const PersistedComposerDraftFileAttachment = Schema.Struct({
+const PersistedComposerDraftFileAttachment = Schema.Struct({
   id: Schema.String,
   name: Schema.String,
   mimeType: Schema.String,
@@ -321,7 +321,7 @@ export const PersistedComposerDraftFileAttachment = Schema.Struct({
   environmentId: Schema.optionalKey(EnvironmentId),
   source: Schema.optional(PastedTextAttachmentSource),
 });
-export type PersistedComposerDraftFileAttachment = typeof PersistedComposerDraftFileAttachment.Type;
+type PersistedComposerDraftFileAttachment = typeof PersistedComposerDraftFileAttachment.Type;
 const isPersistedComposerDraftFileAttachment = Schema.is(PersistedComposerDraftFileAttachment);
 
 const PersistedTerminalContextDraft = Schema.Struct({

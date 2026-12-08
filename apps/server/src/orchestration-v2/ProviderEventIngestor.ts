@@ -4,11 +4,15 @@ import {
   CommandId,
   OrchestrationV2DomainEvent,
   OrchestrationV2StoredEvent,
+  type OrchestrationV2ExecutionNode,
   type OrchestrationV2PlanArtifact,
+  type OrchestrationV2PlanStep,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
   type ModelSelection,
+  parseDelegatedAttachmentIdsThreadTags,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
@@ -28,7 +32,16 @@ import * as Schema from "effect/Schema";
 import * as SqlError from "effect/sql/SqlError";
 
 import { AgentScope } from "@coop-code/shared/AgentScope";
+import { resolveCoopMcpToolPresentation } from "@coop-code/shared/coopMcpToolPresentation";
+import { COOP_TOOL_CALL_NAME, unwrapCoopGatewayToolCall } from "@coop-code/shared/mcpToolPrewarm";
 import { modelSelectionsEqual } from "@coop-code/shared/model";
+import {
+  extractPlanPayload,
+  toOrchestrationPlanStepStatus,
+  type NormalizedPlanPayload,
+} from "@coop-code/shared/planToolNormalizer";
+import { resolveAttachmentPathById } from "../attachmentStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
@@ -38,7 +51,11 @@ import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
 import { makeProviderFailureTurnItem } from "@coop-code/provider-core/server/failure";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import { isBlockedReadOnlyToolRequest } from "./ReadOnlyGuard.ts";
+import {
+  extractCandidatePathsFromToolInput,
+  isBlockedReadOnlyToolRequest,
+  normalizePathForGuard,
+} from "./ReadOnlyGuard.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 const READ_ONLY_DECLINE_FEEDBACK =
@@ -90,7 +107,113 @@ export type ProviderEventIngestorV2Error = typeof ProviderEventIngestorV2Error.T
 
 type TodoListPlan = Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }>;
 
-function withPlanStepDurations(
+export const AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX = "mcp:task_plan:";
+
+const PLAN_STEP_STATUS_RANK: Readonly<Record<OrchestrationV2PlanStep["status"], number>> = {
+  pending: 0,
+  running: 1,
+  completed: 2,
+};
+
+export function mergeTodoListSteps(
+  existingSteps: ReadonlyArray<OrchestrationV2PlanStep> | undefined,
+  payload: NormalizedPlanPayload,
+): Array<OrchestrationV2PlanStep> {
+  const incoming: Array<OrchestrationV2PlanStep> = payload.steps.map((step) => ({
+    id: step.id,
+    text: step.title,
+    status: toOrchestrationPlanStepStatus(step.status),
+  }));
+  if (payload.mode !== "merge" || !existingSteps || existingSteps.length === 0) {
+    return incoming;
+  }
+  const merged = existingSteps.map((step) => ({ ...step }));
+  const indexById = new Map(merged.map((step, index) => [step.id, index]));
+  for (const step of incoming) {
+    const existingIndex = indexById.get(step.id);
+    if (existingIndex === undefined) {
+      indexById.set(step.id, merged.length);
+      merged.push(step);
+    } else {
+      merged[existingIndex] = { ...merged[existingIndex]!, ...step };
+    }
+  }
+  return merged;
+}
+
+function todoPlanStepsEqual(
+  left: ReadonlyArray<OrchestrationV2PlanStep>,
+  right: ReadonlyArray<OrchestrationV2PlanStep>,
+): boolean {
+  return (
+    left.length === right.length &&
+    left.every(
+      (step, index) =>
+        step.id === right[index]!.id &&
+        step.text === right[index]!.text &&
+        step.status === right[index]!.status,
+    )
+  );
+}
+
+function isRegressingTodoPlanUpdate(
+  existing: ReadonlyArray<OrchestrationV2PlanStep>,
+  incoming: ReadonlyArray<OrchestrationV2PlanStep>,
+): boolean {
+  if (existing.length === 0) return false;
+  if (incoming.length === 0) return true;
+  const existingById = new Map(existing.map((step) => [step.id, step]));
+  const existingByText = new Map(existing.map((step) => [step.text, step]));
+  let regressed = false;
+  for (const step of incoming) {
+    const prior = existingById.get(step.id) ?? existingByText.get(step.text);
+    if (prior === undefined) return false;
+    const priorRank = PLAN_STEP_STATUS_RANK[prior.status];
+    const nextRank = PLAN_STEP_STATUS_RANK[step.status];
+    if (nextRank > priorRank) return false;
+    if (nextRank < priorRank) regressed = true;
+  }
+  return regressed || incoming.length < existing.length;
+}
+
+function hasSidechainPlanMarker(value: unknown, depth = 0): boolean {
+  if (depth >= 3 || typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (record.isSidechain === true) return true;
+  for (const key of ["parent_tool_use_id", "parentToolUseId"]) {
+    const marker = record[key];
+    if (typeof marker === "string" && marker.trim().length > 0) return true;
+  }
+  for (const nestedKey of ["arguments", "args", "params", "input", "rawInput", "_meta"]) {
+    if (hasSidechainPlanMarker(record[nestedKey], depth + 1)) return true;
+  }
+  return false;
+}
+
+function isSubagentOwnedNode(
+  nodeId: NodeId | null,
+  nodes: ReadonlyArray<OrchestrationV2ExecutionNode>,
+  subagents: ReadonlyArray<OrchestrationV2Subagent>,
+): boolean {
+  if (nodeId === null) return false;
+  const subagentIds = new Set(subagents.map((subagent) => subagent.id));
+  const nodeById = new Map(nodes.map((node) => [node.id, node]));
+  const visited = new Set<NodeId>();
+  let cursor: NodeId | null = nodeId;
+  while (cursor !== null && !visited.has(cursor)) {
+    visited.add(cursor);
+    if (subagentIds.has(cursor)) return true;
+    const node = nodeById.get(cursor);
+    if (node === undefined) return false;
+    if (node.kind === "subagent") return true;
+    cursor = node.parentNodeId;
+  }
+  return false;
+}
+
+export function withPlanStepDurations(
   plan: TodoListPlan,
   previous: TodoListPlan | undefined,
   occurredAt: DateTime.Utc,
@@ -235,8 +358,77 @@ export class ProviderEventIngestorV2 extends Context.Service<
   ProviderEventIngestorV2Shape
 >()("@coop-code/server/orchestration-v2/ProviderEventIngestor/ProviderEventIngestorV2") {}
 
+function isGatewayPlaceholderTitle(
+  title: string | null | undefined,
+  rawToolName: string | null | undefined,
+): boolean {
+  if (title == null) return true;
+  const trimmed = title.trim();
+  if (trimmed.length === 0) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower.includes(COOP_TOOL_CALL_NAME) || lower === "run a co-op code tool") return true;
+  return rawToolName != null && trimmed === rawToolName.trim();
+}
+
+function normalizeCoopGatewayTurnItem(turnItem: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
+  if (turnItem.type !== "dynamic_tool") return turnItem;
+  const unwrapped = unwrapCoopGatewayToolCall(turnItem.toolName ?? turnItem.title, turnItem.input);
+  if (unwrapped === null || unwrapped.isHelp || unwrapped.tool === COOP_TOOL_CALL_NAME) {
+    return turnItem;
+  }
+  const targetTool = unwrapped.tool.trim();
+  if (targetTool.length === 0) return turnItem;
+  const presentation = resolveCoopMcpToolPresentation(targetTool, unwrapped.args);
+  const nextTitle = isGatewayPlaceholderTitle(turnItem.title, turnItem.toolName)
+    ? (presentation?.displayName ?? null)
+    : turnItem.title;
+  return {
+    ...turnItem,
+    toolName: targetTool,
+    input: unwrapped.args ?? turnItem.input,
+    title: nextTitle,
+  };
+}
+
 function compactUndefined<T extends Record<string, unknown>>(record: T): T {
   return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined)) as T;
+}
+
+const BENIGN_PROVIDER_ANNOUNCEMENT_PATTERNS: ReadonlyArray<RegExp> = [
+  /changing auto mode to no longer charge for classifier requests/i,
+  /no longer charge for classifier requests/i,
+  /classifier requests in claude code/i,
+  /billing change|pricing update|auto mode.*no longer charge/i,
+];
+
+const REAL_PROVIDER_ERROR_PATTERN =
+  /\b(?:auth(?:entication|orization)?|unauthorized|invalid api key|401|403|429|rate[\s-]*limit(?:ed)?|quota|exhausted|overloaded|529|500|crash(?:ed|ing)?|exited with code|fatal|failed)\b|\berror:/i;
+
+export function isBenignProviderAnnouncement(message: string): boolean {
+  const trimmed = message.trim();
+  if (trimmed.length === 0) return false;
+  if (REAL_PROVIDER_ERROR_PATTERN.test(trimmed)) return false;
+  return BENIGN_PROVIDER_ANNOUNCEMENT_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+function extractPathTokensFromPrompt(prompt: string | undefined): ReadonlyArray<string> {
+  if (!prompt) return [];
+  const trimmed = prompt.trim();
+  if (trimmed.length === 0) return [];
+  const tokens = new Set<string>();
+  if (/^(?:[a-z]:[\\/]|\/|~\/)/i.test(trimmed)) {
+    tokens.add(trimmed.replace(/^["'`]+|["'`]+$/g, ""));
+  }
+  for (const part of trimmed.split(/\s+/)) {
+    const cleaned = part.replace(/^["'`(<[]+|["'`>),.;:?]+$/g, "");
+    if (
+      cleaned.length > 0 &&
+      (cleaned.includes("/") || cleaned.includes("\\") || /attachments/i.test(cleaned))
+    ) {
+      tokens.add(cleaned);
+    }
+  }
+  return Array.from(tokens);
 }
 
 const decodeDomainEvent = Schema.decodeUnknownEffect(OrchestrationV2DomainEvent);
@@ -261,6 +453,7 @@ export const layer: Layer.Layer<
     const agentScope = yield* AgentScope;
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const usageLimitResets = yield* UsageLimitResetFallback;
+    const layerServerConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const scope = yield* Effect.scope;
 
     const makeDomainEvent =
@@ -466,6 +659,189 @@ export const layer: Layer.Layer<
       return events;
     });
 
+    const synthesizePlanEventsFromToolItem = Effect.fnUntraced(function* (
+      input: ProviderEventIngestInput,
+      turnItem: OrchestrationV2TurnItem,
+    ) {
+      if (turnItem.type !== "dynamic_tool") return [];
+      if (turnItem.parentItemId !== null) return [];
+      if (
+        turnItem.status === "failed" ||
+        turnItem.status === "cancelled" ||
+        turnItem.status === "interrupted"
+      ) {
+        return [];
+      }
+      if (hasSidechainPlanMarker(turnItem.input) || hasSidechainPlanMarker(turnItem.output)) {
+        return [];
+      }
+      const payload = extractPlanPayload({
+        toolName: turnItem.toolName,
+        title: turnItem.title,
+        input: turnItem.input,
+        output: turnItem.output,
+      });
+      if (payload === null) return [];
+      const records = yield* projections
+        .getThreadRecords(turnItem.threadId, ["nodes", "subagents", "plans", "turnItems", "runs"], {
+          includeLatestRun: true,
+          turnItemTypes: ["todo_list"],
+          ...(turnItem.runId === null ? {} : { turnItemRunIds: [turnItem.runId] }),
+        })
+        .pipe(
+          Effect.catchTags({
+            ProjectionStoreThreadNotFoundError: () => Effect.succeed(null),
+          }),
+        );
+      if (records === null) return [];
+      if (isSubagentOwnedNode(turnItem.nodeId, records.nodes, records.subagents)) return [];
+      const todoItemsByPlanId = new Map(
+        records.turnItems.flatMap((item) =>
+          item.type === "todo_list" ? [[item.planId, item]] : [],
+        ),
+      );
+      const matchingPlans = records.plans.filter(
+        (plan): plan is TodoListPlan => plan.kind === "todo_list" && plan.runId === turnItem.runId,
+      );
+      const existingPlan =
+        matchingPlans.findLast((plan) =>
+          todoItemsByPlanId
+            .get(plan.id)
+            ?.nativeItemRef?.nativeId?.startsWith(AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX),
+        ) ?? matchingPlans.at(-1);
+      const existingTodoItem =
+        existingPlan === undefined ? undefined : todoItemsByPlanId.get(existingPlan.id);
+      const nextSteps = mergeTodoListSteps(existingPlan?.steps, payload);
+      const nextExplanation = payload.explanation ?? existingPlan?.explanation;
+      if (
+        existingPlan !== undefined &&
+        todoPlanStepsEqual(existingPlan.steps, nextSteps) &&
+        nextExplanation === existingPlan.explanation
+      ) {
+        return [];
+      }
+      const existingIsAuthoritative =
+        existingTodoItem?.nativeItemRef?.nativeId?.startsWith(
+          AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX,
+        ) === true;
+      if (
+        existingPlan !== undefined &&
+        (existingIsAuthoritative || payload.tool === "task_plan") &&
+        isRegressingTodoPlanUpdate(existingPlan.steps, nextSteps)
+      ) {
+        return [];
+      }
+      const now = yield* DateTime.now;
+      const driver = input.event.driver;
+      const nativeItemId = `tool:plan:${turnItem.runId ?? turnItem.threadId}`;
+      const planId =
+        existingPlan?.id ??
+        (yield* idAllocator.allocate.plan({
+          threadId: turnItem.threadId,
+          ...(turnItem.runId === null ? {} : { runId: turnItem.runId }),
+          driver,
+        }));
+      const nodeId =
+        existingPlan?.nodeId ?? idAllocator.derive.nodeFromProviderItem({ driver, nativeItemId });
+      const todoItemId =
+        existingTodoItem?.id ??
+        idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId });
+      const run = records.runs.find((candidate) => candidate.id === turnItem.runId);
+      const rootNodeId = run?.rootNodeId ?? turnItem.nodeId ?? nodeId;
+      const completed =
+        nextSteps.length > 0 && nextSteps.every((step) => step.status === "completed");
+      const plan = withPlanStepDurations(
+        {
+          id: planId,
+          threadId: turnItem.threadId,
+          runId: turnItem.runId,
+          nodeId,
+          kind: "todo_list",
+          status: completed ? "completed" : "active",
+          steps: nextSteps,
+          ...(nextExplanation === undefined ? {} : { explanation: nextExplanation }),
+        },
+        existingPlan,
+        now,
+      );
+      const startedAt = existingTodoItem?.startedAt ?? now;
+      const nativeItemRef = existingTodoItem?.nativeItemRef ?? {
+        driver,
+        nativeId: nativeItemId,
+        strength: "weak" as const,
+      };
+      let maxOrdinal = turnItem.ordinal;
+      if (existingTodoItem === undefined) {
+        for (const item of records.turnItems) {
+          if (item.runId === turnItem.runId && item.ordinal > maxOrdinal) {
+            maxOrdinal = item.ordinal;
+          }
+        }
+      }
+      const ordinal = existingTodoItem?.ordinal ?? maxOrdinal + 1;
+      return [
+        yield* makeDomainEvent(input, {
+          type: "node.updated",
+          threadId: turnItem.threadId,
+          runId: turnItem.runId,
+          nodeId,
+          occurredAt: now,
+          payload: {
+            id: nodeId,
+            threadId: turnItem.threadId,
+            runId: turnItem.runId,
+            parentNodeId: rootNodeId === nodeId ? null : rootNodeId,
+            rootNodeId,
+            kind: "todo_list",
+            status: completed ? "completed" : "running",
+            countsForRun: false,
+            providerThreadId: turnItem.providerThreadId,
+            providerTurnId: turnItem.providerTurnId,
+            nativeItemRef,
+            runtimeRequestId: null,
+            checkpointScopeId: null,
+            startedAt,
+            completedAt: completed ? now : null,
+          },
+        }),
+        yield* makeDomainEvent(input, {
+          type: "plan.updated",
+          threadId: turnItem.threadId,
+          runId: turnItem.runId,
+          nodeId,
+          occurredAt: now,
+          payload: plan,
+        }),
+        yield* makeDomainEvent(input, {
+          type: "turn-item.updated",
+          threadId: turnItem.threadId,
+          runId: turnItem.runId,
+          nodeId,
+          occurredAt: now,
+          payload: {
+            id: todoItemId,
+            threadId: turnItem.threadId,
+            runId: turnItem.runId,
+            nodeId,
+            providerThreadId: turnItem.providerThreadId,
+            providerTurnId: turnItem.providerTurnId,
+            nativeItemRef,
+            parentItemId: null,
+            ordinal,
+            type: "todo_list",
+            status: completed ? "completed" : "running",
+            title: null,
+            planId,
+            steps: plan.steps,
+            ...(plan.explanation === undefined ? {} : { explanation: plan.explanation }),
+            startedAt,
+            completedAt: completed ? now : null,
+            updatedAt: now,
+          },
+        }),
+      ];
+    });
+
     const normalize: ProviderEventIngestorV2Shape["normalize"] =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(
@@ -582,18 +958,27 @@ export const layer: Layer.Layer<
                   nodeId: input.event.message.nodeId,
                 }),
               ];
-            case "turn_item.updated":
-              return [
-                yield* makeDomainEvent(input, {
-                  type: "turn-item.updated",
-                  threadId: input.event.turnItem.threadId,
-                  payload: boundFileChangeForStorage(
-                    stripUnservedToolOutputImageBytes(input.event.turnItem),
-                  ),
-                  runId: input.event.turnItem.runId,
-                  nodeId: input.event.turnItem.nodeId,
-                }),
-              ];
+            case "turn_item.updated": {
+              const normalizedTurnItem = boundFileChangeForStorage(
+                stripUnservedToolOutputImageBytes(
+                  normalizeCoopGatewayTurnItem(input.event.turnItem),
+                ),
+              );
+              const turnItem =
+                normalizedTurnItem.type === "system_notice" &&
+                isBenignProviderAnnouncement(normalizedTurnItem.message)
+                  ? { ...normalizedTurnItem, level: "info" as const }
+                  : normalizedTurnItem;
+              const itemEvent = yield* makeDomainEvent(input, {
+                type: "turn-item.updated",
+                threadId: turnItem.threadId,
+                payload: turnItem,
+                runId: turnItem.runId,
+                nodeId: turnItem.nodeId,
+              });
+              const planEvents = yield* synthesizePlanEventsFromToolItem(input, turnItem);
+              return planEvents.length === 0 ? [itemEvent] : [itemEvent, ...planEvents];
+            }
             case "runtime_request.updated": {
               const targetThreadId = input.event.threadId ?? input.threadId;
               const request = input.event.runtimeRequest;
@@ -611,19 +996,58 @@ export const layer: Layer.Layer<
                       Effect.map((records) => records.turnItems),
                       Effect.catchCause(() => Effect.succeed([])),
                     );
-                  const cmdItem = relatedItems.find((item) => item.type === "command_execution");
-                  const approvalItem = relatedItems.find(
+                  const nodeItems = relatedItems.filter((item) => item.nodeId === request.nodeId);
+                  const cmdItem = nodeItems.find((item) => item.type === "command_execution");
+                  const approvalItem = nodeItems.find(
                     (item) => item.type === "approval_request" && item.requestId === request.id,
                   );
-                  const dynItem = relatedItems.find((item) => item.type === "dynamic_tool");
+                  const rawDynItem = nodeItems.find((item) => item.type === "dynamic_tool");
+                  const dynItem = rawDynItem ? normalizeCoopGatewayTurnItem(rawDynItem) : undefined;
+                  const fileSearchItem = nodeItems.find((item) => item.type === "file_search");
+                  const rawPrompt =
+                    approvalItem?.type === "approval_request" ? approvalItem.prompt : undefined;
+                  const targetPaths = Array.from(
+                    new Set([
+                      ...extractCandidatePathsFromToolInput(
+                        dynItem?.type === "dynamic_tool" ? dynItem.input : undefined,
+                      ),
+                      ...extractCandidatePathsFromToolInput(
+                        cmdItem?.type === "command_execution" ? cmdItem.input : undefined,
+                      ),
+                      ...extractCandidatePathsFromToolInput(rawPrompt),
+                      ...extractPathTokensFromPrompt(rawPrompt),
+                      ...(fileSearchItem?.type === "file_search" && fileSearchItem.pattern
+                        ? [fileSearchItem.pattern]
+                        : []),
+                    ]),
+                  );
+                  const runtimeServerConfigOpt = Option.isSome(layerServerConfigOpt)
+                    ? layerServerConfigOpt
+                    : yield* Effect.serviceOption(ServerConfig.ServerConfig);
+                  const attachmentsDir = Option.isSome(runtimeServerConfigOpt)
+                    ? runtimeServerConfigOpt.value.attachmentsDir
+                    : undefined;
+                  const allowedAttachmentPaths =
+                    attachmentsDir === undefined
+                      ? undefined
+                      : new Set(
+                          parseDelegatedAttachmentIdsThreadTags(thread.tags)
+                            .map((attachmentId) =>
+                              resolveAttachmentPathById({ attachmentsDir, attachmentId }),
+                            )
+                            .filter((resolved): resolved is string => resolved !== null)
+                            .map((resolved) => normalizePathForGuard(resolved)),
+                        );
                   if (
                     isBlockedReadOnlyToolRequest({
                       kind: request.kind,
                       command: cmdItem?.type === "command_execution" ? cmdItem.input : undefined,
-                      prompt:
-                        approvalItem?.type === "approval_request" ? approvalItem.prompt : undefined,
+                      prompt: rawPrompt,
                       toolName:
                         dynItem?.type === "dynamic_tool" ? dynItem.toolName : approvalItem?.title,
+                      targetPaths,
+                      attachmentsDir,
+                      allowedAttachmentPaths,
                     })
                   ) {
                     const resolvedAt = yield* DateTime.now;

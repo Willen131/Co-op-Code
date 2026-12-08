@@ -32,7 +32,11 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
-import { withTurnStartReservation, withWorkspaceLease } from "../workspace/workspaceLease.ts";
+import {
+  withCheckpointRestoreReservation,
+  withTurnStartReservation,
+  withWorkspaceLease,
+} from "../workspace/workspaceLease.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import { resolveCodexRollbackTurnCount } from "./Adapters/CodexAdapterV2.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -908,4 +912,53 @@ it.layer(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMe
         }),
     );
   },
+);
+
+it.effect("acquires a waiting restore reservation ahead of newly arriving turn starts", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "coop-restore-fairness-" });
+    const canonicalCwd = yield* fileSystem.realPath(cwd);
+    const syncFs = {
+      ...fileSystem,
+      realPath: (target: string) => Effect.succeed(target === cwd ? canonicalCwd : target),
+    } as FileSystem.FileSystem;
+    const firstTurnEntered = yield* Deferred.make<void>();
+    const releaseFirstTurn = yield* Deferred.make<void>();
+    const order: Array<string> = [];
+
+    const firstTurn = yield* withTurnStartReservation(
+      syncFs,
+      path,
+      cwd,
+      Deferred.succeed(firstTurnEntered, undefined).pipe(
+        Effect.andThen(Deferred.await(releaseFirstTurn)),
+        Effect.andThen(Effect.sync(() => order.push("turn-1-exit"))),
+      ),
+    ).pipe(Effect.forkChild);
+    yield* Deferred.await(firstTurnEntered);
+
+    const restoreFiber = yield* withCheckpointRestoreReservation(
+      syncFs,
+      path,
+      cwd,
+      Effect.sync(() => order.push("restore")),
+    ).pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+
+    const secondTurn = yield* withTurnStartReservation(
+      syncFs,
+      path,
+      cwd,
+      Effect.sync(() => order.push("turn-2")),
+    ).pipe(Effect.forkChild);
+    yield* Effect.yieldNow;
+
+    yield* Deferred.succeed(releaseFirstTurn, undefined);
+    yield* Fiber.join(firstTurn);
+    yield* Fiber.join(restoreFiber);
+    yield* Fiber.join(secondTurn);
+    assert.deepEqual(order, ["turn-1-exit", "restore", "turn-2"]);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );

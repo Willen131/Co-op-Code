@@ -301,3 +301,39 @@ it.effect("inherited history stops at a missing fork ancestor", () =>
     assert.deepEqual(items, []);
   }),
 );
+
+it.layer(layerTest)("ContextHandoffService relay diff baseline", (it) => {
+  it.effect("includes [Relay Diff Baseline] when relayOriginBaseCommit is provided", () =>
+    Effect.gen(function* () {
+      const service = yield* ContextHandoffService.ContextHandoffServiceV2;
+      const baseInput = {
+        threadId: ThreadId.make("thread:relay-hop-2"),
+        targetRunId: RunId.make("run:relay-hop-2"),
+        transferId: null,
+        fromProviderThreadIds: [ProviderThreadId.make("provider-thread:hop-1")],
+        toProviderThreadId: ProviderThreadId.make("provider-thread:hop-2"),
+        fromProviderInstanceId: ProviderInstanceId.make("codex"),
+        toProviderInstanceId: ProviderInstanceId.make("codex"),
+        coveredRunOrdinals: { from: 1, to: 1 },
+        strategy: "full_thread_summary" as const,
+        items: [
+          importedItem({ role: "assistant", id: "hop1-out", text: "Done part 1.", ordinal: 1 }),
+        ],
+        createdAt: DateTime.makeUnsafe("2026-01-02T00:00:00.000Z"),
+      };
+
+      const withAnchor = yield* service.prepareProviderHandoff({
+        ...baseInput,
+        relayOriginBaseCommit: "abc1234def5678",
+        relayOriginDirtySummary: "M apps/server/src/a.ts",
+      });
+      assert.include(withAnchor.summaryText, "[Relay Diff Baseline]");
+      assert.include(withAnchor.summaryText, "abc1234def5678");
+      assert.include(withAnchor.summaryText, "M apps/server/src/a.ts");
+      assert.include(withAnchor.summaryText, "Done part 1.");
+
+      const withoutAnchor = yield* service.prepareProviderHandoff(baseInput);
+      assert.notInclude(withoutAnchor.summaryText, "[Relay Diff Baseline]");
+    }),
+  );
+});

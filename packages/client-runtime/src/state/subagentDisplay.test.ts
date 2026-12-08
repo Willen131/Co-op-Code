@@ -1,6 +1,11 @@
+import { ProviderDriverKind } from "@coop-code/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { subagentCardDetail, subagentDetailPreview } from "./subagentDisplay.js";
+import {
+  resolveSubagentMetadata,
+  subagentCardDetail,
+  subagentDetailPreview,
+} from "./subagentDisplay.js";
 
 describe("subagentDetailPreview", () => {
   it("prefers progress for live work and results for settled work", () => {
@@ -48,5 +53,36 @@ describe("subagentCardDetail", () => {
     ["[report](outputs/report\\(final.md)", "report"],
   ])("strips image and link markup from %s", (detail, expected) => {
     expect(subagentCardDetail(detail)).toBe(expected);
+  });
+});
+
+describe("resolveSubagentMetadata", () => {
+  it.each([
+    ["Anthropic", "Anthropic: Claude Opus", "Claude Opus"],
+    ["anthropic", "Anthropic / Claude Opus", "Claude Opus"],
+    ["OpenAI", "OpenAI - GPT-5", "GPT-5"],
+    ["OpenAI", "OpenAI.GPT-5", "GPT-5"],
+    ["OpenAI", "OpenAI GPT-5", "GPT-5"],
+    ["C++", "C++: Tool", "Tool"],
+    ["OpenAI", "OpenAIGPT-5", "OpenAIGPT-5"],
+    ["OpenAI", "OpenAI:   ", "OpenAI:   "],
+  ])("strips leading qualifier %s from %s -> %s", (subProvider, name, expectedLabel) => {
+    const result = resolveSubagentMetadata({
+      model: "custom/model",
+      provider: {
+        driver: ProviderDriverKind.make("opencode"),
+        models: [
+          {
+            slug: "custom/model",
+            name,
+            shortName: name,
+            subProvider,
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+      },
+    });
+    expect(result.modelLabel).toBe(expectedLabel);
   });
 });

@@ -9,6 +9,7 @@ import type { OpencodeClient, ToolPart } from "@opencode-ai/sdk/v2";
 import { toolOutputImages } from "@coop-code/shared/toolOutput";
 import {
   CheckpointId,
+  EnvironmentId,
   NodeId,
   ProjectId,
   ProviderInstanceId,
@@ -5395,4 +5396,133 @@ it.effect("refuses a session on a server version the policy rates broken", () =>
       McpProviderSessions.layer,
     ]),
   ),
+);
+
+it.effect(
+  "re-mounts thread-scoped coop-code MCP session when starting a turn for another thread",
+  () =>
+    Effect.gen(function* () {
+      const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+      const threadA = ThreadId.make("thread-opencode-mcp-rebind");
+      const threadB = ThreadId.make("thread-opencode-mcp-b");
+      const addedMcp: Array<{ readonly url: string; readonly auth: string }> = [];
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("env-opencode"),
+        threadId: threadA,
+        providerSessionId: "sess-a",
+        providerInstanceId: ProviderInstanceId.make("opencode-mcp-rebind"),
+        endpoint: "http://127.0.0.1:4200/mcp/a",
+        authorizationHeader: "Bearer opencode-a",
+        browserToolsAvailable: false,
+      });
+      yield* mcpSessions.set({
+        environmentId: EnvironmentId.make("env-opencode"),
+        threadId: threadB,
+        providerSessionId: "sess-b",
+        providerInstanceId: ProviderInstanceId.make("opencode-mcp-rebind"),
+        endpoint: "http://127.0.0.1:4200/mcp/b",
+        authorizationHeader: "Bearer opencode-b",
+        browserToolsAvailable: false,
+      });
+      const nativeEvents = asyncEventStream();
+      const harness = yield* makeOpenCodeRuntimeHarness(
+        "mcp-rebind",
+        "native-opencode-mcp-rebind",
+        {
+          event: {
+            subscribe: async (_input: unknown, options: { signal?: AbortSignal }) => {
+              options.signal?.addEventListener("abort", () => nativeEvents.close(), { once: true });
+              return { stream: nativeEvents.stream };
+            },
+          },
+          session: {
+            create: async () => ({
+              data: { id: "native-opencode-mcp-rebind", time: { created: 1, updated: 1 } },
+            }),
+            promptAsync: async () => ({ data: true }),
+            abort: async () => ({ data: true }),
+          },
+          mcp: {
+            add: async (input: { config: { url: string; headers: { Authorization: string } } }) => {
+              addedMcp.push({
+                url: input.config.url,
+                auth: input.config.headers.Authorization,
+              });
+              return { data: true };
+            },
+          },
+        },
+        {},
+        { exitCode: Effect.never },
+      );
+      assert.deepEqual(addedMcp, [
+        { url: "http://127.0.0.1:4200/mcp/a", auth: "Bearer opencode-a" },
+      ]);
+      const now = yield* DateTime.now;
+      const modelSelection = {
+        instanceId: ProviderInstanceId.make("opencode-mcp-rebind"),
+        model: "anthropic/claude-sonnet",
+        options: [],
+      };
+      const policy = runtimePolicy("full-access", { cwd: "/workspace" });
+      yield* harness.runtime.startTurn({
+        threadId: threadB,
+        runId: RunId.make("run-mcp-b"),
+        attemptId: RunAttemptId.make("attempt-mcp-b"),
+        rootNodeId: NodeId.make("root-mcp-b"),
+        providerThread: harness.providerThread,
+        providerTurnOrdinal: 2,
+        runOrdinal: 2,
+        appThread: {
+          id: threadB,
+          projectId: ProjectId.make("project-opencode-mcp"),
+          title: "Thread B",
+          createdBy: "user",
+          creationSource: "web",
+          providerInstanceId: modelSelection.instanceId,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          branchPullRequest: null,
+          activeOrderKey: null,
+          activeProviderThreadId: harness.providerThread.id,
+          lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadB },
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+          archivedAt: null,
+          deletedAt: null,
+          settledAt: null,
+          settledOverride: null,
+          lastVisitedAt: null,
+          snoozedUntil: null,
+          pinnedAt: null,
+          pinOrderKey: null,
+          tags: [],
+        },
+        modelSelection,
+        runtimePolicy: policy,
+        message: {
+          messageId: MessageId.make("msg-mcp-b"),
+          text: "Run on thread B",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      assert.deepEqual(addedMcp, [
+        { url: "http://127.0.0.1:4200/mcp/a", auth: "Bearer opencode-a" },
+        { url: "http://127.0.0.1:4200/mcp/b", auth: "Bearer opencode-b" },
+      ]);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([
+        NodeServices.layer,
+        TestProviderHost.layer().pipe(Layer.provide(NodeServices.layer)),
+        IdAllocator.layer,
+        McpProviderSessions.layer,
+      ]),
+    ),
 );

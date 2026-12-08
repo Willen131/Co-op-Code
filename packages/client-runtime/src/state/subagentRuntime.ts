@@ -96,7 +96,11 @@ export function isActiveSubagentStatus(status: RuntimeSubagentStatus): boolean {
 }
 
 export function isLiveSubagentTurnItem(item: OrchestrationV2TurnItem): boolean {
-  return item.type === "subagent" && isOrchestrationV2WorkActive(item.status);
+  return (
+    item.type === "subagent" &&
+    isOrchestrationV2WorkActive(item.status) &&
+    item.completedAt === null
+  );
 }
 
 export function waitingOnSubagentsLabel(count: number, resolve: MFunctionType = mFallback): string {

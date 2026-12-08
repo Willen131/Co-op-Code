@@ -79,6 +79,33 @@ it("keeps draft previews current through edits, promotion and removal", async ()
     initial.setPrompt(nextDraftId, "Next draft preview");
   });
   await expect.element(row).toHaveAccessibleName("Next draft preview, Unsent draft");
+
+  await screen.rerender(
+    <Profiler id="draft-block" onRender={onRender}>
+      <ul>
+        <SidebarDraftBlock
+          projectByKey={new Map()}
+          projectDisplayNameByKey={new Map()}
+          scopedProjectKeys={null}
+          routeDraftId={nextDraftId}
+          onNavigateToDraft={vi.fn()}
+          onDraftContextMenu={vi.fn()}
+        />
+      </ul>
+    </Profiler>,
+  );
+  await expect.element(row).toHaveAccessibleName("Next draft preview, Unsent draft");
+  const rendersWhileActiveDraft = onRender.mock.calls.length;
+  await act(() => initial.setPrompt(nextDraftId, "Typing live in active draft"));
+  expect(onRender).toHaveBeenCalledTimes(rendersWhileActiveDraft);
+  await expect.element(row).toHaveAccessibleName("Next draft preview, Unsent draft");
+
   await act(() => initial.clearDraftThread(nextDraftId));
   await expect.element(row).not.toBeInTheDocument();
+
+  const rendersWhenEmpty = onRender.mock.calls.length;
+  await act(() =>
+    initial.setPrompt(scopeThreadRef(environmentId, ThreadId.make("other-2")), "Idle typing"),
+  );
+  expect(onRender).toHaveBeenCalledTimes(rendersWhenEmpty);
 });

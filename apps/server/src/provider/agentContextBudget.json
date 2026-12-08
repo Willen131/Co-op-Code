@@ -1,5 +1,7 @@
 {
   "claudeSystemAppendBytes": 7147,
   "codexAdditionalContextBytes": 8537,
-  "mcpToolListJsonBytes": 57803
+  "defaultSmartMcpToolListJsonBytes": 7964,
+  "readOnlyLeafMcpToolListJsonBytes": 962,
+  "fullCatalogMcpToolListJsonBytes": 57435
 }

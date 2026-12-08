@@ -194,12 +194,25 @@ const applyAnnotationTheme = (
   }
 };
 
+// Capture intrinsics before guest page scripts can monkey-patch globals in contextIsolation:false.
+const sendGuestIpc =
+  typeof ipcRenderer?.send === "function"
+    ? ipcRenderer.send.bind(ipcRenderer)
+    : (channel: string, ...args: unknown[]) => ipcRenderer.send(channel, ...args);
+const sendGuestHostIpc =
+  typeof ipcRenderer?.sendToHost === "function"
+    ? ipcRenderer.sendToHost.bind(ipcRenderer)
+    : (channel: string, ...args: unknown[]) => ipcRenderer.sendToHost(channel, ...args);
+const scheduleGuestTimeout =
+  typeof window?.setTimeout === "function" ? window.setTimeout.bind(window) : setTimeout;
+const isGuestFunctionKey = RegExp.prototype.test.bind(/^F(?:[1-9]|1[0-2])$/u);
+
 const reportHumanPointerInput = (event: PointerEvent): void => {
   if (!event.isTrusted) return;
   // The guest does not always take focus on a click, so the host's webview
   // `focus` event can't be relied on to dismiss open menus and popovers.
-  ipcRenderer.sendToHost(POINTER_DOWN_HOST_CHANNEL);
-  ipcRenderer.send(HUMAN_INPUT_CHANNEL, {
+  sendGuestHostIpc(POINTER_DOWN_HOST_CHANNEL);
+  sendGuestIpc(HUMAN_INPUT_CHANNEL, {
     kind: "pointer",
     x: event.clientX,
     y: event.clientY,
@@ -209,7 +222,7 @@ const reportHumanPointerInput = (event: PointerEvent): void => {
 
 const reportHumanKeyInput = (event: KeyboardEvent): void => {
   if (!event.isTrusted) return;
-  ipcRenderer.send(HUMAN_INPUT_CHANNEL, {
+  sendGuestIpc(HUMAN_INPUT_CHANNEL, {
     kind: "key",
     key: event.key,
     code: event.code,
@@ -223,10 +236,10 @@ window.addEventListener("keydown", reportHumanKeyInput, true);
 // listener call preventDefault before the host is told the key went unhandled.
 const reportUnhandledShortcut = (event: KeyboardEvent): void => {
   if (!event.isTrusted || event.repeat || event.isComposing) return;
-  if (!event.metaKey && !event.ctrlKey && !event.altKey && !/^F\d{1,2}$/u.test(event.key)) return;
-  setTimeout(() => {
+  if (!event.metaKey && !event.ctrlKey && !event.altKey && !isGuestFunctionKey(event.key)) return;
+  scheduleGuestTimeout(() => {
     if (event.defaultPrevented) return;
-    ipcRenderer.send(PAGE_UNHANDLED_SHORTCUT_CHANNEL, {
+    sendGuestIpc(PAGE_UNHANDLED_SHORTCUT_CHANNEL, {
       key: event.key,
       code: event.code,
       metaKey: event.metaKey,

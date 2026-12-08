@@ -18,6 +18,7 @@ import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -48,6 +49,32 @@ export interface SettlementPullRequest {
 
 const DAY_MS = 24 * 60 * 60 * 1_000;
 const QUEUED_TURN_START_GRACE_MS = 2 * 60 * 1_000;
+const MAX_TRACKED_SETTLE_THREADS = 4_096;
+
+function addBoundedThreadId(set: Set<ThreadId>, value: ThreadId, limit: number): void {
+  if (set.has(value)) set.delete(value);
+  set.add(value);
+  while (set.size > limit) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
+function setBoundedThreadTimestamp(
+  map: Map<ThreadId, number>,
+  key: ThreadId,
+  value: number,
+  limit: number,
+): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 function toMillis(value: DateTime.Utc | null | undefined): number | null {
   return value == null ? null : DateTime.toEpochMillis(value);
@@ -742,6 +769,13 @@ export const make = Effect.gen(function* () {
     Effect.sync(() => threadSweepStates.set(threadId, "running")).pipe(
       Effect.andThen(runSweep(null, threadId)),
       threadSweepSlots.withPermits(1),
+      Effect.onExit((exit) =>
+        Exit.isFailure(exit)
+          ? Effect.sync(() => {
+              threadSweepStates.delete(threadId);
+            })
+          : Effect.void,
+      ),
       Effect.andThen(
         Effect.suspend(() => {
           if (threadSweepStates.get(threadId) === "rerun") return sweepThread(threadId);
@@ -792,7 +826,12 @@ export const make = Effect.gen(function* () {
         trigger: "settle",
         observeCompletion: {},
       });
-      settleActionRunAt.set(threadId, settledAtMs);
+      setBoundedThreadTimestamp(
+        settleActionRunAt,
+        threadId,
+        settledAtMs,
+        MAX_TRACKED_SETTLE_THREADS,
+      );
       if (run.status === "started" && run.completion) {
         yield* run.completion.pipe(Effect.forkDetach);
       }
@@ -813,9 +852,16 @@ export const make = Effect.gen(function* () {
   const processEvent = (event: OrchestrationV2DomainEvent) => {
     switch (event.type) {
       case "thread.settled":
+        shellClosedThreads.delete(event.threadId);
         return cleanUpSettledThread(event.threadId).pipe(Effect.andThen(enqueueFullSweep()));
       case "thread.archived":
+        shellClosedThreads.delete(event.threadId);
+        settleActionRunAt.delete(event.threadId);
+        return enqueueFullSweep();
       case "thread.deleted":
+        shellClosedThreads.delete(event.threadId);
+        settleActionRunAt.delete(event.threadId);
+        threadSweepStates.delete(event.threadId);
         return enqueueFullSweep();
       case "thread.pull-request-link-updated":
       case "thread.pull-request-synced":
@@ -841,7 +887,7 @@ export const make = Effect.gen(function* () {
             (definition) => definition.changeRequestCloseCommand?.test(item.input) === true,
           )
         ) {
-          shellClosedThreads.add(event.threadId);
+          addBoundedThreadId(shellClosedThreads, event.threadId, MAX_TRACKED_SETTLE_THREADS);
         }
         return turnItemUpdateCanEndBackgroundWork(item)
           ? enqueueThread(event.threadId)

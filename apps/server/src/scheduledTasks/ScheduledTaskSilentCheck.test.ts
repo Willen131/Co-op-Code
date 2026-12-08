@@ -12,6 +12,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   RunId,
+  type ScheduledTask,
   ScheduledTaskError,
   THREAD_TAG_READ_ONLY,
   THREAD_TAG_SILENT_ON_PASS,
@@ -432,9 +433,43 @@ describe("GitCommitHeadProbe & GitCommitSilentCheckMonitor", () => {
             hasWorkingTreeChanges: false,
             workingTree: { files: [], insertions: 0, deletions: 0 },
           };
+          const tasksQueue = yield* Queue.unbounded<{
+            readonly tasks: ReadonlyArray<ScheduledTask>;
+          }>();
+          let resolveWorktreeCalls = 0;
+          const baseGitTask = {
+            id: "task-git-1" as never,
+            title: "Git Check",
+            prompt: "Check commit",
+            enabled: true,
+            schedule: { type: "local_event" as const, event: "git.commit" as const },
+            projectId,
+            threadId: null,
+            workspaceStrategy: { type: "root" as const },
+            modelSelection: readOnlyPreset.modelSelection,
+            runtimeMode: "full-access" as const,
+            interactionMode: "default" as const,
+            createdBy: "user" as const,
+            creationSource: "web" as const,
+            createdAt: "2026-12-06T00:00:00.000Z" as never,
+            updatedAt: "2026-12-06T00:00:00.000Z" as never,
+            nextRunAt: null,
+            lastRunAt: null,
+            lastRunStatus: "never" as const,
+            lastRunError: null,
+            runCount: 0,
+            presetId: readOnlyPreset.id,
+            localEventKind: "git.commit" as const,
+            silentOnPass: true,
+            idleDelaySeconds: 60,
+          };
           const monitorDeps = Layer.mergeAll(
             Layer.succeed(GitCommitSilentCheckMonitor.GitCommitHeadProbe, {
-              resolveProjectMainWorktree: () => Effect.succeed(workspaceRoot),
+              resolveProjectMainWorktree: () =>
+                Effect.sync(() => {
+                  resolveWorktreeCalls += 1;
+                  return workspaceRoot;
+                }),
               inspectMainWorktreeHead: () => Ref.get(headRef),
             }),
             Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
@@ -453,39 +488,10 @@ describe("GitCommitHeadProbe & GitCommitSilentCheckMonitor", () => {
             }),
             Layer.mock(ScheduledTaskService.ScheduledTaskService)({
               subscribeList: () =>
-                Stream.make({
-                  tasks: [
-                    {
-                      id: "task-git-1" as never,
-                      title: "Git Check",
-                      prompt: "Check commit",
-                      enabled: true,
-                      schedule: { type: "local_event", event: "git.commit" },
-                      projectId,
-                      threadId: null,
-                      workspaceStrategy: { type: "root" },
-                      modelSelection: readOnlyPreset.modelSelection,
-                      runtimeMode: "full-access",
-                      interactionMode: "default",
-                      createdBy: "user",
-                      creationSource: "web",
-                      createdAt: "2026-12-06T00:00:00.000Z",
-                      updatedAt: "2026-12-06T00:00:00.000Z",
-                      nextRunAt: null,
-                      lastRunAt: null,
-                      lastRunStatus: "never",
-                      lastRunError: null,
-                      runCount: 0,
-                      presetId: readOnlyPreset.id,
-                      localEventKind: "git.commit",
-                      silentOnPass: true,
-                      idleDelaySeconds: 60,
-                    },
-                  ],
-                }).pipe(
-                  Stream.concat(Stream.never),
-                  Stream.ensuring(Deferred.succeed(tasksReleased, undefined)),
-                ),
+                Stream.concat(
+                  Stream.make({ tasks: [baseGitTask] }),
+                  Stream.fromQueue(tasksQueue),
+                ).pipe(Stream.ensuring(Deferred.succeed(tasksReleased, undefined))),
               runLocalEventTask: ({ commitSha }) =>
                 Effect.gen(function* () {
                   checkSeq += 1;
@@ -553,8 +559,17 @@ describe("GitCommitHeadProbe & GitCommitSilentCheckMonitor", () => {
           assert.equal(yield* Queue.size(triggeredQueue), 0);
 
           yield* Ref.set(busyRef, false);
-          yield* Queue.offer(domainEventsQueue, {} as never);
+          // Unrelated domain events must not trigger getShellSnapshot DB queries.
+          for (let i = 0; i < 50; i += 1) {
+            yield* Queue.offer(domainEventsQueue, { type: "message.updated" } as never);
+            yield* Queue.offer(domainEventsQueue, {
+              type: "thread.archived",
+              payload: { projectId: ProjectId.make("project:other") },
+            } as never);
+          }
+          yield* Queue.offer(domainEventsQueue, { type: "run.updated" } as never);
           assert.isFalse(yield* Queue.take(workloadCheckedQueue));
+          assert.equal(yield* Queue.size(workloadCheckedQueue), 0);
           yield* TestClock.adjust("30 seconds");
           yield* Ref.set(headRef, { kind: "commit", branch: "main", commitSha: "sha-2" });
           yield* Queue.offer(branchQueue, { cwd: workspaceRoot, refName: "main" });
@@ -580,6 +595,14 @@ describe("GitCommitHeadProbe & GitCommitSilentCheckMonitor", () => {
           const secondRun = yield* Queue.take(triggeredQueue);
           assert.equal(secondRun.commitSha, "sha-3");
           assert.equal(yield* Ref.get(activeIdleSubscriptions), 0);
+
+          // Repeated task list updates for the already-watched project must not re-resolve worktree.
+          yield* Queue.offer(tasksQueue, { tasks: [baseGitTask] });
+          // Deleting the task while its check thread is running must interrupt that running thread.
+          yield* Queue.offer(tasksQueue, { tasks: [] });
+          assert.equal(yield* Queue.take(interruptedQueue), secondRun.threadId);
+          assert.equal(resolveWorktreeCalls, 1);
+
           yield* Scope.close(monitorScope, Exit.void);
           for (const released of [statusReleased, branchReleased, tasksReleased]) {
             assert.isTrue(yield* Deferred.isDone(released));

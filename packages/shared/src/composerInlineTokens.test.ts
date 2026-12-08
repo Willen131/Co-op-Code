@@ -245,4 +245,25 @@ describe("collectComposerInlineTokens", () => {
       },
     ]);
   });
+
+  it("collects multiple *preset tokens alongside &model and model:<instance>/<slug> tokens", () => {
+    const multiStar = "*vision *scout *reviewer inspect this ";
+    expect(collectComposerInlineTokens(multiStar)).toEqual([
+      { type: "preset", value: "vision", source: "*vision", start: 0, end: 7 },
+      { type: "preset", value: "scout", source: "*scout", start: 8, end: 14 },
+      { type: "preset", value: "reviewer", source: "*reviewer", start: 15, end: 24 },
+    ]);
+
+    const withAmpersandModel = "&gpt-5.4 *vision *scout check layout ";
+    expect(collectComposerInlineTokens(withAmpersandModel)).toEqual([
+      { type: "preset", value: "vision", source: "*vision", start: 9, end: 16 },
+      { type: "preset", value: "scout", source: "*scout", start: 17, end: 23 },
+    ]);
+
+    const withCanonicalModel = `model:codex/gpt-5.4 *vision ${formatComposerPresetMention("scout")} check `;
+    expect(collectComposerInlineTokens(withCanonicalModel)).toEqual([
+      { type: "preset", value: "vision", source: "*vision", start: 20, end: 27 },
+      { type: "preset", value: "scout", source: "preset:scout", start: 28, end: 40 },
+    ]);
+  });
 });

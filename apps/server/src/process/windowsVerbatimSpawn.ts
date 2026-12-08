@@ -20,10 +20,21 @@ export const awaitDetachedSpawn = (spawn: () => NodeChildProcess.ChildProcess) =
       resume(Effect.fail(error instanceof Error ? error : new Cause.UnknownError(error)));
       return;
     }
-    child.once("error", (error) => resume(Effect.fail(error)));
-    child.once("spawn", () => {
+    const onError = (error: Error) => {
+      child.off("spawn", onSpawn);
+      resume(Effect.fail(error));
+    };
+    const onSpawn = () => {
+      child.off("error", onError);
       child.unref();
       resume(Effect.void);
+    };
+    child.once("error", onError);
+    child.once("spawn", onSpawn);
+    return Effect.sync(() => {
+      child.off("error", onError);
+      child.off("spawn", onSpawn);
+      child.unref();
     });
   });
 

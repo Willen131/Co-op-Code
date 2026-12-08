@@ -3,6 +3,8 @@ import * as Schema from "effect/Schema";
 import { SnapShotSource } from "./chatAttachment.ts";
 
 import { AssistantCitation } from "./assistantCitations.ts";
+import { McpExtensionToolGroup } from "./agentPreset.ts";
+import { ModelSelection } from "./modelSelection.ts";
 import {
   EnvironmentId,
   ForwardCompatibleArray,
@@ -315,6 +317,10 @@ export type GuestMessageAttribution = typeof GuestMessageAttribution.Type;
 export const OrchestrationMessageContext = Schema.Struct({
   version: Schema.Literal(1),
   guest: Schema.optional(GuestMessageAttribution),
+  prewarmToolGroups: Schema.optional(Schema.Array(McpExtensionToolGroup)),
+  delegatedPresetIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  oneOffModelSelection: Schema.optional(ModelSelection),
+  visionOffloadedForMain: Schema.optional(Schema.Boolean),
   records: Schema.Array(Schema.Unknown)
     .check(
       Schema.isMaxLength(COMPOSER_CONTEXT_MAX_RECORDS),

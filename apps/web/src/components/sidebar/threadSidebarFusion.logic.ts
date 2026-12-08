@@ -226,10 +226,9 @@ export function buildSidebarViewModel(input: BuildSidebarViewModelInput): Sideba
     });
   }
 
-  const spotlightThreads = matchedThreads
-    .filter(shouldIncludeInSpotlight)
-    .toSorted(compareSpotlightThreads);
-  const spotlightIds = new Set(spotlightThreads.map((thread) => thread.id));
+  const spotlightThreads: SidebarThreadViewModel[] = [];
+  const streamActiveThreads: SidebarThreadViewModel[] = [];
+  const streamArchivedThreads: SidebarThreadViewModel[] = [];
 
   const buckets = new Map<string, MutableFolderBucket>();
   for (const folder of input.folders ?? []) {
@@ -278,13 +277,24 @@ export function buildSidebarViewModel(input: BuildSidebarViewModelInput): Sideba
     }
 
     if (thread.isArchived) {
+      streamArchivedThreads.push(thread);
       bucket.archivedThreads.push(thread);
-    } else if (input.mode === "project_tree" && spotlightIds.has(thread.id)) {
-      bucket.spotlightCount += 1;
+    } else if (shouldIncludeInSpotlight(thread)) {
+      spotlightThreads.push(thread);
+      if (input.mode === "project_tree") {
+        bucket.spotlightCount += 1;
+      } else {
+        bucket.activeThreads.push(thread);
+      }
     } else {
+      streamActiveThreads.push(thread);
       bucket.activeThreads.push(thread);
     }
   }
+
+  spotlightThreads.sort(compareSpotlightThreads);
+  streamActiveThreads.sort(compareThreadsByRecency);
+  streamArchivedThreads.sort(compareThreadsByRecency);
 
   const folders: SidebarFolderGroupViewModel[] = [];
   for (const bucket of buckets.values()) {
@@ -300,14 +310,16 @@ export function buildSidebarViewModel(input: BuildSidebarViewModelInput): Sideba
       folderNameMatches;
     if (!shouldKeep) continue;
 
+    bucket.activeThreads.sort(compareThreadsByRecency);
+    bucket.archivedThreads.sort(compareThreadsByRecency);
     folders.push({
       id: bucket.id,
       name: bucket.name,
       path: bucket.path,
       isDraft: bucket.isDraft,
       isPinned: bucket.isPinned,
-      activeThreads: bucket.activeThreads.toSorted(compareThreadsByRecency),
-      archivedThreads: bucket.archivedThreads.toSorted(compareThreadsByRecency),
+      activeThreads: bucket.activeThreads,
+      archivedThreads: bucket.archivedThreads,
       spotlightCount: bucket.spotlightCount,
       lastActivityAt: bucket.lastActivityAt,
       searchExpanded: isSearching && (hasAnyThreads || folderNameMatches),
@@ -317,13 +329,6 @@ export function buildSidebarViewModel(input: BuildSidebarViewModelInput): Sideba
 
   folders.sort(compareFolders);
 
-  const streamActiveThreads = matchedThreads
-    .filter((thread) => !thread.isArchived && !spotlightIds.has(thread.id))
-    .toSorted(compareThreadsByRecency);
-  const streamArchivedThreads = matchedThreads
-    .filter((thread) => thread.isArchived)
-    .toSorted(compareThreadsByRecency);
-
   return {
     mode: input.mode,
     spotlightThreads,
@@ -332,5 +337,63 @@ export function buildSidebarViewModel(input: BuildSidebarViewModelInput): Sideba
     streamArchivedThreads,
     totalVisibleCount: matchedThreads.length,
     isSearching,
+  };
+}
+
+export function resolveVisibleFolderThreads(input: {
+  readonly folder: Pick<
+    SidebarFolderGroupViewModel,
+    "activeThreads" | "archivedThreads" | "searchExpanded" | "searchArchivedExpanded"
+  >;
+  readonly activeThreadId: string | null;
+  readonly showAllActive: boolean;
+  readonly activeLimit: number;
+  readonly archivedPages: number;
+  readonly archivedPageSize: number;
+}): {
+  readonly visibleActiveThreads: readonly SidebarThreadViewModel[];
+  readonly remainingActiveCount: number;
+  readonly visibleArchivedThreads: readonly SidebarThreadViewModel[];
+  readonly remainingArchivedCount: number;
+  readonly nextArchivedPages: number;
+} {
+  const { folder, activeThreadId, showAllActive, activeLimit, archivedPages, archivedPageSize } =
+    input;
+  let visibleActiveThreads: readonly SidebarThreadViewModel[];
+  if (showAllActive || folder.searchExpanded) {
+    visibleActiveThreads = folder.activeThreads;
+  } else {
+    const activeIndex =
+      activeThreadId !== null
+        ? folder.activeThreads.findIndex((thread) => thread.id === activeThreadId)
+        : -1;
+    const activeSliceLimit = Math.max(activeLimit, activeIndex + 1);
+    visibleActiveThreads = folder.activeThreads.slice(0, activeSliceLimit);
+  }
+  const remainingActiveCount = folder.activeThreads.length - visibleActiveThreads.length;
+
+  let visibleArchivedThreads: readonly SidebarThreadViewModel[];
+  let visibleArchivedCount: number;
+  if (folder.searchArchivedExpanded) {
+    visibleArchivedThreads = folder.archivedThreads;
+    visibleArchivedCount = folder.archivedThreads.length;
+  } else {
+    const activeArchivedIndex =
+      activeThreadId !== null
+        ? folder.archivedThreads.findIndex((thread) => thread.id === activeThreadId)
+        : -1;
+    visibleArchivedCount = Math.max(archivedPages * archivedPageSize, activeArchivedIndex + 1);
+    visibleArchivedThreads = folder.archivedThreads.slice(0, visibleArchivedCount);
+  }
+  const remainingArchivedCount = folder.archivedThreads.length - visibleArchivedThreads.length;
+  const safePageSize = Math.max(1, archivedPageSize);
+  const nextArchivedPages = Math.floor(visibleArchivedCount / safePageSize) + 1;
+
+  return {
+    visibleActiveThreads,
+    remainingActiveCount,
+    visibleArchivedThreads,
+    remainingArchivedCount,
+    nextArchivedPages,
   };
 }

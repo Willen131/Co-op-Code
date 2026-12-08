@@ -8,12 +8,19 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, vi } from "vite-plus/test";
 import { it as effectIt } from "@effect/vitest";
 import {
+  type AgentPreset,
+  type ChatAttachment,
+  ChatAttachmentId,
   CheckpointScopeId,
   CommandId,
   ContextHandoffId,
   ContextTransferId,
+  formatDelegatedAttachmentIdThreadTag,
+  formatPresetThreadTag,
+  formatVisionOffloadedMessageThreadTag,
   GitCommandError,
   MessageId,
+  type ModelSelection,
   NodeId,
   ProviderSessionId,
   ProviderThreadId,
@@ -24,14 +31,17 @@ import {
   RunAttemptId,
   RunId,
   ScheduledTaskId,
+  THREAD_TAG_READ_ONLY,
   ThreadId,
   TurnItemId,
   ProjectId,
   EnvironmentId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadProjection,
   OrchestrationV2DomainEvent,
 } from "@coop-code/contracts";
+import { COOP_CODE_FOLDERLESS_SANDBOX_INSTRUCTIONS } from "@coop-code/provider-core/server/orchestrationInstructions";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -47,6 +57,8 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
+import { createDeterministicAttachmentId } from "../attachmentStore.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as CheckpointService from "./CheckpointService.ts";
@@ -459,6 +471,8 @@ it.each([
 
 function makeLocalCommandHarness(input: {
   readonly text: string;
+  readonly context?: OrchestrationV2ThreadProjection["messages"][number]["context"];
+  readonly allowOpen?: boolean;
   readonly manualContinuation?: boolean;
   readonly nativeResumeUnsupported?: boolean;
   readonly steeringRestart?: boolean;
@@ -570,6 +584,7 @@ function makeLocalCommandHarness(input: {
     nodeId: rootNodeId,
     role: "user",
     text: input.text,
+    ...(input.context === undefined ? {} : { context: input.context }),
     attachments: [],
     streaming: false,
     createdBy: input.createdBy ?? "user",
@@ -586,7 +601,7 @@ function makeLocalCommandHarness(input: {
       branch: input.worktreePath === undefined ? null : "feature/restore",
       worktreePath: input.worktreePath ?? null,
       lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-    } as OrchestrationV2ThreadProjection["thread"],
+    } as unknown as OrchestrationV2ThreadProjection["thread"],
     runs: [
       ...(input.previousNativeSession
         ? [
@@ -1196,7 +1211,9 @@ function makeLocalCommandHarness(input: {
                     ),
                   ),
                 )
-              : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+              : input.allowOpen === true ||
+                  input.failReadsAfterRunning === true ||
+                  input.previousTurn !== undefined
                 ? Effect.succeed({
                     driver: providerThread.driver,
                     providerSession,
@@ -1218,7 +1235,9 @@ function makeLocalCommandHarness(input: {
             } as never)
           : runInput.session.startTurn(runInput as never)
         ).pipe(Effect.orDie)
-      : input.failReadsAfterRunning === true || input.previousTurn !== undefined
+      : input.allowOpen === true ||
+          input.failReadsAfterRunning === true ||
+          input.previousTurn !== undefined
         ? Effect.suspend(() =>
             providerBusy ? Effect.die("The previous provider turn is still running.") : Effect.void,
           )
@@ -3400,4 +3419,630 @@ effectIt.effect("rejects citation expansion before opening a provider session", 
     ]);
     expect(harness.projection().messages[0]?.text).toBe(text);
   }),
+);
+
+effectIt.effect(
+  "computes and aligns browser/preview prewarmToolGroups before providerSessions.open",
+  () =>
+    Effect.gen(function* () {
+      const closedPanelHarness = makeLocalCommandHarness({
+        text: "用内置浏览器打开 https://example.com 看看页面标题是什么",
+        allowOpen: true,
+      });
+      yield* closedPanelHarness.start;
+      expect(closedPanelHarness.open).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mcpLaunchContext: {
+            readOnly: false,
+            prewarmToolGroups: ["browser", "preview"],
+          },
+        }),
+      );
+
+      const openBlankPanelHarness = makeLocalCommandHarness({
+        text: "帮我访问 https://example.com 截张图看看排版",
+        context: {
+          version: 1,
+          records: [],
+          prewarmToolGroups: ["browser", "preview"],
+        },
+        allowOpen: true,
+      });
+      yield* openBlankPanelHarness.start;
+      expect(openBlankPanelHarness.open).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mcpLaunchContext: {
+            readOnly: false,
+            prewarmToolGroups: ["browser", "preview"],
+          },
+        }),
+      );
+
+      const previewOnlySignalHarness = makeLocalCommandHarness({
+        text: "重构一下参数校验逻辑",
+        context: {
+          version: 1,
+          records: [],
+          prewarmToolGroups: ["preview"],
+        },
+        allowOpen: true,
+      });
+      yield* previewOnlySignalHarness.start;
+      expect(previewOnlySignalHarness.open).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mcpLaunchContext: {
+            readOnly: false,
+            prewarmToolGroups: ["browser", "preview"],
+          },
+        }),
+      );
+
+      const pureCodeHarness = makeLocalCommandHarness({
+        text: "重构一下参数校验逻辑",
+        allowOpen: true,
+      });
+      yield* pureCodeHarness.start;
+      expect(pureCodeHarness.open).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mcpLaunchContext: {
+            readOnly: false,
+            prewarmToolGroups: [],
+          },
+        }),
+      );
+    }),
+);
+
+function makeHardeningTurnStartHarness(input: {
+  readonly text: string;
+  readonly modelSelection?: ModelSelection;
+  readonly attachments?: ReadonlyArray<ChatAttachment>;
+  readonly context?: OrchestrationV2ThreadProjection["messages"][number]["context"];
+  readonly tags?: ReadonlyArray<string>;
+  readonly runOrdinal?: number;
+  readonly cwd?: string | null;
+  readonly parentThreadId?: ThreadId;
+  readonly parentMessages?: ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]>;
+  readonly agentPresets?: ReadonlyArray<AgentPreset>;
+  readonly stateDir?: string;
+  readonly attachmentsDir?: string;
+}) {
+  const now = DateTime.makeUnsafe("2026-12-08T04:00:00Z");
+  const threadId = ThreadId.make("thread-hardening");
+  const runId = RunId.make("run-hardening");
+  const rootNodeId = NodeId.make("root-hardening");
+  const attemptId = RunAttemptId.make("attempt-hardening");
+  const providerThreadId = ProviderThreadId.make("pthread-hardening");
+  const providerSessionId = ProviderSessionId.make("psession-hardening");
+  const checkpointScopeId = CheckpointScopeId.make("scope-hardening");
+  const messageId = MessageId.make("msg-hardening");
+  const modelSelection: ModelSelection = input.modelSelection ?? {
+    instanceId: ProviderInstanceId.make("codex-primary"),
+    model: "gpt-5.4",
+  };
+  const run: OrchestrationV2ThreadProjection["runs"][number] = {
+    id: runId,
+    threadId,
+    ordinal: input.runOrdinal ?? 1,
+    providerInstanceId: modelSelection.instanceId,
+    modelSelection,
+    providerThreadId,
+    userMessageId: messageId,
+    rootNodeId,
+    activeAttemptId: attemptId,
+    status: "starting",
+    requestedAt: now,
+    startedAt: null,
+    completedAt: null,
+    checkpointId: null,
+    contextHandoffId: null,
+  };
+  const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
+    id: providerThreadId,
+    driver: ProviderDriverKind.make("codex"),
+    providerInstanceId: modelSelection.instanceId,
+    providerSessionId,
+    appThreadId: threadId,
+    ownerNodeId: null,
+    nativeThreadRef: null,
+    nativeConversationHeadRef: null,
+    status: "not_loaded",
+    firstRunOrdinal: 1,
+    lastRunOrdinal: run.ordinal,
+    handoffIds: [],
+    forkedFrom: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+  const message: OrchestrationV2ThreadProjection["messages"][number] = {
+    id: messageId,
+    threadId,
+    runId,
+    nodeId: rootNodeId,
+    role: "user",
+    text: input.text,
+    ...(input.context === undefined ? {} : { context: input.context }),
+    attachments: [...(input.attachments ?? [])],
+    streaming: false,
+    createdBy: "user",
+    creationSource: "web",
+    createdAt: now,
+    updatedAt: now,
+  };
+  let projection: OrchestrationV2ThreadProjection = {
+    thread: {
+      id: threadId,
+      title: "Hardening thread",
+      activeProviderThreadId: providerThreadId,
+      projectId: ProjectId.make("project-hardening"),
+      providerInstanceId: modelSelection.instanceId,
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      tags: [...(input.tags ?? [])],
+      lineage:
+        input.parentThreadId === undefined
+          ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+          : {
+              parentThreadId: input.parentThreadId,
+              relationshipToParent: "subagent",
+              rootThreadId: input.parentThreadId,
+            },
+    } as unknown as OrchestrationV2ThreadProjection["thread"],
+    runs: [run],
+    attempts: [
+      {
+        id: attemptId,
+        runId,
+        rootNodeId,
+        attemptOrdinal: 1,
+        providerInstanceId: modelSelection.instanceId,
+        providerThreadId,
+        providerTurnId: null,
+        reason: "initial",
+        status: "pending",
+        startedAt: null,
+        completedAt: null,
+      },
+    ],
+    nodes: [
+      {
+        id: rootNodeId,
+        threadId,
+        runId,
+        parentNodeId: null,
+        rootNodeId,
+        kind: "root_turn",
+        status: "pending",
+        countsForRun: true,
+        providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        runtimeRequestId: null,
+        checkpointScopeId,
+        startedAt: null,
+        completedAt: null,
+      },
+    ],
+    providerThreads: [providerThread],
+    messages: [message],
+    checkpointScopes: [
+      {
+        id: checkpointScopeId,
+        threadId,
+        runId,
+        nodeId: rootNodeId,
+        parentScopeId: null,
+        providerThreadId,
+        kind: "root_run",
+        ordinalWithinParent: 0,
+        advancesAppRunCount: true,
+        cwd: input.cwd ?? "/tmp/hardening-workspace",
+        createdAt: now,
+      },
+    ],
+    providerSessions: [],
+    providerTurns: [],
+    contextHandoffs: [],
+    contextTransfers: [],
+    turnItems: [],
+    visibleTurnItems: [],
+    runtimeRequests: [],
+    subagents: [],
+    plans: [],
+    checkpoints: [],
+    updatedAt: now,
+  };
+  const dispatchedCommands: Array<OrchestrationV2ServerCommand> = [];
+  const startTurnCalls: Array<ProviderAdapter.ProviderAdapterV2TurnInput> = [];
+  const startRootRunCalls: Array<RunExecutionService.RunExecutionServiceV2StartRootRunInput> = [];
+  const openCalls: Array<
+    Parameters<ProviderSessionManager.ProviderSessionManagerV2Shape["open"]>[0]
+  > = [];
+  const sessionRuntime = {
+    driver: providerThread.driver,
+    providerSession: {
+      id: providerSessionId,
+      driver: providerThread.driver,
+      providerInstanceId: modelSelection.instanceId,
+      status: "ready",
+      cwd: input.cwd ?? "/tmp/hardening-workspace",
+      model: null,
+      capabilities: CodexProviderCapabilitiesV2,
+      createdAt: now,
+      updatedAt: now,
+      lastError: null,
+    },
+    ensureThread: () => Effect.succeed(providerThread),
+    resumeThread: () => Effect.succeed(providerThread),
+    startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+      Effect.sync(() => {
+        startTurnCalls.push(turnInput);
+      }),
+  };
+  const layer = ProviderTurnStart.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+        Layer.mock(EventSink.EventSinkV2)({
+          writeIfRunCurrent: ({ events: incoming }) =>
+            Effect.sync(() => {
+              for (const event of incoming) {
+                projection = ProjectionStore.applyToProjection(projection, event);
+              }
+              return { committed: true, storedEvents: [] };
+            }),
+          write: ({ events: incoming }) =>
+            Effect.sync(() => {
+              for (const event of incoming) {
+                projection = ProjectionStore.applyToProjection(projection, event);
+              }
+              return [];
+            }),
+        }),
+        IdAllocator.layer,
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(ServerConfig.ServerConfig)({
+          worktreesDir: managedWorktreesDir,
+          ...(input.stateDir === undefined ? {} : { stateDir: input.stateDir }),
+          ...(input.attachmentsDir === undefined ? {} : { attachmentsDir: input.attachmentsDir }),
+        } as never),
+        Layer.mock(ServerSettings.ServerSettingsService)({
+          getSettings: Effect.succeed({
+            agentPresets: [...(input.agentPresets ?? [])],
+          } as never),
+        }),
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatchedCommands.push(command);
+              return { sequence: dispatchedCommands.length, storedEvents: [] };
+            }),
+        }),
+        FileSystem.layerNoop({ exists: () => Effect.succeed(true) }),
+        NodePath.layer,
+        Layer.mock(GitWorkflow.GitWorkflowService)({}),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: () =>
+            input.cwd === null
+              ? Effect.succeedNone
+              : Effect.succeedSome({
+                  workspaceRoot: input.cwd ?? "/tmp/hardening-workspace",
+                } as never),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThreadRecords: (id) =>
+            Effect.succeed(
+              input.parentThreadId !== undefined && id === input.parentThreadId
+                ? ({
+                    ...projection,
+                    thread: { ...projection.thread, id: input.parentThreadId, tags: [] },
+                    messages: [...(input.parentMessages ?? [])],
+                  } as never)
+                : projection,
+            ),
+          getTurnStartContext: () => Effect.succeed({ ...projection, hasConversation: false }),
+          getRuntimeRecoveryProjection: () =>
+            Effect.succeed({ ...projection, hasConversation: false }),
+          getRun: (_t, id) =>
+            Effect.succeed(projection.runs.find((candidate) => candidate.id === id)),
+          getTurnStartHistory: () => Effect.succeed([]),
+        }),
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+          open: (openInput) =>
+            Effect.sync(() => {
+              openCalls.push(openInput);
+              return sessionRuntime as never;
+            }),
+          get: () => Effect.succeedNone,
+          isLive: () => Effect.succeed(false),
+        }),
+        Layer.mock(ProviderAuthService.ProviderAuthService)({
+          tryHandlePromptCommand: () => Effect.succeed(false),
+        }),
+        Layer.mock(RunExecutionService.RunExecutionServiceV2)({
+          forkBaseline: () => Effect.succeed(Effect.void),
+          startRootRun: (runInput) =>
+            Effect.sync(() => {
+              startRootRunCalls.push(runInput);
+            }).pipe(
+              Effect.andThen(runInput.session.startTurn(runInput as never).pipe(Effect.orDie)),
+            ),
+        }),
+        Layer.mock(RuntimePolicy.RuntimePolicyV2)({
+          resolve: () =>
+            Effect.succeed(
+              ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                cwd: input.cwd === undefined ? "/tmp/hardening-workspace" : input.cwd,
+              }),
+            ),
+        }),
+      ),
+    ),
+  );
+  return {
+    messageId,
+    threadId,
+    openCalls,
+    startRootRunCalls,
+    startTurnCalls,
+    dispatchedCommands,
+    projection: () => projection,
+    start: Effect.gen(function* () {
+      yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).start({ threadId, runId });
+    }).pipe(Effect.provide(layer)),
+  };
+}
+
+effectIt.effect(
+  "enforces 4-quadrant vision offload on main turns and persists offload tag across retries",
+  () =>
+    Effect.gen(function* () {
+      const sampleImage: ChatAttachment = {
+        type: "image",
+        id: ChatAttachmentId.make("att-img-1"),
+        name: "mockup.png",
+        mimeType: "image/png",
+        sizeBytes: 128,
+      };
+      const scoutPreset: AgentPreset = {
+        id: "scout",
+        name: "Scout",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("deepseek"),
+          model: "deepseek-v4.1-flash[1m]",
+        },
+        readOnly: true,
+        maxContextTokens: null,
+        maxTurnsFallback: 15,
+        instructions: "",
+      };
+      const visionPreset: AgentPreset = {
+        id: "vision",
+        name: "Vision",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("gemini"),
+          model: "gemini-2.5-pro",
+        },
+        readOnly: true,
+        maxContextTokens: null,
+        maxTurnsFallback: 15,
+        instructions: "",
+      };
+      const presets = [scoutPreset, visionPreset];
+
+      // Q1: vision main + no delegated preset -> keep raw image untouched
+      const q1 = makeHardeningTurnStartHarness({
+        text: "Describe this UI",
+        attachments: [sampleImage],
+        agentPresets: presets,
+      });
+      yield* q1.start;
+      expect(q1.startRootRunCalls[0]?.message.attachments).toEqual([sampleImage]);
+      expect(q1.startRootRunCalls[0]?.message.text).not.toContain("withheld");
+      expect(q1.dispatchedCommands).toHaveLength(0);
+
+      // Q2: vision main + text-only preset (*scout) -> keep raw image untouched
+      const q2 = makeHardeningTurnStartHarness({
+        text: "Check code structure",
+        attachments: [sampleImage],
+        context: { version: 1, records: [], delegatedPresetIds: ["scout"] },
+        agentPresets: presets,
+      });
+      yield* q2.start;
+      expect(q2.startRootRunCalls[0]?.message.attachments).toEqual([sampleImage]);
+      expect(q2.dispatchedCommands).toHaveLength(0);
+
+      // Q3: vision main + vision preset (*vision) -> strip raw image, append placeholder, persist tag
+      const q3 = makeHardeningTurnStartHarness({
+        text: "Inspect screenshot",
+        attachments: [sampleImage],
+        context: { version: 1, records: [], delegatedPresetIds: ["vision", "scout"] },
+        agentPresets: presets,
+      });
+      yield* q3.start;
+      expect(q3.startRootRunCalls[0]?.message.attachments).toEqual([]);
+      expect(q3.startRootRunCalls[0]?.message.text).toContain("att-img-1");
+      expect(q3.startRootRunCalls[0]?.message.text).toContain('"vision"');
+      expect(q3.dispatchedCommands).toContainEqual(
+        expect.objectContaining({
+          type: "thread.tag.set",
+          tag: formatVisionOffloadedMessageThreadTag(q3.messageId),
+          tagged: true,
+        }),
+      );
+
+      // Q4: text-only main model -> strip raw image and suggest available vision preset
+      const q4 = makeHardeningTurnStartHarness({
+        text: "What is in this image?",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("deepseek"),
+          model: "deepseek-v4.1-flash[1m]",
+        },
+        attachments: [sampleImage],
+        agentPresets: presets,
+      });
+      yield* q4.start;
+      expect(q4.startRootRunCalls[0]?.message.attachments).toEqual([]);
+      expect(q4.startRootRunCalls[0]?.message.text).toContain(
+        "does not support direct image input",
+      );
+      expect(q4.startRootRunCalls[0]?.message.text).toContain('"vision"');
+
+      // Replay persistence: previously offloaded message tag keeps image offloaded on retry
+      const replay = makeHardeningTurnStartHarness({
+        text: "Describe this UI",
+        attachments: [sampleImage],
+        tags: [formatVisionOffloadedMessageThreadTag("msg-hardening")],
+        agentPresets: presets,
+      });
+      yield* replay.start;
+      expect(replay.startRootRunCalls[0]?.message.attachments).toEqual([]);
+      expect(replay.dispatchedCommands).toHaveLength(0);
+    }),
+);
+
+effectIt.effect(
+  "injects authorized parent images into vision child turns, rejects cross-thread IDs, and guards non-vision children",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const pathSvc = yield* Path.Path;
+      const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-turn-start-vision-" });
+      const attachmentsDir = pathSvc.join(tmpDir, "attachments");
+      yield* fs.makeDirectory(attachmentsDir, { recursive: true });
+
+      const parentThreadId = ThreadId.make("parent-vision-thread");
+      const otherThreadId = ThreadId.make("other-secret-thread");
+      const parentAttId = ChatAttachmentId.make(
+        createDeterministicAttachmentId(parentThreadId, "img-1")!,
+      );
+      const otherAttId = ChatAttachmentId.make(
+        createDeterministicAttachmentId(otherThreadId, "secret-1")!,
+      );
+      yield* fs.writeFile(pathSvc.join(attachmentsDir, `${parentAttId}.png`), new Uint8Array([1]));
+      yield* fs.writeFile(pathSvc.join(attachmentsDir, `${otherAttId}.png`), new Uint8Array([2]));
+
+      const parentAttachment: ChatAttachment = {
+        type: "image",
+        id: parentAttId,
+        name: "parent.png",
+        mimeType: "image/png",
+        sizeBytes: 1,
+      };
+      const parentMessages = [
+        {
+          id: MessageId.make("parent-msg-1"),
+          threadId: parentThreadId,
+          runId: RunId.make("parent-run-1"),
+          nodeId: NodeId.make("parent-node-1"),
+          role: "user" as const,
+          text: "Inspect this",
+          attachments: [parentAttachment],
+          streaming: false,
+          createdBy: "user" as const,
+          creationSource: "web" as const,
+          createdAt: DateTime.makeUnsafe("2026-12-08T04:00:00Z"),
+          updatedAt: DateTime.makeUnsafe("2026-12-08T04:00:00Z"),
+        },
+      ];
+
+      const visionChild = makeHardeningTurnStartHarness({
+        text: "Analyze delegated screenshot",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("gemini"),
+          model: "gemini-2.5-pro",
+        },
+        tags: [
+          THREAD_TAG_READ_ONLY,
+          formatDelegatedAttachmentIdThreadTag(parentAttId),
+          formatDelegatedAttachmentIdThreadTag(otherAttId),
+        ],
+        parentThreadId,
+        parentMessages,
+        stateDir: tmpDir,
+        attachmentsDir,
+      });
+      yield* visionChild.start;
+      expect(visionChild.startRootRunCalls[0]?.message.attachments).toEqual([parentAttachment]);
+      const policy = visionChild.openCalls[0]?.runtimePolicy.sandboxPolicy as {
+        readonly type?: string;
+        readonly allowedAttachmentPaths?: ReadonlyArray<string>;
+      };
+      expect(policy?.type).toBe("readOnly");
+      expect(policy?.allowedAttachmentPaths).toHaveLength(1);
+      expect(policy?.allowedAttachmentPaths?.[0]).toContain(parentAttId);
+
+      const textChild = makeHardeningTurnStartHarness({
+        text: "Analyze delegated screenshot",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("deepseek"),
+          model: "deepseek-v4.1-flash[1m]",
+        },
+        tags: [THREAD_TAG_READ_ONLY, formatDelegatedAttachmentIdThreadTag(parentAttId)],
+        parentThreadId,
+        parentMessages,
+        stateDir: tmpDir,
+        attachmentsDir,
+      });
+      yield* textChild.start;
+      expect(textChild.startRootRunCalls[0]?.message.attachments).toEqual([]);
+      expect(textChild.startRootRunCalls[0]?.message.text).toContain("Vision capability mismatch");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "allocates folderless empty workspace, persists multi-turn read-only preset lock, and applies &model one-off override",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-turn-start-sandbox-" });
+      const folderless = makeHardeningTurnStartHarness({
+        text: "Inspect without a folder",
+        tags: [THREAD_TAG_READ_ONLY],
+        cwd: null,
+        stateDir: tmpDir,
+      });
+      yield* folderless.start;
+      const sandboxCwd = folderless.openCalls[0]?.runtimePolicy.cwd ?? "";
+      expect(sandboxCwd).toContain("empty-workspaces");
+      expect(yield* fs.exists(sandboxCwd)).toBe(true);
+      expect(folderless.startTurnCalls[0]?.message.text).toContain(
+        COOP_CODE_FOLDERLESS_SANDBOX_INSTRUCTIONS,
+      );
+
+      const reviewerPreset: AgentPreset = {
+        id: "reviewer",
+        name: "Reviewer",
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex-primary"),
+          model: "gpt-5.4",
+        },
+        readOnly: true,
+        maxContextTokens: null,
+        maxTurnsFallback: 15,
+        instructions: "",
+      };
+      const oneOffModel: ModelSelection = {
+        instanceId: ProviderInstanceId.make("codex-primary"),
+        model: "gpt-5.4-mini",
+      };
+      const followUp = makeHardeningTurnStartHarness({
+        text: "Second turn check",
+        runOrdinal: 2,
+        tags: [formatPresetThreadTag("reviewer")],
+        context: { version: 1, records: [], oneOffModelSelection: oneOffModel },
+        agentPresets: [reviewerPreset],
+      });
+      yield* followUp.start;
+      expect(followUp.openCalls[0]?.mcpLaunchContext?.readOnly).toBe(true);
+      expect(followUp.openCalls[0]?.runtimePolicy.interactionMode).toBe("plan");
+      expect(followUp.openCalls[0]?.modelSelection).toEqual(oneOffModel);
+      expect(followUp.startRootRunCalls[0]?.modelSelection).toEqual(oneOffModel);
+      expect(followUp.projection().thread.modelSelection.model).toBe("gpt-5.4");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

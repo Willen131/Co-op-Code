@@ -297,6 +297,13 @@ type MessageUpdate = {
   readonly _meta?: Meta;
 };
 
+export interface PlanEntry {
+  readonly content: string;
+  readonly priority?: V2.PlanEntryPriority | null;
+  readonly status: V2.PlanEntryStatus;
+  readonly _meta?: Meta;
+}
+
 export type SessionUpdate =
   | (MessageChunkUpdate & { readonly sessionUpdate: "user_message_chunk" })
   | (MessageChunkUpdate & { readonly sessionUpdate: "agent_message_chunk" })
@@ -360,7 +367,11 @@ export type SessionUpdate =
       readonly configOptions: ReadonlyArray<SessionConfigOption>;
       readonly _meta?: Meta;
     }
-  | { readonly sessionUpdate: "plan"; readonly entries: ReadonlyArray<V2.PlanEntry> }
+  | {
+      readonly sessionUpdate: "plan";
+      readonly entries: ReadonlyArray<PlanEntry>;
+      readonly _meta?: Meta;
+    }
   | { readonly sessionUpdate: "current_mode_update"; readonly currentModeId: string }
   | {
       readonly sessionUpdate: "notice";
@@ -457,5 +468,8 @@ export const SetSessionModelRequest = Schema.Struct({
 });
 export type SetSessionModelRequest = typeof SetSessionModelRequest.Type;
 export const SetSessionModelResponse = Schema.Struct({ _meta: LegacyMeta });
-export type SetSessionModelResponse = typeof SetSessionModelResponse.Type;
+export interface SetSessionModelResponse {
+  readonly _meta?: Meta;
+  readonly configOptions?: ReadonlyArray<SessionConfigOption> | null;
+}
 export type PermissionOption = V2.PermissionOption;

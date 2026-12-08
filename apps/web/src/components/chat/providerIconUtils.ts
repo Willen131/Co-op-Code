@@ -13,18 +13,44 @@ export type ModelEsque = {
   isUnavailable?: boolean | undefined;
 };
 
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const WHITESPACE_RE = /\s/;
+
+function isWhitespaceAt(value: string, index: number): boolean {
+  const code = value.charCodeAt(index);
+  return (
+    code === 32 ||
+    code === 9 ||
+    code === 10 ||
+    code === 13 ||
+    code === 12 ||
+    code === 11 ||
+    (code > 127 && WHITESPACE_RE.test(value[index]!))
+  );
+}
+
+function isQualifierSeparator(code: number): boolean {
+  return code === 46 || code === 58 || code === 47 || code === 45;
 }
 
 function stripLeadingQualifier(value: string, qualifier: string | null | undefined): string {
   const trimmedQualifier = qualifier?.trim();
-  if (!trimmedQualifier) {
+  if (!trimmedQualifier || value.length <= trimmedQualifier.length) {
     return value;
   }
-
-  const pattern = new RegExp(`^${escapeRegExp(trimmedQualifier)}(?:\\s*[.:/-]\\s*|\\s+)`, "iu");
-  return value.replace(pattern, "").trim() || value;
+  if (value.slice(0, trimmedQualifier.length).toLowerCase() !== trimmedQualifier.toLowerCase()) {
+    return value;
+  }
+  let pos = trimmedQualifier.length;
+  const wsStart = pos;
+  while (pos < value.length && isWhitespaceAt(value, pos)) {
+    pos += 1;
+  }
+  if (pos < value.length && isQualifierSeparator(value.charCodeAt(pos))) {
+    pos += 1;
+  } else if (pos === wsStart) {
+    return value;
+  }
+  return value.slice(pos).trim() || value;
 }
 
 export function getDisplayModelName(

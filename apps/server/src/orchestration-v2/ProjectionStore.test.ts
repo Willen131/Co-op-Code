@@ -12154,4 +12154,95 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
     }),
   );
+
+  it("applyEventsToProjection matches sequential applyToProjection across mixed events", () => {
+    const now = DateTime.makeUnsafe("2026-12-07T00:00:00Z");
+    const later = DateTime.makeUnsafe("2026-12-07T00:01:00Z");
+    const threadId = ThreadId.make("thread:batch-apply");
+    const runId = RunId.make("run:batch-apply:1");
+    const nodeId = NodeId.make("node:batch-apply:1");
+    const createdEvent = {
+      id: EventId.make("event:batch:created"),
+      type: "thread.created" as const,
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: threadId,
+        projectId: ProjectId.make("project:batch"),
+        title: "Batch",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { parentThreadId: null, rootThreadId: threadId, relationshipToParent: null },
+        archivedAt: null,
+        deletedAt: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    };
+    const base = ProjectionStore.emptyProjection(createdEvent as never);
+    const events = [
+      {
+        id: EventId.make("event:batch:run"),
+        type: "run.created" as const,
+        threadId,
+        runId,
+        occurredAt: now,
+        payload: {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          providerThreadId: null,
+          userMessageId: MessageId.make("msg:batch:1"),
+          rootNodeId: nodeId,
+          activeAttemptId: null,
+          status: "running" as const,
+          requestedAt: now,
+          startedAt: now,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      },
+      ...Array.from({ length: 10 }, (_, idx) => ({
+        id: EventId.make(`event:batch:item:${idx}`),
+        type: "turn-item.updated" as const,
+        threadId,
+        runId,
+        occurredAt: later,
+        payload: {
+          id: TurnItemId.make(`item:batch:${idx % 5}`),
+          threadId,
+          runId,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: (idx % 5) + 1,
+          status: "completed" as const,
+          title: `cmd ${idx}`,
+          input: `echo ${idx}`,
+          output: "ok",
+          exitCode: 0,
+          startedAt: now,
+          completedAt: later,
+          updatedAt: later,
+          type: "command_execution" as const,
+        },
+      })),
+    ] as unknown as ReadonlyArray<Parameters<typeof ProjectionStore.applyToProjection>[1]>;
+
+    let sequential = base;
+    for (const event of events) {
+      sequential = ProjectionStore.applyToProjection(sequential, event);
+    }
+    const batched = ProjectionStore.applyEventsToProjection(base, events);
+    assert.deepEqual(batched, sequential);
+  });
 });

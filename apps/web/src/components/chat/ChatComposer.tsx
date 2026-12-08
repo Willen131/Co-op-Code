@@ -54,6 +54,10 @@ import { settlePromise, squashAtomCommandFailure } from "@coop-code/client-runti
 import * as Schema from "effect/Schema";
 import { formatComposerModelMention } from "@coop-code/client-runtime/composer-model-mentions";
 import { formatComposerPresetMention } from "@coop-code/shared/composerInlineTokens";
+import {
+  modelSupportsVisionInput,
+  presetSupportsVisionInput,
+} from "@coop-code/shared/visionOffload";
 import { isPasteAsTextShortcut } from "@coop-code/client-runtime/text-paste";
 import { scopedThreadKey, scopeThreadRef } from "@coop-code/client-runtime/environment";
 import { serializeComposerFileLink } from "@coop-code/shared/composerTrigger";
@@ -91,7 +95,10 @@ import {
 } from "../../composer-logic";
 import { DEFAULT_COMPOSER_PLACEHOLDER } from "../../composerPlaceholder";
 import { useEnvironmentAgentPresets } from "../../state/projectMemories";
-import { analyzeComposerPresetSubmission } from "./composerPresetMentions";
+import {
+  analyzeComposerPresetSubmission,
+  promptTargetsVisionPreset,
+} from "./composerPresetMentions";
 import { formatMissingPresetTaskMessage } from "./composerPresetMentionsMessages";
 import { ComposerPresetMentionsPicker } from "./composerPresetMentionsPicker";
 import { deriveComposerSendState, getAntigravitySendBlockReason } from "../ChatView.logic";
@@ -358,6 +365,9 @@ export interface ChatComposerHandle {
     selectedModel: string;
     selectedProviderModels: ReadonlyArray<ServerProvider["models"][number]>;
     shownPendingApprovalIds: ReadonlyArray<RuntimeRequestId>;
+    delegatedPresetIds?: ReadonlyArray<string>;
+    oneOffModelSelection?: ModelSelection;
+    visionOffloadedForMain?: boolean;
   };
   validateProviderInput: (providerInput: string) => boolean;
   setMultipleModelSelections: (selections: ReadonlyArray<ModelSelection>) => void;
@@ -1051,6 +1061,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const composerFormRef = useRef<HTMLFormElement>(null);
   const composerSurfaceRef = useRef<HTMLDivElement>(null);
   const providerInputRejectedRef = useRef(false);
+  const pendingSendMetadataRef = useRef<{
+    readonly prompt: string;
+    readonly delegatedPresetIds?: ReadonlyArray<string>;
+    readonly oneOffModelSelection?: ModelSelection;
+    readonly visionOffloadedForMain?: boolean;
+  } | null>(null);
   const composerSelectLockRef = useRef(false);
   const composerMenuOpenRef = useRef(false);
   const composerMenuItemsRef = useRef<ComposerCommandItem[]>([]);
@@ -1201,6 +1217,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   const isChoiceOnlyPendingQuestion =
     activePendingProgress?.activeQuestion?.allowCustomAnswer === false;
   const showCollapsedMobilePromptRow = isComposerCollapsedMobile;
+  const mainModelSupportsVision = modelSupportsVisionInput({
+    model: selectedModel,
+    providerInstanceId: selectedInstanceId,
+    driverKind: selectedProvider,
+  });
+  const supportsVisionAttachments =
+    mainModelSupportsVision || promptTargetsVisionPreset(prompt, agentPresets);
   const showComposerAttachAction =
     fileStagingLimit !== null &&
     (!activePendingProgress ||
@@ -2271,12 +2294,20 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     }
     const rawPrompt = promptRef.current;
     let expandedPrompt = rawPrompt;
+    let delegatedPresetIds: ReadonlyArray<string> | undefined;
+    let oneOffModelSelection: ModelSelection | undefined;
+    let visionOffloadedForMain = false;
+    pendingSendMetadataRef.current = null;
     if (submissionTarget === "provider-turn" && !isEditingQueuedMessage) {
-      const hasAttachments =
-        composerImages.length + composerFiles.length > 0 ||
-        composerImagesRef.current.length + composerFilesRef.current.length > 0;
+      const currentImages =
+        composerImagesRef.current.length > 0 ? composerImagesRef.current : composerImages;
+      const currentFiles =
+        composerFilesRef.current.length > 0 ? composerFilesRef.current : composerFiles;
+      const hasImageAttachments = currentImages.length > 0;
+      const hasAttachments = currentImages.length + currentFiles.length > 0;
       const presetAnalysis = analyzeComposerPresetSubmission(rawPrompt, agentPresets, {
         hasAttachments,
+        hasImageAttachments,
         ...(selectedPresetId ? { selectedPresetId } : {}),
       });
       if (presetAnalysis.kind === "missing-task") {
@@ -2297,6 +2328,34 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         return false;
       }
       expandedPrompt = presetAnalysis.expandedPrompt;
+      if (presetAnalysis.kind === "resolved" && presetAnalysis.presets.length > 0) {
+        delegatedPresetIds = presetAnalysis.presets.map((preset) => preset.id);
+      }
+      if (presetAnalysis.oneOffModelMention) {
+        const matchedEntry = providerInstanceEntries.find(
+          (entry) => entry.instanceId === presetAnalysis.oneOffModelMention!.instanceId,
+        );
+        oneOffModelSelection = createModelSelection(
+          matchedEntry?.instanceId ??
+            ProviderInstanceId.make(presetAnalysis.oneOffModelMention.instanceId),
+          presetAnalysis.oneOffModelMention.model,
+        );
+      }
+      const effectiveMainSelection = oneOffModelSelection ?? selectedModelSelection;
+      const effectiveMainDriver =
+        providerInstanceEntries.find(
+          (entry) => entry.instanceId === effectiveMainSelection.instanceId,
+        )?.driverKind ?? selectedProvider;
+      const effectiveMainSupportsVision = modelSupportsVisionInput({
+        model: effectiveMainSelection.model,
+        providerInstanceId: effectiveMainSelection.instanceId,
+        driverKind: effectiveMainDriver,
+      });
+      const delegatedPresetsSupportVision =
+        presetAnalysis.kind === "resolved" &&
+        presetAnalysis.presets.some((preset) => presetSupportsVisionInput(preset));
+      visionOffloadedForMain =
+        hasImageAttachments && (delegatedPresetsSupportVision || !effectiveMainSupportsVision);
     }
     setPendingAmbiguousPreset(null);
     const submission = submitComposerDraft({
@@ -2309,6 +2368,19 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           promptRef.current = expandedPrompt;
           setComposerDraftPrompt(composerDraftTarget, expandedPrompt);
         }
+        pendingSendMetadataRef.current =
+          (delegatedPresetIds && delegatedPresetIds.length > 0) ||
+          oneOffModelSelection !== undefined ||
+          visionOffloadedForMain
+            ? {
+                prompt: expandedPrompt,
+                ...(delegatedPresetIds && delegatedPresetIds.length > 0
+                  ? { delegatedPresetIds }
+                  : {}),
+                ...(oneOffModelSelection !== undefined ? { oneOffModelSelection } : {}),
+                ...(visionOffloadedForMain ? { visionOffloadedForMain: true } : {}),
+              }
+            : null;
         onSend(
           sendEvent,
           dispatchMode ??
@@ -2320,9 +2392,12 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             }),
           submissionIntent,
         );
-        if (providerInputRejectedRef.current && expandedPrompt !== rawPrompt) {
-          promptRef.current = rawPrompt;
-          setComposerDraftPrompt(composerDraftTarget, rawPrompt);
+        if (providerInputRejectedRef.current) {
+          pendingSendMetadataRef.current = null;
+          if (expandedPrompt !== rawPrompt) {
+            promptRef.current = rawPrompt;
+            setComposerDraftPrompt(composerDraftTarget, rawPrompt);
+          }
         }
         return !providerInputRejectedRef.current;
       },
@@ -3299,6 +3374,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         prompt?: string;
         detectTrigger?: boolean;
       }) => {
+        pendingSendMetadataRef.current = null;
         const promptForState = options?.prompt ?? promptRef.current;
         const cursor = clampCollapsedComposerCursor(
           promptForState,
@@ -3360,37 +3436,50 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
           composerEditorRef.current?.focusAt(nextCollapsedCursor);
         });
       },
-      getSendContext: () => ({
-        answeringPendingUserInput: activePendingProgress !== null,
-        shownPendingApprovalIds: pendingApprovals
-          .map((approval) => approval.requestId)
-          .filter((requestId) => !heldRequestIds.has(requestId)),
-        prompt: promptRef.current,
-        images: composerImagesRef.current,
-        files: composerFilesRef.current,
-        terminalContexts: composerTerminalContextsRef.current,
-        previewAnnotations: composerPreviewAnnotations,
-        reviewComments: composerReviewComments,
-        threadContexts: composerThreadContexts,
-        environmentContexts: composerEnvironmentContexts,
-        selectedPromptEffort,
-        selectedModelSelection,
-        multipleModelSelections:
-          routeKind === "draft" && multipleModelSelections !== null
-            ? multipleModelSelections.map((selection) =>
-                selection.instanceId === selectedModelSelection.instanceId &&
-                selection.model === selectedModelSelection.model
-                  ? selectedModelSelection
-                  : selection,
-              )
-            : null,
-        providerAvailable:
-          multipleModelSelections !== null ||
-          (!noProviderAvailable && providerSendBlockReason === null),
-        selectedProvider,
-        selectedModel,
-        selectedProviderModels,
-      }),
+      getSendContext: () => {
+        const pendingSendMetadata =
+          pendingSendMetadataRef.current?.prompt === promptRef.current
+            ? pendingSendMetadataRef.current
+            : null;
+        return {
+          answeringPendingUserInput: activePendingProgress !== null,
+          shownPendingApprovalIds: pendingApprovals
+            .map((approval) => approval.requestId)
+            .filter((requestId) => !heldRequestIds.has(requestId)),
+          prompt: promptRef.current,
+          images: composerImagesRef.current,
+          files: composerFilesRef.current,
+          terminalContexts: composerTerminalContextsRef.current,
+          previewAnnotations: composerPreviewAnnotations,
+          reviewComments: composerReviewComments,
+          threadContexts: composerThreadContexts,
+          environmentContexts: composerEnvironmentContexts,
+          selectedPromptEffort,
+          selectedModelSelection,
+          multipleModelSelections:
+            routeKind === "draft" && multipleModelSelections !== null
+              ? multipleModelSelections.map((selection) =>
+                  selection.instanceId === selectedModelSelection.instanceId &&
+                  selection.model === selectedModelSelection.model
+                    ? selectedModelSelection
+                    : selection,
+                )
+              : null,
+          providerAvailable:
+            multipleModelSelections !== null ||
+            (!noProviderAvailable && providerSendBlockReason === null),
+          selectedProvider,
+          selectedModel,
+          selectedProviderModels,
+          ...(pendingSendMetadata?.delegatedPresetIds
+            ? { delegatedPresetIds: pendingSendMetadata.delegatedPresetIds }
+            : {}),
+          ...(pendingSendMetadata?.oneOffModelSelection
+            ? { oneOffModelSelection: pendingSendMetadata.oneOffModelSelection }
+            : {}),
+          ...(pendingSendMetadata?.visionOffloadedForMain ? { visionOffloadedForMain: true } : {}),
+        };
+      },
       setMultipleModelSelections,
       validateProviderInput: (providerInput: string) => {
         const validationMessage = getComposerSubmissionValidationMessage({
@@ -3595,6 +3684,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
             ref={composerSurfaceRef}
             data-chat-composer-surface="true"
             data-chat-composer-mobile-collapsed={isComposerCollapsedMobile ? "true" : "false"}
+            data-vision-attachments-supported={supportsVisionAttachments ? "true" : "false"}
             className={cn(
               "rounded-2xl transition-[background-color] duration-200",
               "in-data-[thread-context-over]:bg-accent/45 in-data-[thread-context-over]:ring-1 in-data-[thread-context-over]:ring-inset in-data-[thread-context-over]:ring-primary/70",
@@ -3603,13 +3693,13 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
               composerProviderState.composerSurfaceClassName,
             )}
           >
-            {showCollapsedMobilePromptRow ? (
-              <div className="flex items-center justify-between gap-2 px-3 py-2">
+            {showCollapsedMobilePromptRow && isComposerCollapsedMobile ? (
+              <div className="flex items-center justify-between gap-2 overflow-hidden px-3 py-2">
                 <button
                   type="button"
                   data-chat-composer-transition-prompt="true"
                   className={cn(
-                    "composer-inline-references min-w-0 flex-1 truncate bg-transparent p-0 text-left text-sm focus:outline-none",
+                    "composer-inline-references min-w-0 flex-1 truncate bg-transparent p-0 text-left text-sm leading-normal focus:outline-none",
                     prompt.trim() ? "text-foreground" : "text-placeholder",
                   )}
                   onPointerDown={(event) => event.preventDefault()}
@@ -3623,6 +3713,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       skills={selectedProviderSkills}
                       contextRecords={composerContextRecords}
                       theme={resolvedTheme}
+                      expanded={!isComposerCollapsedMobile}
                     />
                   ) : showProviderUnavailable ? (
                     gt("Enable a provider in Settings")

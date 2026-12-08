@@ -65,75 +65,98 @@ export function CollapsedComposerPromptPreview(props: {
   presets?: ReadonlyArray<AgentPreset>;
   contextRecords: ComposerDraftContextRecords;
   theme: Theme;
+  expanded?: boolean;
 }) {
-  let offset = 0;
-  return splitPromptIntoComposerSegments(props.prompt).map((segment) => {
-    const key = offset;
-    offset += segment.type === "text" ? segment.text.length : segment.source.length;
-    switch (segment.type) {
-      case "text":
-        return segment.text;
-      case "model":
-        return segment.source;
-      case "preset": {
-        const preset = resolveComposerPreset(props.presets ?? [], segment.presetId);
-        return preset ? (
-          <ContextChip key={key} kind="model">
-            <ContextChipLabel>*{preset.name}</ContextChipLabel>
-          </ContextChip>
-        ) : (
-          segment.source
-        );
-      }
-      case "citation":
-        return (
-          <ContextChip key={key} kind="citation">
-            <QuoteIcon aria-hidden="true" />
-            <ContextChipLabel className="max-w-[16em]">
-              {assistantCitationLabel(segment.citation)}
-            </ContextChipLabel>
-          </ContextChip>
-        );
-      case "mention":
-        return (
-          <ContextChipShell
-            key={key}
-            kind="mention"
-            icon={<PierreEntryIcon pathValue={segment.path} kind="file" theme={props.theme} />}
-            label={fileBasename(segment.path)}
-          />
-        );
-      case "context-reference": {
-        const entry = resolvedContextRecord(props.contextRecords, segment.kind, segment.contextId);
-        return entry ? (
-          <ContextChipShell
-            key={key}
-            kind={entry.kind}
-            icon={CONTEXT_REFERENCE_ICONS[entry.kind](segment.label, props.theme)}
-            label={segment.label}
-          />
-        ) : (
-          <ContextChipShell
-            key={key}
-            state="unresolved"
-            icon={<CircleDashedIcon />}
-            label={segment.label}
-          />
-        );
-      }
-      case "skill": {
-        const skill = props.skills.find(
-          (candidate) => candidate.name === segment.name && isProviderSkillUserInvocable(candidate),
-        );
-        return skill ? (
-          <ContextChip key={key} kind="skill">
-            <SkillChipIcon />
-            <ContextChipLabel>{formatProviderSkillDisplayName(skill)}</ContextChipLabel>
-          </ContextChip>
-        ) : (
-          segment.source
-        );
-      }
-    }
-  });
+  if (props.expanded === true) return null;
+  const keyedSegments = splitPromptIntoComposerSegments(props.prompt).reduce<
+    Array<{
+      readonly key: number;
+      readonly segment: ReturnType<typeof splitPromptIntoComposerSegments>[number];
+    }>
+  >((acc, segment) => {
+    const prev = acc.at(-1);
+    const key =
+      prev === undefined
+        ? 0
+        : prev.key +
+          (prev.segment.type === "text" ? prev.segment.text.length : prev.segment.source.length);
+    acc.push({ key, segment });
+    return acc;
+  }, []);
+  return (
+    <span className="inline-block max-w-full truncate align-middle leading-normal">
+      {keyedSegments.map(({ key, segment }) => {
+        switch (segment.type) {
+          case "text":
+            return segment.text;
+          case "model":
+            return segment.source;
+          case "preset": {
+            const preset = resolveComposerPreset(props.presets ?? [], segment.presetId);
+            return preset ? (
+              <ContextChip key={key} kind="model">
+                <ContextChipLabel>*{preset.name}</ContextChipLabel>
+              </ContextChip>
+            ) : (
+              segment.source
+            );
+          }
+          case "citation":
+            return (
+              <ContextChip key={key} kind="citation">
+                <QuoteIcon aria-hidden="true" />
+                <ContextChipLabel className="max-w-[16em]">
+                  {assistantCitationLabel(segment.citation)}
+                </ContextChipLabel>
+              </ContextChip>
+            );
+          case "mention":
+            return (
+              <ContextChipShell
+                key={key}
+                kind="mention"
+                icon={<PierreEntryIcon pathValue={segment.path} kind="file" theme={props.theme} />}
+                label={fileBasename(segment.path)}
+              />
+            );
+          case "context-reference": {
+            const entry = resolvedContextRecord(
+              props.contextRecords,
+              segment.kind,
+              segment.contextId,
+            );
+            return entry ? (
+              <ContextChipShell
+                key={key}
+                kind={entry.kind}
+                icon={CONTEXT_REFERENCE_ICONS[entry.kind](segment.label, props.theme)}
+                label={segment.label}
+              />
+            ) : (
+              <ContextChipShell
+                key={key}
+                state="unresolved"
+                icon={<CircleDashedIcon />}
+                label={segment.label}
+              />
+            );
+          }
+          case "skill": {
+            const skill = props.skills.find(
+              (candidate) =>
+                candidate.name === segment.name && isProviderSkillUserInvocable(candidate),
+            );
+            return skill ? (
+              <ContextChip key={key} kind="skill">
+                <SkillChipIcon />
+                <ContextChipLabel>{formatProviderSkillDisplayName(skill)}</ContextChipLabel>
+              </ContextChip>
+            ) : (
+              segment.source
+            );
+          }
+        }
+      })}
+    </span>
+  );
 }

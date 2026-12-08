@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -99,6 +100,12 @@ describe("ProjectMemoryService", () => {
           "_global",
           "_GLOBAL",
           "_global.md",
+          "CON",
+          "prn",
+          "aux.txt",
+          "nul",
+          "COM1",
+          "lpt9",
         ]) {
           const error = yield* service
             .save({ projectId: ProjectId.make(unsafeId), content: "- rule" })
@@ -333,5 +340,73 @@ describe("ProjectMemoryService", () => {
         );
       }).pipe(Effect.provide(makeTestLayer({ memoryMaxBytes: () => currentMaxBytes })));
     },
+  );
+
+  it.effect(
+    "rejects symlink targets and symlinked memoriesDir, sets strict POSIX modes, and serializes concurrent promoteToGlobal",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const service = yield* ProjectMemoryService.ProjectMemoryService;
+
+        yield* Effect.all(
+          [
+            service.promoteToGlobal({
+              sourceProjectId: ProjectId.make("proj-a"),
+              text: "Rule A: avoid unsynchronized global memory updates",
+            }),
+            service.promoteToGlobal({
+              sourceProjectId: ProjectId.make("proj-b"),
+              text: "Rule B: preserve concurrent promotions atomically",
+            }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        const globalAfter = yield* service.get({ scope: { kind: "global" } });
+        assert.equal(globalAfter.entries.length, 2);
+        assert.include(globalAfter.content, "Rule A: avoid unsynchronized global memory updates");
+        assert.include(globalAfter.content, "Rule B: preserve concurrent promotions atomically");
+
+        const platform = yield* HostProcess.Platform;
+        if (platform !== "win32") {
+          const dirMode = (yield* fs.stat(config.memoriesDir)).mode & 0o777;
+          const fileMode =
+            (yield* fs.stat(path.join(config.memoriesDir, GLOBAL_MEMORY_FILENAME))).mode & 0o777;
+          assert.equal(dirMode, 0o700);
+          assert.equal(fileMode, 0o600);
+        }
+
+        const outsideSecret = path.join(config.baseDir, "outside-secret.txt");
+        yield* fs.writeFileString(outsideSecret, "TOP_SECRET");
+        const symlinkedProject = path.join(config.memoriesDir, "proj-link.md");
+        const symlinkCreated = yield* fs.symlink(outsideSecret, symlinkedProject).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+        if (symlinkCreated) {
+          const getErr = yield* service
+            .get({ projectId: ProjectId.make("proj-link") })
+            .pipe(Effect.flip);
+          assert.isTrue(isProjectMemoryError(getErr));
+          const saveErr = yield* service
+            .save({ projectId: ProjectId.make("proj-link"), content: "- overwrite" })
+            .pipe(Effect.flip);
+          assert.isTrue(isProjectMemoryError(saveErr));
+        }
+
+        const outsideDir = path.join(config.baseDir, "outside-dir");
+        yield* fs.makeDirectory(outsideDir, { recursive: true });
+        yield* fs.remove(config.memoriesDir, { recursive: true, force: true });
+        const dirLinkCreated = yield* fs.symlink(outsideDir, config.memoriesDir).pipe(
+          Effect.as(true),
+          Effect.orElseSucceed(() => false),
+        );
+        if (dirLinkCreated) {
+          const dirErr = yield* service.get({ scope: { kind: "global" } }).pipe(Effect.flip);
+          assert.isTrue(isProjectMemoryError(dirErr));
+        }
+      }).pipe(Effect.provide(makeTestLayer())),
   );
 });

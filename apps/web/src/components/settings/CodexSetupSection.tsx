@@ -21,6 +21,8 @@ import { isLoopbackHost } from "@coop-code/shared/preview";
 import { CheckIcon, ChevronRightIcon, ExternalLinkIcon } from "lucide-react";
 import {
   Children,
+  lazy,
+  Suspense,
   useEffect,
   useEffectEvent,
   useId,
@@ -49,7 +51,6 @@ import { Input } from "../ui/input";
 import { OpenAI } from "../Icons";
 import { RedactedSensitiveText } from "./RedactedSensitiveText";
 import { SettingsRow } from "./settingsLayout";
-import { AddCodexAccountDialog } from "./AddCodexAccountDialog";
 import { getOnboardingProviderState } from "../../onboarding/providerReadiness.logic";
 import { getProviderSummary } from "./providerStatus";
 import {
@@ -59,6 +60,10 @@ import {
 } from "./CodexSetupSection.logic";
 
 const noop = () => undefined;
+
+const AddCodexAccountDialog = lazy(() =>
+  import("./AddCodexAccountDialog").then((module) => ({ default: module.AddCodexAccountDialog })),
+);
 
 const isLoopbackUrl = (url: string | null) => url !== null && isLoopbackHost(new URL(url).hostname);
 
@@ -241,27 +246,29 @@ export function AddManagedCodexAccountDialog({
 }) {
   const canManageProviders = useEnvironmentScope(environmentId, AuthProvidersManageScope);
   return (
-    <AddCodexAccountDialog
-      environmentId={environmentId}
-      onClose={onClose}
-      onAccountCreated={onAccountCreated}
-      renderSetup={(instanceId, provider) => (
-        <ManagedCodexSetup
-          key={instanceId}
-          environmentId={environmentId}
-          instanceId={instanceId}
-          provider={provider}
-          mode="managed"
-          enabled
-          readOnly={!canManageProviders}
-          autoStart
-          onAutoStartConsumed={noop}
-          onModeChange={noop}
-          onSignInCancelled={onClose}
-          allowExistingCli={false}
-        />
-      )}
-    />
+    <Suspense fallback={null}>
+      <AddCodexAccountDialog
+        environmentId={environmentId}
+        onClose={onClose}
+        onAccountCreated={onAccountCreated}
+        renderSetup={(instanceId, provider) => (
+          <ManagedCodexSetup
+            key={instanceId}
+            environmentId={environmentId}
+            instanceId={instanceId}
+            provider={provider}
+            mode="managed"
+            enabled
+            readOnly={!canManageProviders}
+            autoStart
+            onAutoStartConsumed={noop}
+            onModeChange={noop}
+            onSignInCancelled={onClose}
+            allowExistingCli={false}
+          />
+        )}
+      />
+    </Suspense>
   );
 }
 

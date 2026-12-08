@@ -35,7 +35,11 @@ import {
   MenuTrigger,
 } from "../ui/menu";
 import { useComposerDraftStore, DraftId } from "../../composerDraftStore";
-import { getProviderModelCapabilities, keepsUnavailableModelOptions } from "../../providerModels";
+import {
+  getProviderModelCapabilities,
+  isModelCapabilitiesUnprobed,
+  keepsUnavailableModelOptions,
+} from "../../providerModels";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import { Badge } from "../ui/badge";
@@ -175,6 +179,11 @@ function getSelectedTraits(
     ? getProviderOptionCurrentLabel(agentDescriptor)
     : null;
 
+  const capabilitiesUnprobed =
+    !modelIsUnavailable &&
+    descriptors.length === 0 &&
+    isModelCapabilitiesUnprobed(models, model, provider, includePlanAgent);
+
   return {
     caps,
     descriptors,
@@ -193,6 +202,7 @@ function getSelectedTraits(
     selectedAgent,
     selectedAgentLabel,
     modelIsUnavailable,
+    capabilitiesUnprobed,
   };
 }
 

@@ -22,6 +22,7 @@ import {
 import {
   liveActivityToolStatus,
   normalizeCompactToolLabel,
+  resolvePlanToolWorkEntrySummary,
   resolveWorkEntryToolPresentation,
   summarizeToolGroup,
   toolGroupAction,
@@ -44,7 +45,7 @@ import {
   type TimelineEntry,
   type WorkLogEntry,
 } from "../../session-logic";
-import { isPlanManagementTool } from "./taskProgress.logic";
+import { isPlanManagementToolName } from "@coop-code/shared/planToolNormalizer";
 import {
   type ChatMessage,
   type ProposedPlan,
@@ -81,6 +82,7 @@ import {
   formatSearchToolLabel,
 } from "@coop-code/shared/toolActivityCopy";
 import { isHostPath } from "@coop-code/shared/path";
+import { unwrapCoopGatewayWorkEntry, unwrapDynamicToolFields } from "./coopGatewayTool.logic";
 
 export function timelineEntryRunId(entry: TimelineEntry): RunId | null {
   if (entry.kind === "message") {
@@ -104,19 +106,23 @@ function workEntryIsActiveTurnActivity(entry: WorkLogEntry): boolean {
 }
 
 function singleToolCallLabel(entry: WorkLogEntry, resolve: MessageResolver): string {
-  if (entry.itemType === "reasoning") {
-    return entry.detail?.trim().replace(/\s+/g, " ") || resolve(msg("Thought"));
+  const normalized = unwrapCoopGatewayWorkEntry(entry);
+  if (normalized.itemType === "reasoning") {
+    return normalized.detail?.trim().replace(/\s+/g, " ") || resolve(msg("Thought"));
   }
-  const toolPresentation = resolveWorkEntryToolPresentation(entry, "completed", resolve);
+  const planSummary = resolvePlanToolWorkEntrySummary(normalized);
+  if (planSummary) return planSummary;
+  const toolPresentation = resolveWorkEntryToolPresentation(normalized, "completed", resolve);
   if (toolPresentation) return toolPresentation.displayName;
-  const item = entry.structuredPayload;
+  const item = normalized.structuredPayload;
   const title =
     item?.type === "dynamic_tool"
       ? dynamicToolTitle(item.toolName, item.input, item.title, resolve)
       : null;
   if (title) return title;
-  if (entry.itemType === "web_search") return entry.toolTitle ?? resolve(msg("Web search"));
-  return workEntryDisplayLabel(entry, undefined, resolve);
+  if (normalized.itemType === "web_search")
+    return normalized.toolTitle ?? resolve(msg("Web search"));
+  return workEntryDisplayLabel(normalized, undefined, resolve);
 }
 
 function workEntryToolDataRecord(entry: WorkLogEntry): Record<string, unknown> | undefined {
@@ -128,14 +134,15 @@ function workEntryToolDataRecord(entry: WorkLogEntry): Record<string, unknown> |
 }
 
 function workEntryReadRawPaths(entry: WorkLogEntry): readonly string[] {
-  const fromChanged = entry.changedFiles ?? [];
+  const normalized = unwrapCoopGatewayWorkEntry(entry);
+  const fromChanged = normalized.changedFiles ?? [];
   if (fromChanged.length > 0) return fromChanged;
-  const structured = entry.structuredPayload;
+  const structured = normalized.structuredPayload;
   if (structured?.type === "dynamic_tool") {
     const structuredPaths = collectToolFilePaths({ input: structured.input });
     if (structuredPaths.length > 0) return structuredPaths;
   }
-  return collectToolFilePaths(workEntryToolDataRecord(entry));
+  return collectToolFilePaths(workEntryToolDataRecord(normalized));
 }
 
 function workEntryReadPaths(entry: WorkLogEntry, workspaceRoot: string | undefined): string[] {
@@ -146,15 +153,18 @@ function workEntryReadPaths(entry: WorkLogEntry, workspaceRoot: string | undefin
 
 /** Components pass `useMessages()` so the label follows a language switch. */
 export function workEntryDisplayLabel(
-  entry: WorkLogEntry,
+  rawEntry: WorkLogEntry,
   workspaceRoot: string | undefined,
   resolve: MessageResolver = m,
 ) {
+  const entry = unwrapCoopGatewayWorkEntry(rawEntry);
   if (entry.itemType === "system_notice") return entry.label;
   if (entry.itemType === "reasoning" || entry.tone === "thinking") {
     const thought = entry.detail?.trim().replace(/\s+/g, " ");
     return thought || entry.label;
   }
+  const planSummary = resolvePlanToolWorkEntrySummary(entry);
+  if (planSummary) return planSummary;
   const toolPresentation = resolveWorkEntryToolPresentation(entry, undefined, resolve);
   if (toolPresentation) return toolPresentation.displayName;
   if (entry.command?.trim()) return commandDisplayText(entry.command);
@@ -206,8 +216,14 @@ export function workEntryDisplayLabel(
 export function threadReadTargetId(entry: Pick<WorkLogEntry, "structuredPayload">) {
   const item = entry.structuredPayload;
   if (item?.type !== "dynamic_tool") return null;
-  if (resolveCoopMcpToolDefinition(item.toolName)?.summaryAction !== "thread-read") return null;
-  const input = item.input;
+  const unwrapped = unwrapDynamicToolFields(item.toolName, item.input, item.title);
+  if (
+    resolveCoopMcpToolDefinition(unwrapped.toolName, unwrapped.input)?.summaryAction !==
+    "thread-read"
+  ) {
+    return null;
+  }
+  const input = unwrapped.input;
   const threadId =
     input !== null && typeof input === "object" && "threadId" in input ? input.threadId : null;
   return typeof threadId === "string" && threadId.trim().length > 0 ? threadId.trim() : null;
@@ -250,11 +266,12 @@ export function workEntryReadOutput(
 
 /** Components pass `useMessages()` so the label follows a language switch. */
 export function liveWorkEntryLabel(
-  entry: WorkLogEntry,
+  rawEntry: WorkLogEntry,
   workspaceRoot: string | undefined,
   active: boolean,
   resolve: MessageResolver = m,
 ) {
+  const entry = unwrapCoopGatewayWorkEntry(rawEntry);
   const status = liveActivityToolStatus(entry.toolLifecycleStatus, active);
   if (entry.itemType === "reasoning") {
     return (
@@ -262,6 +279,8 @@ export function liveWorkEntryLabel(
       (status === "inProgress" ? resolve(msg("Thinking")) : resolve(msg("Thought")))
     );
   }
+  const planSummary = resolvePlanToolWorkEntrySummary(entry);
+  if (planSummary) return planSummary;
   const toolPresentation = resolveWorkEntryToolPresentation(
     { ...entry, toolLifecycleStatus: status },
     undefined,
@@ -299,11 +318,30 @@ export function liveWorkEntryLabel(
   return workEntryDisplayLabel(entry, workspaceRoot, resolve);
 }
 
-function isPlanManagementWorkEntry(entry: WorkLogEntry): boolean {
+export function isPlanManagementWorkEntry(rawEntry: WorkLogEntry): boolean {
+  const entry = unwrapCoopGatewayWorkEntry(rawEntry);
   if (entry.structuredPayload?.type === "dynamic_tool") {
-    return isPlanManagementTool(entry.structuredPayload.toolName);
+    return (
+      isPlanManagementToolName(entry.structuredPayload.toolName) ||
+      isPlanManagementToolName(entry.structuredPayload.title) ||
+      isPlanManagementToolName(entry.toolTitle)
+    );
   }
-  return entry.itemType === "dynamic_tool" && isPlanManagementTool(entry.toolTitle);
+  if (entry.itemType !== undefined && entry.itemType !== "dynamic_tool") {
+    return false;
+  }
+  const data = workEntryToolDataRecord(entry);
+  const dataToolName =
+    typeof data?.server === "string" && typeof data?.tool === "string"
+      ? `${data.server}.${data.tool}`
+      : typeof data?.toolName === "string"
+        ? data.toolName
+        : undefined;
+  return (
+    isPlanManagementToolName(dataToolName) ||
+    isPlanManagementToolName(entry.toolTitle) ||
+    isPlanManagementToolName(entry.label)
+  );
 }
 
 export function workEntryIsVisibleInGroup(
@@ -1434,7 +1472,7 @@ function withoutSubagentDelegationRows(entries: ReadonlyArray<TimelineEntry>) {
       item?.type !== "dynamic_tool" ||
       item.runId === null ||
       (item.status !== "running" && item.status !== "completed") ||
-      resolveCoopMcpToolDefinition(item.toolName)?.summaryAction !== "delegate"
+      resolveCoopMcpToolDefinition(item.toolName, item.input)?.summaryAction !== "delegate"
     )
       return true;
     const output = compactDynamicToolOutput(item.output);
@@ -2146,7 +2184,7 @@ export function deriveMessagesTimelineRows(
           visibleGroupedEntries.length === 1 &&
           workLogEntryIsToolLike(visibleGroupedEntries[0]!)
         ) {
-          const singleEntry = visibleGroupedEntries[0]!;
+          const singleEntry = unwrapCoopGatewayWorkEntry(visibleGroupedEntries[0]!);
           nextRows.push({
             kind: "work",
             id: timelineEntry.id,
@@ -2155,13 +2193,14 @@ export function deriveMessagesTimelineRows(
             isExpandedToolGroup: false,
             displayLabel:
               toolGroupAction(singleEntry) === "edit"
-                ? summarizeToolGroup(visibleGroupedEntries, resolve).summary
+                ? summarizeToolGroup([singleEntry], resolve).summary
                 : singleToolCallLabel(singleEntry, resolve),
           });
         } else {
           const groupId = workGroupId(timelineEntry.id);
           const expanded = input.expandedWorkGroupIds?.has(groupId) ?? false;
-          const summaryKind = toolGroupSummaryKind(visibleGroupedEntries);
+          const normalizedGroupEntries = visibleGroupedEntries.map(unwrapCoopGatewayWorkEntry);
+          const summaryKind = toolGroupSummaryKind(normalizedGroupEntries);
           const primarySourceEntry = visibleGroupedEntries.find(
             (entry) => entry.toolSource !== undefined,
           );
@@ -2192,7 +2231,7 @@ export function deriveMessagesTimelineRows(
             summary:
               singleEntry !== null && !workLogEntryIsToolLike(singleEntry)
                 ? singleEntry.label
-                : summarizeToolGroup(visibleGroupedEntries, resolve).summary,
+                : summarizeToolGroup(normalizedGroupEntries, resolve).summary,
             summaryKind,
             ...(groupToolSurface ? { toolSurface: groupToolSurface } : {}),
             ...(groupToolIcon ? { toolIcon: groupToolIcon } : {}),
@@ -2916,6 +2955,15 @@ export function computeStableMessagesTimelineRows(
   return anyChanged ? { byId: next, result } : previous;
 }
 
+function equalElements<T>(
+  a: ReadonlyArray<T> | undefined,
+  b: ReadonlyArray<T> | undefined,
+): boolean {
+  if (a === b) return true;
+  if (a === undefined || b === undefined || a.length !== b.length) return false;
+  return a.every((x, i) => x === b[i] || Equal.equals(x, b[i]));
+}
+
 function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean {
   if (a.kind !== b.kind || a.id !== b.id) return false;
 
@@ -3009,7 +3057,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       return (
         a.projectedItem === (b as typeof a).projectedItem &&
         a.resourceSummary === (b as typeof a).resourceSummary &&
-        Equal.equals(a.subagents, (b as typeof a).subagents)
+        equalElements(a.subagents, (b as typeof a).subagents)
       );
 
     case "work": {
@@ -3017,7 +3065,7 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
       return (
         a.isExpandedToolGroup === bw.isExpandedToolGroup &&
         a.displayLabel === bw.displayLabel &&
-        Equal.equals(a.groupedEntries, bw.groupedEntries)
+        equalElements(a.groupedEntries, bw.groupedEntries)
       );
     }
 
@@ -3028,8 +3076,9 @@ function isRowUnchanged(a: MessagesTimelineRow, b: MessagesTimelineRow): boolean
         a.groupId === bw.groupId &&
         a.expanded === bw.expanded &&
         a.active === bw.active &&
-        Equal.equals(a.entry, bw.entry) &&
-        Equal.equals(a.groupedEntries, bw.groupedEntries)
+        (a.entry === bw.entry || Equal.equals(a.entry, bw.entry)) &&
+        (a.thought === bw.thought || Equal.equals(a.thought, bw.thought)) &&
+        equalElements(a.groupedEntries, bw.groupedEntries)
       );
     }
 

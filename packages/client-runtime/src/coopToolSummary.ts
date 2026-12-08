@@ -1804,6 +1804,40 @@ export function summarizeCoopToolCalls(
           );
       break;
     }
+    case "tool-help": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg(
+              "{count, plural, one {Inspected available Co-op Code tools {count} time} other {Inspected available Co-op Code tools {count} times}}",
+              { count },
+            ),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to inspect available Co-op Code tools {count} time} other {Tried to inspect available Co-op Code tools {count} times}}",
+              { count },
+            ),
+          );
+      break;
+    }
+    case "tool-call": {
+      const count = selected.length;
+      label = done
+        ? resolve(
+            msg(
+              "{count, plural, one {Ran {count} Co-op Code tool} other {Ran {count} Co-op Code tools}}",
+              { count },
+            ),
+          )
+        : resolve(
+            msg(
+              "{count, plural, one {Tried to run {count} Co-op Code tool} other {Tried to run {count} Co-op Code tools}}",
+              { count },
+            ),
+          );
+      break;
+    }
   }
   return { label, failedCount };
 }

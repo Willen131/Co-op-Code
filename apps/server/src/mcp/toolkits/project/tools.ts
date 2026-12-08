@@ -79,7 +79,7 @@ const ProjectReadTool = Tool.make("coop_project_read", {
 const ProjectCreateTool = Tool.make("coop_project_create", {
   ...shared,
   description:
-    "Register a project folder. `createWorkspaceRootIfMissing` creates it; a registered folder is rejected. No `workspaceRoot`: makes a git repo from `title` with README, icon, first commit (`commitError` on failure; project still exists). Clone first with `coop_project_clone` if needed.",
+    "Register a project folder (`createWorkspaceRootIfMissing` creates it; already registered rejected). No `workspaceRoot`: creates a git repo from `title` with README, icon, initial commit (`commitError` on failure). Clone first with `coop_project_clone` if needed.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     ...ProjectCreatePayload.fields,
@@ -130,7 +130,7 @@ const ProjectCloneTool = Tool.make("coop_project_clone", {
 const ThreadLaunchTool = Tool.make("coop_thread_launch", {
   ...shared,
   description:
-    "Create one new top-level thread, bound to its workspace before the agent starts. Task in `message`. Omit `projectId`, model and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. After an error or lost reply, retry with the same `clientRequestId`. Follow it with `coop_thread_read` or `coop_thread_wait`. Mention it with its `link`.",
+    "Create one top-level thread bound to its workspace before starting. Put task in `message`. Omit `projectId`, model, and modes to inherit yours (outside a thread, pass `projectId` or `scratch`); modes cannot exceed yours. Retry with same `clientRequestId` after error/lost reply. Follow with `coop_thread_read`/`coop_thread_wait`; mention via `link`.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     projectId: Schema.optional(ProjectId),
@@ -147,7 +147,7 @@ const ThreadLaunchTool = Tool.make("coop_thread_launch", {
     workspaceStrategy: Schema.optional(
       OrchestrationV2ThreadLaunchWorkspaceStrategy.annotate({
         description:
-          "'worktree': new checkout from `baseRef`. Honor a requested base. Otherwise, independent work uses the default branch as `remote/branch` (e.g. `origin/main`) with `startFromOrigin: true`; with no remote, use the local default branch. Required unpublished commits and dependent or stacked work use their local base with `startFromOrigin: false`. 'existing_worktree': bind `worktreePath`, a project worktree. 'root': project checkout, the default, not your worktree. Uncommitted edits are not copied.",
+          "'worktree': new checkout from `baseRef` (`startFromOrigin: true` for remote default; `false` for local/dependent base). 'existing_worktree': bind `worktreePath`. 'root': project root (default). Uncommitted edits are not copied.",
       }),
     ),
     message: Schema.optional(

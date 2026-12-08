@@ -91,4 +91,40 @@ describe("openCodeToolTurnItem", () => {
     );
     expect(item).toMatchObject({ type: "file_change", fileName: "src/index.ts", ...expected });
   });
+
+  it.each(["todo_write", "write_todos", "todowrite", "task_plan", "mcp_coop-code_task_plan"])(
+    "projects plan tool %s as dynamic_tool and preserves structured input",
+    (toolName) => {
+      const steps = [{ id: "1", title: "Audit", status: "in_progress" }];
+      const item = openCodeToolTurnItem(
+        {
+          id: TurnItemId.make(`plan-${toolName}`),
+          threadId: ThreadId.make("thread"),
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: toolName,
+          startedAt: null,
+          completedAt: null,
+          updatedAt: DateTime.makeUnsafe("2026-11-04T00:00:00Z"),
+        },
+        {
+          name: toolName,
+          input: { arguments: JSON.stringify({ steps }) },
+          output: "ok",
+          completedMetadata: undefined,
+        },
+      );
+      expect(item).toMatchObject({
+        type: "dynamic_tool",
+        toolName,
+        input: { steps },
+      });
+    },
+  );
 });

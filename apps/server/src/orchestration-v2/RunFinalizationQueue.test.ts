@@ -91,8 +91,9 @@ it.effect.each([
         projections,
         observer,
         Layer.mock(CheckpointCapture.CheckpointCaptureServiceV2)({
-          execute: () =>
+          execute: (input) =>
             Effect.gen(function* () {
+              if (input.skipCheckpoint) return;
               calls.push("capture");
               if (captureFails) return yield* checkpointFailure;
             }),

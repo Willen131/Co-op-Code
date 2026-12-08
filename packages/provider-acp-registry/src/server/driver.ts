@@ -7,6 +7,7 @@ import {
   type AcpRegistryProbeModel,
   type CustomModelSetting,
   type ServerProvider,
+  type ServerProviderInstallState,
   type ServerProviderModel,
 } from "@coop-code/contracts";
 import { AcpRegistrySettings } from "../settings.ts";
@@ -18,7 +19,9 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -57,8 +60,14 @@ import {
   listAcpRegistryProviders,
   logoutAcpRegistry,
   probeAcpRegistryConfiguration,
+  probeReadyAgent,
   setAcpRegistryProvider,
 } from "./probe.ts";
+import {
+  modelCapabilitiesCacheKey,
+  resolveAcpCapabilitiesCacheIdentity,
+  upsertModelCapabilitiesEntries,
+} from "./modelCapabilitiesCache.ts";
 import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import * as AcpRegistryRuntimeCoordinator from "./AcpRegistryRuntimeCoordinator.ts";
 import * as AcpRegistryAuth from "./auth.ts";
@@ -173,12 +182,23 @@ function modelsFromDiscovery(
     (descriptor) => !modelOptionIds.has(descriptor.id),
   );
   const sharedIds = new Set(shared.map((descriptor) => descriptor.id));
-  const capabilitiesFor = ({ id: slug, reasoningEffort }: AcpRegistryProbeModel) => {
-    if (slug === discovery?.currentModelId) return capabilities;
+  const capabilitiesFor = (model: AcpRegistryProbeModel) => {
+    const { id: slug, reasoningEffort, optionDescriptors: probedDescriptors } = model;
+    if (slug === discovery?.currentModelId) {
+      return { capabilities, capabilitiesProbed: true };
+    }
+    const previousModel = previousModels.find((candidate) => candidate.slug === slug);
+    if (probedDescriptors !== undefined) {
+      return {
+        capabilities:
+          probedDescriptors.length === 0
+            ? EMPTY_CAPABILITIES
+            : createModelCapabilities({ optionDescriptors: probedDescriptors }),
+        capabilitiesProbed: model.capabilitiesProbed ?? true,
+      };
+    }
     // The levels a model advertises replace the ones an earlier session reported.
-    const own = (
-      previousModels.find((model) => model.slug === slug)?.capabilities?.optionDescriptors ?? []
-    ).filter(
+    const own = (previousModel?.capabilities?.optionDescriptors ?? []).filter(
       (descriptor) =>
         !sharedIds.has(descriptor.id) &&
         (reasoningEffort === undefined ||
@@ -186,9 +206,17 @@ function modelsFromDiscovery(
           descriptor.role !== "reasoning"),
     );
     const optionDescriptors = [...shared, ...own, ...(reasoningEffort ? [reasoningEffort] : [])];
-    return optionDescriptors.length === 0
-      ? EMPTY_CAPABILITIES
-      : createModelCapabilities({ optionDescriptors });
+    const capabilitiesProbed =
+      model.capabilitiesProbed === true ||
+      reasoningEffort !== undefined ||
+      previousModel?.capabilitiesProbed === true;
+    return {
+      capabilities:
+        optionDescriptors.length === 0
+          ? EMPTY_CAPABILITIES
+          : createModelCapabilities({ optionDescriptors }),
+      capabilitiesProbed,
+    };
   };
   const builtInModels: ReadonlyArray<ServerProviderModel> =
     discovered.length === 0
@@ -201,13 +229,17 @@ function modelsFromDiscovery(
             capabilities,
           },
         ]
-      : discovered.map((model) => ({
-          slug: model.id,
-          name: model.name,
-          isCustom: false,
-          ...(model.id === discovery?.currentModelId ? { isDefault: true } : {}),
-          capabilities: capabilitiesFor(model),
-        }));
+      : discovered.map((model) => {
+          const resolved = capabilitiesFor(model);
+          return {
+            slug: model.id,
+            name: model.name,
+            isCustom: false,
+            ...(model.id === discovery?.currentModelId ? { isDefault: true } : {}),
+            capabilities: resolved.capabilities,
+            capabilitiesProbed: resolved.capabilitiesProbed,
+          };
+        });
   return providerModelsFromSettings(builtInModels, customModels, capabilities);
 }
 
@@ -287,6 +319,7 @@ function baseSnapshot(
     readonly message?: string;
     readonly probe?: AcpRegistryConfigurationProbeResult;
     readonly probeError?: AcpRegistryOperationError;
+    readonly installState?: ServerProviderInstallState;
   },
 ): ServerProvider {
   const iconUrl =
@@ -320,6 +353,7 @@ function baseSnapshot(
             : input.settings.agentId.length > 0),
     },
     ...(input.message ? { message: input.message } : {}),
+    ...(input.installState ? { installState: input.installState } : {}),
     models: modelsFromDiscovery(input.probe?.probe, input.settings.customModels),
     ...(input.probe === undefined
       ? {}
@@ -446,6 +480,47 @@ const buildInitialAcpRegistrySnapshot = Effect.fn("AcpRegistryDriver.buildInitia
   },
 );
 
+function isInstallFailureReason(reason: AcpRegistryOperationError["reason"]): boolean {
+  return (
+    reason === "install_timeout" ||
+    reason === "install_failed" ||
+    reason === "download_failed" ||
+    reason === "archive_invalid" ||
+    reason === "checksum_mismatch"
+  );
+}
+
+function resolveInstallStateFromOutcome(input: {
+  readonly checkedAt: string;
+  readonly probe?: AcpRegistryConfigurationProbeResult | undefined;
+  readonly probeError?: AcpRegistryOperationError | undefined;
+  readonly installState?: ServerProviderInstallState | undefined;
+  readonly message?: string | undefined;
+}): ServerProviderInstallState | undefined {
+  if (input.installState !== undefined) return input.installState;
+  if (input.probe !== undefined) {
+    return { phase: "ready", finishedAt: input.checkedAt };
+  }
+  if (input.probeError === undefined) return undefined;
+  const reason = input.probeError.reason;
+  const message = input.message ?? input.probeError.message;
+  const diagnostic = input.probeError.diagnostic;
+  const phase =
+    reason === "install_timeout"
+      ? "install_timeout"
+      : isInstallFailureReason(reason)
+        ? "install_failed"
+        : reason === "authentication_failed"
+          ? "auth_failed"
+          : "probe_failed";
+  return {
+    phase,
+    finishedAt: input.checkedAt,
+    ...(message ? { message } : {}),
+    ...(diagnostic ? { diagnostic } : {}),
+  };
+}
+
 export function buildCheckedAcpRegistrySnapshot(
   input: SnapshotIdentity & {
     readonly settings: AcpRegistrySettings;
@@ -455,10 +530,15 @@ export function buildCheckedAcpRegistrySnapshot(
       | { readonly status: "failed"; readonly message: string };
     readonly probe?: AcpRegistryConfigurationProbeResult;
     readonly probeError?: AcpRegistryOperationError;
+    readonly installState?: ServerProviderInstallState;
   },
 ): ServerProvider {
   const readiness = acpRegistrySnapshotReadiness(input.inspection);
   const probeFailed = input.probeError !== undefined;
+  const installFailed =
+    (input.probeError !== undefined && isInstallFailureReason(input.probeError.reason)) ||
+    input.installState?.phase === "install_timeout" ||
+    input.installState?.phase === "install_failed";
   const advertisedAuthMethod =
     input.probeError?.reason === "authentication_failed"
       ? (input.probeError.authMethods?.find(
@@ -473,6 +553,16 @@ export function buildCheckedAcpRegistrySnapshot(
         ? `Set ${advertisedAuthMethod.envVarNames!.join(", ")} under this instance's environment variables in provider settings. Co-op Code will detect it on the next provider refresh.`
         : `Sign in in provider settings using "${advertisedAuthMethod.name}".`
     : undefined;
+  const resolvedMessage = input.probeError
+    ? (authenticationMessage ?? input.probeError.message)
+    : readiness.message;
+  const installState = resolveInstallStateFromOutcome({
+    checkedAt: input.checkedAt,
+    probe: input.probe,
+    probeError: input.probeError,
+    installState: input.installState,
+    message: resolvedMessage,
+  });
   return baseSnapshot({
     ...input,
     ...(input.inspection.status === "ready" && input.inspection.documentationUrl
@@ -483,8 +573,9 @@ export function buildCheckedAcpRegistrySnapshot(
       input.settings.source === "local"
         ? (input.probe?.probe.agentVersion ?? readiness.version)
         : readiness.version,
-    // Failed discovery is a warning: an installed agent may still run real turns.
-    status: probeFailed ? "warning" : readiness.status,
+    // Install failures are errors; probe/auth failures remain warnings.
+    status: installFailed ? "error" : probeFailed ? "warning" : readiness.status,
+    ...(installState ? { installState } : {}),
     auth: input.probe
       ? {
           // Discovery sessions and an empty auth-method list do not prove sign-in.
@@ -635,6 +726,8 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     }
     const random = yield* SecureRandom.SecureRandom;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const hostEnvironment = yield* HostProcess.Environment;
     const host = yield* ProviderHost.ProviderHost;
     const continuationIdentity = defaultProviderContinuationIdentity({
@@ -734,6 +827,23 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     });
     // A local executable's version comes only from probing it, so readiness checks reuse the last report.
     const reportedLocalVersion = yield* Ref.make<string | null>(null);
+    const overlayInstallingState = Effect.fn("AcpRegistryDriver.overlayInstallingState")(function* (
+      provider: ServerProvider,
+    ) {
+      if (catalog.getInstallState === undefined) return provider;
+      const installState = yield* catalog.getInstallState(effectiveConfig);
+      return Option.match(installState, {
+        onNone: () => provider,
+        onSome: (state) =>
+          state.phase === "installing"
+            ? {
+                ...provider,
+                installState: state,
+                message: `Installing ${state.packageId ?? effectiveConfig.agentId}...`,
+              }
+            : provider,
+      });
+    });
     const checkProvider = checkAcpRegistryProviderReadiness(readinessInput).pipe(
       Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
       Effect.flatMap((provider) =>
@@ -745,19 +855,151 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           ),
         ),
       ),
+      Effect.flatMap(overlayInstallingState),
       Effect.flatMap(withLiveRuntimeState),
     );
-    const enrichProvider = checkAcpRegistryProviderStatus(
-      {
-        ...readinessInput,
-        cwd: host.paths.cwd,
-      },
-      probeAcpRegistryConfiguration,
-    ).pipe(
-      Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      Effect.provideService(SecureRandom.SecureRandom, random),
+    const provideProbeServices = <A, E>(
+      effect: Effect.Effect<
+        A,
+        E,
+        | AcpRegistrySupport.AcpRegistryCatalog
+        | ChildProcessSpawner.ChildProcessSpawner
+        | SecureRandom.SecureRandom
+      >,
+    ) =>
+      effect.pipe(
+        Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(SecureRandom.SecureRandom, random),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.provideService(ProviderHost.ProviderHost, host),
+      );
+    const enrichProviderLegacy = provideProbeServices(
+      checkAcpRegistryProviderStatus({ ...readinessInput, cwd: host.paths.cwd }, (probeInput) =>
+        probeAcpRegistryConfiguration({
+          ...probeInput,
+          cacheDir: host.paths.providerStatusCacheDir,
+        }),
+      ),
     );
+    const enrichProviderWithInstall = (
+      onInstallState: (state: ServerProviderInstallState) => Effect.Effect<void>,
+    ): Effect.Effect<ServerProvider> => {
+      if (catalog.ensureInstalled === undefined) return enrichProviderLegacy;
+      const ensureInstalled = catalog.ensureInstalled;
+      return Effect.scoped(
+        Effect.gen(function* () {
+          const checkedAt = DateTime.formatIso(yield* DateTime.now);
+          if (!effectiveConfig.enabled)
+            return yield* buildInitialAcpRegistrySnapshot(readinessInput);
+          const inspected = yield* Effect.result(
+            catalog.inspect(effectiveConfig, processEnvironment),
+          );
+          if (Result.isFailure(inspected)) {
+            return buildCheckedAcpRegistrySnapshot({
+              ...readinessInput,
+              checkedAt,
+              inspection: {
+                status: "failed",
+                message: `Could not inspect ACP Registry agent: ${inspected.failure.message}`,
+              },
+            });
+          }
+          if (inspected.success.status !== "ready") {
+            return buildCheckedAcpRegistrySnapshot({
+              ...readinessInput,
+              checkedAt,
+              inspection: inspected.success,
+            });
+          }
+          if (catalog.subscribeInstallState !== undefined) {
+            yield* catalog
+              .subscribeInstallState(effectiveConfig, (state) =>
+                state.phase === "installing" ? onInstallState(state) : Effect.void,
+              )
+              .pipe(Effect.forkScoped);
+          }
+          const probeEnv = providerProbeEnvironment(processEnvironment);
+          const installed = yield* Effect.result(
+            ensureInstalled(effectiveConfig, host.paths.cwd, probeEnv),
+          );
+          const installMeta = Option.getOrUndefined(
+            catalog.getInstallState
+              ? yield* catalog.getInstallState(effectiveConfig)
+              : Option.none(),
+          );
+          if (Result.isFailure(installed)) {
+            const opError = AcpRegistrySupport.toAcpRegistryOperationError(installed.failure);
+            const finishedAt = DateTime.formatIso(yield* DateTime.now);
+            return buildCheckedAcpRegistrySnapshot({
+              ...readinessInput,
+              checkedAt: finishedAt,
+              inspection: inspected.success,
+              probeError: opError,
+              installState: {
+                phase: opError.reason === "install_timeout" ? "install_timeout" : "install_failed",
+                ...(installMeta?.startedAt ? { startedAt: installMeta.startedAt } : {}),
+                finishedAt,
+                ...(installMeta?.packageId ? { packageId: installMeta.packageId } : {}),
+                message: opError.message,
+                ...(opError.diagnostic ? { diagnostic: opError.diagnostic } : {}),
+              },
+            });
+          }
+          const resolvedForProbe =
+            installed.success.agent?.id === "antigravity-acp"
+              ? yield* catalog
+                  .resolve(effectiveConfig, host.paths.cwd, probeEnv)
+                  .pipe(Effect.orElseSucceed(() => installed.success))
+              : installed.success;
+          const baseProbe = probeReadyAgent({
+            instanceId,
+            settings: effectiveConfig,
+            cwd: host.paths.cwd,
+            environment: probeEnv,
+            resolved: resolvedForProbe,
+            cacheDir: host.paths.providerStatusCacheDir,
+          }).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(SecureRandom.SecureRandom, random),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(ProviderHost.ProviderHost, host),
+          );
+          const probed = yield* Effect.result(
+            Option.isSome(runtimeCoordinator)
+              ? baseProbe.pipe(
+                  Effect.provideService(
+                    AcpRegistryRuntimeCoordinator.AcpRegistryRuntimeCoordinator,
+                    runtimeCoordinator.value,
+                  ),
+                )
+              : baseProbe,
+          );
+          const finishedAt = DateTime.formatIso(yield* DateTime.now);
+          return Result.isFailure(probed)
+            ? buildCheckedAcpRegistrySnapshot({
+                ...readinessInput,
+                checkedAt: finishedAt,
+                inspection: inspected.success,
+                probeError: probed.failure,
+              })
+            : buildCheckedAcpRegistrySnapshot({
+                ...readinessInput,
+                checkedAt: finishedAt,
+                inspection: inspected.success,
+                probe: probed.success,
+                installState: {
+                  phase: "ready",
+                  ...(installMeta?.startedAt ? { startedAt: installMeta.startedAt } : {}),
+                  finishedAt,
+                  ...(installMeta?.packageId ? { packageId: installMeta.packageId } : {}),
+                },
+              });
+        }),
+      );
+    };
     const enrichmentCache = yield* Ref.make<AcpRegistryEnrichmentCache>({
       generation: 0,
       entry: null,
@@ -769,6 +1011,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
     }));
     const enrichProviderCached = Effect.fn("AcpRegistryDriver.enrichProviderCached")(function* (
       baseSnapshot: ServerProvider,
+      onInstallState: (state: ServerProviderInstallState) => Effect.Effect<void>,
     ) {
       const now = yield* Clock.currentTimeMillis;
       const cacheState = yield* Ref.get(enrichmentCache);
@@ -787,7 +1030,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
           generation: cacheState.generation,
         };
       }
-      const enriched = yield* enrichProvider;
+      const enriched = yield* enrichProviderWithInstall(onInstallState);
       if (effectiveConfig.source === "local" && enriched.status === "ready") {
         yield* Ref.set(reportedLocalVersion, enriched.version);
       }
@@ -824,15 +1067,27 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
         publishSnapshot,
       }) {
         if (!snapshot.installed) return Effect.void;
+        const publishInstallingState = (installState: ServerProviderInstallState) =>
+          liveSnapshotSemaphore.withPermit(
+            getSnapshot.pipe(
+              Effect.flatMap((current) =>
+                publishSnapshot({
+                  ...current,
+                  installState,
+                  message: `Installing ${installState.packageId ?? effectiveConfig.agentId}...`,
+                }),
+              ),
+            ),
+          );
         const publishEnrichment = (
           Option.isSome(runtimeCoordinator)
             ? runtimeCoordinator.value.runBackgroundProbe(
                 effectiveConfig.source === "local"
                   ? `local:${instanceId}`
                   : effectiveConfig.agentId,
-                enrichProviderCached(snapshot),
+                enrichProviderCached(snapshot, publishInstallingState),
               )
-            : enrichProviderCached(snapshot).pipe(Effect.asSome)
+            : enrichProviderCached(snapshot, publishInstallingState).pipe(Effect.asSome)
         ).pipe(
           Effect.flatMap(
             Option.match({
@@ -873,6 +1128,32 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
             liveSnapshotSemaphore.withPermit(
               getSnapshot.pipe(
                 Effect.flatMap((current) => applyLiveConfiguration(current, configuration)),
+                Effect.tap((updated) =>
+                  configuration.currentModelId === null
+                    ? Effect.void
+                    : DateTime.now.pipe(
+                        Effect.flatMap((now) => {
+                          const cacheIdentity = resolveAcpCapabilitiesCacheIdentity({
+                            settings: effectiveConfig,
+                            agentVersion: updated.version,
+                          });
+                          return upsertModelCapabilitiesEntries(host.paths.providerStatusCacheDir, [
+                            {
+                              key: modelCapabilitiesCacheKey({
+                                ...cacheIdentity,
+                                modelId: configuration.currentModelId!,
+                              }),
+                              optionDescriptors: configuration.configOptions,
+                              updatedAt: DateTime.formatIso(now),
+                            },
+                          ]).pipe(
+                            Effect.provideService(FileSystem.FileSystem, fileSystem),
+                            Effect.provideService(Path.Path, path),
+                            Effect.ignore,
+                          );
+                        }),
+                      ),
+                ),
                 Effect.tap(() =>
                   Clock.currentTimeMillis.pipe(
                     Effect.flatMap((now) =>
@@ -985,6 +1266,12 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       ),
     };
 
+    const driverScope = yield* Effect.scope;
+    const triggerAuthMethodRefresh = () =>
+      controller.refreshMethods === undefined
+        ? Effect.void
+        : controller.refreshMethods.pipe(Effect.ignore, Effect.forkIn(driverScope), Effect.asVoid);
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -995,7 +1282,7 @@ export const AcpRegistryDriver: ProviderDriver<AcpRegistrySettings, AcpRegistryD
       auth,
       snapshot: {
         ...snapshot,
-        refresh: snapshot.refresh.pipe(Effect.tap(() => controller.refreshMethods ?? Effect.void)),
+        refresh: snapshot.refresh.pipe(Effect.tap(triggerAuthMethodRefresh)),
       },
       invalidateCaches: (Option.isSome(runtimeCoordinator)
         ? runtimeCoordinator.value.clearLiveConfiguration(instanceId)

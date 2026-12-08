@@ -31,6 +31,10 @@ import {
   SERVICE_LAUNCHER_PROTOCOL,
 } from "../cloud/serviceProtocol.ts";
 import { deriveServerPaths } from "../config.ts";
+import {
+  enterProductionModeForTest,
+  restoreProductionModeForTest,
+} from "../auth/RpcAuthorization.ts";
 import { resolveServerConfig } from "./config.ts";
 
 const deriveExplicitServerPaths = (baseDir: string, devUrl: URL | undefined) =>
@@ -355,6 +359,49 @@ it.layer(NodeServices.layer)("cli config resolution", (it) => {
       expect(serialized).not.toContain(secret);
       expect(desktop.devAuthToken).toBeUndefined();
       expect(staticWeb.devAuthToken).toBeUndefined();
+    }),
+  );
+
+  it.effect("gates COOP_CODE_DEV_ALLOWED_ORIGINS when devUrl is unset outside vitest", () =>
+    Effect.gen(function* () {
+      const baseDir = yield* FileSystem.FileSystem.pipe(
+        Effect.flatMap((fs) =>
+          fs.makeTempDirectoryScoped({ prefix: "coop-cli-dev-origins-gate-" }),
+        ),
+      );
+      const flags = {
+        mode: Option.some("web" as const),
+        port: Option.some(8789),
+        host: Option.none<string>(),
+        baseDir: Option.some(baseDir),
+        cwd: Option.none<string>(),
+        devUrl: Option.none<URL>(),
+        noBrowser: Option.none<boolean>(),
+        bootstrapFd: Option.none<number>(),
+        autoBootstrapProjectFromCwd: Option.none<boolean>(),
+        logWebSocketEvents: Option.none<boolean>(),
+        tailscaleServeEnabled: Option.none<boolean>(),
+        tailscaleServePort: Option.none<number>(),
+        lan: Option.none<boolean>(),
+      };
+      const layerConfig = ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: { COOP_CODE_DEV_ALLOWED_ORIGINS: "https://dev.trusted.example:8443" },
+        }),
+      );
+      yield* Effect.acquireRelease(Effect.sync(enterProductionModeForTest), (previous) =>
+        Effect.sync(() => restoreProductionModeForTest(previous)),
+      );
+      const prod = yield* resolveServerConfig(flags, Option.none()).pipe(
+        Effect.provide(Layer.mergeAll(layerConfig, NetService.layer)),
+      );
+      const dev = yield* resolveServerConfig(
+        { ...flags, devUrl: Option.some(new URL("http://127.0.0.1:5173")) },
+        Option.none(),
+      ).pipe(Effect.provide(Layer.mergeAll(layerConfig, NetService.layer)));
+
+      expect(prod.devAllowedOrigins).toEqual([]);
+      expect(dev.devAllowedOrigins).toEqual(["https://dev.trusted.example:8443"]);
     }),
   );
 

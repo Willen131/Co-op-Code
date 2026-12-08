@@ -79,14 +79,11 @@ export class ProcessSpawnError extends Schema.TaggedError<ProcessSpawnError>()(
   }
 }
 
-export class ProcessStdinError extends Schema.TaggedError<ProcessStdinError>()(
-  "ProcessStdinError",
-  {
-    ...ProcessInvocationFields,
-    stdinBytes: Schema.Number,
-    cause: Schema.Defect(),
-  },
-) {
+class ProcessStdinError extends Schema.TaggedError<ProcessStdinError>()("ProcessStdinError", {
+  ...ProcessInvocationFields,
+  stdinBytes: Schema.Number,
+  cause: Schema.Defect(),
+}) {
   override get message(): string {
     return `Failed to write stdin for process ${formatProcessInvocation(this)}`;
   }

@@ -17,14 +17,14 @@ export interface ScheduledTaskPresetDraftFields {
   readonly silentOnPass: boolean;
 }
 
-export type ScheduledTaskPresetValidationError =
+type ScheduledTaskPresetValidationError =
   | "no_readonly_presets"
   | "readonly_preset_required"
   | "preset_not_readonly"
   | "preset_not_found"
   | "invalid_idle_delay";
 
-export type ScheduledTaskPresetValidationResult =
+type ScheduledTaskPresetValidationResult =
   | {
       readonly valid: true;
       readonly requiresReadOnlyPreset: boolean;

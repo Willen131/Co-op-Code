@@ -115,7 +115,7 @@ export function getChangedTypographySettingLabels(
   ];
 }
 
-export type BrowserDefaultSettings = Pick<
+type BrowserDefaultSettings = Pick<
   UnifiedSettings,
   | "browserDefaultViewport"
   | "browserDefaultZoomFactor"

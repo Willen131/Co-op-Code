@@ -59,8 +59,7 @@ function foldInPlace(text: string): string {
 }
 
 // Chinese and Japanese text has no spaces, so each ideograph or kana starts a word.
-function isCjk(character: string): boolean {
-  const code = character.codePointAt(0)!;
+function isCjkCodePoint(code: number): boolean {
   return (
     (code >= 0x3040 && code <= 0x30ff) ||
     (code >= 0x3400 && code <= 0x4dbf) ||
@@ -69,12 +68,30 @@ function isCjk(character: string): boolean {
   );
 }
 
+function isCjk(character: string): boolean {
+  return isCjkCodePoint(character.codePointAt(0)!);
+}
+
+function codePointCountUpTo(text: string, limit: number): number {
+  let count = 0;
+  for (let index = 0; index < text.length && count < limit;) {
+    const code = text.codePointAt(index)!;
+    index += code > 0xffff ? 2 : 1;
+    count += 1;
+  }
+  return count;
+}
+
 // Two Chinese, Japanese, or Korean characters already make a common word.
 function hasCjkWord(token: string): boolean {
-  return Array.from(token).some((character) => {
-    const code = character.codePointAt(0)!;
-    return isCjk(character) || (code >= 0xac00 && code <= 0xd7af);
-  });
+  for (let index = 0; index < token.length;) {
+    const code = token.codePointAt(index)!;
+    if (isCjkCodePoint(code) || (code >= 0xac00 && code <= 0xd7af)) {
+      return true;
+    }
+    index += code > 0xffff ? 2 : 1;
+  }
+  return false;
 }
 
 /**
@@ -479,7 +496,7 @@ export function messageSearchTokens(query: string): {
     .split(/\s+/)
     .filter((token) => token.length > 0);
   const searchable = (token: string) => {
-    const length = Array.from(token).length;
+    const length = codePointCountUpTo(token, MESSAGE_TOKEN_MIN_LENGTH);
     return length >= MESSAGE_TOKEN_MIN_LENGTH || (length === 2 && hasCjkWord(token));
   };
   return {
@@ -603,7 +620,7 @@ export function messageMatcher(query: string): (text: string) => MessageMatch | 
     // Marks go from the folded token: lowercasing "İ" adds one.
     folded: foldInPlace(token).replace(COMBINING_MARKS, ""),
     nonAscii: NON_ASCII.test(token),
-    mustStartWord: Array.from(token).length < MESSAGE_WORD_START_LENGTH,
+    mustStartWord: codePointCountUpTo(token, MESSAGE_WORD_START_LENGTH) < MESSAGE_WORD_START_LENGTH,
     // Too short to search, so it only narrows: grading by it would reorder
     // results on each keystroke while the next word is typed ("nvme s").
     grades: long.includes(token),
@@ -701,7 +718,10 @@ export function findSearchTokenRanges(text: string, query: string): SearchRange[
     messageSearchTokens(query)
       .long.map(
         (token) =>
-          [foldSearchQuery(token), Array.from(token).length < MESSAGE_WORD_START_LENGTH] as const,
+          [
+            foldSearchQuery(token),
+            codePointCountUpTo(token, MESSAGE_WORD_START_LENGTH) < MESSAGE_WORD_START_LENGTH,
+          ] as const,
       )
       // Some tokens fold to nothing ("´´´"), which would match everywhere.
       .filter(([token]) => token.length > 0),

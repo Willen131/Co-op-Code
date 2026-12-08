@@ -39,6 +39,7 @@ import {
   EnvironmentId,
   MessageId,
   type ModelSelection,
+  type MountedMcpProfile,
   NodeId,
   type OrchestrationV2AppThread,
   type OrchestrationV2PendingBackgroundTask,
@@ -88,7 +89,10 @@ import { attachmentRelativePath } from "../../attachmentStore.ts";
 import { WorkflowAgentTranscriptReadObserver } from "../workflowAgentTranscript.ts";
 import * as ServerConfig from "../../config.ts";
 import * as McpProviderSession from "@coop-code/provider-core/server/mcpSession";
-import { COOP_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH } from "@coop-code/provider-core/server/orchestrationInstructions";
+import {
+  COOP_CODE_BROWSER_TOOL_INSTRUCTIONS,
+  COOP_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
+} from "@coop-code/provider-core/server/orchestrationInstructions";
 import * as McpProviderSessions from "@coop-code/provider-core/server/McpProviderSessions";
 import { PreviewControlsToolkit } from "../../mcp/toolkits/previewControls/tools.ts";
 import { HtmlToolkit } from "../../mcp/toolkits/html/tools.ts";
@@ -766,10 +770,37 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
 
     // regression: #32022 Claude Plan mode asks before every non-read-only MCP call
     assert.include(readOnlyToolNames, "mcp__coop-code__coop_background_wait");
+    const expectedReadOnlyTools = Array.from(
+      new Set([...readOnlyToolNames, "mcp__coop-code__coop_web_fetch"]),
+    ).sort();
     assert.deepEqual(
       [...ClaudeAdapterV2.CLAUDE_READ_ONLY_COOP_MCP_ALLOWED_TOOLS].sort(),
-      readOnlyToolNames,
+      expectedReadOnlyTools,
     );
+  });
+
+  it("allows read-only WebSearch/WebFetch tools and enforces strictMcpConfig for readonly_leaf", () => {
+    assert.include(ClaudeAdapterV2.CLAUDE_READ_ONLY_ALLOWED_TOOLS, "WebSearch");
+    assert.include(ClaudeAdapterV2.CLAUDE_READ_ONLY_ALLOWED_TOOLS, "WebFetch");
+    for (const forbidden of ["Bash", "Write", "Edit", "NotebookEdit"]) {
+      assert.isFalse(
+        (ClaudeAdapterV2.CLAUDE_READ_ONLY_ALLOWED_TOOLS as ReadonlyArray<string>).includes(
+          forbidden,
+        ),
+      );
+    }
+    const readOnlyOptions = ClaudeAdapterV2.makeClaudeQueryOptions({
+      modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+      nativeThreadId: "native-strict-mcp",
+      resume: false,
+      cwd: "/workspace",
+      attachmentsDir: "/attachments",
+      mountedProfile: { tier: "readonly_leaf", prewarmedGroups: [] },
+    });
+    assert.equal(readOnlyOptions.strictMcpConfig, true);
+    assert.deepEqual(readOnlyOptions.additionalDirectories, ["/workspace"]);
+    const logged = ClaudeAdapterV2.loggedClaudeQueryOptions(readOnlyOptions);
+    assert.equal(logged.strictMcpConfig, true);
   });
 });
 
@@ -881,7 +912,11 @@ describe("ClaudeAdapterV2 native protocol logging", () => {
 });
 
 describe("ClaudeAdapterV2 device instructions", () => {
-  const options = (input: { readonly mcp: boolean; readonly deviceToolsAvailable: boolean }) =>
+  const options = (input: {
+    readonly mcp: boolean;
+    readonly deviceToolsAvailable: boolean;
+    readonly mountedProfile?: MountedMcpProfile;
+  }) =>
     ClaudeAdapterV2.makeClaudeQueryOptions({
       modelSelection: {
         instanceId: ProviderInstanceId.make("claudeAgent"),
@@ -894,10 +929,14 @@ describe("ClaudeAdapterV2 device instructions", () => {
         ? { mcpServers: { "coop-code": { type: "http" as const, url: "http://127.0.0.1/mcp" } } }
         : {}),
       deviceToolsAvailable: input.deviceToolsAvailable,
+      ...(input.mountedProfile === undefined ? {} : { mountedProfile: input.mountedProfile }),
       environment: {},
     });
-  const append = (input: { readonly mcp: boolean; readonly deviceToolsAvailable: boolean }) =>
-    (options(input).systemPrompt as { readonly append?: string }).append ?? "";
+  const append = (input: {
+    readonly mcp: boolean;
+    readonly deviceToolsAvailable: boolean;
+    readonly mountedProfile?: MountedMcpProfile;
+  }) => (options(input).systemPrompt as { readonly append?: string }).append ?? "";
 
   it("gives a session with device access the device block and the ToolSearch line to load it", () => {
     const text = append({ mcp: true, deviceToolsAvailable: true });
@@ -908,6 +947,39 @@ describe("ClaudeAdapterV2 device instructions", () => {
   it("leaves the device block out without device access or without Co-op Code tools", () => {
     assert.notInclude(append({ mcp: true, deviceToolsAvailable: false }), "## Co-op Code devices");
     assert.notInclude(append({ mcp: false, deviceToolsAvailable: true }), "## Co-op Code devices");
+  });
+
+  it("adds browser tool instructions only for smart_tiered profiles with browser or preview prewarmed", () => {
+    const defaultTiered = append({
+      mcp: true,
+      deviceToolsAvailable: false,
+      mountedProfile: { tier: "smart_tiered", prewarmedGroups: [] },
+    });
+    assert.notInclude(defaultTiered, "## Co-op Code browser");
+    assert.include(defaultTiered, '"browser"');
+
+    const fullEager = append({
+      mcp: true,
+      deviceToolsAvailable: false,
+      mountedProfile: { tier: "full_eager", prewarmedGroups: [] },
+    });
+    assert.notInclude(fullEager, "## Co-op Code browser");
+
+    const prewarmedBrowser = append({
+      mcp: true,
+      deviceToolsAvailable: false,
+      mountedProfile: { tier: "smart_tiered", prewarmedGroups: ["browser"] },
+    });
+    const prewarmedPreview = append({
+      mcp: true,
+      deviceToolsAvailable: false,
+      mountedProfile: { tier: "smart_tiered", prewarmedGroups: ["preview"] },
+    });
+    assert.equal(prewarmedBrowser, prewarmedPreview);
+    assert.include(prewarmedBrowser, COOP_CODE_BROWSER_TOOL_INSTRUCTIONS.trim());
+    assert.include(prewarmedBrowser, "### Visuals and preview");
+    assert.notInclude(prewarmedBrowser, '"browser"');
+    assert.notInclude(prewarmedBrowser, '"preview"');
   });
 
   it("gives native subagents the device block only in a session with device access", async () => {
@@ -5740,6 +5812,87 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
         ),
       ),
+    );
+
+    it.effect(
+      "enables strictMcpConfig and blocks unauthorized attachmentsDir reads in read-only sandbox",
+      () =>
+        Effect.gen(function* () {
+          const harness = yield* makeWakeHarness;
+          const allowedFile = NodePath.join(harness.attachmentsDir, "allowed-image.png");
+          const unauthorizedFile = NodePath.join(harness.attachmentsDir, "other-thread.png");
+          const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: "/workspace",
+            approvalPolicy: "never",
+            sandboxPolicy: {
+              type: "readOnly",
+              allowedAttachmentPaths: [allowedFile],
+            },
+          });
+          const input = makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-ro-attachments"),
+            text: "Inspect only allowed image.",
+            attachments: [],
+            runtimePolicy,
+          });
+          yield* harness.runtime.startTurn(input);
+          const opened = harness.getOpenedOptions();
+          assert.equal(opened?.strictMcpConfig, true);
+          assert.isDefined(opened?.canUseTool);
+
+          const deniedOther = yield* Effect.promise(() =>
+            opened!.canUseTool!(
+              "Read",
+              { file_path: unauthorizedFile },
+              {
+                signal: new AbortController().signal,
+                toolUseID: "tool-ro-deny-other",
+                requestId: "req-ro-deny-other",
+              },
+            ),
+          );
+          assert.equal(deniedOther?.behavior, "deny");
+          if (deniedOther !== null && deniedOther.behavior === "deny") {
+            assert.equal(
+              deniedOther.message,
+              "Read-only session cannot access unauthorized attachments directory.",
+            );
+          }
+
+          const deniedDir = yield* Effect.promise(() =>
+            opened!.canUseTool!(
+              "Glob",
+              { path: harness.attachmentsDir, pattern: "**/*" },
+              {
+                signal: new AbortController().signal,
+                toolUseID: "tool-ro-deny-dir",
+                requestId: "req-ro-deny-dir",
+              },
+            ),
+          );
+          assert.equal(deniedDir?.behavior, "deny");
+          if (deniedDir !== null && deniedDir.behavior === "deny") {
+            assert.equal(
+              deniedDir.message,
+              "Read-only session cannot access unauthorized attachments directory.",
+            );
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
     );
   });
 

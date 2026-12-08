@@ -1,3 +1,4 @@
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
@@ -42,7 +43,28 @@ if (manager === "npm") {
         process.exitCode = 1;
         break;
       }
+      if (env.FAKE_NPM_STDERR_BANNER) {
+        process.stderr.write(env.FAKE_NPM_STDERR_BANNER + "\n");
+      }
       const root = NodePath.join(modules, "@example", "acp");
+      if (env.FAKE_NPM_SPAWN_GRANDCHILD_MS) {
+        NodeFS.mkdirSync(root, { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(root, "partial.tmp"), "incomplete");
+        const grandchildMs = Number(env.FAKE_NPM_SPAWN_GRANDCHILD_MS);
+        const child = NodeChildProcess.spawn(
+          process.execPath,
+          ["-e", `setTimeout(() => {}, ${grandchildMs})`],
+          { stdio: ["ignore", "inherit", "inherit"], windowsHide: true },
+        );
+        if (env.FAKE_NPM_GRANDCHILD_PID_FILE && child.pid) {
+          NodeFS.writeFileSync(env.FAKE_NPM_GRANDCHILD_PID_FILE, String(child.pid));
+        }
+        await new Promise((resolve) => setTimeout(resolve, grandchildMs));
+        break;
+      }
+      if (env.FAKE_NPM_INSTALL_DELAY_MS) {
+        await new Promise((resolve) => setTimeout(resolve, Number(env.FAKE_NPM_INSTALL_DELAY_MS)));
+      }
       NodeFS.mkdirSync(root, { recursive: true });
       NodeFS.writeFileSync(NodePath.join(root, "package.json"), env.FAKE_NPM_MANIFEST);
       if (env.npm_config_bin_links !== "false") {

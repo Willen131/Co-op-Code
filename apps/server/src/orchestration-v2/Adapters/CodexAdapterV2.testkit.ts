@@ -21,7 +21,7 @@ import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 
 const DEFAULT_CODEX_SETTINGS = Schema.decodeSync(CodexSettings)({});
 
-export class CodexReplayTranscriptDecodeError extends Schema.TaggedError<CodexReplayTranscriptDecodeError>()(
+class CodexReplayTranscriptDecodeError extends Schema.TaggedError<CodexReplayTranscriptDecodeError>()(
   "CodexReplayTranscriptDecodeError",
   {
     driver: Schema.optional(Schema.String),
@@ -35,12 +35,12 @@ export class CodexReplayTranscriptDecodeError extends Schema.TaggedError<CodexRe
   }
 }
 
-export const CodexOrchestratorReplayHarnessError = Schema.Union([
+const CodexOrchestratorReplayHarnessError = Schema.Union([
   CodexReplayTranscriptDecodeError,
   CodexReplay.CodexAppServerReplayError,
   ProviderAdapterDriverCreateError,
 ]);
-export type CodexOrchestratorReplayHarnessError = typeof CodexOrchestratorReplayHarnessError.Type;
+type CodexOrchestratorReplayHarnessError = typeof CodexOrchestratorReplayHarnessError.Type;
 
 export function withCodexReplayChildMetadata(
   client: CodexClient.CodexAppServerClient["Service"],

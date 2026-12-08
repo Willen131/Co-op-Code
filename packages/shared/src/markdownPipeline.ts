@@ -87,6 +87,17 @@ function markStandaloneImages(node: MarkdownImageHastNode) {
 
 // Whole tags, attributes, and comments, so closing-anchor text inside them never counts as a tag.
 const RAW_HTML_TAG_PATTERN = /<!--[\s\S]*?(?:-->|$)|<\/?[A-Za-z](?:[^"'<>]|"[^"]*"|'[^']*')*>/g;
+const RAW_TEXT_CLOSING_PATTERNS: Record<string, RegExp> = {
+  script: /<\/script\s*>/gi,
+  style: /<\/style\s*>/gi,
+  textarea: /<\/textarea\s*>/gi,
+  title: /<\/title\s*>/gi,
+  xmp: /<\/xmp\s*>/gi,
+  iframe: /<\/iframe\s*>/gi,
+  noembed: /<\/noembed\s*>/gi,
+  noframes: /<\/noframes\s*>/gi,
+  plaintext: /<\/plaintext\s*>/gi,
+};
 
 function rehypePreserveBareAnchorPlaceholders() {
   return (tree: MarkdownImageHastNode) => {
@@ -94,11 +105,12 @@ function rehypePreserveBareAnchorPlaceholders() {
     let rawTextTag: string | undefined;
     const visit = (node: MarkdownImageHastNode) => {
       if (node.type === "raw" && typeof node.value === "string") {
-        const tags = new RegExp(RAW_HTML_TAG_PATTERN);
         let offset = 0;
         while (rawTextTag !== "plaintext") {
           // Raw text ends at its closing tag even inside comment-looking text.
-          const matcher = rawTextTag ? new RegExp(`</${rawTextTag}\\s*>`, "gi") : tags;
+          const matcher = rawTextTag
+            ? RAW_TEXT_CLOSING_PATTERNS[rawTextTag]!
+            : RAW_HTML_TAG_PATTERN;
           matcher.lastIndex = offset;
           const match = matcher.exec(node.value);
           if (!match) break;
@@ -111,10 +123,7 @@ function rehypePreserveBareAnchorPlaceholders() {
           if (tag.startsWith("<!--")) continue;
           const closing = /^<\/([a-z]+)\s*>$/i.exec(tag)?.[1]?.toLowerCase();
           const opening = /^<([a-z]+)(?:\s|\/?>)/i.exec(tag)?.[1]?.toLowerCase();
-          if (
-            opening &&
-            /^(?:script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)$/.test(opening)
-          ) {
+          if (opening && Object.hasOwn(RAW_TEXT_CLOSING_PATTERNS, opening)) {
             rawTextTag = opening;
           } else if (opening === "a") {
             anchors.push(node.value === tag && /^<a\s*\/?>$/i.test(tag) ? node : null);

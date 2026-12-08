@@ -22,6 +22,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   RunId,
   ScheduledTaskId,
+  ScheduledTaskWebhookDeliveryId,
   WS_METHODS,
   WsRpcGroup,
 } from "@coop-code/contracts";
@@ -111,6 +112,8 @@ describe("RPC scope middleware", () => {
     WS_METHODS.serverPrepareTriage,
     WS_METHODS.agentSessionsScan,
     WS_METHODS.agentSessionsImport,
+    WS_METHODS.serverImportAcpRegistrySession,
+    WS_METHODS.serverDeleteAcpRegistrySession,
   ] as const;
   const group = WsRpcGroup.omit(
     ...[...WsRpcGroup.requests.keys()].filter(
@@ -135,6 +138,12 @@ describe("RPC scope middleware", () => {
             group.toLayerHandler(WS_METHODS.agentSessionsImport, () =>
               Effect.sync(() => handled.push("import")).pipe(Effect.andThen(Effect.never)),
             ),
+            group.toLayerHandler(WS_METHODS.serverImportAcpRegistrySession, () =>
+              Effect.sync(() => handled.push("importAcp")).pipe(Effect.andThen(Effect.never)),
+            ),
+            group.toLayerHandler(WS_METHODS.serverDeleteAcpRegistrySession, () =>
+              Effect.sync(() => handled.push("deleteAcp")).pipe(Effect.andThen(Effect.never)),
+            ),
             RpcAuthorization.layer(
               [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
               MOBILE_ACCESS_SUBJECT,
@@ -155,6 +164,20 @@ describe("RPC scope middleware", () => {
           Effect.flip,
         ),
       ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      expect(
+        yield* client[WS_METHODS.serverImportAcpRegistrySession]({
+          instanceId: ProviderInstanceId.make("acp-1"),
+          projectId: ProjectId.make("p1"),
+          sessionId: "session-1",
+        }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      expect(
+        yield* client[WS_METHODS.serverDeleteAcpRegistrySession]({
+          instanceId: ProviderInstanceId.make("acp-1"),
+          projectId: ProjectId.make("p1"),
+          sessionId: "session-1",
+        }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
       expect(handled).toEqual([]);
     }),
   );
@@ -173,7 +196,10 @@ it.effect(
         w.scheduledTasksUpsert,
         w.scheduledTasksSetEnabled,
         w.scheduledTasksDelete,
+        w.scheduledTasksRunNow,
         w.scheduledTasksRotateWebhookToken,
+        w.scheduledTasksListWebhookDeliveries,
+        w.scheduledTasksGetWebhookDelivery,
       ] as const;
       const group = WsRpcGroup.omit(
         ...[...WsRpcGroup.requests.keys()].filter(
@@ -190,7 +216,10 @@ it.effect(
         group.toLayerHandler(w.scheduledTasksUpsert, unexpected),
         group.toLayerHandler(w.scheduledTasksSetEnabled, unexpected),
         group.toLayerHandler(w.scheduledTasksDelete, unexpected),
+        group.toLayerHandler(w.scheduledTasksRunNow, unexpected),
         group.toLayerHandler(w.scheduledTasksRotateWebhookToken, unexpected),
+        group.toLayerHandler(w.scheduledTasksListWebhookDeliveries, unexpected),
+        group.toLayerHandler(w.scheduledTasksGetWebhookDelivery, unexpected),
       );
       const client = yield* RpcTest.makeClient(group).pipe(
         Effect.provide(
@@ -235,7 +264,13 @@ it.effect(
         }),
         client[w.scheduledTasksSetEnabled]({ id, enabled: false }),
         client[w.scheduledTasksDelete]({ id }),
+        client[w.scheduledTasksRunNow]({ id }),
         client[w.scheduledTasksRotateWebhookToken]({ id }),
+        client[w.scheduledTasksListWebhookDeliveries]({ id }),
+        client[w.scheduledTasksGetWebhookDelivery]({
+          id,
+          deliveryId: ScheduledTaskWebhookDeliveryId.make("delivery-1"),
+        }),
       ];
       for (const request of requests) {
         const call: Effect.Effect<unknown, Effect.Error<(typeof requests)[number]>> = request;

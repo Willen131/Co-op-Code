@@ -43,7 +43,6 @@ type WsRpcMethod = RpcGroup.Rpcs<typeof WsRpcGroup>["_tag"];
 export const RPC_REQUIRED_SCOPES = {
   ...CLIENT_GUARDED_RPC_SCOPES,
   [ORCHESTRATION_V2_WS_METHODS.dispatchCommand]: AuthOrchestrationOperateScope,
-  [ORCHESTRATION_V2_WS_METHODS.getWorkflowScript]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.getNativeChildWork]: AuthOrchestrationReadScope,
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: AuthOrchestrationOperateScope,
   [ORCHESTRATION_V2_WS_METHODS.forceStopThread]: AuthOrchestrationOperateScope,
@@ -319,10 +318,38 @@ const MOBILE_DENIED_RPC_METHODS: ReadonlySet<string> = new Set([
   WS_METHODS.serverPrepareTriage,
   WS_METHODS.agentSessionsScan,
   WS_METHODS.agentSessionsImport,
+  WS_METHODS.serverImportAcpRegistrySession,
+  WS_METHODS.serverDeleteAcpRegistrySession,
   WS_METHODS.projectMemoriesSave,
   WS_METHODS.projectMemoriesPromoteToGlobal,
   WS_METHODS.projectMemoriesExtractFromThread,
 ]);
+
+export function isDevOrTestMode(config?: { readonly devUrl?: URL | undefined }): boolean {
+  return (
+    config?.devUrl !== undefined || process.env.VITEST === "true" || process.env.NODE_ENV === "test"
+  );
+}
+
+export function enterProductionModeForTest(): {
+  readonly vitest: string | undefined;
+  readonly nodeEnv: string | undefined;
+} {
+  const previous = { vitest: process.env.VITEST, nodeEnv: process.env.NODE_ENV };
+  delete process.env.VITEST;
+  process.env.NODE_ENV = "production";
+  return previous;
+}
+
+export function restoreProductionModeForTest(previous: {
+  readonly vitest: string | undefined;
+  readonly nodeEnv: string | undefined;
+}): void {
+  if (previous.vitest === undefined) delete process.env.VITEST;
+  else process.env.VITEST = previous.vitest;
+  if (previous.nodeEnv === undefined) delete process.env.NODE_ENV;
+  else process.env.NODE_ENV = previous.nodeEnv;
+}
 
 export const layer = (scopes: ReadonlyArray<AuthEnvironmentScope>, subject?: string) => {
   const scopeSet = new Set(scopes);

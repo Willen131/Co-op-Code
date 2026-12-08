@@ -11,7 +11,7 @@ import {
 import { PlayIcon } from "lucide-react";
 import { settlePromise } from "@coop-code/client-runtime/state/runtime";
 import * as Cause from "effect/Cause";
-import { useContext, useRef, useState } from "react";
+import { lazy, Suspense, useContext, useRef, useState } from "react";
 import { T, useGT, useMessages } from "gt-react";
 
 import { useClientSettings, updateClientSettings } from "../../hooks/useSettings";
@@ -55,7 +55,6 @@ import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "../ui/menu";
 import { SelectButton } from "../ui/select";
 import { Switch } from "../ui/switch";
-import { SnapShotSetupDialog } from "./SnapShotSetupDialog";
 import { useSnapShotShortcutRecorder } from "./useSnapShotShortcutRecorder";
 import {
   captureSetupAccessReady,
@@ -65,6 +64,10 @@ import {
 } from "./SnapShotSetupDialog.logic";
 
 const soundOptionRowClassName = "grid grid-cols-[1fr_auto]";
+
+const SnapShotSetupDialog = lazy(() =>
+  import("./SnapShotSetupDialog").then((module) => ({ default: module.SnapShotSetupDialog })),
+);
 
 type ShortcutCheck =
   | { readonly status: "idle"; readonly availability: null }
@@ -579,24 +582,26 @@ export function SnapShotSettings() {
         </SettingsUnavailableGroup>
       </SettingsSection>
       {wizard && state ? (
-        <SnapShotSetupDialog
-          state={state}
-          initialStep={wizard.initialStep}
-          wasEnabled={wizard.wasEnabled}
-          includeAccessibility={settings.snapShotIncludeAccessibility}
-          busy={setupBusy}
-          error={(setupError ?? refreshError)?.message ?? null}
-          shortcutInput={shortcutInput}
-          shortcutStatus={shortcutStatus}
-          shortcutChanged={shortcutChanged}
-          canSaveShortcut={canSaveShortcut}
-          onSaveShortcut={saveShortcut}
-          onEnable={enableForSetup}
-          onAction={setup}
-          onRefresh={refreshState}
-          onClose={closeSetup}
-          onLeaveStep={stopRecording}
-        />
+        <Suspense fallback={null}>
+          <SnapShotSetupDialog
+            state={state}
+            initialStep={wizard.initialStep}
+            wasEnabled={wizard.wasEnabled}
+            includeAccessibility={settings.snapShotIncludeAccessibility}
+            busy={setupBusy}
+            error={(setupError ?? refreshError)?.message ?? null}
+            shortcutInput={shortcutInput}
+            shortcutStatus={shortcutStatus}
+            shortcutChanged={shortcutChanged}
+            canSaveShortcut={canSaveShortcut}
+            onSaveShortcut={saveShortcut}
+            onEnable={enableForSetup}
+            onAction={setup}
+            onRefresh={refreshState}
+            onClose={closeSetup}
+            onLeaveStep={stopRecording}
+          />
+        </Suspense>
       ) : null}
     </SettingsPageContainer>
   );

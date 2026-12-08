@@ -4,6 +4,7 @@ import {
   analyzeComposerPresetSubmission,
   expandComposerPresetDelegationPrompt,
   matchComposerPresetItems,
+  promptTargetsVisionPreset,
   resolveComposerPreset,
 } from "./composerPresetMentions";
 
@@ -56,8 +57,20 @@ const CN_PRESETS: readonly AgentPreset[] = [
 describe("composerPresetMentions", () => {
   it("resolves presets by id or name and ranks menu candidates", () => {
     expect(resolveComposerPreset(PRESETS, "sec-audit")?.name).toBe("Security Audit");
+    expect(resolveComposerPreset(PRESETS, "SEC-AUDIT")?.id).toBe("sec-audit");
     expect(resolveComposerPreset(PRESETS, "Fast Fix")?.id).toBe("fast-fix");
+    expect(resolveComposerPreset(PRESETS, "fast fix")?.id).toBe("fast-fix");
     expect(resolveComposerPreset(PRESETS, "missing")).toBeNull();
+    const precedencePresets: readonly AgentPreset[] = [
+      makePreset("lower-name", "Target"),
+      makePreset("other", "target"),
+      makePreset("TARGET", "Another"),
+      makePreset("target", "Exact ID"),
+    ];
+    expect(resolveComposerPreset(precedencePresets, "target")?.id).toBe("target");
+    expect(resolveComposerPreset(precedencePresets.slice(0, 3), "target")?.id).toBe("TARGET");
+    expect(resolveComposerPreset(precedencePresets.slice(0, 2), "target")?.id).toBe("other");
+    expect(resolveComposerPreset(precedencePresets.slice(0, 1), "target")?.id).toBe("lower-name");
 
     const matches = matchComposerPresetItems(PRESETS, "sec");
     expect(matches).toHaveLength(1);
@@ -68,7 +81,7 @@ describe("composerPresetMentions", () => {
     });
   });
 
-  it("expands preset:<id> into one-off delegate_task instructions with &model override and $skills stacking", () => {
+  it("expands preset:<id> into one-off delegate_task instructions with $skills stacking without overriding child target", () => {
     const basic = expandComposerPresetDelegationPrompt(
       "preset:sec-audit Audit the auth middleware",
       PRESETS,
@@ -83,7 +96,7 @@ describe("composerPresetMentions", () => {
       PRESETS,
     );
     expect(combined).toContain('`presetId: "sec-audit"`');
-    expect(combined).toContain('`target: { providerInstanceId: "codex", model: "gpt-5.4-mini" }`');
+    expect(combined).not.toContain("target:");
     expect(combined).toContain('`skills: ["owasp-top10"]`');
   });
 
@@ -181,8 +194,10 @@ describe("composerPresetMentions", () => {
 
   it("keeps explicit *preset and preset:<id> behavior and resolves coexistence priority", () => {
     const starOnly = analyzeComposerPresetSubmission("*只读代码体检 检查当前提交", CN_PRESETS);
-    expect(starOnly.kind).toBe("passthrough");
-    if (starOnly.kind === "passthrough") {
+    expect(starOnly.kind).toBe("resolved");
+    if (starOnly.kind === "resolved") {
+      expect(starOnly.preset.id).toBe("ro-audit");
+      expect(starOnly.presets.map((preset) => preset.id)).toEqual(["ro-audit"]);
       expect(starOnly.expandedPrompt).toContain("*只读代码体检 检查当前提交");
       expect(starOnly.expandedPrompt).toContain('`presetId: "ro-audit"`');
     }
@@ -191,8 +206,10 @@ describe("composerPresetMentions", () => {
       "preset:ro-audit 检查当前提交",
       CN_PRESETS,
     );
-    expect(canonicalOnly.kind).toBe("passthrough");
-    if (canonicalOnly.kind === "passthrough") {
+    expect(canonicalOnly.kind).toBe("resolved");
+    if (canonicalOnly.kind === "resolved") {
+      expect(canonicalOnly.preset.id).toBe("ro-audit");
+      expect(canonicalOnly.presets.map((preset) => preset.id)).toEqual(["ro-audit"]);
       expect(canonicalOnly.expandedPrompt).toContain("*只读代码体检 检查当前提交");
       expect(canonicalOnly.expandedPrompt).toContain('`presetId: "ro-audit"`');
     }
@@ -203,6 +220,7 @@ describe("composerPresetMentions", () => {
     );
     expect(sameCoexist.kind).toBe("resolved");
     if (sameCoexist.kind === "resolved") {
+      expect(sameCoexist.presets.map((preset) => preset.id)).toEqual(["ro-audit"]);
       expect(sameCoexist.expandedPrompt.match(/delegate_task/g)).toHaveLength(1);
       expect(sameCoexist.expandedPrompt).toContain('`presetId: "ro-audit"`');
     }
@@ -211,15 +229,17 @@ describe("composerPresetMentions", () => {
       "用只读代码体检 preset:fast-fix 检查提交",
       CN_PRESETS,
     );
-    expect(diffCoexist.kind).toBe("passthrough");
-    if (diffCoexist.kind === "passthrough") {
+    expect(diffCoexist.kind).toBe("resolved");
+    if (diffCoexist.kind === "resolved") {
+      expect(diffCoexist.preset.id).toBe("fast-fix");
+      expect(diffCoexist.presets.map((preset) => preset.id)).toEqual(["fast-fix"]);
       expect(diffCoexist.expandedPrompt.match(/delegate_task/g)).toHaveLength(1);
       expect(diffCoexist.expandedPrompt).toContain('`presetId: "fast-fix"`');
       expect(diffCoexist.expandedPrompt).not.toContain('`presetId: "ro-audit"`');
     }
   });
 
-  it("preserves @file, $skill, model override, and multiline text losslessly without preset instructions", () => {
+  it("preserves @file, $skill, one-off main model override, and multiline text losslessly without preset instructions", () => {
     const prompt = [
       "请用「只读代码体检」预设来 @src/app.ts $owasp model:codex/gpt-5.4-mini",
       "检查鉴权边界",
@@ -229,13 +249,16 @@ describe("composerPresetMentions", () => {
     expect(result.kind).toBe("resolved");
     if (result.kind !== "resolved") return;
     expect(result.preset.id).toBe("ro-audit");
+    expect(result.presets.map((preset) => preset.id)).toEqual(["ro-audit"]);
+    expect(result.oneOffModelMention).toMatchObject({
+      instanceId: "codex",
+      model: "gpt-5.4-mini",
+    });
     expect(result.expandedPrompt).toContain(
       "@src/app.ts $owasp model:codex/gpt-5.4-mini\n检查鉴权边界\n并给出修复建议",
     );
     expect(result.expandedPrompt).toContain('`presetId: "ro-audit"`');
-    expect(result.expandedPrompt).toContain(
-      '`target: { providerInstanceId: "codex", model: "gpt-5.4-mini" }`',
-    );
+    expect(result.expandedPrompt).not.toContain("target:");
     expect(result.expandedPrompt).toContain('`skills: ["owasp"]`');
     expect(result.expandedPrompt).not.toContain("RO_AUDIT_SECRET_INSTRUCTIONS");
   });
@@ -291,6 +314,113 @@ describe("composerPresetMentions", () => {
     expect(withAttachment.kind).toBe("resolved");
     if (withAttachment.kind === "resolved") {
       expect(withAttachment.expandedPrompt).toContain('`presetId: "ro-audit"`');
+    }
+  });
+
+  it("resolves multi *preset (*vision + *scout) with parallel directives and forwards attachmentIds only to vision presets", () => {
+    const multiPresets: readonly AgentPreset[] = [
+      makePreset("vision", "Vision", {
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claude"),
+          model: "claude-sonnet-4-6",
+        },
+      }),
+      makePreset("scout", "Scout", {
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "deepseek-v4.1-flash[1m]",
+        },
+      }),
+    ];
+
+    const result = analyzeComposerPresetSubmission(
+      "*vision *scout check this layout",
+      multiPresets,
+      {
+        hasImageAttachments: true,
+        imageAttachmentIds: ["att_img_1", "att_img_2"],
+      },
+    );
+    expect(result.kind).toBe("resolved");
+    if (result.kind !== "resolved") return;
+    expect(result.preset.id).toBe("vision");
+    expect(result.presets.map((preset) => preset.id)).toEqual(["vision", "scout"]);
+    expect(result.expandedPrompt).toContain("parallel `delegate_task` calls");
+    const lines = result.expandedPrompt.split("\n");
+    const visionLine = lines.find((line) => line.includes('`presetId: "vision"`')) ?? "";
+    const scoutLine = lines.find((line) => line.includes('`presetId: "scout"`')) ?? "";
+    expect(visionLine).toContain('`attachmentIds: ["att_img_1","att_img_2"]`');
+    expect(scoutLine).not.toContain("attachmentIds");
+    expect(scoutLine).toContain("omit image attachments");
+    expect(promptTargetsVisionPreset("*vision *scout check this layout", multiPresets)).toBe(true);
+    expect(promptTargetsVisionPreset("*scout check auth", multiPresets)).toBe(false);
+  });
+
+  it("resolves multi *preset (*scout + *reviewer) into parallel directives", () => {
+    const multiPresets: readonly AgentPreset[] = [
+      makePreset("scout", "Scout", {
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "deepseek-v4.1-flash[1m]",
+        },
+      }),
+      makePreset("reviewer", "Reviewer", {
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claude"),
+          model: "claude-sonnet-4-6",
+        },
+      }),
+    ];
+
+    const result = analyzeComposerPresetSubmission("*scout *reviewer audit auth", multiPresets);
+    expect(result.kind).toBe("resolved");
+    if (result.kind !== "resolved") return;
+    expect(result.preset.id).toBe("scout");
+    expect(result.presets.map((preset) => preset.id)).toEqual(["scout", "reviewer"]);
+    expect(result.expandedPrompt).toContain("Launch 2 parallel `delegate_task` calls");
+    expect(result.expandedPrompt).toContain('`presetId: "scout"`');
+    expect(result.expandedPrompt).toContain('`presetId: "reviewer"`');
+  });
+
+  it("captures &model as one-off main-turn override without overriding child preset target models", () => {
+    const multiPresets: readonly AgentPreset[] = [
+      makePreset("scout", "Scout", {
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("codex"),
+          model: "deepseek-v4.1-flash[1m]",
+        },
+      }),
+      makePreset("reviewer", "Reviewer", {
+        modelSelection: {
+          instanceId: ProviderInstanceId.make("claude"),
+          model: "claude-sonnet-4-6",
+        },
+      }),
+    ];
+
+    const withPresets = analyzeComposerPresetSubmission(
+      "model:codex/gpt-5.4-mini *scout *reviewer audit auth",
+      multiPresets,
+    );
+    expect(withPresets.kind).toBe("resolved");
+    if (withPresets.kind !== "resolved") return;
+    expect(withPresets.presets.map((preset) => preset.id)).toEqual(["scout", "reviewer"]);
+    expect(withPresets.oneOffModelMention).toMatchObject({
+      instanceId: "codex",
+      model: "gpt-5.4-mini",
+    });
+    expect(withPresets.expandedPrompt).not.toContain("target:");
+
+    const modelOnly = analyzeComposerPresetSubmission(
+      "model:codex/gpt-5.4-mini explain this diff",
+      multiPresets,
+    );
+    expect(modelOnly.kind).toBe("passthrough");
+    if (modelOnly.kind === "passthrough") {
+      expect(modelOnly.oneOffModelMention).toMatchObject({
+        instanceId: "codex",
+        model: "gpt-5.4-mini",
+      });
     }
   });
 });

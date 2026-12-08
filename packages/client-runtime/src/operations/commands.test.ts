@@ -43,8 +43,10 @@ import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
 import {
+  applyFirstTurnPrewarmToolGroups,
   archiveThread,
   interruptThreadTurn,
+  registerFirstTurnPrewarmGroupsResolver,
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
@@ -864,6 +866,106 @@ describe("V2 environment commands", () => {
           threadId: v2ThreadId,
         },
       ]);
+    }).pipe(Effect.provide(layerTestRandom)),
+  );
+
+  it("collects first-turn prewarm signals from preview surface and visual context records", () => {
+    expect(
+      applyFirstTurnPrewarmToolGroups(undefined, {
+        isFirstTurn: true,
+        surfaceGroups: ["browser", "preview"],
+      }),
+    ).toEqual({
+      version: 1,
+      records: [],
+      prewarmToolGroups: ["browser", "preview"],
+    });
+
+    const withElementContext = {
+      version: 1 as const,
+      records: [
+        {
+          version: 1 as const,
+          kind: "element" as const,
+          contextId: "element:el-1" as never,
+          label: "button",
+          pageUrl: "http://localhost:3000",
+          pageTitle: "App",
+          tagName: "button",
+          selector: "#submit",
+          htmlPreview: "<button id='submit'>Save</button>",
+          componentName: null,
+          source: null,
+          styles: "",
+        },
+      ],
+    };
+    expect(
+      applyFirstTurnPrewarmToolGroups(withElementContext, {
+        isFirstTurn: true,
+        surfaceGroups: ["browser"],
+      }),
+    ).toEqual({
+      ...withElementContext,
+      prewarmToolGroups: ["browser", "preview"],
+    });
+
+    expect(
+      applyFirstTurnPrewarmToolGroups(undefined, {
+        isFirstTurn: false,
+        surfaceGroups: ["browser", "preview"],
+      }),
+    ).toBeUndefined();
+  });
+
+  it.effect("attaches prewarmToolGroups on freshContext turns only", () =>
+    Effect.gen(function* () {
+      const commands: OrchestrationV2Command[] = [];
+      const supervisor = yield* makeSupervisor({ commands, projects: [] });
+      const unregister = registerFirstTurnPrewarmGroupsResolver(() => ["browser", "preview"]);
+      try {
+        yield* startThreadTurn({
+          commandId: CommandId.make("cmd-fresh-prewarm"),
+          environmentId: EnvironmentId.make("environment-1"),
+          threadId: v2ThreadId,
+          freshContext: true,
+          message: {
+            messageId: MessageId.make("msg-fresh-prewarm"),
+            role: "user",
+            text: "Inspect page",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+
+        yield* startThreadTurn({
+          commandId: CommandId.make("cmd-followup-no-prewarm"),
+          environmentId: EnvironmentId.make("environment-1"),
+          threadId: v2ThreadId,
+          isFirstTurn: false,
+          message: {
+            messageId: MessageId.make("msg-followup-no-prewarm"),
+            role: "user",
+            text: "Follow up",
+            attachments: [],
+          },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+        }).pipe(Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor));
+      } finally {
+        unregister();
+      }
+
+      expect(commands).toHaveLength(2);
+      const first = commands[0];
+      const second = commands[1];
+      expect(first?.type === "message.dispatch" ? first.context : undefined).toEqual({
+        version: 1,
+        records: [],
+        prewarmToolGroups: ["browser", "preview"],
+      });
+      expect(second?.type === "message.dispatch" ? second.context : undefined).toBeUndefined();
     }).pipe(Effect.provide(layerTestRandom)),
   );
 });

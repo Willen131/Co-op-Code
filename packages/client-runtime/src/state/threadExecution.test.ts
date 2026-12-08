@@ -829,3 +829,16 @@ describe("presentPendingBackgroundWork", () => {
     expect(presentation?.items[0]?.label).toBe("mv a.ts b.ts\ncat > b.ts <<'EOF'\nexport {};\nEOF");
   });
 });
+
+describe("completedAt terminal refresh", () => {
+  it("clears active runtime and stopping state once completedAt is populated on a waiting/running run", () => {
+    const settledWaiting = { ...run("run-wait", 1, "waiting"), completedAt: now };
+    const runtime = deriveThreadRuntime({ ...v2Projection, runs: [settledWaiting] });
+    expect(runtime).toMatchObject({
+      status: "completed",
+      activeRunId: null,
+      activityStartedAt: null,
+    });
+    expect(presentRunStop({ runs: [settledWaiting], turnItems: [] })).toBeNull();
+  });
+});

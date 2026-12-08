@@ -6,6 +6,7 @@ import {
 } from "@coop-code/client-runtime/work-log/presentation";
 import { isJavaScriptReplTool } from "@coop-code/shared/toolActivity";
 import { m } from "../../i18n/messages";
+import { unwrapCoopGatewayWorkEntry } from "./coopGatewayTool.logic";
 import { type TimelineWorkEntry, type TimelineRow } from "./timelineRowContext";
 import { type WorkEntryIconName } from "./TimelineToolActivityIcon";
 
@@ -80,7 +81,8 @@ function workToneIcon(tone: TimelineWorkEntry["tone"]): {
   };
 }
 
-export function workEntryIconName(workEntry: TimelineWorkEntry): WorkEntryIconName {
+export function workEntryIconName(rawWorkEntry: TimelineWorkEntry): WorkEntryIconName {
+  const workEntry = unwrapCoopGatewayWorkEntry(rawWorkEntry);
   if (workEntry.structuredPayload?.type === "notification") {
     if (workEntry.structuredPayload.outcome === "failed") return "circle-alert";
     const source = workEntry.structuredPayload.source;
