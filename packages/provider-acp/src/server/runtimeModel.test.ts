@@ -999,6 +999,37 @@ describe("AcpRuntimeModel", () => {
     });
   });
 
+  it("accepts title/text/step fallbacks and camelCase inProgress in ACP plan updates", () => {
+    const updated = parseSessionUpdateEvent({
+      sessionId: "session-1",
+      update: {
+        sessionUpdate: "plan_update",
+        plan: {
+          type: "items",
+          planId: "plan-fallback",
+          entries: [
+            { title: "Inspect API", status: "inProgress" },
+            { text: "Skip old work", status: "canceled" },
+            { step: "Run checks", status: "done" },
+          ],
+        },
+      },
+    } as EffectAcpSchema.SessionNotification);
+
+    expect(updated.events[0]).toMatchObject({
+      _tag: "PlanUpdated",
+      payload: {
+        nativePlanId: "plan-fallback",
+        kind: "items",
+        plan: [
+          { step: "Inspect API", status: "inProgress" },
+          { step: "Skip old work", status: "cancelled" },
+          { step: "Run checks", status: "completed" },
+        ],
+      },
+    });
+  });
+
   it("preserves markdown, file, and future ACP plan variants by plan ID", () => {
     const updates = [
       {

@@ -22,6 +22,7 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  PlanId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -37,11 +38,16 @@ import {
   ProjectId,
   EnvironmentId,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2Run,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadProjection,
   OrchestrationV2DomainEvent,
 } from "@coop-code/contracts";
-import { COOP_CODE_FOLDERLESS_SANDBOX_INSTRUCTIONS } from "@coop-code/provider-core/server/orchestrationInstructions";
+import {
+  COOP_CODE_FOLDERLESS_SANDBOX_INSTRUCTIONS,
+  COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS,
+} from "@coop-code/provider-core/server/orchestrationInstructions";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -3500,6 +3506,9 @@ function makeHardeningTurnStartHarness(input: {
   readonly context?: OrchestrationV2ThreadProjection["messages"][number]["context"];
   readonly tags?: ReadonlyArray<string>;
   readonly runOrdinal?: number;
+  readonly freshContext?: boolean;
+  readonly priorRuns?: ReadonlyArray<OrchestrationV2Run>;
+  readonly plans?: ReadonlyArray<OrchestrationV2PlanArtifact>;
   readonly cwd?: string | null;
   readonly parentThreadId?: ThreadId;
   readonly parentMessages?: ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]>;
@@ -3536,6 +3545,7 @@ function makeHardeningTurnStartHarness(input: {
     completedAt: null,
     checkpointId: null,
     contextHandoffId: null,
+    ...(input.freshContext === undefined ? {} : { freshContext: input.freshContext }),
   };
   const providerThread: OrchestrationV2ThreadProjection["providerThreads"][number] = {
     id: providerThreadId,
@@ -3591,7 +3601,7 @@ function makeHardeningTurnStartHarness(input: {
               rootThreadId: input.parentThreadId,
             },
     } as unknown as OrchestrationV2ThreadProjection["thread"],
-    runs: [run],
+    runs: [...(input.priorRuns ?? []), run],
     attempts: [
       {
         id: attemptId,
@@ -3651,7 +3661,7 @@ function makeHardeningTurnStartHarness(input: {
     visibleTurnItems: [],
     runtimeRequests: [],
     subagents: [],
-    plans: [],
+    plans: [...(input.plans ?? [])],
     checkpoints: [],
     updatedAt: now,
   };
@@ -4044,5 +4054,281 @@ effectIt.effect(
       expect(followUp.openCalls[0]?.modelSelection).toEqual(oneOffModel);
       expect(followUp.startRootRunCalls[0]?.modelSelection).toEqual(oneOffModel);
       expect(followUp.projection().thread.modelSelection.model).toBe("gpt-5.4");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it("formats active plan turn reminders across turns, boundaries, and read-only guards", () => {
+  const now = DateTime.makeUnsafe("2026-12-08T04:00:00Z");
+  const threadId = ThreadId.make("thread-plan-reminder");
+  const modelSelection: ModelSelection = {
+    instanceId: ProviderInstanceId.make("codex-primary"),
+    model: "gpt-5.4",
+  };
+  const makeRun = (
+    ordinal: number,
+    overrides: Partial<OrchestrationV2Run> = {},
+  ): OrchestrationV2Run => ({
+    id: RunId.make(`run-${ordinal}`),
+    threadId,
+    ordinal,
+    providerInstanceId: modelSelection.instanceId,
+    modelSelection,
+    providerThreadId: ProviderThreadId.make("pthread-plan"),
+    userMessageId: MessageId.make(`msg-${ordinal}`),
+    rootNodeId: NodeId.make(`root-${ordinal}`),
+    activeAttemptId: RunAttemptId.make(`attempt-${ordinal}`),
+    status: "completed",
+    requestedAt: now,
+    startedAt: now,
+    completedAt: now,
+    checkpointId: null,
+    contextHandoffId: null,
+    ...overrides,
+  });
+  const makeTodoPlan = (
+    id: string,
+    runId: RunId,
+    steps: Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }>["steps"],
+    status: OrchestrationV2PlanArtifact["status"] = "active",
+  ): OrchestrationV2PlanArtifact => ({
+    id: PlanId.make(id),
+    threadId,
+    runId,
+    nodeId: NodeId.make(`plan-node-${id}`),
+    kind: "todo_list",
+    status,
+    steps,
+  });
+
+  const run1 = makeRun(1);
+  const run2 = makeRun(2, { status: "starting", startedAt: null, completedAt: null });
+  const incompleteSteps = [
+    { id: "s1", text: "Audit current pipeline", status: "completed" as const },
+    { id: "s2", text: "Wire turn\n  reminder   hook", status: "running" as const },
+    { id: "s3", text: "Add unit tests", status: "pending" as const },
+    { id: "s4", text: "Verify edge cases", status: "pending" as const },
+  ];
+  const activePlan = makeTodoPlan("plan-1", run1.id, incompleteSteps);
+  const completedPlan = makeTodoPlan(
+    "plan-done",
+    run1.id,
+    incompleteSteps.map((step) => ({ ...step, status: "completed" as const })),
+    "completed",
+  );
+
+  expect(
+    ProviderTurnStart.formatActivePlanTurnReminder({
+      plans: [],
+      runs: [makeRun(1, { status: "starting", startedAt: null, completedAt: null })],
+      currentRun: makeRun(1, { status: "starting", startedAt: null, completedAt: null }),
+      isReadOnlyThread: false,
+      isSubagentThread: false,
+    }),
+  ).toBe("");
+
+  expect(
+    ProviderTurnStart.formatActivePlanTurnReminder({
+      plans: [completedPlan],
+      runs: [run1, run2],
+      currentRun: run2,
+      isReadOnlyThread: false,
+      isSubagentThread: false,
+    }),
+  ).toBe("");
+
+  const reminder = ProviderTurnStart.formatActivePlanTurnReminder({
+    plans: [activePlan],
+    runs: [run1, run2],
+    currentRun: run2,
+    isReadOnlyThread: false,
+    isSubagentThread: false,
+  });
+  expect(reminder).toBe(
+    '[Active plan: 1/4 done; next: "Wire turn reminder hook". Update plan status as you progress and finish.]',
+  );
+  expect(Buffer.byteLength(reminder, "utf8")).toBeLessThanOrEqual(180);
+
+  const longCjkPlan = makeTodoPlan("plan-cjk", run1.id, [
+    { id: "s1", text: "已完成前置分析", status: "completed" },
+    {
+      id: "s2",
+      text: "实现跨轮未完结计划动态轻提示并补充完整的单元测试覆盖所有边界条件与只读线程防护逻辑",
+      status: "pending",
+    },
+  ]);
+  const cjkReminder = ProviderTurnStart.formatActivePlanTurnReminder({
+    plans: [longCjkPlan],
+    runs: [run1, run2],
+    currentRun: run2,
+    isReadOnlyThread: false,
+    isSubagentThread: false,
+  });
+  expect(cjkReminder).toContain("1/2 done");
+  expect(cjkReminder).toContain('..."');
+  expect(Buffer.byteLength(cjkReminder, "utf8")).toBeLessThanOrEqual(180);
+
+  for (const flags of [
+    { isReadOnlyThread: true, isSubagentThread: false },
+    { isReadOnlyThread: false, isSubagentThread: true },
+  ]) {
+    expect(
+      ProviderTurnStart.formatActivePlanTurnReminder({
+        plans: [activePlan],
+        runs: [run1, run2],
+        currentRun: run2,
+        ...flags,
+      }),
+    ).toBe("");
+  }
+
+  const freshCurrentRun = makeRun(2, {
+    freshContext: true,
+    status: "starting",
+    startedAt: null,
+    completedAt: null,
+  });
+  expect(
+    ProviderTurnStart.formatActivePlanTurnReminder({
+      plans: [activePlan],
+      runs: [run1, freshCurrentRun],
+      currentRun: freshCurrentRun,
+      isReadOnlyThread: false,
+      isSubagentThread: false,
+    }),
+  ).toBe("");
+
+  const freshBoundaryRun = makeRun(2, { freshContext: true });
+  const run3 = makeRun(3, { status: "starting", startedAt: null, completedAt: null });
+  expect(
+    ProviderTurnStart.formatActivePlanTurnReminder({
+      plans: [activePlan],
+      runs: [run1, freshBoundaryRun, run3],
+      currentRun: run3,
+      isReadOnlyThread: false,
+      isSubagentThread: false,
+    }),
+  ).toBe("");
+
+  const rolledBackRun = makeRun(2, { status: "rolled_back" });
+  expect(
+    ProviderTurnStart.formatActivePlanTurnReminder({
+      plans: [makeTodoPlan("plan-rb", rolledBackRun.id, incompleteSteps)],
+      runs: [rolledBackRun, run3],
+      currentRun: run3,
+      isReadOnlyThread: false,
+      isSubagentThread: false,
+    }),
+  ).toBe("");
+});
+
+effectIt.effect(
+  "injects dynamic active plan reminder into startTurn prompts only for eligible follow-up turns",
+  () =>
+    Effect.gen(function* () {
+      const now = DateTime.makeUnsafe("2026-12-08T04:00:00Z");
+      const threadId = ThreadId.make("thread-hardening");
+      const modelSelection: ModelSelection = {
+        instanceId: ProviderInstanceId.make("codex-primary"),
+        model: "gpt-5.4",
+      };
+      const priorRun: OrchestrationV2Run = {
+        id: RunId.make("run-hardening-prev"),
+        threadId,
+        ordinal: 1,
+        providerInstanceId: modelSelection.instanceId,
+        modelSelection,
+        providerThreadId: ProviderThreadId.make("pthread-hardening"),
+        userMessageId: MessageId.make("msg-hardening-prev"),
+        rootNodeId: NodeId.make("root-hardening-prev"),
+        activeAttemptId: RunAttemptId.make("attempt-hardening-prev"),
+        status: "completed",
+        requestedAt: now,
+        startedAt: now,
+        completedAt: now,
+        checkpointId: null,
+        contextHandoffId: null,
+      };
+      const activePlan: OrchestrationV2PlanArtifact = {
+        id: PlanId.make("plan-active-1"),
+        threadId,
+        runId: priorRun.id,
+        nodeId: NodeId.make("node-plan-active"),
+        kind: "todo_list",
+        status: "active",
+        steps: [
+          { id: "s1", text: "Inspect service", status: "completed" },
+          { id: "s2", text: "Wire dynamic turn reminder", status: "pending" },
+          { id: "s3", text: "Add unit tests", status: "pending" },
+          { id: "s4", text: "Verify guards", status: "pending" },
+        ],
+      };
+      const completedPlan: OrchestrationV2PlanArtifact = {
+        ...activePlan,
+        id: PlanId.make("plan-done-1"),
+        status: "completed",
+        steps: activePlan.steps.map((step) => ({ ...step, status: "completed" as const })),
+      };
+
+      const firstTurn = makeHardeningTurnStartHarness({ text: "Start implementing" });
+      yield* firstTurn.start;
+      expect(firstTurn.startTurnCalls[0]?.message.text).toBe("Start implementing");
+
+      const doneTurn = makeHardeningTurnStartHarness({
+        text: "Verify final summary",
+        runOrdinal: 2,
+        priorRuns: [priorRun],
+        plans: [completedPlan],
+      });
+      yield* doneTurn.start;
+      expect(doneTurn.startTurnCalls[0]?.message.text).toBe("Verify final summary");
+
+      const activeTurn = makeHardeningTurnStartHarness({
+        text: "Subagent returned, continue",
+        runOrdinal: 2,
+        priorRuns: [priorRun],
+        plans: [activePlan],
+      });
+      yield* activeTurn.start;
+      const expectedReminder =
+        '[Active plan: 1/4 done; next: "Wire dynamic turn reminder". Update plan status as you progress and finish.]';
+      expect(Buffer.byteLength(expectedReminder, "utf8")).toBeLessThanOrEqual(180);
+      expect(activeTurn.startTurnCalls[0]?.message.text).toBe(
+        withInlineContext(expectedReminder, "Subagent returned, continue"),
+      );
+
+      const readOnlyTurn = makeHardeningTurnStartHarness({
+        text: "Inspect read-only state",
+        runOrdinal: 2,
+        tags: [THREAD_TAG_READ_ONLY],
+        priorRuns: [priorRun],
+        plans: [activePlan],
+      });
+      yield* readOnlyTurn.start;
+      expect(readOnlyTurn.startTurnCalls[0]?.message.text).toBe(
+        withInlineContext(COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS, "Inspect read-only state"),
+      );
+
+      const readOnlySubagent = makeHardeningTurnStartHarness({
+        text: "Inspect leaf subagent",
+        runOrdinal: 2,
+        tags: [THREAD_TAG_READ_ONLY],
+        parentThreadId: ThreadId.make("parent-thread-plan"),
+        priorRuns: [priorRun],
+        plans: [activePlan],
+      });
+      yield* readOnlySubagent.start;
+      expect(readOnlySubagent.startTurnCalls[0]?.message.text).toBe(
+        withInlineContext(COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS, "Inspect leaf subagent"),
+      );
+
+      const freshTurn = makeHardeningTurnStartHarness({
+        text: "Start fresh topic",
+        runOrdinal: 2,
+        freshContext: true,
+        priorRuns: [priorRun],
+        plans: [activePlan],
+      });
+      yield* freshTurn.start;
+      expect(freshTurn.startTurnCalls[0]?.message.text).toBe("Start fresh topic");
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

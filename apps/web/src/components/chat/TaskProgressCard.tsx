@@ -932,15 +932,22 @@ export const TaskProgressCard = memo(function TaskProgressCard({
   const { subagents, experts, status, waitingForApproval } = progress;
   const planSteps = resolveTaskPlanSteps(progress);
   const [open, setOpen] = useState(false);
-  const activeStep = planSteps.find((step) => step.status === "in_progress");
-  const headlineStep =
-    activeStep ?? planSteps.find((step) => step.status === "pending") ?? planSteps.at(-1);
   const completed = planSteps.filter((step) => step.status === "completed").length;
   const hasActiveSubagents = subagents.some(isSubagentInProgress);
   const effectiveStatus: TaskProgressStatus | null =
     status === "waiting" && !waitingForApproval && subagents.length > 0 && !hasActiveSubagents
       ? "completed"
       : status;
+  const isLiveTurn =
+    !progress.previousPlan &&
+    !waitingForApproval &&
+    effectiveStatus !== null &&
+    isTaskInProgress(effectiveStatus);
+  const activeStep =
+    planSteps.find((step) => step.status === "in_progress") ??
+    (isLiveTurn ? planSteps.find((step) => step.status === "pending") : undefined);
+  const headlineStep =
+    activeStep ?? planSteps.find((step) => step.status === "pending") ?? planSteps.at(-1);
   const activeStepStatus = progress.previousPlan
     ? "idle"
     : waitingForApproval

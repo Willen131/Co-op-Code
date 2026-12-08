@@ -150,7 +150,7 @@ describe("task progress", () => {
     turnItems: items,
   };
 
-  it("carries the plan through recovery and keeps an independent prompt separate", () => {
+  it("carries an unfinished plan through recovery and follow-ups until freshContext or completion", () => {
     const resume = {
       ...run,
       id: RunId.make("resume"),
@@ -159,17 +159,33 @@ describe("task progress", () => {
     };
     const next = {
       ...run,
-      id: RunId.make("independent"),
-      userMessageId: MessageId.make("new-prompt"),
+      id: RunId.make("follow-up"),
+      userMessageId: MessageId.make("follow-up-prompt"),
+    };
+    const fresh = {
+      ...run,
+      id: RunId.make("fresh"),
+      userMessageId: MessageId.make("fresh-prompt"),
+      freshContext: true,
     };
     const index = indexTaskProgress(
-      { ...source, turnItems: [plan2], runs: [run, resume, next] },
+      { ...source, turnItems: [plan2], runs: [run, resume, next, fresh] },
       "showAll",
     );
     expect(index.forRun(resume.id, "waiting", null)?.steps).toEqual(plan2.steps);
     expect(index.forMessage(messageId, resume.id)).toBeNull();
     expect(index.forMessage(resume.userMessageId, next.id)?.steps).toEqual(plan2.steps);
-    expect(index.forRun(next.id, "running", null)).toBeNull();
+    expect(index.forMessage(next.userMessageId, fresh.id)).toBeNull();
+    const carried = index.forRun(next.id, "running", null);
+    expect(carried?.previousPlan).toBeUndefined();
+    expect(carried?.steps).toEqual(plan2.steps);
+    expect(index.forRun(fresh.id, "running", null)).toBeNull();
+
+    const completedIndex = indexTaskProgress(
+      { ...source, turnItems: [plan3], runs: [run, next] },
+      "showAll",
+    );
+    expect(completedIndex.forRun(next.id, "running", null)).toBeNull();
   });
 
   it("restores a delegated wake's checklist and replaces it when the agent updates the plan", () => {
@@ -1369,5 +1385,138 @@ describe("multi-source task plan normalization", () => {
     expect(finalized).not.toBe(streamingA);
     expect(duplicateRunFinal).toBe(finalized);
     expect(withWake).not.toBe(finalized);
+  });
+
+  it("keeps unfinished 1/4 plan active across turns, promotes first pending step while running, and degrades on stop", () => {
+    const followUp = {
+      ...run,
+      id: RunId.make("follow-up-run"),
+      userMessageId: MessageId.make("follow-up-msg"),
+      status: "running" as const,
+      completedAt: null,
+    };
+    const pendingOnlyPlan = dynamicTool("tp-pending", 10, "task_plan", {
+      steps: [
+        { id: "1", title: "Audit", status: "completed" },
+        { id: "2", title: "Implement", status: "pending" },
+        { id: "3", title: "Verify", status: "pending" },
+        { id: "4", title: "Report", status: "pending" },
+      ],
+    });
+    const pendingIndex = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run, followUp],
+        subagents: [],
+        nodes: [node("tp-pending")],
+        turnItems: [pendingOnlyPlan],
+      },
+      "showAll",
+    );
+    const activePromoted = pendingIndex.forRun(followUp.id, "running", null);
+    expect(activePromoted?.previousPlan).toBeUndefined();
+    expect(activePromoted?.status).toBe("running");
+    expect(activePromoted?.plan?.steps.map((s) => s.status)).toEqual([
+      "completed",
+      "in_progress",
+      "pending",
+      "pending",
+    ]);
+    expect(activePromoted?.steps.map((s) => s.status)).toEqual([
+      "completed",
+      "running",
+      "pending",
+      "pending",
+    ]);
+    expect(pendingIndex.forMessage(followUp.userMessageId, RunId.make("later"))).toBeNull();
+
+    for (const terminalStatus of ["completed", "interrupted", "failed", "cancelled"] as const) {
+      const stopped = pendingIndex.forRun(followUp.id, terminalStatus, null);
+      expect(stopped?.previousPlan).toBe(true);
+      expect(stopped?.plan?.steps.map((s) => s.status)).toEqual([
+        "completed",
+        "pending",
+        "pending",
+        "pending",
+      ]);
+    }
+
+    const explicitPlan = dynamicTool("tp-explicit", 10, "task_plan", {
+      steps: [
+        { id: "1", title: "Audit", status: "completed" },
+        { id: "2", title: "Implement", status: "in_progress" },
+        { id: "3", title: "Verify", status: "pending" },
+        { id: "4", title: "Report", status: "pending" },
+      ],
+    });
+    const explicitIndex = indexTaskProgress(
+      {
+        plans: [],
+        runs: [{ ...run, status: "interrupted" as const }, followUp],
+        subagents: [],
+        nodes: [node("tp-explicit")],
+        turnItems: [explicitPlan],
+      },
+      "showAll",
+    );
+    const activeExplicit = explicitIndex.forRun(followUp.id, "running", null);
+    expect(activeExplicit?.previousPlan).toBeUndefined();
+    expect(activeExplicit?.plan?.steps.map((s) => s.status)).toEqual([
+      "completed",
+      "in_progress",
+      "pending",
+      "pending",
+    ]);
+    expect(explicitIndex.forRun(followUp.id, "completed", null)?.previousPlan).toBe(true);
+  });
+
+  it("unwraps historical coop_tool_call plan items and skips cancelled TodoWrite entries", () => {
+    const gatewayCreate = dynamicTool("gw-1", 10, "mcp__coop-code__coop_tool_call", {
+      tool: "task_plan",
+      args: {
+        steps: [
+          { id: "1", title: "Inspect", status: "completed" },
+          { id: "2", title: "Patch", status: "pending" },
+        ],
+      },
+    });
+    const gatewayMerge = dynamicTool("gw-2", 20, "coop-code.coop_tool_call", {
+      tool: "coop-code/task_plan",
+      args: {
+        mode: "merge",
+        steps: [{ id: "2", status: "in_progress" }],
+      },
+    });
+    const replayed = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run],
+        subagents: [],
+        nodes: [node("gw-1"), node("gw-2")],
+        turnItems: [gatewayCreate, gatewayMerge],
+      },
+      "showAll",
+    ).forRun(runId, "running", null);
+    expect(replayed?.activity).toBeNull();
+    expect(replayed?.plan?.steps).toEqual([
+      { id: "1", title: "Inspect", status: "completed" },
+      { id: "2", title: "Patch", status: "in_progress" },
+    ]);
+    expect(extractTaskPlanToolSummary(gatewayCreate)).toBe("Patch (1/2)");
+
+    const todoItem = dynamicTool("tw-cancel", 30, "TodoWrite", {
+      todos: [
+        { id: "1", content: "Inspect", status: "completed" },
+        { id: "2", content: "Dropped UK", status: "cancelled" },
+        { id: "3", content: "Dropped US", status: "canceled" },
+        { id: "4", content: "Ship fix", status: "in_progress" },
+      ],
+    });
+    const filtered = deriveTaskPlanState({ turnItems: [todoItem] });
+    expect(filtered.steps).toEqual([
+      { id: "1", title: "Inspect", status: "completed" },
+      { id: "4", title: "Ship fix", status: "in_progress" },
+    ]);
+    expect(extractTaskPlanToolSummary(todoItem)).toBe("Ship fix (1/2)");
   });
 });

@@ -36,7 +36,6 @@ import { resolveCoopMcpToolPresentation } from "@coop-code/shared/coopMcpToolPre
 import { COOP_TOOL_CALL_NAME, unwrapCoopGatewayToolCall } from "@coop-code/shared/mcpToolPrewarm";
 import { modelSelectionsEqual } from "@coop-code/shared/model";
 import {
-  extractPlanPayload,
   toOrchestrationPlanStepStatus,
   type NormalizedPlanPayload,
 } from "@coop-code/shared/planToolNormalizer";
@@ -60,6 +59,11 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 const READ_ONLY_DECLINE_FEEDBACK =
   "Blocked by Co-op Code read-only lock: file modifications and non-allowlisted commands are forbidden.";
+import {
+  arePlanStepSnapshotsEqual,
+  mergePlanChannelSteps,
+  normalizePlanChannelFromToolItem,
+} from "./planChannelNormalizer.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
@@ -119,41 +123,14 @@ export function mergeTodoListSteps(
   existingSteps: ReadonlyArray<OrchestrationV2PlanStep> | undefined,
   payload: NormalizedPlanPayload,
 ): Array<OrchestrationV2PlanStep> {
-  const incoming: Array<OrchestrationV2PlanStep> = payload.steps.map((step) => ({
-    id: step.id,
-    text: step.title,
-    status: toOrchestrationPlanStepStatus(step.status),
-  }));
-  if (payload.mode !== "merge" || !existingSteps || existingSteps.length === 0) {
-    return incoming;
-  }
-  const merged = existingSteps.map((step) => ({ ...step }));
-  const indexById = new Map(merged.map((step, index) => [step.id, index]));
-  for (const step of incoming) {
-    const existingIndex = indexById.get(step.id);
-    if (existingIndex === undefined) {
-      indexById.set(step.id, merged.length);
-      merged.push(step);
-    } else {
-      merged[existingIndex] = { ...merged[existingIndex]!, ...step };
-    }
-  }
-  return merged;
-}
-
-function todoPlanStepsEqual(
-  left: ReadonlyArray<OrchestrationV2PlanStep>,
-  right: ReadonlyArray<OrchestrationV2PlanStep>,
-): boolean {
-  return (
-    left.length === right.length &&
-    left.every(
-      (step, index) =>
-        step.id === right[index]!.id &&
-        step.text === right[index]!.text &&
-        step.status === right[index]!.status,
-    )
-  );
+  return mergePlanChannelSteps(existingSteps, {
+    mode: payload.mode,
+    steps: payload.steps.map((step) => ({
+      id: step.id,
+      text: step.title,
+      status: toOrchestrationPlanStepStatus(step.status),
+    })),
+  });
 }
 
 function isRegressingTodoPlanUpdate(
@@ -675,13 +652,13 @@ export const layer: Layer.Layer<
       if (hasSidechainPlanMarker(turnItem.input) || hasSidechainPlanMarker(turnItem.output)) {
         return [];
       }
-      const payload = extractPlanPayload({
+      const normalized = normalizePlanChannelFromToolItem({
         toolName: turnItem.toolName,
         title: turnItem.title,
         input: turnItem.input,
         output: turnItem.output,
       });
-      if (payload === null) return [];
+      if (normalized === null) return [];
       const records = yield* projections
         .getThreadRecords(turnItem.threadId, ["nodes", "subagents", "plans", "turnItems", "runs"], {
           includeLatestRun: true,
@@ -711,11 +688,14 @@ export const layer: Layer.Layer<
         ) ?? matchingPlans.at(-1);
       const existingTodoItem =
         existingPlan === undefined ? undefined : todoItemsByPlanId.get(existingPlan.id);
-      const nextSteps = mergeTodoListSteps(existingPlan?.steps, payload);
-      const nextExplanation = payload.explanation ?? existingPlan?.explanation;
+      const nextSteps = mergePlanChannelSteps(existingPlan?.steps, normalized);
+      if (nextSteps.length === 0 && existingPlan === undefined) {
+        return [];
+      }
+      const nextExplanation = normalized.explanation ?? existingPlan?.explanation;
       if (
         existingPlan !== undefined &&
-        todoPlanStepsEqual(existingPlan.steps, nextSteps) &&
+        arePlanStepSnapshotsEqual(existingPlan.steps, nextSteps) &&
         nextExplanation === existingPlan.explanation
       ) {
         return [];
@@ -726,7 +706,7 @@ export const layer: Layer.Layer<
         ) === true;
       if (
         existingPlan !== undefined &&
-        (existingIsAuthoritative || payload.tool === "task_plan") &&
+        (existingIsAuthoritative || normalized.tool === "task_plan") &&
         isRegressingTodoPlanUpdate(existingPlan.steps, nextSteps)
       ) {
         return [];
@@ -748,8 +728,7 @@ export const layer: Layer.Layer<
         idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId });
       const run = records.runs.find((candidate) => candidate.id === turnItem.runId);
       const rootNodeId = run?.rootNodeId ?? turnItem.nodeId ?? nodeId;
-      const completed =
-        nextSteps.length > 0 && nextSteps.every((step) => step.status === "completed");
+      const completed = nextSteps.every((step) => step.status === "completed");
       const plan = withPlanStepDurations(
         {
           id: planId,
@@ -1080,6 +1059,16 @@ export const layer: Layer.Layer<
                 plan.kind === "todo_list"
                   ? yield* projections.getPlan(plan.threadId, plan.id)
                   : undefined;
+              if (
+                plan.kind === "todo_list" &&
+                previous?.kind === "todo_list" &&
+                previous.runId === plan.runId &&
+                previous.status === plan.status &&
+                previous.explanation === plan.explanation &&
+                arePlanStepSnapshotsEqual(previous.steps, plan.steps)
+              ) {
+                return [];
+              }
               const payload =
                 plan.kind === "todo_list"
                   ? withPlanStepDurations(

@@ -15,6 +15,7 @@ import {
   type ThreadId,
 } from "@coop-code/contracts";
 import type { ToolCallVisibility } from "@coop-code/contracts/settings";
+import { unwrapCoopGatewayToolCall } from "@coop-code/shared/mcpToolPrewarm";
 import {
   extractPlanPayload,
   formatPlanToolSummary,
@@ -247,31 +248,103 @@ function planItemsToOrchestrationSteps(steps: readonly TaskPlanItem[]): Orchestr
 
 type DynamicToolTurnItem = Extract<ThreadStructureTurnItem, { type: "dynamic_tool" }>;
 
-function resolvePlanToolName(
-  item: Pick<DynamicToolTurnItem, "toolName" | "title">,
-): CanonicalPlanToolName | null {
-  return normalizeTaskPlanTool(item.toolName) ?? normalizeTaskPlanTool(item.title);
+type PlanDynamicToolInput = Pick<DynamicToolTurnItem, "toolName" | "title"> & {
+  readonly input?: unknown;
+  readonly output?: unknown;
+};
+
+interface PlanDynamicToolView {
+  readonly toolName: string | null;
+  readonly title: string | null;
+  readonly input?: unknown;
+  readonly output?: unknown;
 }
 
-function isPlanManagementDynamicToolItem(
-  item: Pick<DynamicToolTurnItem, "toolName" | "title">,
-): boolean {
+function unwrapPlanDynamicToolItem(item: PlanDynamicToolInput): PlanDynamicToolView {
+  const toolCandidate = item.toolName ? stripPlanToolActionPrefix(item.toolName) : undefined;
+  const titleCandidate =
+    item.title && item.title !== item.toolName ? stripPlanToolActionPrefix(item.title) : undefined;
+  const unwrapped =
+    unwrapCoopGatewayToolCall(toolCandidate, item.input) ??
+    unwrapCoopGatewayToolCall(titleCandidate, item.input);
+  if (!unwrapped || unwrapped.isHelp) return item;
+  if (normalizeTaskPlanTool(unwrapped.tool) === null) return item;
+  return {
+    toolName: unwrapped.tool,
+    title: unwrapped.tool,
+    input: unwrapped.args ?? item.input,
+    output: item.output,
+  };
+}
+
+function resolvePlanToolName(item: PlanDynamicToolInput): CanonicalPlanToolName | null {
+  const resolved = unwrapPlanDynamicToolItem(item);
+  return normalizeTaskPlanTool(resolved.toolName) ?? normalizeTaskPlanTool(resolved.title);
+}
+
+function isPlanManagementDynamicToolItem(item: PlanDynamicToolInput): boolean {
   return resolvePlanToolName(item) !== null;
+}
+
+function isCancelledTodoEntry(entry: unknown): boolean {
+  const obj = asRecord(entry);
+  if (!obj) return false;
+  const status = readString(obj.status)?.toLowerCase();
+  return status === "cancelled" || status === "canceled";
+}
+
+function sanitizeTodoWriteRecord(
+  record: Record<string, unknown>,
+): { record: Record<string, unknown>; hadCancelled: boolean; remainingCount: number } | null {
+  let key: "todos" | "steps" | "plan" | null = null;
+  let entries: readonly unknown[] | null = null;
+  if (Array.isArray(record.todos)) {
+    key = "todos";
+    entries = record.todos;
+  } else if (Array.isArray(record.steps)) {
+    key = "steps";
+    entries = record.steps;
+  } else if (Array.isArray(record.plan)) {
+    key = "plan";
+    entries = record.plan;
+  }
+  if (!key || !entries) return null;
+  const filtered = entries.filter((entry) => !isCancelledTodoEntry(entry));
+  return {
+    record: filtered.length === entries.length ? record : { ...record, [key]: filtered },
+    hadCancelled: filtered.length < entries.length,
+    remainingCount: filtered.length,
+  };
 }
 
 export function extractTaskPlanToolSummary(
   item: Pick<DynamicToolTurnItem, "toolName" | "title" | "input" | "output">,
 ): string | null {
-  const canonical = resolvePlanToolName(item);
+  const resolved = unwrapPlanDynamicToolItem(item);
+  const canonical =
+    normalizeTaskPlanTool(resolved.toolName) ?? normalizeTaskPlanTool(resolved.title);
   if (!canonical) return null;
-  const payload = extractPlanPayload({
-    toolName: item.toolName,
-    title: item.title,
-    input: item.input,
-    output: item.output,
-  });
-  if (payload) return payload.toolSummary;
-  const record = mergePlanInputPayloads(item.input, item.output);
+  if (canonical === "todowrite") {
+    const mergedRecord = mergePlanInputPayloads(resolved.input, resolved.output);
+    const sanitized = mergedRecord ? sanitizeTodoWriteRecord(mergedRecord) : null;
+    if (sanitized && sanitized.remainingCount > 0) {
+      const payload = extractPlanPayload({
+        toolName: resolved.toolName,
+        title: resolved.title,
+        input: sanitized.record,
+      });
+      if (payload) return payload.toolSummary;
+    }
+  } else {
+    const payload = extractPlanPayload({
+      toolName: resolved.toolName,
+      title: resolved.title,
+      input: resolved.input,
+      output: resolved.output,
+    });
+    if (payload) return payload.toolSummary;
+  }
+  const record = mergePlanInputPayloads(resolved.input, resolved.output);
   const explicit =
     readString(record?.toolSummary) ??
     readString(record?.summary) ??
@@ -348,11 +421,13 @@ function applyPlanToolItem(
   item: DynamicToolTurnItem,
   state: { steps: TaskPlanItem[]; nextTaskCreateId: number },
 ): boolean {
-  const canonical = resolvePlanToolName(item);
+  const resolved = unwrapPlanDynamicToolItem(item);
+  const canonical =
+    normalizeTaskPlanTool(resolved.toolName) ?? normalizeTaskPlanTool(resolved.title);
   if (!canonical) return false;
   const prevStatuses = new Map(state.steps.map((step) => [step.id, step.status]));
   if (canonical === "task_plan") {
-    const record = mergePlanInputPayloads(item.input, item.output);
+    const record = mergePlanInputPayloads(resolved.input, resolved.output);
     const rawEntries = record
       ? Array.isArray(record.steps)
         ? record.steps
@@ -373,29 +448,51 @@ function applyPlanToolItem(
       return true;
     }
     const payload = extractPlanPayload({
-      toolName: item.toolName,
-      title: item.title,
-      input: item.input,
-      output: item.output,
+      toolName: resolved.toolName,
+      title: resolved.title,
+      input: resolved.input,
+      output: resolved.output,
     });
     if (!payload) return false;
     state.steps = [...payload.steps];
     applySequentialCompensation(state.steps, prevStatuses, payload.explicitInProgress);
     return true;
   }
-  if (canonical === "todowrite" || canonical === "update_plan") {
+  if (canonical === "todowrite") {
+    const mergedRecord = mergePlanInputPayloads(resolved.input, resolved.output);
+    if (!mergedRecord) return false;
+    const sanitized = sanitizeTodoWriteRecord(mergedRecord);
+    if (!sanitized) return false;
+    if (sanitized.remainingCount === 0) {
+      if (sanitized.hadCancelled && state.steps.length > 0) {
+        state.steps = [];
+        return true;
+      }
+      return false;
+    }
     const payload = extractPlanPayload({
-      toolName: item.toolName,
-      title: item.title,
-      input: item.input,
-      output: item.output,
+      toolName: resolved.toolName,
+      title: resolved.title,
+      input: sanitized.record,
     });
     if (!payload) return false;
     state.steps = [...payload.steps];
     applySequentialCompensation(state.steps, prevStatuses, payload.explicitInProgress);
     return true;
   }
-  const record = mergePlanInputPayloads(item.input);
+  if (canonical === "update_plan") {
+    const payload = extractPlanPayload({
+      toolName: resolved.toolName,
+      title: resolved.title,
+      input: resolved.input,
+      output: resolved.output,
+    });
+    if (!payload) return false;
+    state.steps = [...payload.steps];
+    applySequentialCompensation(state.steps, prevStatuses, payload.explicitInProgress);
+    return true;
+  }
+  const record = mergePlanInputPayloads(resolved.input);
   if (!record) return false;
   if (canonical === "taskcreate") {
     const title =
@@ -404,7 +501,7 @@ function applyPlanToolItem(
       readString(record.content) ??
       readString(record.description);
     if (!title) return false;
-    const outputRecord = mergePlanInputPayloads(item.output);
+    const outputRecord = mergePlanInputPayloads(resolved.output);
     const explicitId =
       readId(record.id) ??
       readId(record.taskId) ??
@@ -1215,10 +1312,9 @@ export function indexTaskProgress(
           }).steps.some((step) => step.status !== "completed")
         : Boolean(currentSnapshot?.steps.some((step) => step.status !== "completed"));
       lastPlan = hasIncomplete && run.status !== "rolled_back" ? run.id : undefined;
-    } else if (lastPlan && work?.subagents.length) {
-      // Manual follow-ups carry no task identity. Show the preceding plan as context only.
+    } else if (lastPlan && !parent) {
       planContext.set(run.id, lastPlan);
-    } else if (!parent) lastPlan = undefined;
+    }
   }
   const progressFor = (
     owner: Owner | undefined,
@@ -1248,12 +1344,6 @@ export function indexTaskProgress(
       planOwner = planWork ? planOwner : cursor;
       cursor = typeof cursor === "string" ? parentRun.get(cursor) : undefined;
     }
-    const previous =
-      !planWork && typeof planOwner === "string" ? planContext.get(planOwner) : undefined;
-    if (previous) {
-      planOwner = previous;
-      planWork = byRun.get(previous);
-    }
     chain.reverse();
     const run = typeof owner === "string" ? runs.get(owner) : owner;
     const subagents = chain.flatMap((member) => member.subagents);
@@ -1266,6 +1356,15 @@ export function indexTaskProgress(
       !hasActiveSubagents
         ? "completed"
         : status;
+    const isTurnRunning = effectiveStatus !== null && isTaskInProgress(effectiveStatus);
+    const rawPrevious =
+      !planWork && typeof planOwner === "string" ? planContext.get(planOwner) : undefined;
+    const previous = rawPrevious && (!historical || subagents.length > 0) ? rawPrevious : undefined;
+    if (previous) {
+      planOwner = previous;
+      planWork = byRun.get(previous);
+    }
+    const isPreviousPlan = Boolean(previous) && (!isTurnRunning || historical);
     const snapshots = planWork && planSnapshots(planWork);
     const current =
       snapshots?.findLast((s) => !s.superseded) ?? (historical ? snapshots?.at(-1) : undefined);
@@ -1276,14 +1375,34 @@ export function indexTaskProgress(
           ...chain.flatMap((member) => member.delegateItems),
         ]
       : chain.flatMap((member) => member.delegateItems);
-    const plan = deriveTaskPlanState({
+    const rawPlan = deriveTaskPlanState({
       turnItems: planTurnItems,
       ...(current?.steps ? { planSteps: current.steps } : {}),
-      runStatus: previous ? null : effectiveStatus,
+      runStatus: isPreviousPlan ? null : effectiveStatus,
       isStreaming: work?.streaming ?? false,
       hasFinalAssistantText: chain.some((member) => member.hasFinalAssistantText),
       ...(current && Number.isFinite(current.at) ? { updatedAt: current.at } : {}),
     });
+    const shouldPromotePendingStep =
+      isTurnRunning &&
+      !historical &&
+      !isPreviousPlan &&
+      approval === null &&
+      !rawPlan.steps.some((step) => step.status === "in_progress") &&
+      rawPlan.steps.some((step) => step.status === "pending");
+    let promotedPendingStep = false;
+    const plan: TaskPlanState = shouldPromotePendingStep
+      ? {
+          ...rawPlan,
+          steps: rawPlan.steps.map((step) => {
+            if (!promotedPendingStep && step.status === "pending") {
+              promotedPendingStep = true;
+              return { ...step, status: "in_progress" as const };
+            }
+            return step;
+          }),
+        }
+      : rawPlan;
     const runEnd = run?.completedAt
       ? DateTime.toEpochMillis(run.completedAt)
       : effectiveStatus && isTaskInProgress(effectiveStatus)
@@ -1327,6 +1446,7 @@ export function indexTaskProgress(
       ) ?? -Infinity;
     const currentAt = current && Number.isFinite(current.at) ? current.at : -Infinity;
     const useCurrentSteps =
+      !promotedPendingStep &&
       current !== undefined &&
       ((historical && latestPlanToolAt <= currentAt) ||
         (current.steps.length === plan.steps.length &&
@@ -1339,7 +1459,7 @@ export function indexTaskProgress(
     let records: TaskProgress["stepActivities"] | undefined;
     return {
       status: effectiveStatus,
-      ...(previous ? { previousPlan: true } : {}),
+      ...(isPreviousPlan ? { previousPlan: true } : {}),
       ...(phase ? { phase } : {}),
       waitingForApproval: approval !== null,
       approvalDetail: approval?.detail ?? approval?.reason ?? approval?.appName ?? null,
