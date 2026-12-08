@@ -2805,6 +2805,149 @@ it.live(
     ),
 );
 
+it.live(
+  "allows mobile assets.createUrl inside shared roots and blocks paths or symlinks outside",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-mobile-assets-" });
+      const realRoot = yield* fs.realPath(root);
+      const sharedRoot = path.join(realRoot, "shared");
+      const docsDir = path.join(sharedRoot, "docs");
+      const outsideDir = path.join(realRoot, "outside");
+      const stateDir = path.join(realRoot, "state");
+      const sharedPng = path.join(docsDir, "pic.png");
+      const outsidePng = path.join(outsideDir, "secret.png");
+      const escapeLinkDir = path.join(sharedRoot, "escape");
+      const pngBytes = new Uint8Array(24);
+      pngBytes.set([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
+      ]);
+      new DataView(pngBytes.buffer).setUint32(16, 1);
+      new DataView(pngBytes.buffer).setUint32(20, 1);
+      yield* fs.makeDirectory(docsDir, { recursive: true });
+      yield* fs.makeDirectory(outsideDir, { recursive: true });
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* fs.writeFile(sharedPng, pngBytes);
+      yield* fs.writeFile(outsidePng, pngBytes);
+      yield* fs.symlink(outsideDir, escapeLinkDir);
+
+      const sharedProjectId = ProjectId.make("shared-proj");
+      const outsideProjectId = ProjectId.make("outside-proj");
+      const sharedThreadId = ThreadId.make("shared-thread");
+      const outsideThreadId = ThreadId.make("outside-thread");
+      const dependencies = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        ServerConfigService.layerTest(realRoot, stateDir),
+        Layer.succeed(HostProcess.HomeDirectory, realRoot),
+        WorkspacePaths.layer,
+        AssetSigner.layer.pipe(
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provide(ServerConfigService.layerTest(realRoot, stateDir)),
+        ),
+        Layer.mock(MobileAccess.MobileAccess)({
+          fileAccess: Effect.succeed({ mode: "folders" as const, roots: [sharedRoot] }),
+        }),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadRecords: (threadId) =>
+            Effect.succeed({
+              thread: {
+                id: threadId,
+                projectId: threadId === sharedThreadId ? sharedProjectId : outsideProjectId,
+                worktreePath: null,
+              },
+            } as never),
+        }),
+        Layer.mock(ProjectService.ProjectService)({
+          getById: (projectId) =>
+            Effect.succeedSome({
+              id: projectId,
+              title: projectId === sharedProjectId ? "Shared" : "Outside",
+              workspaceRoot: projectId === sharedProjectId ? sharedRoot : outsideDir,
+              defaultModelSelection: null,
+              scripts: [],
+              createdAt: "2026-10-23T00:00:00.000Z",
+              updatedAt: "2026-10-23T00:00:00.000Z",
+              deletedAt: null,
+            }),
+        }),
+      ).pipe(Layer.provideMerge(Layer.fresh(layerConfigSources)));
+
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("mobile-session"),
+              subject: MOBILE_ACCESS_SUBJECT,
+              method: "browser-session-cookie",
+              scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+            },
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: false },
+          ).pipe(
+            Layer.merge(
+              RpcAuthorization.layer(
+                [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+                MOBILE_ACCESS_SUBJECT,
+              ),
+            ),
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+
+      for (const resource of [
+        { _tag: "workspace-file", threadId: sharedThreadId, path: "docs/pic.png" },
+        { _tag: "media-file", threadId: sharedThreadId, path: sharedPng },
+        { _tag: "media-file", threadId: sharedThreadId, path: "docs/pic.png" },
+        { _tag: "draft-workspace-file", cwd: sharedRoot, path: "docs/pic.png" },
+        { _tag: "draft-workspace-file", cwd: sharedRoot, path: sharedPng },
+      ] as const) {
+        const issued = yield* client[WS_METHODS.assetsCreateUrl]({ resource });
+        assert.isTrue(issued.relativeUrl.startsWith("/api/assets/"));
+      }
+
+      for (const resource of [
+        { _tag: "workspace-file", threadId: outsideThreadId, path: "secret.png" },
+        { _tag: "workspace-file", threadId: sharedThreadId, path: "../outside/secret.png" },
+        { _tag: "workspace-file", threadId: sharedThreadId, path: "escape/secret.png" },
+        { _tag: "media-file", threadId: sharedThreadId, path: outsidePng },
+        {
+          _tag: "media-file",
+          threadId: sharedThreadId,
+          path: path.join(escapeLinkDir, "secret.png"),
+        },
+        { _tag: "media-file", threadId: outsideThreadId, path: "secret.png" },
+        { _tag: "draft-workspace-file", cwd: outsideDir, path: "secret.png" },
+        { _tag: "draft-workspace-file", cwd: sharedRoot, path: "escape/secret.png" },
+      ] as const) {
+        const denied = yield* client[WS_METHODS.assetsCreateUrl]({ resource }).pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(denied));
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
+      ),
+    ),
+);
+
 it.live("gates server.getConfig and peerLinks.link outside dev/test mode", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

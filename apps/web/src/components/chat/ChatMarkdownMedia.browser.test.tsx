@@ -8,12 +8,28 @@ import { render } from "../../../test/render";
 import { ChatMarkdownAssetImage, markdownImageCopy } from "./ChatMarkdownMedia";
 
 // Every evaluation of the URL query is one mint: the first read, then one per refresh.
-const assetQuery = vi.hoisted(() => ({ mints: 0 }));
+const assetQuery = vi.hoisted(() => ({
+  mints: 0,
+  failPaths: new Set<string>(),
+  fileAccess: {
+    canReadFiles: true,
+    isPending: false,
+    error: null as string | null,
+    mobileAccess: undefined as boolean | undefined,
+  },
+}));
 vi.mock(import("~/state/assets"), async (original) => {
+  const { Cause } = await import("effect");
   const { AsyncResult, Atom } = await import("effect/reactivity");
-  const createUrl = Atom.family((_key: string) =>
+  const createUrl = Atom.family((key: string) =>
     Atom.make(() => {
       assetQuery.mints += 1;
+      const input = JSON.parse(key) as { readonly resource?: { readonly path?: string } };
+      if (input.resource?.path && assetQuery.failPaths.has(input.resource.path)) {
+        return AsyncResult.failure<{ readonly relativeUrl: string; readonly expiresAt: number }>(
+          Cause.die("unavailable"),
+        );
+      }
       return AsyncResult.success({
         relativeUrl:
           "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7",
@@ -55,12 +71,30 @@ vi.mock(import("~/state/session"), async (original) => {
 });
 vi.mock(import("~/state/filesystem"), async (original) => ({
   ...(await original()),
-  useFilesystemReadAccess: () => ({ canReadFiles: true, isPending: false, error: null }),
+  useFilesystemReadAccess: () => assetQuery.fileAccess,
 }));
 
 describe("ChatMarkdownAssetImage", () => {
-  it("does not re-mint an unchanged workspace image's URL on remount", async () => {
+  const setup = (
+    fileAccess: {
+      readonly canReadFiles: boolean;
+      readonly isPending: boolean;
+      readonly error: string | null;
+      readonly mobileAccess?: boolean | undefined;
+    } = { canReadFiles: true, isPending: false, error: null },
+  ) => {
     assetQuery.mints = 0;
+    assetQuery.failPaths.clear();
+    assetQuery.fileAccess = {
+      canReadFiles: fileAccess.canReadFiles,
+      isPending: fileAccess.isPending,
+      error: fileAccess.error,
+      mobileAccess: fileAccess.mobileAccess,
+    };
+  };
+
+  it("does not re-mint an unchanged workspace image's URL on remount", async () => {
+    setup();
     const image = (
       <ChatMarkdownAssetImage
         environmentId={EnvironmentId.make("environment-1")}
@@ -84,6 +118,64 @@ describe("ChatMarkdownAssetImage", () => {
     await using screen = await render(<ChatMarkdownAssetImage {...image.props} />);
     await expect.element(screen.getByRole("img", { name: "diagram" })).toBeInTheDocument();
     expect(assetQuery.mints).toBe(2);
+  });
+
+  it("loads shared workspace images in a mobile session and shows shared-folder guidance on server rejection", async () => {
+    setup({ canReadFiles: false, isPending: false, error: null, mobileAccess: true });
+    assetQuery.failPaths.add("outside/secret.png");
+
+    {
+      await using screen = await render(
+        <ChatMarkdownAssetImage
+          environmentId={EnvironmentId.make("environment-1")}
+          resource={{
+            _tag: "workspace-file",
+            threadId: ThreadId.make("thread-1"),
+            path: "shared/photo.png",
+          }}
+          alt="shared photo"
+        />,
+      );
+      await expect.element(screen.getByRole("img", { name: "shared photo" })).toBeInTheDocument();
+    }
+
+    {
+      await using screen = await render(
+        <ChatMarkdownAssetImage
+          environmentId={EnvironmentId.make("environment-1")}
+          resource={{
+            _tag: "workspace-file",
+            threadId: ThreadId.make("thread-1"),
+            path: "outside/secret.png",
+          }}
+          alt="secret photo"
+        />,
+      );
+      await expect
+        .element(screen.getByText(/This file is not in a shared folder or is unavailable\./))
+        .toBeVisible();
+      await expect.element(screen.getByText(/Pair again with a new link/)).not.toBeInTheDocument();
+    }
+
+    setup({ canReadFiles: false, isPending: false, error: null });
+    await using screen = await render(
+      <ChatMarkdownAssetImage
+        environmentId={EnvironmentId.make("environment-1")}
+        resource={{
+          _tag: "workspace-file",
+          threadId: ThreadId.make("thread-1"),
+          path: "blocked/photo.png",
+        }}
+        alt="blocked photo"
+      />,
+    );
+    await expect
+      .element(
+        screen.getByText(
+          /This connection cannot read host files\. Pair again with a new link to view it\./,
+        ),
+      )
+      .toBeVisible();
   });
 });
 

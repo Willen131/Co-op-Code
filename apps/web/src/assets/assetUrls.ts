@@ -5,6 +5,7 @@ import {
   assetUrlStateFromResult,
   blockedAssetUrlState,
   EMPTY_ASSET_URL_ATOM,
+  isMobileSharedAssetResource,
   makeRevisionedAssetUrlFamily,
   resolveAssetUrl,
 } from "@coop-code/client-runtime/state/assets";
@@ -32,10 +33,8 @@ export function useAssetUrlState(
   resource: AssetResource | null,
   revision?: string | null,
 ): AssetUrlState {
-  const blocked = blockedAssetUrlState(
-    resource,
-    useFilesystemReadAccess(environmentId, useMessages()),
-  );
+  const fileAccess = useFilesystemReadAccess(environmentId, useMessages());
+  const blocked = blockedAssetUrlState(resource, fileAccess);
   const preparedConnection = usePreparedConnection(environmentId);
   const result = useAtomValue(
     blocked !== null || environmentId === null || resource === null
@@ -45,11 +44,19 @@ export function useAssetUrlState(
         : revisionedAssetUrl({ environmentId, input: { resource }, revision }),
   );
   if (blocked !== null) return blocked;
+  const state = assetUrlStateFromResult(
+    result,
+    preparedConnection._tag === "Some" ? preparedConnection.value.httpBaseUrl : null,
+  );
+  const resolvedState: RuntimeAssetUrlState =
+    state._tag === "Failure" &&
+    fileAccess.mobileAccess === true &&
+    !fileAccess.canReadFiles &&
+    isMobileSharedAssetResource(resource)
+      ? { ...state, reason: "mobile-shared-file-unavailable" }
+      : state;
   return {
-    ...assetUrlStateFromResult(
-      result,
-      preparedConnection._tag === "Some" ? preparedConnection.value.httpBaseUrl : null,
-    ),
+    ...resolvedState,
     ...(result.waiting ? { waiting: true } : {}),
   };
 }
@@ -77,10 +84,12 @@ export function useAssetUrls(
   resources: ReadonlyArray<AssetResource>,
 ): ReadonlyArray<string | null> {
   const preparedConnection = usePreparedConnection(environmentId);
-  const { canReadFiles } = useFilesystemReadAccess(environmentId);
-  const allowedResources = canReadFiles
-    ? resources
-    : resources.filter((resource) => !isFileResource(resource));
+  const { canReadFiles, mobileAccess } = useFilesystemReadAccess(environmentId);
+  const isBlockedResource = (resource: AssetResource) =>
+    !canReadFiles &&
+    isFileResource(resource) &&
+    !(mobileAccess === true && isMobileSharedAssetResource(resource));
+  const allowedResources = resources.filter((resource) => !isBlockedResource(resource));
   const results = useAtomValue(
     assetEnvironment.createUrls({
       environmentId,
@@ -91,7 +100,7 @@ export function useAssetUrls(
   const urls: Array<string | null> = [];
   let resultIndex = 0;
   for (const resource of resources) {
-    if (!canReadFiles && isFileResource(resource)) {
+    if (isBlockedResource(resource)) {
       urls.push(null);
       continue;
     }

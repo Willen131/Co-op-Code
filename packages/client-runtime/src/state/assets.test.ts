@@ -28,6 +28,7 @@ import { resolveMediaSource } from "../mediaSource.ts";
 import type * as RpcSession from "../rpc/session.ts";
 import {
   ASSET_URL_MAX_IN_FLIGHT,
+  blockedAssetUrlState,
   createAssetEnvironmentAtoms,
   createProjectFaviconUrlAtomFamily,
   makeRevisionedAssetUrlFamily,
@@ -476,5 +477,39 @@ describe("makeRevisionedAssetUrlFamily", () => {
     settle("file-b");
     expect(url("mutation-4")).toBe("/a/5");
     edited();
+  });
+});
+
+describe("blockedAssetUrlState", () => {
+  const threadId = ThreadId.make("thread-1");
+  const sharedResources: ReadonlyArray<AssetResource> = [
+    { _tag: "workspace-file", threadId, path: "docs/diagram.png" },
+    { _tag: "media-file", threadId, path: "/shared/pic.png" },
+    { _tag: "draft-workspace-file", cwd: "/shared", path: "draft.png" },
+  ];
+  const appPathIcon: AssetResource = {
+    _tag: "native-app-icon",
+    app: { _tag: "app-path", path: "/Applications/Test.app" },
+  };
+
+  it("does not short-circuit mobile shared file resources to missing-file-access", () => {
+    const mobileAccess = { canReadFiles: false, isPending: false, error: null, mobileAccess: true };
+    for (const resource of sharedResources) {
+      expect(blockedAssetUrlState(resource, mobileAccess)).toBeNull();
+    }
+    expect(blockedAssetUrlState(appPathIcon, mobileAccess)).toEqual({
+      _tag: "Failure",
+      reason: "missing-file-access",
+    });
+  });
+
+  it("still blocks non-mobile sessions lacking filesystem:read", () => {
+    const nonMobile = { canReadFiles: false, isPending: false, error: null };
+    for (const resource of [...sharedResources, appPathIcon]) {
+      expect(blockedAssetUrlState(resource, nonMobile)).toEqual({
+        _tag: "Failure",
+        reason: "missing-file-access",
+      });
+    }
   });
 });

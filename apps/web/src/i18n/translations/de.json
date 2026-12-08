@@ -10652,5 +10652,7 @@
   "9e91e9a77b664e4e": "Review-Leitfaden konnte nicht gestartet werden",
   "842fedb4db99a908": "Preset-Limit {presetCap} · Modellfenster {modelWindow}",
   "f33013e8e2b84747": "Preset-Limit {presetCap}",
-  "9b7c3973179fe181": "Schrittlimit erreicht"
+  "9b7c3973179fe181": "Schrittlimit erreicht",
+  "44d77edd7beca9a8": "Native Vorschau",
+  "9e4521fafd0fd210": "Diese Datei befindet sich nicht in einem freigegebenen Ordner oder ist nicht verfügbar."
 }

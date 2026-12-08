@@ -69,13 +69,18 @@ describe("filesystem read access", () => {
       session: {
         authenticated: true,
         mobileAccess: true,
-        permissions: [AuthOrchestrationOperateScope],
+        permissions: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
       },
     } as const;
     expect(resolveFilesystemReadAccess({ ...input, directoryPicker: true }).canReadFiles).toBe(
       true,
     );
-    expect(resolveFilesystemReadAccess(input).canReadFiles).toBe(false);
+    expect(resolveFilesystemReadAccess(input)).toEqual({
+      canReadFiles: false,
+      mobileAccess: true,
+      isPending: false,
+      error: null,
+    });
     expect(
       resolveFilesystemReadAccess({
         ...input,

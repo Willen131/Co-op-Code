@@ -10653,5 +10653,7 @@
   "9e91e9a77b664e4e": "Impossible de démarrer un guide de revue",
   "842fedb4db99a908": "Plafond du préréglage {presetCap} · Fenêtre du modèle {modelWindow}",
   "f33013e8e2b84747": "Plafond du préréglage {presetCap}",
-  "9b7c3973179fe181": "Limite d'étapes atteinte"
+  "9b7c3973179fe181": "Limite d'étapes atteinte",
+  "44d77edd7beca9a8": "Aperçu natif",
+  "9e4521fafd0fd210": "Ce fichier ne se trouve pas dans un dossier partagé ou n'est pas disponible."
 }
