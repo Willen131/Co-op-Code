@@ -125,18 +125,49 @@ it("renders native bridge links alongside inline MobileSharedFiles preview on Co
   {
     await using screen = await render(<MobileFileLink absolutePath={filePath} />);
     await expect.element(screen.getByText("Inline drawer preview content")).toBeVisible();
+    await expect.element(screen.getByText("Read-only file sharing")).not.toBeInTheDocument();
+    await expect.element(screen.getByText("Read-only")).toBeVisible();
+
+    const titleButton = screen.getByRole("button", { name: "readme.md" });
+    await expect.element(titleButton).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText(filePath)).not.toBeInTheDocument();
+    await titleButton.click();
+    await expect.element(titleButton).toHaveAttribute("aria-expanded", "true");
     await expect.element(screen.getByText(filePath)).toBeVisible();
+    await titleButton.click();
+    await expect.element(titleButton).toHaveAttribute("aria-expanded", "false");
+    await expect.element(screen.getByText(filePath)).not.toBeInTheDocument();
+
     const expectedQueryBase = new URLSearchParams({
       root: "/Users/example-developer/workspaces/very-long-repository-name",
       path: "src/readme.md",
       kind: "file",
     });
+    const actionBarEl = screen.container.querySelector("[data-mobile-action-bar]");
+    expect(actionBarEl).not.toBeNull();
+    const actionBar = page.elementLocator(actionBarEl!);
     await expect
-      .element(screen.getByRole("link", { name: "Native preview" }))
+      .element(actionBar.getByRole("link", { name: "Native preview" }))
       .toHaveAttribute("href", `/mobile/shared-file?${expectedQueryBase}&mode=preview`);
     await expect
-      .element(screen.getByRole("link", { name: "Reveal in Files" }))
+      .element(actionBar.getByRole("link", { name: "Download" }))
+      .toHaveAttribute("download", "readme.md");
+    await expect
+      .element(actionBar.getByRole("link", { name: "Reveal in Files" }))
       .toHaveAttribute("href", `/mobile/shared-file?${expectedQueryBase}&mode=reveal`);
+
+    await screen.getByRole("button", { name: "More actions" }).click();
+    const menu = page.getByRole("menu");
+    await expect.element(menu).toBeVisible();
+    await expect.element(menu.getByText(filePath)).toBeVisible();
+    await expect.element(menu.getByRole("menuitem", { name: "Copy path" })).toBeVisible();
+    await expect
+      .element(menu.getByRole("menuitem", { name: "Native preview" }))
+      .toHaveAttribute("href", `/mobile/shared-file?${expectedQueryBase}&mode=preview`);
+    await expect
+      .element(menu.getByRole("menuitem", { name: "Reveal in Files" }))
+      .toHaveAttribute("href", `/mobile/shared-file?${expectedQueryBase}&mode=reveal`);
+    await expect.element(menu.getByRole("menuitem", { name: "Refresh" })).toBeVisible();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
       document.documentElement.clientWidth,
     );
@@ -150,8 +181,10 @@ it("renders native bridge links alongside inline MobileSharedFiles preview on Co
     kind: "directory",
     mode: "reveal",
   });
+  const dirActionBarEl = screen.container.querySelector("[data-mobile-action-bar]");
+  expect(dirActionBarEl).not.toBeNull();
   await expect
-    .element(screen.getByRole("link", { name: "Open folder" }))
+    .element(page.elementLocator(dirActionBarEl!).getByRole("link", { name: "Open folder" }))
     .toHaveAttribute("href", `/mobile/shared-file?${expectedDirQuery}`);
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
     document.documentElement.clientWidth,
@@ -179,4 +212,101 @@ it("browses a shared directory, previews text and returns to its listing", async
     .toHaveAttribute("download", "readme.txt");
   await screen.getByRole("button", { name: "Back" }).click();
   await expect.element(screen.getByRole("button", { name: "readme.txt" })).toBeVisible();
+});
+
+it("formats Windows paths, previews and zooms an image, and revokes blob URLs on navigation", async () => {
+  await page.viewport(390, 844);
+  const filePath = "F:\\video_2\\Co-op-Code_demo_long_capture_4x3.png";
+  const pngBytes = Uint8Array.from(
+    atob(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
+    ),
+    (char) => char.charCodeAt(0),
+  );
+  using _http = stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    const request = JSON.parse(String(init.body));
+    if (request.action === "locate" && request.path === filePath)
+      return Response.json({
+        root: "F:\\",
+        path: "video_2/Co-op-Code_demo_long_capture_4x3.png",
+        directory: false,
+      });
+    if (
+      request.action === "read" &&
+      request.root === "F:\\" &&
+      request.path === "video_2/Co-op-Code_demo_long_capture_4x3.png"
+    )
+      return new Response(new Blob([pngBytes], { type: "image/png" }), {
+        headers: { "content-type": "image/png" },
+      });
+    if (request.action === "list" && request.root === "F:\\" && request.path === "video_2")
+      return Response.json({
+        entries: [{ name: "Co-op-Code_demo_long_capture_4x3.png", directory: false }],
+      });
+    if (request.action === "list" && request.root === "F:\\" && request.path === "")
+      return Response.json({ entries: [{ name: "video_2", directory: true }] });
+    if (request.action === "roots")
+      return Response.json({
+        entries: [
+          { name: "C:\\", directory: true },
+          { name: "D:\\", directory: true },
+          { name: "F:\\", directory: true },
+        ],
+      });
+    return new Response(null, { status: 404 });
+  });
+  using revokeSpy = vi.spyOn(URL, "revokeObjectURL");
+
+  await using screen = await render(
+    <div className="flex h-[640px] w-[390px] flex-col">
+      <MobileFileLink absolutePath={filePath} />
+    </div>,
+  );
+
+  await expect
+    .element(screen.getByRole("img", { name: "Co-op-Code_demo_long_capture_4x3.png" }))
+    .toBeVisible();
+  const canvas = screen.container.querySelector("[data-mobile-image-canvas]");
+  expect(canvas).not.toBeNull();
+  expect(getComputedStyle(canvas!).touchAction).toBe("none");
+  await expect.element(screen.getByText(`PNG · ${pngBytes.byteLength}B · 1×1`)).toBeVisible();
+
+  await page.elementLocator(canvas!).dblClick();
+  const resetZoom = screen.getByRole("button", { name: "Reset zoom" });
+  await expect.element(resetZoom).toBeVisible();
+  await expect.element(resetZoom).toHaveTextContent("250%");
+  await resetZoom.click();
+  await expect.element(resetZoom).not.toBeInTheDocument();
+
+  const fileTitleButton = screen.getByRole("button", { name: /Co-op-Code.*4x3\.png/ });
+  await expect.element(fileTitleButton).toHaveAttribute("aria-expanded", "false");
+  await fileTitleButton.click();
+  await expect.element(fileTitleButton).toHaveAttribute("aria-expanded", "true");
+  await expect.element(screen.getByText(filePath)).toBeVisible();
+  expect(screen.container.textContent).not.toContain("F:\\ / video_2");
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+    document.documentElement.clientWidth,
+  );
+
+  await screen.getByRole("button", { name: "Back" }).click();
+  await expect
+    .element(screen.getByRole("button", { name: "Co-op-Code_demo_long_capture_4x3.png" }))
+    .toBeVisible();
+  expect(revokeSpy).toHaveBeenCalledTimes(1);
+  expect(revokeSpy).toHaveBeenCalledWith(expect.stringMatching(/^blob:/));
+
+  await screen.getByRole("button", { name: "video_2" }).click();
+  await expect.element(screen.getByText("F:\\video_2")).toBeVisible();
+
+  await screen.getByRole("button", { name: "Back" }).click();
+  await expect.element(screen.getByRole("button", { name: "video_2/" })).toBeVisible();
+
+  await screen.getByRole("button", { name: "Back" }).click();
+  await expect.element(screen.getByRole("button", { name: "C:\\", exact: true })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "D:\\", exact: true })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "F:\\", exact: true })).toBeVisible();
+  expect(screen.container.textContent).not.toContain("C:\\/");
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
+    document.documentElement.clientWidth,
+  );
 });

@@ -1520,7 +1520,11 @@ export default function FilePreviewPanel({
       environmentId === primaryEnvironmentId &&
       mobileSession.data?.mobileAccess
     ) {
-      return <MobileFileLink key={absolutePath} absolutePath={absolutePath} />;
+      return (
+        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background">
+          <MobileFileLink key={absolutePath} absolutePath={absolutePath} />
+        </div>
+      );
     }
     if (fileAccess.isPending) {
       return (
