@@ -500,12 +500,27 @@ export function parseSessionModeState(
   };
 }
 
+function readAcpPlanEntryText(entry: unknown): string | undefined {
+  if (!isRecord(entry)) return undefined;
+  let sawString = false;
+  for (const key of ["content", "title", "text", "step"] as const) {
+    const value = entry[key];
+    if (typeof value === "string") {
+      sawString = true;
+      const trimmed = value.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return sawString ? "" : undefined;
+}
+
 function normalizePlanStepStatus(
   raw: unknown,
 ): "pending" | "inProgress" | "completed" | "cancelled" {
   if (typeof raw === "string") {
     const lower = raw.trim().toLowerCase();
     if (lower === "cancelled" || lower === "canceled") return "cancelled";
+    if (lower === "inprogress") return "inProgress";
   }
   const normalized = normalizeOptionalPlanStepStatus(raw);
   if (normalized === "completed") return "completed";
@@ -1577,10 +1592,13 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       break;
     }
     case "plan": {
-      const plan = upd.entries.map((entry, index) => ({
-        step: entry.content.trim().length > 0 ? entry.content.trim() : `Step ${index + 1}`,
-        status: normalizePlanStepStatus(entry.status),
-      }));
+      const plan = upd.entries.map((entry, index) => {
+        const text = readAcpPlanEntryText(entry);
+        return {
+          step: text && text.length > 0 ? text : `Step ${index + 1}`,
+          status: normalizePlanStepStatus(entry.status),
+        };
+      });
       events.push({
         _tag: "PlanUpdated",
         payload: {
@@ -1600,11 +1618,12 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       if (upd.plan.type === "items" && "entries" in upd.plan && Array.isArray(upd.plan.entries)) {
         const entries: ReadonlyArray<unknown> = upd.plan.entries;
         const plan = entries.flatMap((entry, index) => {
-          if (!isRecord(entry) || typeof entry.content !== "string") return [];
+          const text = readAcpPlanEntryText(entry);
+          if (text === undefined || !isRecord(entry)) return [];
           const status = typeof entry.status === "string" ? entry.status : "pending";
           return [
             {
-              step: entry.content.trim().length > 0 ? entry.content.trim() : `Step ${index + 1}`,
+              step: text.length > 0 ? text : `Step ${index + 1}`,
               status: normalizePlanStepStatus(status),
             },
           ];

@@ -5058,14 +5058,29 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       },
                     ],
             );
-            const completed =
-              update.plan.length > 0 && steps.every((step) => step.status === "completed");
+            const completed = steps.every((step) => step.status === "completed");
+            const nextStatus = completed ? "completed" : "active";
+            const nextExplanation = update.explanation ?? undefined;
+            if (
+              planState.latest?.kind === "todo_list" &&
+              planState.latest.status === nextStatus &&
+              planState.latest.explanation === nextExplanation &&
+              planState.latest.steps.length === steps.length &&
+              planState.latest.steps.every(
+                (prev, index) =>
+                  prev.text.trim().replace(/\s+/g, " ") ===
+                    steps[index]!.text.trim().replace(/\s+/g, " ") &&
+                  prev.status === steps[index]!.status,
+              )
+            ) {
+              return;
+            }
             plan = {
               ...base,
-              status: completed ? "completed" : "active",
+              status: nextStatus,
               kind: "todo_list",
               steps,
-              ...(update.explanation == null ? {} : { explanation: update.explanation }),
+              ...(nextExplanation === undefined ? {} : { explanation: nextExplanation }),
             };
           } else {
             const markdown =

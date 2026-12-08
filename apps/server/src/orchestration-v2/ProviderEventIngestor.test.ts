@@ -2740,6 +2740,175 @@ it.effect(
 );
 
 it.effect(
+  "normalizes coop_tool_call task_plan, filters cancelled TodoWrite items, and deduplicates same-run plan.updated without doubling",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const allocator = yield* IdAllocator.IdAllocatorV2;
+      const threadEvent = yield* threadCreatedEvent(now);
+      const threadId = threadEvent.threadId;
+      const runId = RunId.make("run:plan-channels");
+      const rootNodeId = NodeId.make("node:plan-channels-root");
+      yield* sink.write({ events: [threadEvent] });
+      const providerSessionId = yield* allocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+
+      const ingestTool = (input: {
+        readonly id: string;
+        readonly runId?: RunId;
+        readonly toolName: string;
+        readonly payload: unknown;
+        readonly ordinal: number;
+      }) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          runId: input.runId ?? runId,
+          nodeId: rootNodeId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              id: TurnItemId.make(input.id),
+              threadId,
+              runId: input.runId ?? runId,
+              nodeId: rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: input.ordinal,
+              type: "dynamic_tool",
+              status: "completed",
+              title: input.toolName,
+              toolName: input.toolName,
+              input: input.payload,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        });
+
+      const fromGateway = yield* ingestTool({
+        id: "item-gateway-plan",
+        toolName: "Run mcp__coop-code__coop_tool_call",
+        payload: {
+          tool: "mcp__coop-code__task_plan",
+          args: JSON.stringify({
+            steps: [
+              { id: "1", title: "Read files", status: "completed" },
+              { id: "2", title: "Edit ingestor", status: "in_progress" },
+              { id: "3", title: "Patch ACP", status: "pending" },
+              { id: "4", title: "Add tests", status: "pending" },
+            ],
+          }),
+        },
+        ordinal: 1,
+      });
+      assert.isTrue(fromGateway.some((stored) => stored.event.type === "plan.updated"));
+
+      const fromTodoWrite = yield* ingestTool({
+        id: "item-todowrite-cancelled",
+        toolName: "TodoWrite",
+        payload: {
+          todos: [
+            { id: "t1", content: "Read files", status: "completed" },
+            { id: "t2", content: "Edit ingestor", status: "completed" },
+            { id: "t3", content: "Patch ACP", status: "in_progress" },
+            { id: "t4", content: "Obsolete step", status: "cancelled" },
+            { id: "t5", content: "Add tests", status: "pending" },
+          ],
+        },
+        ordinal: 2,
+      });
+      assert.isTrue(fromTodoWrite.some((stored) => stored.event.type === "plan.updated"));
+
+      const recordsAfterTodo = yield* projections.getThreadRecords(threadId, ["plans"]);
+      const syncedPlan = recordsAfterTodo.plans.find(
+        (plan) => plan.kind === "todo_list" && plan.runId === runId,
+      );
+      assert.equal(syncedPlan?.kind, "todo_list");
+      if (syncedPlan?.kind === "todo_list") {
+        assert.equal(syncedPlan.steps.length, 4);
+        assert.deepEqual(
+          syncedPlan.steps.map(({ text, status }) => ({ text, status })),
+          [
+            { text: "Read files", status: "completed" },
+            { text: "Edit ingestor", status: "completed" },
+            { text: "Patch ACP", status: "running" },
+            { text: "Add tests", status: "pending" },
+          ],
+        );
+      }
+
+      const emptyCancelledRun = RunId.make("run:plan-all-cancelled");
+      const allCancelled = yield* ingestTool({
+        id: "item-todowrite-all-cancelled",
+        runId: emptyCancelledRun,
+        toolName: "TodoWrite",
+        payload: { todos: [{ id: "c1", content: "Dropped work", status: "canceled" }] },
+        ordinal: 3,
+      });
+      assert.isFalse(allCancelled.some((stored) => stored.event.type === "plan.updated"));
+
+      const directPlanId = PlanId.make("plan:direct-dedup");
+      const directRunId = RunId.make("run:direct-dedup");
+      const ingestDirectPlan = (
+        steps: ReadonlyArray<{
+          readonly id: string;
+          readonly text: string;
+          readonly status: "pending" | "running" | "completed";
+        }>,
+      ) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          runId: directRunId,
+          nodeId: rootNodeId,
+          event: {
+            type: "plan.updated",
+            driver: CODEX_DRIVER,
+            plan: {
+              id: directPlanId,
+              threadId,
+              runId: directRunId,
+              nodeId: rootNodeId,
+              kind: "todo_list",
+              status: "active",
+              steps: [...steps],
+            },
+          },
+        });
+
+      const firstDirect = yield* ingestDirectPlan([
+        { id: "p1", text: "Step A", status: "completed" },
+        { id: "p2", text: "Step B", status: "running" },
+      ]);
+      assert.equal(firstDirect.length, 1);
+
+      const duplicateDirect = yield* ingestDirectPlan([
+        { id: "reindexed-1", text: " Step A ", status: "completed" },
+        { id: "reindexed-2", text: "Step B", status: "running" },
+      ]);
+      assert.isEmpty(duplicateDirect);
+
+      const updatedDirect = yield* ingestDirectPlan([
+        { id: "reindexed-1", text: "Step A", status: "completed" },
+        { id: "reindexed-2", text: "Step B", status: "completed" },
+      ]);
+      assert.equal(updatedDirect.length, 1);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
   "unwraps coop_tool_call gateway items transparently including incremental ACP updates",
   () =>
     Effect.gen(function* () {

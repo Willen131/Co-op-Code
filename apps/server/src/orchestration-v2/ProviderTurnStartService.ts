@@ -28,6 +28,7 @@ import {
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
+  type OrchestrationV2PlanArtifact,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
@@ -134,6 +135,115 @@ export class ProviderTurnStartError extends Schema.TaggedError<ProviderTurnStart
     rootNodeId: Schema.optional(NodeId),
   },
 ) {}
+
+const ACTIVE_PLAN_REMINDER_MAX_BYTES = 180;
+const ACTIVE_PLAN_STEP_TITLE_MAX_BYTES = 72;
+
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (Buffer.byteLength(value, "utf8") <= maxBytes) {
+    return value;
+  }
+  const ellipsis = "...";
+  if (maxBytes <= ellipsis.length) {
+    return "";
+  }
+  const budget = maxBytes - ellipsis.length;
+  let used = 0;
+  let result = "";
+  for (const char of value) {
+    const charBytes = Buffer.byteLength(char, "utf8");
+    if (used + charBytes > budget) {
+      break;
+    }
+    result += char;
+    used += charBytes;
+  }
+  return `${result.trimEnd()}${ellipsis}`;
+}
+
+export function formatActivePlanTurnReminder(input: {
+  readonly plans: ReadonlyArray<OrchestrationV2PlanArtifact>;
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly currentRun: OrchestrationV2Run;
+  readonly isReadOnlyThread: boolean;
+  readonly isSubagentThread: boolean;
+}): string {
+  if (
+    input.isReadOnlyThread ||
+    input.isSubagentThread ||
+    input.currentRun.freshContext === true ||
+    input.plans.length === 0
+  ) {
+    return "";
+  }
+  let boundaryOrdinal = 0;
+  for (const candidate of input.runs) {
+    if (
+      candidate.id !== input.currentRun.id &&
+      candidate.ordinal < input.currentRun.ordinal &&
+      candidate.freshContext === true &&
+      candidate.status !== "queued" &&
+      candidate.status !== "rolled_back" &&
+      !(candidate.status === "cancelled" && candidate.startedAt === null) &&
+      candidate.ordinal > boundaryOrdinal
+    ) {
+      boundaryOrdinal = candidate.ordinal;
+    }
+  }
+  const eligibleRunOrdinals = new Map<RunId, number>();
+  for (const candidate of input.runs) {
+    if (
+      candidate.id !== input.currentRun.id &&
+      candidate.ordinal < input.currentRun.ordinal &&
+      candidate.ordinal >= boundaryOrdinal &&
+      candidate.status !== "rolled_back"
+    ) {
+      eligibleRunOrdinals.set(candidate.id, candidate.ordinal);
+    }
+  }
+  if (eligibleRunOrdinals.size === 0) {
+    return "";
+  }
+  let latestPlan: Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }> | undefined;
+  let latestPlanOrdinal = -1;
+  for (const plan of input.plans) {
+    if (plan.kind !== "todo_list" || plan.status === "superseded" || plan.runId === null) {
+      continue;
+    }
+    const runOrdinal = eligibleRunOrdinals.get(plan.runId);
+    if (runOrdinal === undefined || runOrdinal < latestPlanOrdinal) {
+      continue;
+    }
+    latestPlan = plan;
+    latestPlanOrdinal = runOrdinal;
+  }
+  if (latestPlan === undefined || latestPlan.steps.length === 0) {
+    return "";
+  }
+  const completedCount = latestPlan.steps.filter((step) => step.status === "completed").length;
+  const unfinished = latestPlan.steps.filter((step) => step.status !== "completed");
+  const nextStep =
+    unfinished.find((step) => step.status === "running") ??
+    unfinished.find((step) => step.status === "pending") ??
+    unfinished[0];
+  if (nextStep === undefined) {
+    return "";
+  }
+  const prefix = `[Active plan: ${completedCount}/${latestPlan.steps.length} done; next: "`;
+  const suffix = `". Update plan status as you progress and finish.]`;
+  const maxTitleBytes = Math.max(
+    0,
+    Math.min(
+      ACTIVE_PLAN_STEP_TITLE_MAX_BYTES,
+      ACTIVE_PLAN_REMINDER_MAX_BYTES -
+        Buffer.byteLength(prefix, "utf8") -
+        Buffer.byteLength(suffix, "utf8"),
+    ),
+  );
+  const normalizedTitle = nextStep.text.replace(/\s+/g, " ").trim().replaceAll('"', "'");
+  const title = truncateUtf8(normalizedTitle || "next step", maxTitleBytes);
+  return `${prefix}${title}${suffix}`;
+}
 
 /** Runs that ended without completing: their provider turn may still project as running. */
 const NON_COMPLETING_TERMINAL_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
@@ -2226,6 +2336,7 @@ export const layer: Layer.Layer<
         (legacyInputRunIds.size > 0 &&
           sameNativeThread &&
           !acceptedAttempts.some((source) => source.nativeThreadId !== undefined));
+      const isSubagentThread = projection.thread.lineage.relationshipToParent === "subagent";
       const instructionPrelude =
         nativeThreadHasPriorTurns || isCompactionCommandMessage(providerMessage) || goalCommand
           ? ""
@@ -2271,8 +2382,6 @@ export const layer: Layer.Layer<
                         projectId: projection.thread.projectId,
                       }),
                     ]);
-              const isSubagentThread =
-                projection.thread.lineage.relationshipToParent === "subagent";
               return [
                 ...(isReadOnlyThread ? [COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS] : []),
                 ...(isFolderlessSandbox ? [COOP_CODE_FOLDERLESS_SANDBOX_INSTRUCTIONS] : []),
@@ -2285,6 +2394,26 @@ export const layer: Layer.Layer<
                 .filter((section): section is string => section !== undefined && section !== "")
                 .join("\n\n");
             });
+      const activePlanReminder =
+        !isReadOnlyThread &&
+        !isSubagentThread &&
+        run.freshContext !== true &&
+        !isCompactionCommandMessage(providerMessage) &&
+        !goalCommand &&
+        projection.runs.some((candidate) => candidate.id !== run.id)
+          ? yield* projectionStore.getThreadRecords(projection.thread.id, ["plans"]).pipe(
+              Effect.map(({ plans }) =>
+                formatActivePlanTurnReminder({
+                  plans,
+                  runs: projection.runs,
+                  currentRun: run,
+                  isReadOnlyThread,
+                  isSubagentThread,
+                }),
+              ),
+              Effect.catchCause(() => Effect.succeed("")),
+            )
+          : "";
       const startWithHandoffs = Effect.fn("ProviderTurnStartService.startWithHandoffs")(
         function* (turnInput: Parameters<typeof session.startTurn>[0], compact = false) {
           const delivery = yield* deliverContextHandoffs({
@@ -2311,7 +2440,17 @@ export const layer: Layer.Layer<
             sideChatHandoff === undefined || compact || goalCommand
               ? ""
               : sideChatHandoff.summaryText;
-          const context = [instructionPrelude, delivery.context, sideChatContext, restartNote]
+          const turnActivePlanReminder =
+            compact || goalCommand || (turnInput.resume && userText === "")
+              ? ""
+              : activePlanReminder;
+          const context = [
+            instructionPrelude,
+            delivery.context,
+            sideChatContext,
+            restartNote,
+            turnActivePlanReminder,
+          ]
             .filter((part) => part !== "")
             .join("\n\n");
           const { restartContinuationOfRunId: _resumedRunId, ...promptedInput } = turnInput;
@@ -2407,6 +2546,7 @@ export const layer: Layer.Layer<
         retryHandoff.attachments.length === 0 &&
         sideChatHandoff === undefined &&
         restartNote === "" &&
+        activePlanReminder === "" &&
         !noteContinuation
           ? session
           : makeDeliverySession(session, startWithHandoffs);
