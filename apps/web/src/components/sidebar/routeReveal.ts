@@ -1,5 +1,6 @@
 import { useRef } from "react";
 
+import { useStableCallback } from "~/hooks/useStableCallback";
 import { observeResize } from "~/lib/observeResize";
 
 import { filterSidebarV2VisibleThreads } from "../Sidebar.logic";
@@ -44,28 +45,29 @@ export function useActiveRowReveal(
   const mountRevealOwed = useRef(true);
   pendingSidebarRouteReveal(reveal, routeKey, inPlace);
   // Returns a ref cleanup while it waits on a hidden row, so an unmount releases the wait.
-  const revealRow = (row: HTMLElement | null, rowKey: string): (() => void) | undefined => {
-    if (row === null) return undefined;
-    if (reveal.pendingKey !== rowKey && !mountRevealOwed.current) return undefined;
-    // The closed narrow sheet keeps rows mounted but hidden, and opening it does not
-    // re-render them, so wait for the row to get a box before spending the reveal.
-    if (row.getClientRects().length === 0) {
+  const revealRow: (row: HTMLElement | null, rowKey: string) => (() => void) | undefined =
+    useStableCallback((row: HTMLElement | null, rowKey: string): (() => void) | undefined => {
+      const scrollIfVisible = (target: HTMLElement): boolean => {
+        if (reveal.pendingKey !== rowKey && !mountRevealOwed.current) return true;
+        if (target.getClientRects().length === 0) return false;
+        const revealInPlace = reveal.pendingKey === rowKey && reveal.pendingInPlace === true;
+        completeSidebarRouteReveal(reveal);
+        mountRevealOwed.current = false;
+        // A row under the pointer was just clicked, so it is in view; scrolling it would force a
+        // layout mid-commit. Keyboard activation can come from a focused row scrolled out of view.
+        if (!revealInPlace && !target.matches(":hover")) {
+          target.scrollIntoView({ block: "nearest" });
+        }
+        return true;
+      };
+      if (row === null || scrollIfVisible(row)) return undefined;
+      // The closed narrow sheet keeps rows mounted but hidden, and opening it does not
+      // re-render them, so wait for the row to get a box before spending the reveal.
       const stopWaiting = observeResize(row, () => {
-        if (row.getClientRects().length === 0) return;
-        stopWaiting();
-        revealRow(row, rowKey);
+        if (scrollIfVisible(row)) stopWaiting();
       });
       return stopWaiting;
-    }
-    const revealInPlace = reveal.pendingKey === rowKey && reveal.pendingInPlace === true;
-    completeSidebarRouteReveal(reveal);
-    mountRevealOwed.current = false;
-    // A row under the pointer was just clicked, so it is in view; scrolling it would force a
-    // layout mid-commit. Keyboard activation can come from a focused row scrolled out of view.
-    if (revealInPlace || row.matches(":hover")) return undefined;
-    row.scrollIntoView({ block: "nearest" });
-    return undefined;
-  };
+    });
   return revealRow;
 }
 

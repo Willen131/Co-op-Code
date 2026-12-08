@@ -4,6 +4,7 @@ import {
   type OrchestrationProjectShell,
 } from "@coop-code/contracts";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -17,6 +18,8 @@ import {
   failEnvironmentNotFound,
   requireEnvironmentScope,
 } from "../auth/http.ts";
+import { isDevOrTestMode } from "../auth/RpcAuthorization.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { withLocalTracing } from "@coop-code/shared/relayTracing";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -58,6 +61,9 @@ export const layer = HttpApiBuilder.group(
   "orchestration",
   Effect.fnUntraced(function* (handlers) {
     const sql = yield* SqlClient.SqlClient;
+    const serverConfig = Option.getOrUndefined(
+      yield* Effect.serviceOption(ServerConfig.ServerConfig),
+    );
     const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
@@ -200,6 +206,9 @@ export const layer = HttpApiBuilder.group(
         Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.name);
           yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          if (!isDevOrTestMode(serverConfig)) {
+            return yield* failEnvironmentNotFound("thread_not_found");
+          }
           const snapshot = yield* loadThreadSnapshot(
             args.params.threadId,
             "orchestration_thread_snapshot_failed",

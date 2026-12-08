@@ -2,7 +2,10 @@ import "~/index.css";
 
 import { EnvironmentId, MessageId, ProviderInstanceId, ThreadId } from "@coop-code/contracts";
 import { serializeAssistantCitation } from "@coop-code/shared/assistantCitations";
+import { MessagesSquareIcon } from "lucide-react";
+import { useState } from "react";
 import { expect, it } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
 import { formatInlineContextReference } from "~/lib/composerContextReferences";
 import {
@@ -15,6 +18,8 @@ import {
 } from "../composerContextPresentation";
 import { render } from "../../../test/render";
 import { CollapsedComposerPromptPreview } from "./CollapsedComposerPromptPreview";
+import { FoldedMessageHeader } from "./TimelineUserMessageRow";
+import { extractFoldedMessageSummary } from "./TimelineUserMessageRow.logic";
 
 function quote(text: string, comment?: string): string {
   return serializeAssistantCitation({
@@ -127,4 +132,87 @@ it("shows the selected preset name without adding a focus stop", async () => {
   expect(container.querySelector('[data-slot="context-chip"]')?.textContent).toBe("*Code Review");
   expect(container.textContent).toBe("run *Code Review with $missing and *unknown now");
   expect(container.querySelector("button, a, [tabindex]")).toBeNull();
+});
+
+it("renders nothing when expanded is true so collapsed preview cannot bleed below the header", async () => {
+  await using screen = await render(
+    <CollapsedComposerPromptPreview
+      prompt="run preset:review with details"
+      presets={[
+        {
+          id: "review",
+          name: "Code Review",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+          readOnly: true,
+          maxContextTokens: null,
+          maxTurnsFallback: 15,
+          instructions: "",
+        },
+      ]}
+      skills={[]}
+      contextRecords={EMPTY_COMPOSER_CONTEXT_RECORDS}
+      theme="dark"
+      expanded
+    />,
+    // The inert preview has no router-dependent children.
+    { router: false },
+  );
+  const { container } = screen;
+
+  expect(container.childNodes).toHaveLength(0);
+  expect(container.textContent).toBe("");
+  expect(container.querySelector('[data-slot="context-chip"]')).toBeNull();
+});
+
+function FoldedBubbleHarness(props: { label: string; text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const summary = extractFoldedMessageSummary(props.text);
+  return (
+    <div data-user-message-bubble="">
+      <FoldedMessageHeader
+        icon={MessagesSquareIcon}
+        label={props.label}
+        summary={summary}
+        expanded={expanded}
+        onToggle={() => setExpanded((value) => !value)}
+      />
+      {expanded ? <div data-testid="folded-body">{props.text}</div> : null}
+    </div>
+  );
+}
+
+it("hides the header summary when FoldedMessageHeader expands and restores it on collapse", async () => {
+  const taskLine = "Inspect auth middleware in apps/server";
+  const prompt = `You are a security auditor.\n\nActivate and follow these skills: \`security-check\`.\n\n${taskLine}`;
+
+  await using screen = await render(<FoldedBubbleHarness label="Security Audit" text={prompt} />, {
+    // FoldedMessageHeader has no router-dependent children.
+    router: false,
+  });
+
+  const toggle = screen.getByRole("button");
+  const buttonEl = toggle.element() as HTMLButtonElement;
+  expect(buttonEl.getAttribute("aria-expanded")).toBe("false");
+  expect(buttonEl.textContent).toContain("Security Audit");
+  expect(buttonEl.textContent).toContain(taskLine);
+  expect(buttonEl.textContent).not.toContain("You are a security auditor.");
+  expect(buttonEl.querySelectorAll('[data-folded-header-summary="true"]')).toHaveLength(1);
+  expect(buttonEl.querySelectorAll("svg")).toHaveLength(2);
+  expect(screen.container.querySelector('[data-testid="folded-body"]')).toBeNull();
+
+  await userEvent.click(toggle);
+  expect(buttonEl.getAttribute("aria-expanded")).toBe("true");
+  expect(buttonEl.textContent).toContain("Security Audit");
+  expect(buttonEl.textContent).not.toContain(taskLine);
+  expect(buttonEl.querySelectorAll('[data-folded-header-summary="true"]')).toHaveLength(0);
+  const bodyEl = screen.container.querySelector('[data-testid="folded-body"]');
+  expect(bodyEl?.textContent).toBe(prompt);
+  // Task line renders once in the expanded body and is not duplicated in the header.
+  expect(screen.container.textContent?.split(taskLine).length).toBe(2);
+
+  await userEvent.click(toggle);
+  expect(buttonEl.getAttribute("aria-expanded")).toBe("false");
+  expect(buttonEl.textContent).toContain(taskLine);
+  expect(buttonEl.querySelectorAll('[data-folded-header-summary="true"]')).toHaveLength(1);
+  expect(screen.container.querySelector('[data-testid="folded-body"]')).toBeNull();
 });

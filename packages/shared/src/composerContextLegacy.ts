@@ -17,7 +17,7 @@ export interface UpgradedLegacyContext {
   records: ComposerContextRecord[];
 }
 
-const PLACEHOLDER = "￼";
+const PLACEHOLDER_PATTERN = /\uFFFC/g;
 const TRAILING_TERMINAL =
   /\n*<terminal_context>\n((?:(?!\n<\/terminal_context>)[\s\S])*)\n<\/terminal_context>\s*$/;
 const TRAILING_ELEMENT =
@@ -26,9 +26,12 @@ const TRAILING_PREVIEW =
   /\n*<preview_annotation>\n((?:(?!\n<\/preview_annotation>)[\s\S])*)\n<\/preview_annotation>\s*$/;
 const REVIEW_OR_CONTEXT_BLOCK =
   /<review_comment\b([^>]*)>|^<(terminal_context|element_context|preview_annotation)>\n[\s\S]*?\n<\/\2>/gm;
+const REVIEW_BLOCK_BOUNDARIES = /^(`{3,})([^\n]*)$|<\/review_comment>/gm;
 const REVIEW_ATTRIBUTE = /([a-zA-Z][a-zA-Z0-9_-]*)="([^"]*)"/g;
 const REVIEW_FENCE = /(`{3,})([^\s`]*)[^\n]*\n([\s\S]*?)\n\1/g;
 const REVIEW_TOKEN = "\uE000";
+const DEFAULT_REVIEW_TOKEN_PATTERN = /\uE000(\d+)\uE000/g;
+const DEFAULT_TRAILING_REVIEW_TOKEN_PATTERN = /(?:\s*\uE000\d+\uE000)+\s*$/;
 const LEGACY_MARKERS =
   /<(?:terminal_context|element_context|preview_annotation|review_comment)\b|￼/;
 const isReviewCommentContextRecord = Schema.is(ReviewCommentContextRecord);
@@ -272,22 +275,29 @@ function replaceReviewBlocks(
   replace: (whole: string, attributes: string, body: string) => string,
 ): string {
   const parts: string[] = [];
-  const openings = new RegExp(REVIEW_OR_CONTEXT_BLOCK);
+  REVIEW_OR_CONTEXT_BLOCK.lastIndex = 0;
   let consumed = 0;
-  for (let opening = openings.exec(text); opening; opening = openings.exec(text)) {
+  for (
+    let opening = REVIEW_OR_CONTEXT_BLOCK.exec(text);
+    opening;
+    opening = REVIEW_OR_CONTEXT_BLOCK.exec(text)
+  ) {
     // Other context blocks own their payload, including any review-shaped source text.
     if (opening[2]) continue;
-    const bodyStart = openings.lastIndex;
-    const boundaries = /^(`{3,})([^\n]*)$|<\/review_comment>/gm;
-    boundaries.lastIndex = bodyStart;
+    const bodyStart = REVIEW_OR_CONTEXT_BLOCK.lastIndex;
+    REVIEW_BLOCK_BOUNDARIES.lastIndex = bodyStart;
     let fenceLength = 0;
-    for (let boundary = boundaries.exec(text); boundary; boundary = boundaries.exec(text)) {
+    for (
+      let boundary = REVIEW_BLOCK_BOUNDARIES.exec(text);
+      boundary;
+      boundary = REVIEW_BLOCK_BOUNDARIES.exec(text)
+    ) {
       if (boundary[1]) {
         if (fenceLength === 0) fenceLength = boundary[1].length;
         else if (boundary[1].length >= fenceLength && !boundary[2]?.trim()) fenceLength = 0;
       } else if (fenceLength === 0) {
         parts.push(text.slice(consumed, opening.index));
-        consumed = boundaries.lastIndex;
+        consumed = REVIEW_BLOCK_BOUNDARIES.lastIndex;
         parts.push(
           replace(
             text.slice(opening.index, consumed),
@@ -295,7 +305,7 @@ function replaceReviewBlocks(
             text.slice(bodyStart, boundary.index),
           ),
         );
-        openings.lastIndex = consumed;
+        REVIEW_OR_CONTEXT_BLOCK.lastIndex = consumed;
         break;
       }
     }
@@ -316,8 +326,6 @@ export function upgradeLegacyContextMessage(text: string): UpgradedLegacyContext
   // A literal private-use token in the message must never be mistaken for our placeholder.
   let reviewToken = REVIEW_TOKEN;
   while (text.includes(reviewToken)) reviewToken += reviewToken;
-  const reviewTokenPattern = new RegExp(`${reviewToken}(\\d+)${reviewToken}`, "g");
-  const trailingReviewTokenPattern = new RegExp(`(?:\\s*${reviewToken}\\d+${reviewToken})+\\s*$`);
 
   let rest = replaceReviewBlocks(text, (whole, attributes, rawBody) => {
     const record = reviewRecord(attributes, rawBody, reviews.length + 1);
@@ -328,18 +336,30 @@ export function upgradeLegacyContextMessage(text: string): UpgradedLegacyContext
 
   // Peel appended blocks in reverse send order. Peel reviews only to expose context blocks, preserving inline prose spacing.
   const trailingReviewTokens: number[] = [];
-  const tokens = trailingReviewTokenPattern.exec(rest);
-  if (tokens && tokens[0].length > 0) {
-    const preceding = rest.slice(0, tokens.index);
-    if (
-      TRAILING_PREVIEW.test(preceding) ||
-      TRAILING_ELEMENT.test(preceding) ||
-      TRAILING_TERMINAL.test(preceding)
-    ) {
-      trailingReviewTokens.push(
-        ...Array.from(tokens[0].matchAll(reviewTokenPattern), (m) => Number(m[1])),
-      );
-      rest = preceding;
+  let reviewTokenPattern: RegExp | undefined;
+  if (reviews.length > 0) {
+    reviewTokenPattern =
+      reviewToken === REVIEW_TOKEN
+        ? DEFAULT_REVIEW_TOKEN_PATTERN
+        : new RegExp(`${reviewToken}(\\d+)${reviewToken}`, "g");
+    const trailingReviewTokenPattern =
+      reviewToken === REVIEW_TOKEN
+        ? DEFAULT_TRAILING_REVIEW_TOKEN_PATTERN
+        : new RegExp(`(?:\\s*${reviewToken}\\d+${reviewToken})+\\s*$`);
+    const tokens = trailingReviewTokenPattern.exec(rest);
+    if (tokens && tokens[0].length > 0) {
+      const preceding = rest.slice(0, tokens.index);
+      if (
+        TRAILING_PREVIEW.test(preceding) ||
+        TRAILING_ELEMENT.test(preceding) ||
+        TRAILING_TERMINAL.test(preceding)
+      ) {
+        reviewTokenPattern.lastIndex = 0;
+        trailingReviewTokens.push(
+          ...Array.from(tokens[0].matchAll(reviewTokenPattern), (m) => Number(m[1])),
+        );
+        rest = preceding;
+      }
     }
   }
   for (;;) {
@@ -384,12 +404,14 @@ export function upgradeLegacyContextMessage(text: string): UpgradedLegacyContext
   }
   const appendedReviews = trailingReviewTokens.map((index) => reviews[index]!);
 
-  let body = rest.replace(reviewTokenPattern, (_whole, index: string) =>
-    formatComposerContextReference(reviews[Number(index)]!),
-  );
+  let body = reviewTokenPattern
+    ? rest.replace(reviewTokenPattern, (_whole, index: string) =>
+        formatComposerContextReference(reviews[Number(index)]!),
+      )
+    : rest;
 
   let placeholderIndex = 0;
-  body = body.replace(new RegExp(PLACEHOLDER, "g"), () => {
+  body = body.replace(PLACEHOLDER_PATTERN, () => {
     const record = terminals[placeholderIndex];
     placeholderIndex += 1;
     return record ? formatComposerContextReference(record) : "";

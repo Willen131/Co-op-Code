@@ -1,5 +1,6 @@
 import type { OrchestrationV2NativeChildWork } from "@coop-code/contracts";
 import { T, useGT, useMessages } from "gt-react";
+import { memo } from "react";
 
 import ChatMarkdown from "../ChatMarkdown";
 import { ActivityNestedCard, ActivityRowTrigger } from "./ActivityPrimitives";
@@ -10,18 +11,20 @@ import { nativeChildWorkLabel } from "./nativeChildWorkMessages";
 import { NativeChildWorkOutputBlock } from "./nativeChildWorkOutputBlock";
 import { NativeChildWorkToolGroup } from "./nativeChildWorkToolGroup";
 
-function NativeChildTimelineEntry(props: {
+const EMPTY_EXPANDED_KEYS: ReadonlySet<string> = new Set();
+
+const NativeChildTimelineEntry = memo(function NativeChildTimelineEntry(props: {
   readonly item: NativeChildTimelineItem;
-  readonly expandedKeys: ReadonlySet<string>;
+  readonly expanded: boolean;
+  readonly expandedKeys: ReadonlySet<string> | undefined;
   readonly onToggleKey: (key: string) => void;
   readonly onImageExpand: (preview: ExpandedImagePreview) => void;
 }) {
-  const { item, expandedKeys, onToggleKey, onImageExpand } = props;
+  const { item, expanded, expandedKeys, onToggleKey, onImageExpand } = props;
   const messages = useMessages();
 
   switch (item.kind) {
     case "thought": {
-      const expanded = expandedKeys.has(item.key);
       const label = item.active
         ? nativeChildWorkLabel(messages, "thinking")
         : nativeChildWorkLabel(messages, "thought");
@@ -92,12 +95,11 @@ function NativeChildTimelineEntry(props: {
       return (
         <NativeChildWorkToolGroup
           group={item}
-          expandedKeys={expandedKeys}
+          expandedKeys={expandedKeys ?? EMPTY_EXPANDED_KEYS}
           onToggleKey={onToggleKey}
         />
       );
     case "unattributed": {
-      const expanded = expandedKeys.has(item.key);
       return (
         <ActivityRowTrigger
           label={`${nativeChildWorkLabel(messages, "unattributedOutput")} · ${item.stepType}`}
@@ -131,7 +133,7 @@ function NativeChildTimelineEntry(props: {
       );
     }
   }
-}
+});
 
 export function NativeChildWorkTimeline(props: {
   readonly child: OrchestrationV2NativeChildWork;
@@ -175,7 +177,12 @@ export function NativeChildWorkTimeline(props: {
             <li key={item.key} className="min-w-0">
               <NativeChildTimelineEntry
                 item={item}
-                expandedKeys={expandedKeys}
+                expanded={
+                  item.kind === "thought" || item.kind === "unattributed"
+                    ? expandedKeys.has(item.key)
+                    : false
+                }
+                expandedKeys={item.kind === "tool-group" ? expandedKeys : undefined}
                 onToggleKey={onToggleKey}
                 onImageExpand={onImageExpand}
               />

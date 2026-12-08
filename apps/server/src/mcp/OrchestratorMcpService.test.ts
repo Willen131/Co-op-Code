@@ -4618,7 +4618,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const service = yield* OrchestratorMcpService.OrchestratorMcpService;
           for (const [selection, executedModel] of [
             [runSelection, "claude-sonnet-4-6"],
-            [threadSelection, null],
+            [threadSelection, undefined],
           ] as const) {
             const result = yield* service.taskStatus(scope, taskId);
             assert.equal(result.providerInstanceId, selection.instanceId);

@@ -29,13 +29,17 @@ import { MessageId, RunId } from "@coop-code/contracts";
 import {
   computeStableMessagesTimelineRows,
   deriveMessagesTimelineRows,
+  isPlanManagementWorkEntry,
+  liveWorkEntryLabel,
   timelineTurnFoldRunIdsByEntryId,
   liveAnswerPreview,
   deriveMessagesTimelineRowsWithState,
   isTimelineMinimapTurnVisible,
   resolveAssistantMessageCopyState,
+  threadReadTargetId,
   type MessagesTimelineRow,
   workEntryDisplayLabel,
+  workEntryIsVisibleInGroup,
   workEntryReadOutput,
 } from "./MessagesTimeline.logic";
 import { workEntryIconName } from "./TimelineWorkEntryRow.logic";
@@ -5224,5 +5228,248 @@ describe("workEntryReadOutput", () => {
         "/workspace/coop",
       ),
     ).toBe("/workspace/coop/src/app.ts\n~/.claude/CLAUDE.md\n~/.gitconfig");
+  });
+});
+
+describe("plan management work entries", () => {
+  it("recognizes prefixed task_plan and todo variants and formats toolSummary cleanly", () => {
+    const fixture = makeStreamingTimelineFixture();
+    const source = fixture.visibleTurnItems.find((row) => row.item.type === "dynamic_tool");
+    if (!source || source.item.type !== "dynamic_tool") {
+      throw new Error("Expected dynamic_tool fixture");
+    }
+    const baseItem = {
+      ...source.item,
+      status: "running" as const,
+      output: undefined,
+    };
+
+    const runTaskPlan = {
+      id: "w-1",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      label: "Run mcp_coop-code_task_plan",
+      tone: "tool" as const,
+      itemType: "dynamic_tool" as const,
+      toolTitle: "Run mcp_coop-code_task_plan",
+      toolLifecycleStatus: "inProgress" as const,
+      structuredPayload: {
+        ...baseItem,
+        id: TurnItemId.make("plan-1"),
+        toolName: "Run mcp_coop-code_task_plan",
+        title: "Run mcp_coop-code_task_plan",
+        input: {
+          steps: [
+            { title: "Inspect folded header", status: "completed" },
+            { title: "Verify timeline labels", status: "in_progress" },
+          ],
+        },
+      },
+    };
+    const todoWrite = {
+      ...runTaskPlan,
+      id: "w-2",
+      label: "todowrite",
+      toolTitle: "todowrite",
+      structuredPayload: {
+        ...runTaskPlan.structuredPayload,
+        id: TurnItemId.make("plan-2"),
+        toolName: "todowrite",
+        title: "todowrite",
+        input: {
+          todos: [
+            { content: "Check plan filter", status: "in_progress", activeForm: "Checking filter" },
+          ],
+        },
+      },
+    };
+    const writeTodos = {
+      ...runTaskPlan,
+      id: "w-3",
+      label: "write_todos",
+      toolTitle: "write_todos",
+      structuredPayload: {
+        ...runTaskPlan.structuredPayload,
+        id: TurnItemId.make("plan-3"),
+        toolName: "write_todos",
+        title: "write_todos",
+        input: {
+          todos: [{ content: "Run targeted tests", status: "pending" }],
+        },
+      },
+    };
+    const titleOnlyPrefixed = {
+      id: "w-4",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      label: "Run mcp_coop-code_task_plan",
+      tone: "tool" as const,
+      itemType: "dynamic_tool" as const,
+      toolTitle: "Run mcp_coop-code_task_plan",
+    };
+
+    for (const entry of [runTaskPlan, todoWrite, writeTodos, titleOnlyPrefixed]) {
+      expect(isPlanManagementWorkEntry(entry)).toBe(true);
+      expect(workEntryIsVisibleInGroup(entry, true)).toBe(false);
+    }
+
+    expect(workEntryDisplayLabel(runTaskPlan, undefined)).toBe("Verify timeline labels (1/2)");
+    expect(liveWorkEntryLabel(runTaskPlan, undefined, true)).toBe("Verify timeline labels (1/2)");
+    expect(workEntryDisplayLabel(todoWrite, undefined)).toBe("Checking filter (0/1)");
+    expect(workEntryDisplayLabel(writeTodos, undefined)).toBe("Run targeted tests (0/1)");
+    expect(workEntryDisplayLabel(titleOnlyPrefixed, undefined)).toBe("Task plan");
+    expect(workEntryDisplayLabel(titleOnlyPrefixed, undefined)).not.toContain("mcp_coop-code");
+  });
+
+  it("preserves unchanged work rows by element reference and updates work-live when thought changes", () => {
+    const entryA = {
+      id: "work-a",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      label: "Read file",
+      tone: "tool" as const,
+      itemType: "dynamic_tool" as const,
+    };
+    const thoughtA = {
+      id: "thought-1",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      label: "Thinking",
+      detail: "Step 1",
+      tone: "thinking" as const,
+    };
+    const thoughtB = { ...thoughtA, detail: "Step 2" };
+    const workRow: Extract<MessagesTimelineRow, { kind: "work" }> = {
+      kind: "work",
+      id: "work:1",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      groupedEntries: [entryA],
+      isExpandedToolGroup: false,
+    };
+    const liveRow: Extract<MessagesTimelineRow, { kind: "work-live" }> = {
+      kind: "work-live",
+      id: "work-live:1",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      entry: entryA,
+      groupedEntries: [entryA],
+      groupId: "group-1",
+      expanded: false,
+      active: true,
+      thought: thoughtA,
+    };
+    const initial = computeStableMessagesTimelineRows([workRow, liveRow], {
+      result: [],
+      byId: new Map(),
+    });
+    const sameRefs = computeStableMessagesTimelineRows(
+      [
+        { ...workRow, groupedEntries: [entryA] },
+        { ...liveRow, groupedEntries: [entryA] },
+      ],
+      initial,
+    );
+    expect(sameRefs).toBe(initial);
+
+    const updatedThought = computeStableMessagesTimelineRows(
+      [
+        { ...workRow, groupedEntries: [entryA] },
+        { ...liveRow, groupedEntries: [entryA], thought: thoughtB },
+      ],
+      sameRefs,
+    );
+    expect(updatedThought.result[0]).toBe(sameRefs.result[0]);
+    expect(updatedThought.result[1]).not.toBe(sameRefs.result[1]);
+    expect(
+      updatedThought.result[1]?.kind === "work-live" ? updatedThought.result[1].thought : undefined,
+    ).toBe(thoughtB);
+  });
+});
+
+describe("coop_tool_call gateway unwrapping", () => {
+  it("restores real labels, icons, threadReadTargetId, and group summary for raw coop_tool_call entries", () => {
+    const fixture = makeStreamingTimelineFixture();
+    const source = fixture.visibleTurnItems.find((row) => row.item.type === "dynamic_tool");
+    if (!source || source.item.type !== "dynamic_tool") {
+      throw new Error("Expected dynamic_tool fixture");
+    }
+    const baseItem = {
+      ...source.item,
+      status: "completed" as const,
+      output: undefined,
+    };
+
+    const previewOpenEntry = {
+      id: "gw-1",
+      createdAt: "2026-09-19T00:00:00.000Z",
+      label: "mcp__coop-code__coop_tool_call",
+      tone: "tool" as const,
+      itemType: "dynamic_tool" as const,
+      toolTitle: "mcp__coop-code__coop_tool_call",
+      toolLifecycleStatus: "completed" as const,
+      structuredPayload: {
+        ...baseItem,
+        id: TurnItemId.make("gw-open"),
+        toolName: "mcp__coop-code__coop_tool_call",
+        title: "mcp__coop-code__coop_tool_call",
+        input: { tool: "preview_open", args: { url: "http://localhost:3000" } },
+      },
+    };
+    const previewSnapshotEntry = {
+      ...previewOpenEntry,
+      id: "gw-2",
+      createdAt: "2026-09-19T00:00:01.000Z",
+      label: "coop-code.coop_tool_call",
+      toolTitle: "coop-code.coop_tool_call",
+      structuredPayload: {
+        ...baseItem,
+        id: TurnItemId.make("gw-snap"),
+        toolName: "coop-code.coop_tool_call",
+        title: "coop-code.coop_tool_call",
+        input: { tool: "preview_snapshot", args: { fullPage: true } },
+      },
+    };
+    const threadReadEntry = {
+      ...previewOpenEntry,
+      id: "gw-3",
+      structuredPayload: {
+        ...baseItem,
+        id: TurnItemId.make("gw-read"),
+        toolName: "mcp__coop-code__coop_tool_call",
+        title: "mcp__coop-code__coop_tool_call",
+        input: { tool: "coop_thread_read", args: { threadId: "thread-target-42" } },
+      },
+    };
+
+    expect(workEntryDisplayLabel(previewOpenEntry, undefined)).toBe(
+      "Opened a page in the preview browser",
+    );
+    expect(liveWorkEntryLabel(previewOpenEntry, undefined, true)).toBe(
+      "Opening a page in the preview browser",
+    );
+    expect(workEntryIconName(previewOpenEntry)).toBe("browser");
+    expect(workEntryDisplayLabel(previewSnapshotEntry, undefined)).toBe(
+      "Took a snapshot of the preview page",
+    );
+    expect(workEntryIconName(previewSnapshotEntry)).toBe("browser");
+    expect(threadReadTargetId(threadReadEntry)).toBe("thread-target-42");
+
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [
+        { id: "t-1", kind: "work", createdAt: previewOpenEntry.createdAt, entry: previewOpenEntry },
+        {
+          id: "t-2",
+          kind: "work",
+          createdAt: previewSnapshotEntry.createdAt,
+          entry: previewSnapshotEntry,
+        },
+      ],
+      isWorking: false,
+      activeTurnStartedAt: null,
+      expandedWorkGroupIds: new Set(),
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    const toggleRow = rows.find((row) => row.kind === "work-toggle");
+    expect(toggleRow?.kind).toBe("work-toggle");
+    if (toggleRow?.kind === "work-toggle") {
+      expect(toggleRow.summaryKind).toBe("browser");
+      expect(toggleRow.summary).toBe("Used browser 2 times");
+    }
   });
 });

@@ -47,6 +47,7 @@ import type { TimestampFormat } from "@coop-code/contracts/settings";
 import { GuestMessageName } from "./guestMessageStyle";
 import { TimelineRowTimestamp } from "./TimelineRowParts";
 import { FoldedMessageHeader, useScheduledTaskTitle } from "./TimelineUserMessageRow";
+import { extractFoldedMessageSummary } from "./TimelineUserMessageRow.logic";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
 
 export interface EditQueuedRunRequest {
@@ -486,7 +487,7 @@ function QueuedMessage(props: {
           icon: CalendarClockIcon,
           label: gt("Automation"),
           fitLabel: true,
-          summary: taskTitle ?? props.previewText.split(/\r?\n/, 1)[0] ?? "",
+          summary: taskTitle ?? extractFoldedMessageSummary(props.previewText),
         }
       : attribution === "agent"
         ? {
@@ -495,7 +496,7 @@ function QueuedMessage(props: {
               senderTitle ||
               gt("Agent", { $context: "fallback name of the agent that sent a message" }),
             fitLabel: !senderTitle,
-            summary: props.previewText.split(/\r?\n/).find((line) => line.trim()) ?? "",
+            summary: extractFoldedMessageSummary(props.previewText),
           }
         : null;
   const bodyVisible = fold === null || expanded;

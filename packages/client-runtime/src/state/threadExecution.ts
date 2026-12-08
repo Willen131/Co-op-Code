@@ -180,10 +180,14 @@ export function deriveLatestThreadRun(projection: ThreadStructure): ThreadRunSum
   return run === null ? null : summarizeThreadRun(projection, run);
 }
 
+function isLiveActivityRun(
+  run: Pick<OrchestrationV2ThreadProjection["runs"][number], "status" | "completedAt">,
+): boolean {
+  return ACTIVITY_RUN_STATUSES.has(run.status) && run.completedAt === null;
+}
+
 export function deriveThreadActivityRun(projection: ThreadStructure): ThreadRunSummary | null {
-  const run =
-    latestMatchingRun(projection, (candidate) => ACTIVITY_RUN_STATUSES.has(candidate.status)) ??
-    presentedLatestRun(projection);
+  const run = latestMatchingRun(projection, isLiveActivityRun) ?? presentedLatestRun(projection);
   return run === null ? null : summarizeThreadRun(projection, run);
 }
 
@@ -389,9 +393,7 @@ export function deriveThreadStructureRuntime(
   const usageLimitedRun = presentedUsageLimitRun(projection);
   const latestRunProjection = presentedLatestRun(projection);
   const activityRun = deriveThreadActivityRun(projection);
-  const liveActivityRun = latestMatchingRun(projection, (run) =>
-    ACTIVITY_RUN_STATUSES.has(run.status),
-  );
+  const liveActivityRun = latestMatchingRun(projection, isLiveActivityRun);
   const backgroundWorkHoldsRun = backgroundWorkHoldsCompletion(
     derivePendingBackgroundWork({
       latestRun: latestRunProjection,
@@ -405,15 +407,24 @@ export function deriveThreadStructureRuntime(
   // A pull request watch can hold a thread that never ran.
   if (latestRun === null && !backgroundWorkHoldsRun) return null;
   const activeRunId =
-    latestMatchingRun(projection, (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status))?.id ?? null;
+    latestMatchingRun(
+      projection,
+      (run) => INTERRUPTIBLE_RUN_STATUSES.has(run.status) && run.completedAt === null,
+    )?.id ?? null;
   const failureItem = latestRootProviderFailureItem(latestRunProjection, projection.turnItems);
   const sessionError = providerSession?.lastError ?? null;
+  const resolvedActivityStatus =
+    activityRun === null
+      ? "idle"
+      : activityRun.completedAt !== null && ACTIVITY_RUN_STATUSES.has(activityRun.status)
+        ? "completed"
+        : activityRun.status;
   return {
     status: usageLimitedRun
       ? "failed"
       : backgroundWorkHoldsRun && latestRunProjection?.status !== "failed"
         ? "idle"
-        : (activityRun?.status ?? "idle"),
+        : resolvedActivityStatus,
     activeRunId,
     activityStartedAt:
       liveActivityRun === null
@@ -618,6 +629,7 @@ export function presentRunStop(
       latest = candidate;
     if (
       INTERRUPTIBLE_RUN_STATUSES.has(candidate.status) &&
+      candidate.completedAt === null &&
       candidate.ordinal > (active?.ordinal ?? -1)
     )
       active = candidate;

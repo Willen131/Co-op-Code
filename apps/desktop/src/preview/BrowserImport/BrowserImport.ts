@@ -101,7 +101,7 @@ class BrowserCookieFlushError extends Schema.TaggedError<BrowserCookieFlushError
   }
 }
 
-export class BrowserCookieWriteError extends Schema.TaggedError<BrowserCookieWriteError>()(
+class BrowserCookieWriteError extends Schema.TaggedError<BrowserCookieWriteError>()(
   "BrowserCookieWriteError",
   {
     url: Schema.String,

@@ -16,12 +16,19 @@ import {
   type CoopMcpToolDefinition,
   type CoopMcpToolSummaryAction,
 } from "@coop-code/shared/coopMcpToolPresentation";
+import { unwrapCoopGatewayToolCall } from "@coop-code/shared/mcpToolPrewarm";
 import { classifyMarkdownImageSource } from "@coop-code/client-runtime/markdown-images";
 import { resolveMediaSource } from "@coop-code/client-runtime/media-source";
 import { sourceControlClients } from "@coop-code/client-runtime/source-control-clients";
 import { isWorkspaceImagePreviewPath } from "@coop-code/shared/mediaPreview";
 import { formatTokens } from "@coop-code/shared/usageFormat";
 import { classifyToolActivity } from "@coop-code/shared/toolActivity";
+import {
+  extractPlanPayload,
+  formatPlanToolSummary,
+  isPlanManagementToolName,
+  mergePlanInputPayloads,
+} from "@coop-code/shared/planToolNormalizer";
 import { toolOutputIndicatesFailure } from "@coop-code/shared/toolOutput";
 
 import {
@@ -171,6 +178,76 @@ function workEntryToolOutput(
     : (data?.output ?? data?.result ?? data?.rawOutput ?? data?.content);
 }
 
+function unwrappedWorkEntryToolInput(
+  entry: Pick<WorkLogPresentationEntry, "label" | "toolTitle" | "toolData" | "structuredPayload">,
+): unknown {
+  const rawInput = workEntryToolInput(entry);
+  const unwrapped = unwrapCoopGatewayToolCall(workEntryToolName(entry), rawInput);
+  if (unwrapped && !unwrapped.isHelp && unwrapped.tool !== "coop_tool_call") {
+    return unwrapped.args;
+  }
+  return rawInput;
+}
+
+export function resolvePlanToolWorkEntrySummary(
+  entry: Pick<
+    WorkLogPresentationEntry,
+    "itemType" | "label" | "toolTitle" | "toolData" | "structuredPayload"
+  >,
+): string | null {
+  const item = entry.structuredPayload;
+  const structuredToolName = item?.type === "dynamic_tool" ? item.toolName : undefined;
+  const structuredTitle = item?.type === "dynamic_tool" ? item.title : undefined;
+  if (
+    item?.type !== "dynamic_tool" &&
+    entry.itemType !== undefined &&
+    entry.itemType !== "dynamic_tool"
+  ) {
+    return null;
+  }
+  const data = asRecord(entry.toolData);
+  const dataToolName =
+    typeof data?.server === "string" && typeof data?.tool === "string"
+      ? `${data.server}.${data.tool}`
+      : typeof data?.toolName === "string"
+        ? data.toolName
+        : undefined;
+  const toolName = structuredToolName ?? dataToolName ?? entry.toolTitle ?? entry.label;
+  const title = structuredTitle ?? entry.toolTitle ?? entry.label;
+  const payload = extractPlanPayload({
+    toolName,
+    title,
+    input: workEntryToolInput(entry) ?? data,
+    rawInput: data?.rawInput,
+    output: workEntryToolOutput(entry),
+    content: data?.content,
+  });
+  if (payload) return payload.toolSummary;
+  if (
+    isPlanManagementToolName(structuredToolName) ||
+    isPlanManagementToolName(structuredTitle) ||
+    isPlanManagementToolName(dataToolName) ||
+    isPlanManagementToolName(entry.toolTitle) ||
+    isPlanManagementToolName(entry.label)
+  ) {
+    const record = mergePlanInputPayloads(
+      data?.rawInput,
+      workEntryToolInput(entry),
+      data?.content,
+      workEntryToolOutput(entry),
+    );
+    const explicit =
+      (typeof record?.toolSummary === "string" && record.toolSummary.trim()) ||
+      (typeof record?.summary === "string" && record.summary.trim()) ||
+      (typeof record?.explanation === "string" && record.explanation.trim()) ||
+      (typeof record?.subject === "string" && record.subject.trim()) ||
+      (typeof record?.title === "string" && record.title.trim()) ||
+      undefined;
+    return explicit ?? formatPlanToolSummary([]);
+  }
+  return null;
+}
+
 function coopToolStatusKey(status: string | undefined) {
   return status === "inProgress" ||
     status === "completed" ||
@@ -186,6 +263,7 @@ function resolveCoopMcpToolPresentation(
   status: string | undefined,
   data: unknown,
   resolve: MFunctionType,
+  resolvedInput?: unknown,
 ) {
   if (!definition) return null;
   const detail = definition.labels[3];
@@ -200,7 +278,10 @@ function resolveCoopMcpToolPresentation(
       : undefined;
   const payload = asRecord(data);
   const input =
-    asRecord(payload?.arguments) ?? asRecord(payload?.input) ?? asRecord(payload?.rawInput);
+    asRecord(resolvedInput) ??
+    asRecord(payload?.arguments) ??
+    asRecord(payload?.input) ??
+    asRecord(payload?.rawInput);
   const urlTarget =
     typeof input?.url === "string" ? sourceControlClients.parseChangeRequestUrl(input.url) : null;
   const number = urlTarget?.link.number ?? input?.number;
@@ -273,6 +354,7 @@ export function resolveWorkEntryToolPresentation(
     definition && coopToolResultIndicatesFailure(workEntryToolOutput(entry)) ? "failed" : status,
     entry.toolData,
     resolve,
+    unwrappedWorkEntryToolInput(entry),
   );
 }
 
@@ -305,7 +387,7 @@ function workEntryIndicatesToolFailureFromOutput(
   // "that exit code 2 is expected" as a failed tool.
   if (!workLogEntryIsToolLike(entry) || entry.itemType === "reasoning") return false;
   if (
-    resolveCoopMcpToolDefinition(workEntryToolName(entry)) &&
+    resolveCoopMcpToolDefinition(workEntryToolName(entry), workEntryToolInput(entry)) &&
     coopToolResultIndicatesFailure(workEntryToolOutput(entry))
   ) {
     return true;
@@ -613,7 +695,7 @@ function joinClauses(items: ReadonlyArray<string>, resolve: MFunctionType): stri
 
 function coopToolSummaryCall(entry: WorkLogPresentationEntry): CoopToolSummaryCall {
   return {
-    input: workEntryToolInput(entry),
+    input: unwrappedWorkEntryToolInput(entry),
     output: workEntryToolOutput(entry),
     outcome:
       entry.toolLifecycleStatus === "failed" ||
@@ -664,6 +746,8 @@ function summaryActionPriority(action: ToolGroupAction | CoopMcpToolSummaryActio
       return 0;
     case "other":
     case "update":
+    case "tool-help":
+    case "tool-call":
       return 2;
     default:
       return 1;
@@ -729,7 +813,7 @@ export function summarizeToolGroup(
   for (const entry of entries) {
     const coopAction = resolveCoopMcpSummaryAction(
       workEntryToolName(entry),
-      coopToolSummaryCall(entry).input,
+      workEntryToolInput(entry),
     );
     const externalSource =
       entry.toolSource && !isInternalCoopToolSource(entry.toolSource)
@@ -785,7 +869,7 @@ export function summarizeToolGroup(
     (entry) =>
       entry.toolSource !== undefined &&
       !isInternalCoopToolSource(entry.toolSource) &&
-      resolveCoopMcpToolDefinition(workEntryToolName(entry)) === null,
+      resolveCoopMcpToolDefinition(workEntryToolName(entry), workEntryToolInput(entry)) === null,
   ).length;
   const remainingCount =
     entries.length - sourcedCount - selected.reduce((count, group) => count + group.count, 0);

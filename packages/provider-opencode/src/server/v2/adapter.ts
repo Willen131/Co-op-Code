@@ -71,6 +71,7 @@ import { buildRuntimeInstructions } from "@coop-code/provider-core/server/runtim
 import { coopOrchestrationSystemPrompt } from "@coop-code/provider-core/server/orchestrationInstructions";
 import { SKILL_MENTION_PATTERN } from "@coop-code/shared/composerInlineTokens";
 import { HTML_RENDER_TOOL_NAME } from "@coop-code/shared/htmlRender";
+import { isBuiltinTodoToolName } from "@coop-code/shared/planToolNormalizer";
 import { htmlRenderFromToolItem } from "@coop-code/shared/toolOutput";
 import { compareSemverVersions } from "@coop-code/shared/semver";
 import * as KeyedLock from "@coop-code/shared/KeyedLock";
@@ -388,7 +389,12 @@ interface ThreadState {
   /** Prompts other clients queued while no Coop turn ran, shown once delivered; `leads` the next wake if no report preceded it. */
   readonly externalPrompts: Map<string, { readonly text: string; leads: boolean }>;
   mcp:
-    | { readonly name: string; readonly directory: string; readonly credential: string }
+    | {
+        readonly name: string;
+        readonly directory: string;
+        readonly endpoint: string;
+        readonly credential: string;
+      }
     | undefined;
   instructions: string | undefined;
 }
@@ -1418,7 +1424,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     ) {
       const tool = turn.tools.get(id);
       if (tool === undefined) return;
-      if (tool.name === "todowrite") {
+      if (isBuiltinTodoToolName(tool.name)) {
         if (status === "running") return;
         if (status === "completed" && isNativeTodoList(result?.metadata)) {
           const projected = yield* emitTodo(state, turn, result.metadata.todos).pipe(
@@ -4377,11 +4383,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const wanted =
         mcpSession === undefined || connection.external
           ? undefined
-          : { name, directory, credential: mcpSession.authorizationHeader };
+          : {
+              name,
+              directory,
+              endpoint: mcpSession.endpoint,
+              credential: mcpSession.authorizationHeader,
+            };
       if (
         state.mcp !== undefined &&
         (wanted === undefined ||
+          state.mcp.name !== wanted.name ||
           state.mcp.directory !== wanted.directory ||
+          state.mcp.endpoint !== wanted.endpoint ||
           state.mcp.credential !== wanted.credential)
       ) {
         yield* removeMcp(state.mcp);
@@ -4423,6 +4436,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         coopOrchestrationSystemPrompt(
           mcpAvailable,
           mcpSession?.capabilities?.has("device") === true,
+          mcpSession?.mountedProfile === undefined
+            ? undefined
+            : { mountedProfile: mcpSession.mountedProfile },
         ),
         mcpAvailable
           ? "To wait for a background shell you started (tests, a build), call `coop_background_wait` with its shell ID before you end your turn. Do not mark work you leave running, or PRs."

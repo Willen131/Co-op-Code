@@ -11,6 +11,13 @@ import {
   mergeToolActivityData,
 } from "@coop-code/shared/toolActivity";
 import { COOP_MCP_TOOL_NAMES } from "@coop-code/shared/coopMcpToolPresentation";
+import {
+  isCoopTaskPlanToolName,
+  isPlanManagementToolName,
+  mergePlanInputPayloads,
+  normalizeOptionalPlanStepStatus,
+  parsePlanRecord,
+} from "@coop-code/shared/planToolNormalizer";
 import type {
   OrchestrationV2ProviderThreadNativeMetadata,
   ThreadTokenUsageSnapshot,
@@ -75,7 +82,7 @@ function isBase64DataCode(code: number): boolean {
   );
 }
 
-function decodeBase64TerminalFrame(encoded: string): Uint8Array | undefined {
+function decodeBase64TerminalFrame(encoded: string): Buffer | undefined {
   if (encoded.length > Math.ceil(MAX_ACP_TERMINAL_FRAME_BYTES / 3) * 4) {
     return undefined;
   }
@@ -121,7 +128,7 @@ function decodeTerminalOutputChunk(
 ): { readonly text: string; readonly pendingOutputBytes?: Uint8Array } | undefined {
   const frame = decodeBase64TerminalFrame(encoded);
   if (frame === undefined) return undefined;
-  const bytes = Buffer.concat([...(pending === undefined ? [] : [Buffer.from(pending)]), frame]);
+  const bytes = pending === undefined ? frame : Buffer.concat([pending, frame]);
   const completeEnd = trailingIncompleteUtf8Start(bytes);
   const text = bytes.subarray(0, completeEnd).toString("utf8");
   return completeEnd === bytes.length
@@ -496,17 +503,14 @@ export function parseSessionModeState(
 function normalizePlanStepStatus(
   raw: unknown,
 ): "pending" | "inProgress" | "completed" | "cancelled" {
-  switch (raw) {
-    case "completed":
-      return "completed";
-    case "cancelled":
-      return "cancelled";
-    case "in_progress":
-    case "inProgress":
-      return "inProgress";
-    default:
-      return "pending";
+  if (typeof raw === "string") {
+    const lower = raw.trim().toLowerCase();
+    if (lower === "cancelled" || lower === "canceled") return "cancelled";
   }
+  const normalized = normalizeOptionalPlanStepStatus(raw);
+  if (normalized === "completed") return "completed";
+  if (normalized === "in_progress") return "inProgress";
+  return "pending";
 }
 
 function normalizeToolCallStatus(
@@ -673,16 +677,15 @@ function boundToolCallRawOutput(rawOutput: unknown): unknown {
   if (!isRecord(rawOutput)) {
     return rawOutput;
   }
-  let changed = false;
-  const bounded: Record<string, unknown> = { ...rawOutput };
+  let bounded: Record<string, unknown> | undefined;
   for (const field of RAW_OUTPUT_TEXT_FIELDS) {
     const value = rawOutput[field];
     if (typeof value === "string" && value.length > TOOL_CALL_CONTENT_MAX_CHARS) {
+      bounded ??= { ...rawOutput };
       bounded[field] = boundToolCallOutputText(value);
-      changed = true;
     }
   }
-  return changed ? bounded : rawOutput;
+  return bounded ?? rawOutput;
 }
 
 interface ExtractedToolCallContent {
@@ -700,23 +703,29 @@ function toolCallContentText(entry: EffectAcpSchema.ToolCallContent): string | u
 function boundToolCallContentEntries(
   content: ReadonlyArray<EffectAcpSchema.ToolCallContent>,
 ): ReadonlyArray<EffectAcpSchema.ToolCallContent> {
-  let changed = false;
-  const bounded = content.map((entry) => {
+  let bounded: Array<EffectAcpSchema.ToolCallContent> | undefined;
+  for (let index = 0; index < content.length; index += 1) {
+    const entry = content[index]!;
     const text = toolCallContentText(entry);
     if (text === undefined || text.length <= TOOL_CALL_CONTENT_MAX_CHARS) {
-      return entry;
+      if (bounded !== undefined) {
+        bounded.push(entry);
+      }
+      continue;
     }
-    changed = true;
+    if (bounded === undefined) {
+      bounded = content.slice(0, index);
+    }
     const trimmed = text.trim();
-    return {
+    bounded.push({
       type: "content",
       content: {
         type: "text",
         text: boundToolCallOutputText(trimmed.length > 0 ? trimmed : text),
       },
-    } as const;
-  });
-  return changed ? bounded : content;
+    });
+  }
+  return bounded ?? content;
 }
 
 function extractTextContentFromToolCallContent(
@@ -890,12 +899,15 @@ function makeToolCallState(
   if (input.content != null) {
     data.content = sanitizeAcpToolCallContent(extractedContent.content ?? input.content);
   }
+  if (input.rawInput !== null && isPlanToolCallData(data, title)) {
+    const normalizedPlanInput = mergePlanToolRawInput(undefined, data);
+    if (normalizedPlanInput !== undefined) {
+      data.rawInput = normalizedPlanInput;
+    }
+  }
   const locations = locationsFromToolCallInput(input);
   if (locations !== undefined) {
     data.locations = locations;
-  }
-  if (isRecord(input._meta)) {
-    data.meta = input._meta;
   }
   const fallbackDetail = command ?? normalizedTitle ?? textContent;
   const hasPresentationSeed =
@@ -953,6 +965,35 @@ function parseTypedToolCallState(
   );
 }
 
+function isPlanToolCallData(data: Record<string, unknown>, title?: string): boolean {
+  const meta = isRecord(data.meta) ? data.meta : undefined;
+  const candidates = [title, data.title, data.name, meta?.toolName];
+  return candidates.some(
+    (candidate) => typeof candidate === "string" && isPlanManagementToolName(candidate),
+  );
+}
+
+function planRecordFromToolContent(content: unknown): Record<string, unknown> | null {
+  const parsed = parsePlanRecord(content);
+  if (!parsed) return null;
+  return Array.isArray(parsed.steps) || Array.isArray(parsed.todos) || Array.isArray(parsed.plan)
+    ? parsed
+    : null;
+}
+
+function mergePlanToolRawInput(
+  previousData: Record<string, unknown> | undefined,
+  nextData: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const merged = mergePlanInputPayloads(
+    planRecordFromToolContent(previousData?.content),
+    previousData?.rawInput,
+    planRecordFromToolContent(nextData.content),
+    nextData.rawInput,
+  );
+  return merged !== null && Object.keys(merged).length > 0 ? merged : undefined;
+}
+
 export function mergeToolCallState(
   previous: AcpToolCallState | undefined,
   next: AcpToolCallState,
@@ -964,6 +1005,16 @@ export function mergeToolCallState(
   const command = next.command ?? previous?.command;
   const detail = next.detail ?? previous?.detail;
   const data = mergeToolActivityData(previous?.data, next.data) ?? next.data;
+  if (
+    next.data.rawInput !== null &&
+    (isPlanToolCallData(data, title) ||
+      (previous !== undefined && isPlanToolCallData(previous.data, previous.title)))
+  ) {
+    const mergedPlanInput = mergePlanToolRawInput(previous?.data, next.data);
+    if (mergedPlanInput !== undefined) {
+      data.rawInput = mergedPlanInput;
+    }
+  }
   return {
     toolCallId: next.toolCallId,
     ...(kind ? { kind } : {}),
@@ -1025,20 +1076,49 @@ export function toolCallProgressLength(state: AcpToolCallState): number {
   return Math.max(state.detail?.length ?? 0, contentChars, rawOutputChars);
 }
 
-function toolCallContentTexts(state: AcpToolCallState): string {
-  const content = state.data.content;
-  if (!Array.isArray(content)) return "";
-  return content
-    .map((entry) =>
-      isRecord(entry) ? (toolCallContentText(entry as EffectAcpSchema.ToolCallContent) ?? "") : "",
-    )
-    .join("\u0000");
+function entryContentText(entry: unknown): string {
+  return isRecord(entry)
+    ? (toolCallContentText(entry as EffectAcpSchema.ToolCallContent) ?? "")
+    : "";
+}
+
+function toolCallContentTextsChanged(previous: AcpToolCallState, next: AcpToolCallState): boolean {
+  const before = previous.data.content;
+  const after = next.data.content;
+  if (before === after) return false;
+  const beforeArr = Array.isArray(before) ? before : undefined;
+  const afterArr = Array.isArray(after) ? after : undefined;
+  const beforeLen = beforeArr?.length ?? 0;
+  const afterLen = afterArr?.length ?? 0;
+  if (beforeLen === 0 && afterLen === 0) return false;
+  if (beforeLen !== afterLen) {
+    if (beforeLen === 0 && afterLen === 1) return entryContentText(afterArr![0]) !== "";
+    if (afterLen === 0 && beforeLen === 1) return entryContentText(beforeArr![0]) !== "";
+    return true;
+  }
+  for (let index = 0; index < beforeLen; index += 1) {
+    if (entryContentText(beforeArr![index]) !== entryContentText(afterArr![index])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function toolCallLocationsChanged(previous: AcpToolCallState, next: AcpToolCallState): boolean {
   const before = previous.data.locations;
   const after = next.data.locations;
-  return before !== after && JSON.stringify(before) !== JSON.stringify(after);
+  if (before === after) return false;
+  if (!Array.isArray(before) || !Array.isArray(after)) return true;
+  if (before.length !== after.length) return true;
+  for (let index = 0; index < before.length; index += 1) {
+    const a = before[index];
+    const b = after[index];
+    if (a === b) continue;
+    if (!isRecord(a) || !isRecord(b)) return true;
+    if (a.path !== b.path || a.line !== b.line) return true;
+    if (a._meta !== b._meta && JSON.stringify(a._meta) !== JSON.stringify(b._meta)) return true;
+  }
+  return false;
 }
 
 export function toolCallVisibleOutputChanged(
@@ -1048,9 +1128,17 @@ export function toolCallVisibleOutputChanged(
   return (
     previous.detail !== next.detail ||
     toolCallLocationsChanged(previous, next) ||
-    toolCallContentTexts(previous) !== toolCallContentTexts(next) ||
-    JSON.stringify(previous.data.rawOutput) !== JSON.stringify(next.data.rawOutput)
+    toolCallContentTextsChanged(previous, next) ||
+    (previous.data.rawOutput !== next.data.rawOutput &&
+      JSON.stringify(previous.data.rawOutput) !== JSON.stringify(next.data.rawOutput))
   );
+}
+
+function toolCallPlanInputChanged(previous: AcpToolCallState, next: AcpToolCallState): boolean {
+  if (!isPlanToolCallData(next.data, next.title)) return false;
+  const before = previous.data.rawInput;
+  const after = next.data.rawInput;
+  return before !== after && JSON.stringify(before) !== JSON.stringify(after);
 }
 
 export function decideToolCallUpdateEmission(
@@ -1064,7 +1152,8 @@ export function decideToolCallUpdateEmission(
     previous === undefined ||
     previous.title !== next.title ||
     previous.status !== next.status ||
-    toolCallLocationsChanged(previous, next)
+    toolCallLocationsChanged(previous, next) ||
+    toolCallPlanInputChanged(previous, next)
   ) {
     return { emit: true, skippedSinceEmit: 0 };
   }
@@ -1168,6 +1257,9 @@ export function extractMcpToolCallIdentity(
   const metaServerId = typeof meta?.serverId === "string" ? meta.serverId.trim() : "";
   const metaToolName = typeof meta?.toolName === "string" ? meta.toolName.trim() : "";
   if (/^coop[-_ ]?code$/i.test(metaServerId) && metaToolName.length > 0) {
+    if (isCoopTaskPlanToolName(metaToolName)) {
+      return { server: "coop-code", tool: "task_plan" };
+    }
     for (const knownTool of COOP_MCP_TOOL_NAMES) {
       const boundary = metaToolName.length - knownTool.length - 1;
       if (
@@ -1218,20 +1310,32 @@ export function extractMcpToolCallIdentity(
       qualified?.[1] &&
       qualified[2] &&
       /^editor_coop_?code_[0-9a-f]{8}$/.test(qualified[1]) &&
-      COOP_MCP_TOOL_NAMES.has(qualified[2])
+      (COOP_MCP_TOOL_NAMES.has(qualified[2]) || isCoopTaskPlanToolName(qualified[2]))
     ) {
-      return { server: "coop-code", tool: qualified[2] };
+      return {
+        server: "coop-code",
+        tool: isCoopTaskPlanToolName(qualified[2]) ? "task_plan" : qualified[2],
+      };
     }
     if (qualified?.[1] && qualified[2] && !/^coop[-_ ]?code$/i.test(qualified[1]))
       return { server: qualified[1], tool: qualified[2] };
     const name = ANTIGRAVITY_TOOL_TITLE.exec(trimmed)?.groups?.name ?? trimmed;
+    if (isCoopTaskPlanToolName(name)) {
+      return { server: "coop-code", tool: "task_plan" };
+    }
     const match =
       COOP_MCP_TITLE_CALL.exec(name) ??
       COOP_MCP_TITLE_SUFFIX_CALL.exec(name) ??
       COOP_MCP_BARE_TITLE_CALL.exec(name);
     const candidateTool = match?.groups?.tool;
-    if (candidateTool !== undefined && COOP_MCP_TOOL_NAMES.has(candidateTool)) {
-      return { server: "coop-code", tool: candidateTool };
+    if (
+      candidateTool !== undefined &&
+      (COOP_MCP_TOOL_NAMES.has(candidateTool) || isCoopTaskPlanToolName(candidateTool))
+    ) {
+      return {
+        server: "coop-code",
+        tool: isCoopTaskPlanToolName(candidateTool) ? "task_plan" : candidateTool,
+      };
     }
   }
   const commands = [

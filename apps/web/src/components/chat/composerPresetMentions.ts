@@ -7,6 +7,10 @@ import {
   collectComposerInlineTokens,
   type ComposerInlineToken,
 } from "@coop-code/shared/composerInlineTokens";
+import {
+  buildMultiPresetDelegationDirectives,
+  presetSupportsVisionInput,
+} from "@coop-code/shared/visionOffload";
 import type { ComposerCommandItem } from "./ComposerCommandMenu";
 import { matchNaturalLanguagePresetPrefix } from "./composerPresetMentionsMatcher";
 
@@ -19,13 +23,22 @@ export function resolveComposerPreset(
   const trimmed = reference.trim();
   if (!trimmed) return null;
   const lower = trimmed.toLowerCase();
-  return (
-    presets.find((preset) => preset.id === trimmed) ??
-    presets.find((preset) => preset.id.toLowerCase() === lower) ??
-    presets.find((preset) => preset.name === trimmed) ??
-    presets.find((preset) => preset.name.toLowerCase() === lower) ??
-    null
-  );
+  let idLowerMatch: AgentPreset | null = null;
+  let nameMatch: AgentPreset | null = null;
+  let nameLowerMatch: AgentPreset | null = null;
+  for (const preset of presets) {
+    if (preset.id === trimmed) return preset;
+    if (idLowerMatch === null && preset.id.toLowerCase() === lower) {
+      idLowerMatch = preset;
+    }
+    if (nameMatch === null && preset.name === trimmed) {
+      nameMatch = preset;
+    }
+    if (nameLowerMatch === null && preset.name.toLowerCase() === lower) {
+      nameLowerMatch = preset;
+    }
+  }
+  return idLowerMatch ?? nameMatch ?? nameLowerMatch;
 }
 
 export function matchComposerPresetItems(
@@ -72,7 +85,12 @@ export function matchComposerPresetItems(
     }));
 }
 
-export interface AnalyzeComposerPresetSubmissionOptions {
+export interface ExpandComposerPresetDelegationOptions {
+  readonly hasImageAttachments?: boolean;
+  readonly imageAttachmentIds?: ReadonlyArray<string>;
+}
+
+export interface AnalyzeComposerPresetSubmissionOptions extends ExpandComposerPresetDelegationOptions {
   readonly hasAttachments?: boolean;
   readonly selectedPresetId?: string | null;
 }
@@ -81,6 +99,7 @@ export type ComposerPresetSubmissionAnalysis =
   | {
       readonly kind: "passthrough";
       readonly expandedPrompt: string;
+      readonly oneOffModelMention?: ComposerModelMentionOccurrence | null;
     }
   | {
       readonly kind: "ambiguous";
@@ -94,29 +113,10 @@ export type ComposerPresetSubmissionAnalysis =
   | {
       readonly kind: "resolved";
       readonly preset: AgentPreset;
+      readonly presets: ReadonlyArray<AgentPreset>;
       readonly expandedPrompt: string;
+      readonly oneOffModelMention?: ComposerModelMentionOccurrence | null;
     };
-
-function buildPresetDelegationDirective(
-  preset: AgentPreset,
-  overrideModel: ComposerModelMentionOccurrence | null,
-  skillNames: ReadonlyArray<string>,
-): string {
-  const parts = [
-    `Delegate this task in a child session via \`delegate_task\` with \`presetId: "${preset.id}"\` (one-off child delegation; do not change this thread's own model or runtimeMode).`,
-  ];
-  if (overrideModel) {
-    parts.push(
-      `Pass \`target: { providerInstanceId: "${overrideModel.instanceId}", model: "${overrideModel.model}" }\` to temporarily override the preset model.`,
-    );
-  }
-  if (skillNames.length > 0) {
-    parts.push(
-      `Pass \`skills: ${JSON.stringify(skillNames)}\` stacked onto the preset instructions.`,
-    );
-  }
-  return parts.join(" ");
-}
 
 function collectMatchedExplicitPresetTokens(
   prompt: string,
@@ -166,6 +166,7 @@ function hasSubstantiveTaskRemainder(
 export function expandComposerPresetDelegationPrompt(
   prompt: string,
   presets: ReadonlyArray<AgentPreset>,
+  options: ExpandComposerPresetDelegationOptions = {},
 ): string {
   if (!prompt.trim() || presets.length === 0) return prompt;
   const tokens = collectComposerInlineTokens(`${prompt}\n`);
@@ -181,15 +182,34 @@ export function expandComposerPresetDelegationPrompt(
   const uniquePresets = Array.from(
     new Map(matchedPresets.map(({ preset }) => [preset.id, preset] as const)).values(),
   );
-  const overrideModel = collectComposerModelMentions(prompt)[0] ?? null;
   const skillNames = Array.from(
     new Set(tokens.filter((token) => token.type === "skill").map((token) => token.value)),
   );
-  const directives = uniquePresets.map((preset) =>
-    buildPresetDelegationDirective(preset, overrideModel, skillNames),
-  );
+  const directives = buildMultiPresetDelegationDirectives({
+    presets: uniquePresets,
+    ...(skillNames.length > 0 ? { skillNames } : {}),
+    ...(options.hasImageAttachments ? { hasImageAttachments: true } : {}),
+    ...(options.imageAttachmentIds && options.imageAttachmentIds.length > 0
+      ? { imageAttachmentIds: options.imageAttachmentIds }
+      : {}),
+  });
 
-  return `${rewritten.trimEnd()}\n\n${directives.join("\n")}`;
+  return `${rewritten.trimEnd()}\n\n${directives}`;
+}
+
+export function promptTargetsVisionPreset(
+  prompt: string,
+  presets: ReadonlyArray<AgentPreset>,
+): boolean {
+  if (!prompt.trim() || presets.length === 0) return false;
+  const tokens = collectComposerInlineTokens(`${prompt}\n`);
+  const explicitMatched = collectMatchedExplicitPresetTokens(prompt, tokens, presets);
+  if (explicitMatched.length > 0) {
+    return explicitMatched.some(({ preset }) => presetSupportsVisionInput(preset));
+  }
+  const nlMatch = matchNaturalLanguagePresetPrefix(prompt, presets);
+  if (!nlMatch) return false;
+  return nlMatch.candidates.some((preset) => presetSupportsVisionInput(preset));
 }
 
 export function analyzeComposerPresetSubmission(
@@ -197,41 +217,63 @@ export function analyzeComposerPresetSubmission(
   presets: ReadonlyArray<AgentPreset>,
   options: AnalyzeComposerPresetSubmissionOptions = {},
 ): ComposerPresetSubmissionAnalysis {
-  if (!prompt.trim() || presets.length === 0) {
+  if (!prompt.trim()) {
     return { kind: "passthrough", expandedPrompt: prompt };
+  }
+  const modelMentions = collectComposerModelMentions(prompt);
+  const oneOffModelMention = modelMentions[0] ?? null;
+  if (presets.length === 0) {
+    return {
+      kind: "passthrough",
+      expandedPrompt: prompt,
+      ...(oneOffModelMention ? { oneOffModelMention } : {}),
+    };
   }
   const tokens = collectComposerInlineTokens(`${prompt}\n`);
   const explicitMatched = collectMatchedExplicitPresetTokens(prompt, tokens, presets);
   const nlMatch = matchNaturalLanguagePresetPrefix(prompt, presets);
+  const hasImageAttachments =
+    options.hasImageAttachments === true || (options.imageAttachmentIds?.length ?? 0) > 0;
+  const hasAnyAttachments = options.hasAttachments === true || hasImageAttachments;
 
   if (explicitMatched.length > 0) {
+    let sourcePrompt = prompt;
     if (nlMatch) {
       const sameExplicit = explicitMatched.find((item) =>
         nlMatch.candidates.some((candidate) => candidate.id === item.preset.id),
       );
-      if (sameExplicit) {
-        const canStripPrefix = explicitMatched.every((item) => item.start >= nlMatch.stripEnd);
-        const deduplicated = canStripPrefix ? prompt.slice(nlMatch.stripEnd) : prompt;
-        return {
-          kind: "resolved",
-          preset: sameExplicit.preset,
-          expandedPrompt: expandComposerPresetDelegationPrompt(deduplicated, presets),
-        };
+      if (sameExplicit && explicitMatched.every((item) => item.start >= nlMatch.stripEnd)) {
+        sourcePrompt = prompt.slice(nlMatch.stripEnd);
       }
     }
+    const uniquePresets = Array.from(
+      new Map(explicitMatched.map(({ preset }) => [preset.id, preset] as const)).values(),
+    );
+    const expandedPrompt = expandComposerPresetDelegationPrompt(sourcePrompt, presets, {
+      ...(hasImageAttachments ? { hasImageAttachments: true } : {}),
+      ...(options.imageAttachmentIds && options.imageAttachmentIds.length > 0
+        ? { imageAttachmentIds: options.imageAttachmentIds }
+        : {}),
+    });
     return {
-      kind: "passthrough",
-      expandedPrompt: expandComposerPresetDelegationPrompt(prompt, presets),
+      kind: "resolved",
+      preset: uniquePresets[0]!,
+      presets: uniquePresets,
+      expandedPrompt,
+      ...(oneOffModelMention ? { oneOffModelMention } : {}),
     };
   }
 
   if (!nlMatch) {
-    return { kind: "passthrough", expandedPrompt: prompt };
+    return {
+      kind: "passthrough",
+      expandedPrompt: prompt,
+      ...(oneOffModelMention ? { oneOffModelMention } : {}),
+    };
   }
 
-  const modelMentions = collectComposerModelMentions(prompt);
   if (
-    !options.hasAttachments &&
+    !hasAnyAttachments &&
     !hasSubstantiveTaskRemainder(prompt, nlMatch.stripEnd, tokens, modelMentions)
   ) {
     return { kind: "missing-task", presetName: nlMatch.presetName };
@@ -253,17 +295,25 @@ export function analyzeComposerPresetSubmission(
     };
   }
 
-  const overrideModel = modelMentions[0] ?? null;
   const skillNames = Array.from(
     new Set(tokens.filter((token) => token.type === "skill").map((token) => token.value)),
   );
-  const directive = buildPresetDelegationDirective(selectedPreset, overrideModel, skillNames);
+  const directive = buildMultiPresetDelegationDirectives({
+    presets: [selectedPreset],
+    ...(skillNames.length > 0 ? { skillNames } : {}),
+    ...(hasImageAttachments ? { hasImageAttachments: true } : {}),
+    ...(options.imageAttachmentIds && options.imageAttachmentIds.length > 0
+      ? { imageAttachmentIds: options.imageAttachmentIds }
+      : {}),
+  });
   const remainder = prompt.slice(nlMatch.stripEnd).trimEnd();
   const body = remainder.trim().length > 0 ? remainder : prompt.trimEnd();
 
   return {
     kind: "resolved",
     preset: selectedPreset,
+    presets: [selectedPreset],
     expandedPrompt: `${body}\n\n${directive}`,
+    ...(oneOffModelMention ? { oneOffModelMention } : {}),
   };
 }

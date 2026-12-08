@@ -23,7 +23,9 @@ import {
   AuthOrchestrationOperateScope,
   DEFAULT_MODEL,
   type EnvironmentId,
+  type McpExtensionToolGroup,
   type ModelSelection,
+  type OrchestrationMessageContext,
   type PreviewAnnotationPayload,
   type ResponseContextRecord,
   type ScopedThreadRef,
@@ -96,6 +98,7 @@ import {
   responseContextReference,
 } from "../../lib/composerContextRecords";
 import { environmentServerConfigsAtom } from "../../state/server";
+import { selectFirstTurnPrewarmGroups, useRightPanelStore } from "../../rightPanelStore";
 import { waitForProject } from "../../state/entities";
 import { threadEnvironment } from "../../state/threads";
 import { runMobileComposerTransition } from "./draftHeroTransition";
@@ -775,6 +778,9 @@ export function useComposerSend(input: ComposerSendInput) {
       selectedProviderModels: ctxSelectedProviderModels,
       selectedPromptEffort: ctxSelectedPromptEffort,
       selectedModelSelection: ctxSelectedModelSelection,
+      delegatedPresetIds: ctxDelegatedPresetIds,
+      oneOffModelSelection: ctxOneOffModelSelection,
+      visionOffloadedForMain: ctxVisionOffloadedForMain,
     } = sendCtx;
     const { images: composerImages, previewAnnotations: composerPreviewAnnotations } =
       mergeDirectPreviewAnnotation({
@@ -997,11 +1003,36 @@ export function useComposerSend(input: ComposerSendInput) {
       );
       return;
     }
+    const firstTurnPrewarmToolGroups = (() => {
+      if (!(isLocalDraftThread || activeMessageCount === 0 || freshArm !== undefined)) {
+        return undefined;
+      }
+      const byThreadKey = useRightPanelStore.getState().byThreadKey;
+      const activeThreadRef = scopeThreadRef(activeThread.environmentId, threadIdForSend);
+      const merged = new Set<McpExtensionToolGroup>(
+        selectFirstTurnPrewarmGroups(byThreadKey, activeThreadRef) ?? [],
+      );
+      if (environmentId !== activeThread.environmentId) {
+        for (const group of selectFirstTurnPrewarmGroups(
+          byThreadKey,
+          scopeThreadRef(environmentId, threadIdForSend),
+        ) ?? []) {
+          merged.add(group);
+        }
+      }
+      return merged.size > 0 ? [...merged] : undefined;
+    })();
     // Records bind attachments by the id each side knows: the local id for the optimistic
     // row, the upload id (or local id on the data-URL path) on the wire; the server
     // rebinds them to the persisted id.
-    const buildOutgoingMessageContext = (attachmentIds: ReadonlyArray<string>) =>
-      buildMessageContext({
+    const delegatedPresetIds =
+      ctxDelegatedPresetIds && ctxDelegatedPresetIds.length > 0 ? ctxDelegatedPresetIds : undefined;
+    const oneOffModelSelection = ctxOneOffModelSelection;
+    const visionOffloadedForMain = ctxVisionOffloadedForMain === true ? true : undefined;
+    const buildOutgoingMessageContext = (
+      attachmentIds: ReadonlyArray<string>,
+    ): OrchestrationMessageContext | undefined => {
+      const baseContext = buildMessageContext({
         terminalContexts: composerTerminalContextsSnapshot,
         reviewComments: composerReviewCommentsSnapshot,
         previewAnnotations: composerPreviewAnnotationsSnapshot,
@@ -1013,6 +1044,33 @@ export function useComposerSend(input: ComposerSendInput) {
           attachmentId: attachmentIds[index] ?? attachment.id,
         })),
       });
+      if (
+        firstTurnPrewarmToolGroups === undefined &&
+        delegatedPresetIds === undefined &&
+        oneOffModelSelection === undefined &&
+        visionOffloadedForMain === undefined
+      ) {
+        return baseContext;
+      }
+      const extraFields = {
+        ...(firstTurnPrewarmToolGroups !== undefined
+          ? { prewarmToolGroups: firstTurnPrewarmToolGroups }
+          : {}),
+        ...(delegatedPresetIds !== undefined ? { delegatedPresetIds } : {}),
+        ...(oneOffModelSelection !== undefined ? { oneOffModelSelection } : {}),
+        ...(visionOffloadedForMain !== undefined ? { visionOffloadedForMain } : {}),
+      };
+      return baseContext === undefined
+        ? {
+            version: 1,
+            records: [],
+            ...extraFields,
+          }
+        : {
+            ...baseContext,
+            ...extraFields,
+          };
+    };
     const outgoingMessageContext = buildOutgoingMessageContext(
       composerAttachmentsSnapshot.map((attachment) => attachment.id),
     );

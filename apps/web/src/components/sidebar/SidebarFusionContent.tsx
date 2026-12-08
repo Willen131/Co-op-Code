@@ -1,6 +1,7 @@
 import type { ContextMenuSource } from "@coop-code/contracts";
 import { useGT } from "gt-react";
 import { memo, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useStableCallback } from "~/hooks/useStableCallback";
 import { SidebarFolderSection } from "./SidebarFolderSection";
 import { SidebarFusionThreadRow } from "./SidebarFusionThreadRow";
 import { SidebarSpotlightSection } from "./SidebarSpotlightSection";
@@ -46,6 +47,22 @@ export interface SidebarFusionContentProps {
   readonly attachTreeRef?: ((node: HTMLDivElement | null) => void) | undefined;
 }
 
+function findFolderIdForThread(
+  folders: readonly SidebarFolderGroupViewModel[],
+  threadId: string | null,
+): string | null {
+  if (threadId === null) return null;
+  for (const folder of folders) {
+    if (
+      folder.activeThreads.some((thread) => thread.id === threadId) ||
+      folder.archivedThreads.some((thread) => thread.id === threadId)
+    ) {
+      return folder.id;
+    }
+  }
+  return null;
+}
+
 export const SidebarFusionContent = memo(function SidebarFusionContent(
   props: SidebarFusionContentProps,
 ) {
@@ -71,15 +88,14 @@ export const SidebarFusionContent = memo(function SidebarFusionContent(
   } = props;
   const gt = useGT();
 
-  const handleMoreClick = (
-    thread: SidebarThreadViewModel,
-    event: ReactMouseEvent<HTMLButtonElement>,
-  ) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    onThreadContextMenu(thread, { x: rect.right, y: rect.bottom }, "mouse");
-  };
+  const handleMoreClick = useStableCallback(
+    (thread: SidebarThreadViewModel, event: ReactMouseEvent<HTMLButtonElement>) => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      onThreadContextMenu(thread, { x: rect.right, y: rect.bottom }, "mouse");
+    },
+  );
 
-  const renderThreadRow = (thread: SidebarThreadViewModel, navigationParent: string) => (
+  const renderEditingRow = (thread: SidebarThreadViewModel, navigationParent: string) => (
     <SidebarFusionThreadRow
       key={thread.id}
       thread={thread}
@@ -101,6 +117,8 @@ export const SidebarFusionContent = memo(function SidebarFusionContent(
     />
   );
 
+  const activeFolderId = findFolderIdForThread(viewModel.folders, activeThreadId);
+  const renamingFolderId = findFolderIdForThread(viewModel.folders, renamingThreadKey);
   const isEmpty = viewModel.spotlightThreads.length === 0 && viewModel.folders.length === 0;
 
   return (
@@ -112,10 +130,11 @@ export const SidebarFusionContent = memo(function SidebarFusionContent(
         jumpLabels={props.jumpLabels}
         onStartRename={props.onStartRename}
         renamingThreadKey={renamingThreadKey}
-        renderEditingRow={renderThreadRow}
+        renderEditingRow={renderEditingRow}
         activeThreadId={activeThreadId}
         onSelectThread={onSelectThread}
         onContextMenu={onThreadContextMenu}
+        revealActiveRow={revealActiveRow}
       />
       {isEmpty ? (
         <p role="status" className="px-2 py-6 text-center text-xs text-sidebar-muted-foreground">
@@ -123,19 +142,35 @@ export const SidebarFusionContent = memo(function SidebarFusionContent(
         </p>
       ) : (
         <div className="flex flex-col">
-          {viewModel.folders.map((folder, index) => (
-            <SidebarFolderSection
-              key={folder.id}
-              folder={folder}
-              expanded={isFolderExpanded(folder, index)}
-              archivedExpanded={isFolderArchivedExpanded(folder)}
-              onToggleFolder={onToggleFolder}
-              onToggleArchived={onToggleFolderArchived}
-              onNewThreadInFolder={onNewThreadInFolder}
-              onFolderContextMenu={folder.isDraft ? undefined : onFolderContextMenu}
-              renderThreadRow={renderThreadRow}
-            />
-          ))}
+          {viewModel.folders.map((folder, index) => {
+            const isRenamingFolder = folder.id === renamingFolderId;
+            return (
+              <SidebarFolderSection
+                key={folder.id}
+                folder={folder}
+                expanded={isFolderExpanded(folder, index)}
+                archivedExpanded={isFolderArchivedExpanded(folder)}
+                layoutMode={viewModel.mode}
+                forkRowKeys={props.forkRowKeys}
+                jumpLabels={props.jumpLabels}
+                activeThreadId={folder.id === activeFolderId ? activeThreadId : null}
+                renamingThreadKey={isRenamingFolder ? renamingThreadKey : null}
+                renamingTitle={isRenamingFolder ? renamingTitle : ""}
+                onToggleFolder={onToggleFolder}
+                onToggleArchived={onToggleFolderArchived}
+                onNewThreadInFolder={onNewThreadInFolder}
+                onFolderContextMenu={folder.isDraft ? undefined : onFolderContextMenu}
+                onSelectThread={onSelectThread}
+                onStartRename={props.onStartRename}
+                onToggleArchive={onToggleArchive}
+                onThreadContextMenu={onThreadContextMenu}
+                onMoreClick={handleMoreClick}
+                onCommitRename={onCommitRename}
+                onCancelRename={onCancelRename}
+                revealActiveRow={revealActiveRow}
+              />
+            );
+          })}
         </div>
       )}
     </div>

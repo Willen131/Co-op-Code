@@ -287,8 +287,45 @@ describe("Muse launch", () => {
         "C:\\Windows\\System32\\cmd.exe",
       );
       expect(yield* onWindows(undefined)).toEqual({ command: "muse", args: [] });
+
+      for (const unsafePath of [
+        "C:\\Users\\a%PATH%\\muse.cmd",
+        'C:\\Users\\a"b\\muse.cmd',
+        "C:\\Users\\a!VAR!\\muse.cmd",
+        "C:\\Users\\line\nbreak\\muse.cmd",
+      ]) {
+        const error = yield* onWindows(unsafePath).pipe(Effect.flip);
+        expect(error._tag).toBe("MuseSdkError");
+      }
     }),
   );
+
+  it("escapes cmd metacharacters and rejects unsafe chars in launchArgs for cmd.exe launches", async () => {
+    const fake = mockSpawn();
+    const running = createMuseSdkHost({
+      binaryPath: "muse",
+      launch: { command: CMD, args: ["/d", "/c", "C:\\Muse\\muse.cmd"] },
+      launchArgs: ["--flag=a&b|c"],
+    });
+    expect(vi.mocked(spawnMspConnection).mock.lastCall?.[0]).toMatchObject({
+      command: CMD,
+      args: ["/d", "/c", "C:\\Muse\\muse.cmd", "--flag=a^&b^|c", "serve", "--trust-workspace"],
+    });
+    fake.startup.resolve(fake.ready);
+    const host = await running;
+    fake.shutdown.resolve({ code: 0, signal: null });
+    await host.close();
+
+    for (const unsafeArg of ["%COMSPEC%", 'a"b', "!SECRET!", "line\ncalc"]) {
+      await expect(
+        createMuseSdkHost({
+          binaryPath: "muse",
+          launch: { command: CMD, args: ["/d", "/c", "C:\\Muse\\muse.cmd"] },
+          launchArgs: [unsafeArg],
+        }),
+      ).rejects.toThrow(/Refusing to pass control characters/);
+    }
+  });
 
   // The SDK spawns natively: libuv would wait on a hung mount under the cwd or PATH.
   it.effect("launches through env on Linux, which enters the cwd and searches PATH", () =>

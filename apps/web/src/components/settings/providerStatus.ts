@@ -6,6 +6,7 @@ import type {
 import { msg } from "gt-react";
 
 import { m, type MessageResolver } from "../../i18n/messages";
+import { PROVIDER_SETUP_MESSAGES } from "../../i18n/providerSetupMessages";
 
 export const PROVIDER_STATUS_STYLES = {
   disabled: {
@@ -52,8 +53,36 @@ function isAntigravitySignInUnchecked(provider: ServerProvider): boolean {
 
 export function getProviderStatusKey(provider: ServerProvider | undefined): ProviderStatusKey {
   if (provider && !provider.enabled) return "disabled";
+  switch (provider?.installState?.phase) {
+    case "installing":
+      return "neutral";
+    case "install_timeout":
+    case "install_failed":
+      return "error";
+    case "auth_failed":
+    case "probe_failed":
+      return "warning";
+    default:
+      break;
+  }
   if (provider && isAntigravitySignInUnchecked(provider)) return "neutral";
   return provider?.status ?? "warning";
+}
+
+export function formatElapsedSeconds(
+  startedAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
+  if (!startedAt) return null;
+  const startedMs = Date.parse(startedAt);
+  if (!Number.isFinite(startedMs)) return null;
+  const totalSeconds = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m ${String(seconds).padStart(2, "0")}s`;
 }
 
 export function getProviderSummary(
@@ -75,6 +104,40 @@ export function getProviderSummary(
         provider.message ??
         resolve(msg("This provider is installed but disabled for new sessions in Co-op Code.")),
     };
+  }
+  if (provider.installState) {
+    switch (provider.installState.phase) {
+      case "installing":
+        return {
+          headline: resolve(PROVIDER_SETUP_MESSAGES.installingHeadline),
+          detail: resolve(PROVIDER_SETUP_MESSAGES.installingHint),
+        };
+      case "install_timeout":
+        return {
+          headline: resolve(PROVIDER_SETUP_MESSAGES.installTimeoutHeadline),
+          detail: provider.installState.message ?? provider.message ?? null,
+        };
+      case "install_failed":
+        return {
+          headline: resolve(PROVIDER_SETUP_MESSAGES.installFailedHeadline),
+          detail: provider.installState.message ?? provider.message ?? null,
+        };
+      case "auth_failed":
+        return {
+          headline: resolve(PROVIDER_SETUP_MESSAGES.authFailedHeadline),
+          detail:
+            provider.installState.message ??
+            provider.message ??
+            resolve(PROVIDER_SETUP_MESSAGES.authFailedHint),
+        };
+      case "probe_failed":
+        return {
+          headline: resolve(PROVIDER_SETUP_MESSAGES.probeFailedHeadline),
+          detail: provider.installState.message ?? provider.message ?? null,
+        };
+      case "ready":
+        break;
+    }
   }
   if (!provider.installed) {
     return {

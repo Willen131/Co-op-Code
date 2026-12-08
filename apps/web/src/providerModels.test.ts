@@ -5,7 +5,11 @@ import {
 } from "@coop-code/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { getProviderModelCapabilities } from "./providerModels";
+import {
+  getProviderModelCapabilities,
+  isModelCapabilitiesUnprobed,
+  isModelRecordCapabilitiesUnprobed,
+} from "./providerModels";
 
 const PROVIDER = ProviderDriverKind.make("claudeAgent");
 
@@ -17,7 +21,8 @@ function capabilities(id: string): ModelCapabilities {
 
 function model(input: {
   slug: string;
-  capabilities: ModelCapabilities;
+  capabilities: ModelCapabilities | null;
+  capabilitiesProbed?: boolean;
   aliases?: ReadonlyArray<string>;
   isCustom?: boolean;
 }): ServerProviderModel {
@@ -27,6 +32,9 @@ function model(input: {
     ...(input.aliases ? { aliases: [...input.aliases] } : {}),
     isCustom: input.isCustom ?? false,
     capabilities: input.capabilities,
+    ...(input.capabilitiesProbed !== undefined
+      ? { capabilitiesProbed: input.capabilitiesProbed }
+      : {}),
   };
 }
 
@@ -60,5 +68,51 @@ describe("getProviderModelCapabilities", () => {
     expect(getProviderModelCapabilities(models, " custom-model ", PROVIDER)).toEqual(
       customCapabilities,
     );
+  });
+});
+
+describe("isModelCapabilitiesUnprobed", () => {
+  const ACP_PROVIDER = ProviderDriverKind.make("acpRegistry");
+
+  it("distinguishes unprobed models from probed empty models and models with options", () => {
+    const withReasoning = model({
+      slug: "with-reasoning",
+      capabilities: capabilities("effort"),
+      capabilitiesProbed: false,
+    });
+    const probedEmpty = model({
+      slug: "probed-empty",
+      capabilities: { optionDescriptors: [] },
+      capabilitiesProbed: true,
+    });
+    const nativeEmpty = model({
+      slug: "native-empty",
+      capabilities: { optionDescriptors: [] },
+    });
+    const unprobedEmpty = model({
+      slug: "unprobed-empty",
+      capabilities: { optionDescriptors: [] },
+      capabilitiesProbed: false,
+    });
+    const unprobedNull = model({
+      slug: "unprobed-null",
+      aliases: ["unprobed-alias"],
+      capabilities: null,
+      capabilitiesProbed: false,
+    });
+    const models = [withReasoning, probedEmpty, nativeEmpty, unprobedEmpty, unprobedNull];
+
+    expect(isModelRecordCapabilitiesUnprobed(withReasoning)).toBe(false);
+    expect(isModelRecordCapabilitiesUnprobed(probedEmpty)).toBe(false);
+    expect(isModelRecordCapabilitiesUnprobed(nativeEmpty)).toBe(false);
+    expect(isModelRecordCapabilitiesUnprobed(unprobedEmpty)).toBe(true);
+    expect(isModelRecordCapabilitiesUnprobed(unprobedNull)).toBe(true);
+
+    expect(isModelCapabilitiesUnprobed(models, "with-reasoning", ACP_PROVIDER)).toBe(false);
+    expect(isModelCapabilitiesUnprobed(models, "probed-empty", ACP_PROVIDER)).toBe(false);
+    expect(isModelCapabilitiesUnprobed(models, "native-empty", ACP_PROVIDER)).toBe(false);
+    expect(isModelCapabilitiesUnprobed(models, "unprobed-empty", ACP_PROVIDER)).toBe(true);
+    expect(isModelCapabilitiesUnprobed(models, "unprobed-alias", ACP_PROVIDER)).toBe(true);
+    expect(isModelCapabilitiesUnprobed(models, "unknown-model", ACP_PROVIDER)).toBe(false);
   });
 });

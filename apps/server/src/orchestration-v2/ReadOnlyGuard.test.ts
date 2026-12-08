@@ -1,3 +1,8 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+
 import { assert, describe, it } from "@effect/vitest";
 import {
   formatRelayRootThreadTag,
@@ -9,7 +14,14 @@ import {
 
 import { mergePresetTaskPrompt } from "../mcp/OrchestratorMcpService.ts";
 import { isProtectedByRelayChain } from "../storageCleanup.ts";
-import { isAllowedReadOnlyShellCommand, isBlockedReadOnlyToolRequest } from "./ReadOnlyGuard.ts";
+import {
+  extractCandidatePathsFromToolInput,
+  isAllowedReadOnlyShellCommand,
+  isBlockedReadOnlyPathAccess,
+  isBlockedReadOnlyToolRequest,
+  isPathInsideDir,
+  normalizePathForGuard,
+} from "./ReadOnlyGuard.ts";
 
 describe("ReadOnlyGuard", () => {
   it("allows pure read and verification commands including safe pipelines", () => {
@@ -79,6 +91,205 @@ describe("ReadOnlyGuard", () => {
     assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "file-read" }));
     assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "command", command: "git diff --stat" }));
     assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "read_file" }));
+    assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "WebFetch" }));
+    assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "WebSearch" }));
+    assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "web_fetch" }));
+    assert.isFalse(
+      isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "coop_web_fetch" }),
+    );
+    assert.isTrue(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "Write" }));
+    assert.isTrue(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "Edit" }));
+    assert.isTrue(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "Bash" }));
+    assert.isTrue(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "NotebookEdit" }));
+  });
+
+  it("extracts candidate paths and enforces case-insensitive and prefix-safe path boundaries", () => {
+    const extracted = extractCandidatePathsFromToolInput({
+      file_path: "/tmp/a.png",
+      path: "/tmp/b",
+      filePath: "C:\\Users\\Alice\\Attachments\\c.png",
+      pattern: "attachments/**",
+      dir: "/tmp/d",
+      directory: "/tmp/e",
+      target: "/tmp/f",
+      cwd: "/tmp/g",
+      glob: "*attachments*",
+    });
+    assert.deepEqual(extracted, [
+      "/tmp/a.png",
+      "/tmp/b",
+      "C:\\Users\\Alice\\Attachments\\c.png",
+      "attachments/**",
+      "/tmp/d",
+      "/tmp/e",
+      "/tmp/f",
+      "/tmp/g",
+      "*attachments*",
+    ]);
+
+    assert.equal(
+      normalizePathForGuard("C:\\Users\\Alice\\Attachments\\File.PNG"),
+      "c:/users/alice/attachments/file.png",
+    );
+    assert.isTrue(
+      isPathInsideDir("C:\\Users\\Alice\\Attachments\\File.PNG", "c:/users/alice/attachments"),
+    );
+    assert.isFalse(
+      isPathInsideDir(
+        "C:\\Users\\Alice\\Attachments-Public\\File.PNG",
+        "C:\\Users\\Alice\\Attachments",
+      ),
+    );
+    assert.isFalse(
+      isBlockedReadOnlyPathAccess({
+        targetPath: "C:\\Users\\Alice\\Attachments\\Allowed.PNG",
+        attachmentsDir: "c:/users/alice/attachments",
+        allowedAttachmentPaths: new Set(["c:/users/alice/attachments/allowed.png"]),
+      }),
+    );
+  });
+
+  it("blocks unauthorized attachment reads, directory listings, globs, and symlinks while allowing exact allowlisted files", () => {
+    const tempRoot = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "coop-ro-guard-"));
+    try {
+      const userdataDir = NodePath.join(tempRoot, "userdata");
+      const attachmentsDir = NodePath.join(userdataDir, "attachments");
+      const siblingDir = NodePath.join(userdataDir, "attachments-public");
+      const workspaceDir = NodePath.join(tempRoot, "workspace");
+      NodeFS.mkdirSync(attachmentsDir, { recursive: true });
+      NodeFS.mkdirSync(siblingDir, { recursive: true });
+      NodeFS.mkdirSync(workspaceDir, { recursive: true });
+
+      const allowedFile = NodePath.join(attachmentsDir, "thread-a-allowed.png");
+      const otherThreadFile = NodePath.join(attachmentsDir, "thread-b-secret.png");
+      const siblingFile = NodePath.join(siblingDir, "readme.md");
+      NodeFS.writeFileSync(allowedFile, "ok");
+      NodeFS.writeFileSync(otherThreadFile, "secret");
+      NodeFS.writeFileSync(siblingFile, "public");
+
+      const symlinkedDir = NodePath.join(workspaceDir, "linked-attachments");
+      NodeFS.symlinkSync(attachmentsDir, symlinkedDir, "junction");
+
+      const allowlist = new Set([normalizePathForGuard(allowedFile)]);
+
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "file-read",
+          targetPaths: [attachmentsDir],
+          attachmentsDir,
+          allowedAttachmentPaths: new Set([attachmentsDir, allowedFile]),
+        }),
+      );
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "permission",
+          toolName: "glob",
+          targetPaths: ["attachments/**"],
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "permission",
+          toolName: "grep",
+          targetPaths: [NodePath.join(userdataDir, "*attachments*")],
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "file-read",
+          targetPaths: [otherThreadFile],
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "file-read",
+          targetPaths: [NodePath.join(symlinkedDir, "thread-b-secret.png")],
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "file-read",
+          targetPaths: [NodePath.join(symlinkedDir, "future-file.png")],
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isFalse(
+        isBlockedReadOnlyToolRequest({
+          kind: "file-read",
+          targetPaths: [allowedFile],
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isFalse(
+        isBlockedReadOnlyToolRequest({
+          kind: "file-read",
+          targetPaths: [siblingFile],
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "command",
+          command: `ls "${attachmentsDir}"`,
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "command",
+          command: `cat "${otherThreadFile}"`,
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "command",
+          command: `rg secret "${attachmentsDir}"`,
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isTrue(
+        isBlockedReadOnlyToolRequest({
+          kind: "command",
+          command: "gci attachments",
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isFalse(
+        isBlockedReadOnlyToolRequest({
+          kind: "command",
+          command: `cat "${allowedFile}"`,
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+      assert.isFalse(
+        isBlockedReadOnlyToolRequest({
+          kind: "command",
+          command: `ls "${siblingDir}"`,
+          attachmentsDir,
+          allowedAttachmentPaths: allowlist,
+        }),
+      );
+    } finally {
+      NodeFS.rmSync(tempRoot, { recursive: true, force: true });
+    }
   });
 });
 

@@ -65,17 +65,24 @@ export function sanitizeDocumentHtml(source: string): string {
   return container.innerHTML;
 }
 
+const UNSAFE_CSS_VALUE_RE = /[<>;"'\\{}]/;
+
+function safeCssValue(value: string): string {
+  const trimmed = value.trim();
+  return UNSAFE_CSS_VALUE_RE.test(trimmed) ? "" : trimmed;
+}
+
 function documentColors() {
   const style = getComputedStyle(document.documentElement);
   return {
-    canvas: style.getPropertyValue("--background"),
-    text: style.getPropertyValue("--foreground"),
-    page: style.getPropertyValue("--card"),
-    border: style.getPropertyValue("--border"),
-    scrollbarWidth: style.getPropertyValue("--app-scrollbar-width"),
-    thumb: style.getPropertyValue("--app-scrollbar-thumb"),
-    thumbHover: style.getPropertyValue("--app-scrollbar-thumb-hover"),
-    thumbActive: style.getPropertyValue("--app-scrollbar-thumb-active"),
+    canvas: safeCssValue(style.getPropertyValue("--background")),
+    text: safeCssValue(style.getPropertyValue("--foreground")),
+    page: safeCssValue(style.getPropertyValue("--card")),
+    border: safeCssValue(style.getPropertyValue("--border")),
+    scrollbarWidth: safeCssValue(style.getPropertyValue("--app-scrollbar-width")),
+    thumb: safeCssValue(style.getPropertyValue("--app-scrollbar-thumb")),
+    thumbHover: safeCssValue(style.getPropertyValue("--app-scrollbar-thumb-hover")),
+    thumbActive: safeCssValue(style.getPropertyValue("--app-scrollbar-thumb-active")),
   };
 }
 

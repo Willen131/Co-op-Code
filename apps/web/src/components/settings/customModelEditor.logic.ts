@@ -32,7 +32,7 @@ export interface CustomModelDraft {
   readonly descriptors: ReadonlyArray<EditorDescriptor>;
 }
 
-export interface DescriptorPreset {
+interface DescriptorPreset {
   readonly id: string;
   readonly label: string;
   readonly type: "select" | "boolean";

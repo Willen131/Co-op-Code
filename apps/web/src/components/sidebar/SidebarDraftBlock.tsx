@@ -151,6 +151,8 @@ interface SidebarDraftRowData {
   composer: ComposerThreadDraftState;
 }
 
+const EMPTY_DRAFTS: Readonly<Record<string, ComposerThreadDraftState | undefined>> = {};
+
 export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
   projectByKey: ReadonlyMap<string, EnvironmentProject>;
   projectDisplayNameByKey: ReadonlyMap<string, string>;
@@ -165,24 +167,33 @@ export const SidebarDraftBlock = memo(function SidebarDraftBlock(props: {
 }) {
   const draftThreadsByThreadKey = useComposerDraftStore((store) => store.draftThreadsByThreadKey);
   const draftsByThreadKey = useComposerDraftStore(
-    useShallow((store) =>
-      Object.fromEntries(
-        Object.keys(store.draftThreadsByThreadKey).map(
-          (key) => [key, store.draftsByThreadKey[key]] as const,
-        ),
-      ),
-    ),
+    useShallow((store) => {
+      const keys = Object.keys(store.draftThreadsByThreadKey);
+      if (keys.length === 0) return EMPTY_DRAFTS;
+      let result: Record<string, ComposerThreadDraftState | undefined> | null = null;
+      for (const key of keys) {
+        if (key === props.routeDraftId) continue;
+        if (result === null) result = {};
+        result[key] = store.draftsByThreadKey[key];
+      }
+      return result ?? EMPTY_DRAFTS;
+    }),
   );
   const [frozenActive, setFrozenActive] = useState<{
     routeDraftId: string | null;
     row: SidebarDraftRowData | null;
   }>({ routeDraftId: null, row: null });
+  const initialRouteComposer = useComposerDraftStore((store) =>
+    props.routeDraftId !== null && frozenActive.routeDraftId !== props.routeDraftId
+      ? store.draftsByThreadKey[DraftId.make(props.routeDraftId)]
+      : undefined,
+  );
   if (frozenActive.routeDraftId !== props.routeDraftId) {
     let row: SidebarDraftRowData | null = null;
     if (props.routeDraftId !== null) {
       const draftId = DraftId.make(props.routeDraftId);
       const session = draftThreadsByThreadKey[draftId];
-      const composer = draftsByThreadKey[draftId];
+      const composer = initialRouteComposer;
       row =
         session && session.promotedTo == null && composer && composerDraftHasUserContent(composer)
           ? { draftId, session, composer }

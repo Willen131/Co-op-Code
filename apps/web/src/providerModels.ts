@@ -99,6 +99,34 @@ export function getProviderModelCapabilities(
   return withoutPlanAgentOption(caps);
 }
 
+export function isModelRecordCapabilitiesUnprobed(
+  model: Pick<ServerProviderModel, "capabilities" | "capabilitiesProbed"> | null | undefined,
+): boolean {
+  if (!model || model.capabilitiesProbed !== false) {
+    return false;
+  }
+  return (model.capabilities?.optionDescriptors?.length ?? 0) === 0;
+}
+
+export function isModelCapabilitiesUnprobed(
+  models: ReadonlyArray<ServerProviderModel>,
+  model: string | null | undefined,
+  provider: ProviderDriverKind,
+  includePlanAgent = false,
+): boolean {
+  const slug = resolveSelectableModel(provider, model, models);
+  const selectedModel = models.find((candidate) => candidate.slug === slug);
+  if (!selectedModel || selectedModel.capabilitiesProbed !== false) {
+    return false;
+  }
+  const caps = selectedModel.capabilities
+    ? includePlanAgent
+      ? selectedModel.capabilities
+      : withoutPlanAgentOption(selectedModel.capabilities)
+    : EMPTY_CAPABILITIES;
+  return (caps.optionDescriptors?.length ?? 0) === 0;
+}
+
 function withoutPlanAgentOption(caps: ModelCapabilities): ModelCapabilities {
   return {
     ...caps,

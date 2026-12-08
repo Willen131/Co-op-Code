@@ -24,7 +24,7 @@ import {
   removeChainItem,
 } from "./PresetsSettingsPanel.logic";
 
-export interface ModelChainEditorProps {
+interface ModelChainEditorProps {
   readonly environmentId: EnvironmentId;
   readonly chain: ReadonlyArray<ModelSelection>;
   readonly instanceEntries: ReadonlyArray<ProviderInstanceEntry>;

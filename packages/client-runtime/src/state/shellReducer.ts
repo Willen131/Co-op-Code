@@ -272,9 +272,13 @@ export function applyShellStreamEvents(
   for (const event of events) {
     if (event.sequence <= sequence) continue;
     switch (event.kind) {
-      case "project.updated":
-        projects.set(retainRepositoryIdentity(projects.get(event.project.id), event.project));
+      case "project.updated": {
+        const previous = projects.get(event.project.id);
+        const project = retainRepositoryIdentity(previous, event.project);
+        if (previous !== undefined && sameProjectShell(previous, project)) break;
+        projects.set(project);
         break;
+      }
       case "project.removed":
         projects.remove(event.projectId);
         break;

@@ -48,13 +48,10 @@ import {
   SettingsRow,
   SettingsSection,
 } from "./settingsLayout";
-import {
-  canPickExternalProjectFavicon,
-  ProjectFaviconPickerDialog,
-} from "./ProjectFaviconPickerDialog";
 import { ProjectActionsSettings } from "./ProjectActionsSettings";
 import { ProjectDefaultsSettings } from "./ProjectDefaultsSettings";
 import {
+  canPickExternalProjectFavicon,
   defaultProjectIcon,
   hasDefaultProjectIcon,
   projectGroupTitleNeedsUpdate,
@@ -68,6 +65,12 @@ import { settingsScopeEnvironmentLabels } from "./settingsScopeAxis";
 const ProjectIconPickerDialog = lazy(() =>
   import("./ProjectIconPickerDialog").then((module) => ({
     default: module.ProjectIconPickerDialog,
+  })),
+);
+
+const ProjectFaviconPickerDialog = lazy(() =>
+  import("./ProjectFaviconPickerDialog").then((module) => ({
+    default: module.ProjectFaviconPickerDialog,
   })),
 );
 
@@ -733,18 +736,22 @@ function ProjectDetail({
         </SettingsSection>
       </SettingsPageContainer>
 
-      <ProjectFaviconPickerDialog
-        key={`${filePickerProject.environmentId}:${filePickerProject.workspaceRoot}:${faviconPickerOpen}`}
-        cwd={filePickerProject.workspaceRoot}
-        environmentId={filePickerProject.environmentId}
-        onOpenChange={setFaviconPickerOpen}
-        {...(pickProjectFavicon
-          ? { onPickExternal: () => pickProjectFavicon(filePickerProject.workspaceRoot) }
-          : {})}
-        onSelect={(path) => void setProjectIcon({ faviconPath: path, projectIcon: null })}
-        open={faviconPickerOpen && canEditGroup}
-        projectName={group.displayName}
-      />
+      {faviconPickerOpen && canEditGroup ? (
+        <Suspense fallback={null}>
+          <ProjectFaviconPickerDialog
+            key={`${filePickerProject.environmentId}:${filePickerProject.workspaceRoot}:${faviconPickerOpen}`}
+            cwd={filePickerProject.workspaceRoot}
+            environmentId={filePickerProject.environmentId}
+            onOpenChange={setFaviconPickerOpen}
+            {...(pickProjectFavicon
+              ? { onPickExternal: () => pickProjectFavicon(filePickerProject.workspaceRoot) }
+              : {})}
+            onSelect={(path) => void setProjectIcon({ faviconPath: path, projectIcon: null })}
+            open
+            projectName={group.displayName}
+          />
+        </Suspense>
+      ) : null}
       {iconPickerOpen && canEditGroup ? (
         <Suspense fallback={null}>
           <ProjectIconPickerDialog

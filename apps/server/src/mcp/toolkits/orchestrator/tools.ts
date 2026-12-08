@@ -88,7 +88,7 @@ const OrchestratorCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 
 const DelegateTaskTool = Tool.make("delegate_task", {
   description:
-    "Start one child agent with only `task`. No parent history. Separate checkout or PR per child: `isolation:'worktree'`. Keep `taskId` for `task_status` and `task_cancel`. No secrets in `task`.",
+    "Start one child agent with only `task` (no parent history, no secrets). Use `isolation:'worktree'` per checkout/PR; keep `taskId`.",
   parameters: OrchestratorMcpDelegateTaskInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,
@@ -102,7 +102,7 @@ const DelegateTaskTool = Tool.make("delegate_task", {
 
 const TaskStatusTool = Tool.make("task_status", {
   description:
-    "Read one delegated task you started. Do not call it on a running task before its completion wakes you. `workState`: working, waiting_for_children, result_available. A finished turn with live child work is not done. `summary`: final result. Reading it marks it delivered.",
+    "Read delegated task (don't poll; wait to wake). `workState`: working, waiting_for_children, result_available. Reading marks delivered.",
   parameters: OrchestratorMcpTaskStatusInput,
   success: OrchestratorMcpDelegateTaskResult,
   failure: OrchestratorMcpFailure,
@@ -117,7 +117,7 @@ const TaskStatusTool = Tool.make("task_status", {
 
 const TaskCancelTool = Tool.make("task_cancel", {
   description:
-    "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result.",
+    "Stop delegated task `taskId` (turns, delegates, watches). Finished tasks keep result.",
   parameters: OrchestratorMcpTaskCancelInput,
   success: OrchestratorMcpTaskCancelResult,
   failure: OrchestratorMcpFailure,
@@ -145,7 +145,7 @@ const WorkflowStopTool = Tool.make("coop_workflow_stop", {
 
 const BackgroundWaitTool = Tool.make("coop_background_wait", {
   description:
-    "Keep this thread in Working while background work runs. Pass its task ID once started. Not for work left running (dev server, watcher). `waiting=false` clears. Doesn't stop tasks. Claude/OpenCode only.",
+    "Keep thread Working while background tasks run (not servers/watchers). `waiting=false` clears. Claude/OpenCode only.",
   parameters: Schema.Struct({
     taskIds: Schema.Array(TrimmedNonEmptyString).check(
       Schema.isMinLength(1),
@@ -169,7 +169,7 @@ const BackgroundWaitTool = Tool.make("coop_background_wait", {
 
 const ScheduleTaskTool = Tool.make("schedule_task", {
   description:
-    "Create scheduled work that runs with no turn active, from `prompt` and object `schedule`. `scheduledTaskId` updates only given fields; `enabled=false` pauses. Report the next scheduled run time.",
+    "Create scheduled work from `prompt` + object `schedule`, or update fields by `scheduledTaskId` (`enabled=false` pauses). Report next scheduled run time.",
   parameters: OrchestratorMcpSaveScheduledTaskInput,
   success: OrchestratorMcpScheduleTaskResult,
   failure: OrchestratorMcpFailure,
@@ -183,7 +183,7 @@ const ScheduleTaskTool = Tool.make("schedule_task", {
 const ListScheduledTasksTool = Tool.make("list_scheduled_tasks", {
   parameters: OrchestratorMcpListScheduledTasksInput,
   description:
-    "List scheduled tasks. Omit `projectId` for this thread's project. Pass a `scheduledTaskId` to `schedule_task` or `delete_scheduled_task`. In a scheduled run, do not call this to find your task. Do the prompt.",
+    "List scheduled tasks (omit `projectId` for current project). Use `scheduledTaskId` with `schedule_task`/`delete_scheduled_task`. Never call during a scheduled run: do the prompt.",
   success: OrchestratorMcpListScheduledTasksResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
@@ -208,7 +208,7 @@ const DeleteScheduledTaskTool = Tool.make("delete_scheduled_task", {
 
 const RequestSecretTool = Tool.make("request_secret", {
   description:
-    'Ask for one secret per single-line card; never combine values. Open it, don\'t offer it. Returns one-use `secretRef`, or `delivery: "file"` a file read only in its command, e.g. `adb pair <ip:port> "$(cat <file>)"`. Asked how: call now. Sign-in link: `url`. Pasted secret for child/script: `value`. Never from an old thread.',
+    'Request one secret per card; open it directly. Returns `secretRef` or `delivery:"file"` (command-only file). Sign-in link: `url`; pasted secret: `value`. Never reuse from old threads.',
   parameters: OrchestratorMcpRequestSecretInput,
   success: OrchestratorMcpRequestSecretResult,
   failure: OrchestratorMcpFailure,
@@ -251,7 +251,7 @@ const ThreadListTool = Tool.make("coop_thread_list", {
 
 const ThreadReadTool = Tool.make("coop_thread_read", {
   description:
-    "Read any thread by id. View `messages` (default) or `activity` (all items). Newest first; older: `beforePosition=earlierPosition`; from the start: `afterPosition=-1`, then `nextPosition`. Cut-off text: `itemId`, `textOffset=nextTextOffset`. Reading a child's final result marks it delivered. In your reply, name it as its `link` verbatim.",
+    "Read thread by id; `view`: `messages` (default) or `activity` (all items). Newest first; older: `beforePosition=earlierPosition`; from start: `afterPosition=-1`, then `nextPosition`. Truncated text: `itemId`, `textOffset=nextTextOffset`. Reading a child's final result marks it delivered. Cite `link` verbatim.",
   parameters: OrchestratorMcpThreadReadInput,
   success: OrchestratorMcpThreadReadResult,
   failure: OrchestratorMcpFailure,
@@ -283,7 +283,7 @@ const ThreadUpdateTool = Tool.make("coop_thread_update", {
 
 const ThreadSendTool = Tool.make("coop_thread_send", {
   description:
-    "Send a message to any thread. The target cannot run with broader modes than yours. `mode:'auto'` starts an idle thread, steers a running turn, or queues. `queue`: new turn. `steer`: mid-turn update. `restart`: interrupt and restart. A send to a finished child thread starts a fresh task and returns its `taskId`. In your reply, name it as its `link` verbatim.",
+    "Send to a thread (modes cannot exceed yours). `mode:'auto'` starts idle, steers running, or queues; `queue` new turn; `steer` mid-turn; `restart` interrupt+restart. Sending to a finished child starts a new task (`taskId`). Cite `link` verbatim.",
   parameters: OrchestratorMcpThreadSendInput,
   success: OrchestratorMcpThreadSendResult,
   failure: OrchestratorMcpFailure,
@@ -322,7 +322,7 @@ const ThreadInterruptTool = Tool.make("coop_thread_interrupt", {
 
 const EnvironmentLinksTool = Tool.make("coop_environment_links", {
   description:
-    "List linked environments (the user's other machines) and whether each answers now. Pass one's `environmentId` to a tool to act there; `delegate_task` takes `target.environmentId`. Expired: link it again with `coop_environment_link`.",
+    "List linked environments (user's other machines) and reachability. Pass `environmentId` to act there (`target.environmentId` in `delegate_task`). Re-link expired ones with `coop_environment_link`.",
   success: OrchestratorMcpEnvironmentLinksResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
@@ -336,7 +336,7 @@ const EnvironmentLinksTool = Tool.make("coop_environment_links", {
 
 const EnvironmentLinkTool = Tool.make("coop_environment_link", {
   description:
-    "Ask the user to link another machine, in a card. For a machine the user names that is not linked. Pass `hint` from their words, `environmentId` when one names it (already linked: returns `linked`), `url` only when the user gave an address. Returns `pending`; the outcome arrives as a message in this thread. Do not wait, poll, or call it again to check. Never ask for a pairing code in chat.",
+    "Ask user via card to link an unlinked machine they named. Pass `hint` from their words, `environmentId` if named (returns `linked` if already linked), `url` only if given. Returns `pending`; outcome arrives as a thread message. Don't poll or ask for pairing codes in chat.",
   parameters: OrchestratorMcpEnvironmentLinkInput,
   success: OrchestratorMcpEnvironmentLinkResult,
   failure: OrchestratorMcpFailure,

@@ -193,6 +193,11 @@ export function upsertProviderWorkspaceSnapshot(
   };
 }
 
+const isActiveOrFailedInstall = (provider: ServerProvider): boolean =>
+  provider.installState?.phase === "installing" ||
+  provider.installState?.phase === "install_timeout" ||
+  provider.installState?.phase === "install_failed";
+
 const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean => {
   if (provider.driver === ProviderDriverKind.make("pi")) {
     // Pi auth becomes known only after inventory discovery: empty means unauthenticated; failed/interactive discovery preserves unknown auth and cached models.
@@ -204,11 +209,17 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
   }
 
   if (provider.driver === ProviderDriverKind.make("acpRegistry")) {
+    if (
+      provider.installState?.phase === "install_timeout" ||
+      provider.installState?.phase === "install_failed"
+    ) {
+      return false;
+    }
     // Only completed ACP discovery provides nativeSessions and inventory; placeholder probes cannot establish auth for agents without sign-in.
     return !(
       provider.installed &&
       provider.status === "ready" &&
-      provider.nativeSessions !== undefined
+      (provider.nativeSessions !== undefined || provider.installState?.phase === "ready")
     );
   }
 
@@ -283,7 +294,26 @@ const mergeProviderModels = (
   const previousBySlug = new Map(previousModels.map((model) => [model.slug, model] as const));
   const mergedModels = nextModels.map((model) => {
     const previousModel = previousBySlug.get(model.slug);
-    if (!previousModel || hasModelCapabilities(model) || !hasModelCapabilities(previousModel)) {
+    if (!previousModel) {
+      return model;
+    }
+    if (model.capabilitiesProbed === true) {
+      return model;
+    }
+    if (model.capabilitiesProbed === false) {
+      if (hasModelCapabilities(model)) {
+        return model;
+      }
+      if (previousModel.capabilitiesProbed !== false || hasModelCapabilities(previousModel)) {
+        return {
+          ...model,
+          capabilities: previousModel.capabilities,
+          capabilitiesProbed: true,
+        };
+      }
+      return model;
+    }
+    if (hasModelCapabilities(model) || !hasModelCapabilities(previousModel)) {
       return model;
     }
     return {
@@ -329,6 +359,7 @@ const retainsReadyCatalog = (
 ): boolean =>
   nextProvider.enabled &&
   nextProvider.installed &&
+  !isActiveOrFailedInstall(nextProvider) &&
   (status === "error" || status === "warning") &&
   nextProvider.auth.status !== "unauthenticated" &&
   models.length > 0 &&
@@ -345,7 +376,15 @@ export const mergeProviderSnapshot = (
     return nextProvider;
   }
   const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
-  const { message: _uncheckedMessage, ...nextWithoutMessage } = nextProvider;
+  const {
+    message: _uncheckedMessage,
+    modelsRetained: _uncheckedModelsRetained,
+    ...nextWithoutMessage
+  } = nextProvider;
+  const baseProvider =
+    savedAccount?.status === "ready" || _uncheckedMessage === undefined
+      ? nextWithoutMessage
+      : { ...nextWithoutMessage, message: _uncheckedMessage };
   const models = mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models);
   // Folder catalogs were compared with the old machine catalog, so every folder rescans.
   const previousWorkspaceSnapshots = Equal.equals(models, previousProvider.models)
@@ -369,7 +408,7 @@ export const mergeProviderSnapshot = (
           ...nextWorkspaceSnapshots,
         ].slice(-MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER);
   return {
-    ...(savedAccount?.status === "ready" ? nextWithoutMessage : nextProvider),
+    ...baseProvider,
     ...savedAccount,
     models,
     ...(retainsReadyCatalog(

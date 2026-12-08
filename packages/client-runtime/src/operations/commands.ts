@@ -1,6 +1,7 @@
 import { msg } from "gt-i18n";
 import { translatableMessage } from "../errors/translatable.ts";
 import { remapComposerContextAttachments } from "@coop-code/shared/composerContextReferences";
+import { hasVisualContextRecords, mergePrewarmToolGroups } from "@coop-code/shared/mcpToolPrewarm";
 import {
   type ThreadLinkedPullRequest,
   CommandId,
@@ -10,9 +11,12 @@ import {
   OrchestrationV2CheckpointUnavailableError,
   WS_METHODS,
   type ChatAttachment,
+  type EnvironmentId,
+  type McpExtensionToolGroup,
   MessageId,
   type ModelSelection,
   type NodeId,
+  type OrchestrationMessageContext,
   type OrchestrationV2Command,
   type OrchestrationV2CreationSource,
   type PlanId,
@@ -182,6 +186,8 @@ interface StartThreadBootstrap {
 }
 
 export interface StartThreadTurnInput extends ThreadCommandInput {
+  readonly environmentId?: EnvironmentId;
+  readonly isFirstTurn?: boolean;
   readonly manualContinuationOfRunId?: RunId;
   readonly message: {
     readonly messageId: MessageId;
@@ -756,6 +762,58 @@ export const setThreadInteractionMode = Effect.fn("EnvironmentCommands.setThread
 // it when manualContinuationOfRunId is set.
 const MANUAL_CONTINUATION_FALLBACK_TEXT = "Continue where you left off.";
 
+export interface FirstTurnPrewarmSignalTarget {
+  readonly environmentId?: EnvironmentId;
+  readonly threadId: ThreadId;
+}
+
+export type FirstTurnPrewarmGroupsResolver = (
+  target: FirstTurnPrewarmSignalTarget,
+) => ReadonlyArray<McpExtensionToolGroup> | undefined;
+
+let firstTurnPrewarmGroupsResolver: FirstTurnPrewarmGroupsResolver | null = null;
+
+export function registerFirstTurnPrewarmGroupsResolver(
+  resolver: FirstTurnPrewarmGroupsResolver | null,
+): () => void {
+  firstTurnPrewarmGroupsResolver = resolver;
+  return () => {
+    if (firstTurnPrewarmGroupsResolver === resolver) {
+      firstTurnPrewarmGroupsResolver = null;
+    }
+  };
+}
+
+export function applyFirstTurnPrewarmToolGroups(
+  context: OrchestrationMessageContext | undefined,
+  options: {
+    readonly isFirstTurn: boolean;
+    readonly surfaceGroups?: ReadonlyArray<McpExtensionToolGroup> | undefined;
+  },
+): OrchestrationMessageContext | undefined {
+  if (!options.isFirstTurn) return context;
+  const visualGroups = hasVisualContextRecords(context?.records)
+    ? (["browser", "preview"] as const)
+    : undefined;
+  const merged = mergePrewarmToolGroups(
+    context?.prewarmToolGroups,
+    options.surfaceGroups,
+    visualGroups,
+  );
+  if (merged.length === 0) return context;
+  if (context === undefined) {
+    return {
+      version: 1,
+      records: [],
+      prewarmToolGroups: [...merged],
+    };
+  }
+  return {
+    ...context,
+    prewarmToolGroups: [...merged],
+  };
+}
+
 export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(function* (
   input: StartThreadTurnInput,
 ) {
@@ -765,11 +823,25 @@ export const startThreadTurn = Effect.fn("EnvironmentCommands.startThreadTurn")(
     input.message.messageId,
     input.message.attachments,
   );
-  const context = remapComposerContextAttachments(
+  const remappedContext = remapComposerContextAttachments(
     input.message.context,
     input.message.attachments,
     attachments,
   );
+  const isFirstTurn =
+    input.message.idleCompaction === undefined &&
+    (input.isFirstTurn ??
+      (input.bootstrap?.createThread !== undefined || input.freshContext === true));
+  const surfaceGroups = isFirstTurn
+    ? firstTurnPrewarmGroupsResolver?.({
+        ...(input.environmentId === undefined ? {} : { environmentId: input.environmentId }),
+        threadId: input.threadId,
+      })
+    : undefined;
+  const context = applyFirstTurnPrewarmToolGroups(remappedContext, {
+    isFirstTurn,
+    surfaceGroups,
+  });
   const bootstrap = input.bootstrap?.createThread;
   const prepareWorktree = input.bootstrap?.prepareWorktree;
   if (bootstrap !== undefined || prepareWorktree !== undefined) {

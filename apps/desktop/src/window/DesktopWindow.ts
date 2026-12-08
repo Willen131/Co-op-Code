@@ -1176,7 +1176,7 @@ export const make = Effect.gen(function* () {
       }
       return { action: "deny" };
     });
-    window.webContents.on("will-navigate", (event, url) => {
+    const guardMainWindowNavigation = (event: Electron.Event, url: string) => {
       if (
         isSameOriginRendererNavigation({
           applicationUrl,
@@ -1190,7 +1190,9 @@ export const make = Effect.gen(function* () {
       if (Option.isSome(ElectronShell.parseSafeExternalUrl(url))) {
         void runPromise(electronShell.openExternal(url));
       }
-    });
+    };
+    window.webContents.on("will-navigate", guardMainWindowNavigation);
+    window.webContents.on("will-redirect", guardMainWindowNavigation);
 
     const quitShortcutHandler = makeQuitShortcutHandler({
       platform: environment.platform,

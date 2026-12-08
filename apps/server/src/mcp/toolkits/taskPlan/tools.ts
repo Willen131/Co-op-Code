@@ -26,8 +26,7 @@ export const TaskPlanParameters = Schema.Struct({
 });
 
 export const TaskPlanTool = Tool.make("task_plan", {
-  description:
-    "Publish or update the current task plan steps for the user UI. Use mode 'replace' (default) for a full snapshot or 'merge' to update steps by id.",
+  description: "Update task plan ('replace' or 'merge' by id).",
   parameters: TaskPlanParameters,
   success: Schema.String,
   failure: OrchestratorMcpFailure,

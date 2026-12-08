@@ -62,6 +62,14 @@ describe("rankComposerModelMentions", () => {
       expect(rank(query)).toEqual([]);
     },
   );
+
+  it("computes searchable metadata once per candidate across hyphenated fallback queries", () => {
+    const toSearchable = vi.fn((model: (typeof models)[number]) => model);
+    expect(
+      rankComposerModelMentions(models, "opencode-gpt", toSearchable).map((model) => model.id),
+    ).toEqual(["opencode:traex-gpt"]);
+    expect(toSearchable).toHaveBeenCalledTimes(models.length);
+  });
 });
 
 describe("collectComposerModelMentions", () => {

@@ -23,6 +23,7 @@ import { Argument, Flag } from "effect/cli";
 import * as CliError from "effect/cli/CliError";
 
 import { readBootstrapEnvelope } from "../bootstrap.ts";
+import { isDevOrTestMode } from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
 import { expandHomePath, resolveBaseDir } from "../os-jank.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
@@ -484,7 +485,7 @@ export const resolveServerConfig = Effect.fn("config.resolveServerConfig")(funct
     staticDir,
     devUrl,
     ...(devAuthToken === undefined ? {} : { devAuthToken }),
-    devAllowedOrigins: env.devAllowedOrigins,
+    devAllowedOrigins: isDevOrTestMode({ devUrl }) ? env.devAllowedOrigins : [],
     noBrowser,
     startupPresentation,
     desktopBootstrapToken,

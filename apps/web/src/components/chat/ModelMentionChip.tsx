@@ -1,10 +1,12 @@
-import { useGT } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId, ProviderDriverKind } from "@coop-code/contracts";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
+import { PROVIDER_SETUP_MESSAGES } from "~/i18n/providerSetupMessages";
 import { brandProviderInstanceEntries, deriveProviderInstanceEntries } from "~/providerInstances";
+import { isModelRecordCapabilitiesUnprobed } from "~/providerModels";
 import { serverEnvironment } from "~/state/server";
 import { contextChipAccentWithHueOf } from "~/themePalette";
 import { ContextChipPopover } from "../contextChipParts";
@@ -18,6 +20,7 @@ interface ModelMentionPresentation {
   readonly providerDisplayName: string;
   readonly acpRegistryAgentId: string | undefined;
   readonly acpRegistryIconUrl: string | undefined;
+  readonly capabilitiesUnprobed: boolean;
 }
 
 function presentationsEqual(left: ModelMentionPresentation, right: ModelMentionPresentation) {
@@ -27,7 +30,8 @@ function presentationsEqual(left: ModelMentionPresentation, right: ModelMentionP
     left.driverKind === right.driverKind &&
     left.providerDisplayName === right.providerDisplayName &&
     left.acpRegistryAgentId === right.acpRegistryAgentId &&
-    left.acpRegistryIconUrl === right.acpRegistryIconUrl
+    left.acpRegistryIconUrl === right.acpRegistryIconUrl &&
+    left.capabilitiesUnprobed === right.capabilitiesUnprobed
   );
 }
 
@@ -52,6 +56,7 @@ const modelMentionPresentationAtom = Atom.family((key: string) =>
       providerDisplayName: entry.displayName,
       acpRegistryAgentId: entry.acpRegistryAgentId,
       acpRegistryIconUrl: entry.acpRegistryIconUrl,
+      capabilitiesUnprobed: isModelRecordCapabilitiesUnprobed(option),
     };
     const previous = Option.getOrNull(get.self<ModelMentionPresentation | null>());
     return previous && presentationsEqual(previous, next) ? previous : next;
@@ -92,6 +97,7 @@ export function ModelMentionChip(props: {
   source: string;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
   const presentation = useAtomValue(
     modelMentionPresentationAtom(
       `${props.environmentId ?? ""}\u0000${modelMentionKey(props.instanceId, props.model)}`,
@@ -120,6 +126,11 @@ export function ModelMentionChip(props: {
       <div className="space-y-1 p-2 text-sm">
         <p className="font-medium">{presentation.label}</p>
         <p className="text-muted-foreground">{presentation.providerLabel}</p>
+        {presentation.capabilitiesUnprobed ? (
+          <p className="text-xs text-muted-foreground">
+            {resolve(PROVIDER_SETUP_MESSAGES.optionsLoadOnSwitch)}
+          </p>
+        ) : null}
         <p className="font-mono text-xs text-muted-foreground">{props.source}</p>
       </div>
     </ContextChipPopover>

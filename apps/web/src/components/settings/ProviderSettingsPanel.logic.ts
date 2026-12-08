@@ -10,7 +10,7 @@ import {
   type SessionGrantInput,
 } from "@coop-code/contracts";
 
-export interface ProviderEnvironmentOptionLike {
+interface ProviderEnvironmentOptionLike {
   readonly environmentId: EnvironmentId;
   readonly label: string;
 }

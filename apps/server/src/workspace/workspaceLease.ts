@@ -34,6 +34,7 @@ interface Reservation {
 }
 
 const reservations = new Set<Reservation>();
+const pendingRestores = new Set<Reservation>();
 let reservationReleased = Deferred.makeUnsafe<void>();
 
 // path.relative folds win32 drive-letter case and treats a POSIX backslash as
@@ -50,23 +51,43 @@ const conflicts = (path: Path.Path, a: Reservation, b: Reservation) =>
   (a.kind === "restore" || b.kind === "restore") &&
   (contains(path, a.cwd, b.cwd) || contains(path, b.cwd, a.cwd));
 
+const hasConflict = (path: Path.Path, reservation: Reservation) => {
+  for (const held of reservations) {
+    if (conflicts(path, held, reservation)) return true;
+  }
+  if (reservation.kind === "turn-start") {
+    for (const pending of pendingRestores) {
+      if (conflicts(path, pending, reservation)) return true;
+    }
+  }
+  return false;
+};
+
+const signalReservationReleased = () => {
+  const released = reservationReleased;
+  reservationReleased = Deferred.makeUnsafe<void>();
+  Deferred.doneUnsafe(released, Effect.void);
+};
+
 const reserve = (path: Path.Path, reservation: Reservation): Effect.Effect<void> =>
   Effect.suspend(() => {
-    for (const held of reservations) {
-      if (conflicts(path, held, reservation)) {
-        return Deferred.await(reservationReleased).pipe(Effect.andThen(reserve(path, reservation)));
+    if (hasConflict(path, reservation)) {
+      if (reservation.kind === "restore") {
+        pendingRestores.add(reservation);
       }
+      return Deferred.await(reservationReleased).pipe(Effect.andThen(reserve(path, reservation)));
     }
+    pendingRestores.delete(reservation);
     reservations.add(reservation);
     return Effect.void;
   });
 
 const release = (reservation: Reservation) =>
   Effect.sync(() => {
-    if (!reservations.delete(reservation)) return;
-    const released = reservationReleased;
-    reservationReleased = Deferred.makeUnsafe<void>();
-    Deferred.doneUnsafe(released, Effect.void);
+    const removedHeld = reservations.delete(reservation);
+    const removedPending = pendingRestores.delete(reservation);
+    if (!removedHeld && !removedPending) return;
+    signalReservationReleased();
   });
 
 // A worktree removed by storage cleanup is recreated inside the reserved

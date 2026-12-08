@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - worker threads and Node streams implement the platform spawner boundary.
 import * as NodeEvents from "node:events";
-import type * as NodeChildProcess from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeStream from "node:stream";
 import * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
@@ -27,6 +27,7 @@ type ToWorker =
   | { readonly type: "end"; readonly id: number; readonly fd: number }
   | { readonly type: "flow"; readonly id: number; readonly fd: number; readonly paused: boolean }
   | { readonly type: "destroy"; readonly id: number; readonly fd: number }
+  | { readonly type: "force-close"; readonly id: number }
   | { readonly type: "kill"; readonly id: number; readonly signal: NodeJS.Signals | number };
 
 interface SerializedError {
@@ -152,6 +153,10 @@ parentPort.on("message", (request) => {
     case "destroy":
       stream?.destroy();
       return;
+    case "force-close":
+      child.stdio?.forEach((s) => s?.destroy());
+      children.delete(id);
+      return;
     case "kill":
       try {
         child.kill(request.signal);
@@ -184,6 +189,8 @@ class WorkerChild
   readonly #writes = new Map<number, Array<(error?: Error | null) => void>>();
   readonly #finals = new Map<number, (error?: Error | null) => void>();
   readonly #paused = new Set<number>();
+  #closed = false;
+  #closeGraceTimer: ReturnType<typeof setTimeout> | undefined;
 
   readonly worker: SpawnWorker;
   readonly id: number;
@@ -212,7 +219,7 @@ class WorkerChild
       _encoding: BufferEncoding,
       callback: (error?: Error | null) => void,
     ) => {
-      if (this.worker.closed) {
+      if (this.worker.closed || this.exited) {
         callback(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
         return;
       }
@@ -223,6 +230,10 @@ class WorkerChild
       this.worker.post({ type: "write", id: this.id, fd, data }, [data.buffer]);
     };
     const final = (callback: (error?: Error | null) => void) => {
+      if (this.worker.closed || this.exited) {
+        callback();
+        return;
+      }
       this.#finals.set(fd, callback);
       this.worker.post({ type: "end", id: this.id, fd });
     };
@@ -265,10 +276,25 @@ class WorkerChild
     this.stdio[fd]?.destroy(toError(error));
   }
 
+  #settlePendingStreams(error: Error): void {
+    for (const callbacks of this.#writes.values()) {
+      for (const callback of callbacks) callback(error);
+    }
+    this.#writes.clear();
+    for (const callback of this.#finals.values()) callback();
+    this.#finals.clear();
+  }
+
   kill(signal: NodeJS.Signals | number = "SIGTERM"): boolean {
     if (this.exited) return false;
     this.killed = true;
-    this.worker.post({ type: "kill", id: this.id, signal });
+    if (this.worker.pool.platform === "win32" && this.pid !== undefined) {
+      this.worker.pool.killTree(this.pid, () => {
+        if (!this.exited) this.worker.post({ type: "kill", id: this.id, signal });
+      });
+    } else {
+      this.worker.post({ type: "kill", id: this.id, signal });
+    }
     return true;
   }
 
@@ -282,19 +308,47 @@ class WorkerChild
     this.worker.syncRef();
   }
 
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    if (this.#closeGraceTimer !== undefined) {
+      clearTimeout(this.#closeGraceTimer);
+      this.#closeGraceTimer = undefined;
+    }
+    this.emit("close", this.exitCode, this.signalCode);
+    this.worker.release(this);
+  }
+
   exit(code: number | null, signal: NodeJS.Signals | null): void {
     if (this.exited) return;
     this.exited = true;
     this.exitCode = code;
     this.signalCode = signal;
+    this.#settlePendingStreams(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
     // Node destroys stdin on exit; the Effect sink may already have removed its error listener.
     this.stdin?.on("error", () => {});
     this.stdin?.destroy();
     this.emit("exit", code, signal);
+    if (this.killed && !this.#closed) {
+      // @effect-diagnostics-next-line globalTimers:off
+      this.#closeGraceTimer = setTimeout(() => {
+        this.#closeGraceTimer = undefined;
+        if (this.#closed) return;
+        this.worker.post({ type: "force-close", id: this.id });
+        this.abandon();
+        this.close();
+      }, 100);
+      this.#closeGraceTimer.unref();
+    }
   }
 
   /** The worker is gone: end output so readers finish, and let the exit report the kill. */
   abandon(): void {
+    if (this.#closeGraceTimer !== undefined) {
+      clearTimeout(this.#closeGraceTimer);
+      this.#closeGraceTimer = undefined;
+    }
+    this.#settlePendingStreams(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
     // Not destroy(error): Effect leaves an unread stderr's pipe without an error listener.
     for (const stream of this.stdio) {
       if (stream && "push" in stream && !stream.readableEnded) stream.push(null);
@@ -381,6 +435,9 @@ class SpawnWorker {
         child.spawned = true;
         child.pid = message.pid;
         child.emit("spawn");
+        if (child.killed && this.pool.platform === "win32" && child.pid !== undefined) {
+          this.pool.killTree(child.pid, () => {});
+        }
         break;
       case "error":
         if (!child.spawned) {
@@ -409,8 +466,7 @@ class SpawnWorker {
         child.exit(message.code, message.signal);
         break;
       case "close":
-        child.emit("close", child.exitCode, child.signalCode);
-        this.release(child);
+        child.close();
         break;
     }
   }
@@ -458,10 +514,13 @@ class SpawnWorker {
   }
 }
 
+const TASKKILL_TIMEOUT_MS = 5_000;
+
 class SpawnWorkerPool {
   readonly workers = new Set<SpawnWorker>();
   readonly platform: NodeJS.Platform;
   #nextId = 0;
+  #closing = false;
 
   constructor(platform: NodeJS.Platform) {
     this.platform = platform;
@@ -496,19 +555,39 @@ class SpawnWorkerPool {
       return;
     }
     let settled = false;
+    let killer: Pick<NodeChildProcess.ChildProcess, "kill"> | undefined;
     const finish = (killed: boolean) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
       // As Effect's own kill does when taskkill fails, end at least the direct child.
       if (!killed) killPid();
       done();
     };
-    this.spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
-      stdio: "ignore",
-      windowsHide: true,
-    })
-      .on("error", () => finish(false))
-      .on("exit", (code) => finish(code === 0));
+    // @effect-diagnostics-next-line globalTimers:off
+    const timer = setTimeout(() => {
+      try {
+        killer?.kill("SIGKILL");
+      } catch {}
+      finish(false);
+    }, TASKKILL_TIMEOUT_MS);
+    timer.unref();
+    try {
+      const spawned = this.#closing
+        ? NodeChildProcess.spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          })
+        : this.spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+            stdio: "ignore",
+            windowsHide: true,
+          });
+      killer = spawned;
+      spawned.on("error", () => finish(false));
+      spawned.on("exit", (code) => finish(code === 0));
+    } catch {
+      finish(false);
+    }
   }
 
   #add(): SpawnWorker {
@@ -526,11 +605,18 @@ class SpawnWorkerPool {
   }
 
   close(): void {
+    this.#closing = true;
     for (const worker of this.workers) worker.close();
   }
 }
 
 let sharedPool: SpawnWorkerPool | undefined;
+
+export const closeSharedPool = (): void => {
+  const pool = sharedPool;
+  sharedPool = undefined;
+  pool?.close();
+};
 
 /** A piped `child_process.spawn` for Windows launches outside Effect's spawner. */
 export const spawnPiped = (

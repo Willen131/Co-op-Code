@@ -205,3 +205,61 @@ it("changes the active model's reasoning option with the Codex reasoning popover
   await userEvent.keyboard("{Escape}");
   await expect.element(screen.getByRole("button", { name: "Thinking: Medium" })).toBeVisible();
 });
+
+it("renders three-state effort copy in ComposerEffortColumn", async () => {
+  const triStateModels: ReadonlyArray<ServerProviderModel> = [
+    ...models,
+    {
+      slug: "probed-empty",
+      name: "Probed Empty",
+      isCustom: false,
+      capabilitiesProbed: true,
+      capabilities: createModelCapabilities({ optionDescriptors: [] }),
+    },
+    {
+      slug: "native-empty",
+      name: "Native Empty",
+      isCustom: false,
+      capabilities: createModelCapabilities({ optionDescriptors: [] }),
+    },
+    {
+      slug: "unprobed-acp",
+      name: "Unprobed ACP",
+      isCustom: false,
+      capabilitiesProbed: false,
+      capabilities: null,
+    },
+  ];
+  const makeColumn = (model: string) => (
+    <div data-model-picker-effort>
+      <ComposerEffortColumn
+        traits={{
+          provider: ProviderDriverKind.make("acpRegistry"),
+          instanceId: ProviderInstanceId.make("devin"),
+          models: triStateModels,
+          model,
+          modelOptions: [],
+          onModelOptionsChange: () => {},
+        }}
+      />
+    </div>
+  );
+
+  await using screen = await render(makeColumn("fusion"), { router: false }); // No routes involved.
+  await expect.element(screen.getByRole("radiogroup", { name: "Thinking" })).toBeVisible();
+  await expect.element(screen.getByText("No effort levels")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("Options load on switch")).not.toBeInTheDocument();
+
+  await screen.rerender(makeColumn("probed-empty"));
+  await expect.element(screen.getByText("No effort levels")).toBeVisible();
+  await expect.element(screen.getByText("Options load on switch")).not.toBeInTheDocument();
+
+  await screen.rerender(makeColumn("native-empty"));
+  await expect.element(screen.getByText("No effort levels")).toBeVisible();
+  await expect.element(screen.getByText("Options load on switch")).not.toBeInTheDocument();
+
+  await screen.rerender(makeColumn("unprobed-acp"));
+  await expect.element(screen.getByText("Options load on switch")).toBeVisible();
+  await expect.element(screen.getByText("No effort levels")).not.toBeInTheDocument();
+  await expect.element(screen.getByText("No reasoning")).not.toBeInTheDocument();
+});

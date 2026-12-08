@@ -119,9 +119,20 @@ export function assetResponseHeaders(
                 "Content-Security-Policy": HTML_CONTENT_SECURITY_POLICY,
               }
             : {}),
-    ...(!options?.download && lowerPath.endsWith(".svg")
+    ...(!options?.download &&
+    (inlineMimeType?.toLowerCase() === "image/svg+xml" || lowerPath.endsWith(".svg"))
       ? { "Content-Security-Policy": SVG_CONTENT_SECURITY_POLICY }
       : {}),
+  };
+}
+
+export function assetBytesResponseHeaders(mimeType: string): Record<string, string> {
+  const isSvg = mimeType.split(";", 1)[0]?.trim().toLowerCase() === "image/svg+xml";
+  return {
+    "cache-control": "private, max-age=3600",
+    "referrer-policy": "no-referrer",
+    "x-content-type-options": "nosniff",
+    ...(isSvg ? { "content-security-policy": SVG_CONTENT_SECURITY_POLICY } : {}),
   };
 }
 
@@ -446,7 +457,7 @@ export const layerAssetRoute = HttpRouter.add(
     if (asset.kind === "bytes") {
       return HttpServerResponse.uint8Array(asset.bytes, {
         contentType: asset.mimeType,
-        headers: { "cache-control": "private, max-age=3600", "x-content-type-options": "nosniff" },
+        headers: assetBytesResponseHeaders(asset.mimeType),
       });
     }
     if (asset.kind === "source-control-media") {

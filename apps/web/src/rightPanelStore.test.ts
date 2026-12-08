@@ -11,6 +11,7 @@ import {
   pullRequestSurfaceId,
   selectActiveRightPanel,
   selectActiveRightPanelSurface,
+  selectFirstTurnPrewarmGroups,
   selectThreadPanelVisibility,
   selectThreadRightPanelState,
   useRightPanelStore,
@@ -1276,5 +1277,47 @@ describe("rightPanelStore", () => {
     store.reconcileBrowserSurfaces(refA, ["tab-a", "tab-b"]);
     expect(surfaceIds()).toEqual(["browser:tab-a", "terminal:term-1", "diff", "browser:tab-b"]);
     expect(store.getUserActionRevision(refA)).toBe(revision);
+  });
+
+  it("collects first-turn prewarm groups for blank preview drawer, browser tabs, and devices", () => {
+    const store = useRightPanelStore.getState();
+    const readGroups = () =>
+      selectFirstTurnPrewarmGroups(useRightPanelStore.getState().byThreadKey, refA);
+
+    expect(readGroups()).toBeUndefined();
+
+    store.openBrowser(refA, null);
+    expect(
+      selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA),
+    ).toMatchObject({
+      isOpen: true,
+      activeSurfaceId: "browser:new",
+      surfaces: [{ id: "browser:new", kind: "preview", resourceId: null }],
+    });
+    expect(readGroups()).toEqual(["browser", "preview"]);
+
+    store.reconcileBrowserSurfaces(refA, []);
+    expect(selectThreadRightPanelState(useRightPanelStore.getState().byThreadKey, refA)).toEqual({
+      isOpen: true,
+      activeSurfaceId: null,
+      surfaces: [],
+    });
+    expect(readGroups()).toEqual(["browser", "preview"]);
+
+    store.openBrowser(refA, "tab-1");
+    expect(readGroups()).toEqual(["browser", "preview"]);
+
+    store.close(refA);
+    expect(readGroups()).toBeUndefined();
+
+    useRightPanelStore.setState({ byThreadKey: {} });
+    store.open(refA, "diff");
+    expect(readGroups()).toBeUndefined();
+
+    store.open(refA, "device");
+    expect(readGroups()).toEqual(["devices"]);
+
+    store.openBrowser(refA, "tab-1");
+    expect(readGroups()).toEqual(["browser", "preview", "devices"]);
   });
 });

@@ -23,6 +23,7 @@ import {
   errorTag,
   makeLocalFileTracer,
   makeTraceSink,
+  redactCauseCredentials,
   type EffectTraceRecord,
   type TraceRecord,
   OtlpHeadersFromString,
@@ -461,6 +462,103 @@ describe("observability", () => {
         );
         assert.include(exported.join("\n"), "effect.cause");
       }),
+    );
+
+    it.effect(
+      "scrubs bearer tokens, signed route tokens, url userinfo, secret query params, and API keys across spans and causes",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const tempDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "coop-trace-redact-",
+          });
+          const tracePath = path.join(tempDir, "shared.trace.ndjson");
+          const sink = yield* makeTraceSink({
+            filePath: tracePath,
+            maxBytes: 1024 * 1024,
+            maxFiles: 2,
+            batchWindowMs: 10_000,
+          });
+          const delegates: Array<Tracer.NativeSpan> = [];
+          const tracer = yield* makeLocalFileTracer({
+            filePath: tracePath,
+            maxBytes: 1024 * 1024,
+            maxFiles: 2,
+            batchWindowMs: 10_000,
+            sink,
+            delegate: Tracer.make({
+              span: (options) => {
+                const span = new Tracer.NativeSpan(options);
+                delegates.push(span);
+                return span;
+              },
+            }),
+          });
+
+          const secrets = [
+            "bearer-tok-999",
+            "asset-sig-111",
+            "upload-sig-222",
+            "webhook-sig-333",
+            "hook-sig-444",
+            "basic-user-555",
+            "basic-pass-666",
+            "ak-val-1",
+            "at-val-2",
+            "rt-val-3",
+            "cs-val-4",
+            "pw-val-5",
+            "sk-ant-secretkey12345",
+            "sk-proj-secretkey12345",
+            "ghp_secret1234567890",
+            "github_pat_secret1234567890",
+            "AIzaSySecretKey12345",
+          ];
+
+          const payload = [
+            "Authorization: Bearer bearer-tok-999",
+            "/api/assets/asset-sig-111/doc.pdf",
+            "/api/attachments/upload/upload-sig-222",
+            "/api/webhooks/webhook-sig-333",
+            "/api/hooks/hook-id-1/hook-sig-444",
+            "https://basic-user-555:basic-pass-666@example.com/api?api_key=ak-val-1&access_token=at-val-2&refresh_token=rt-val-3&client_secret=cs-val-4&password=pw-val-5&safe=ok",
+            "keys: sk-ant-secretkey12345 sk-proj-secretkey12345 ghp_secret1234567890 github_pat_secret1234567890 AIzaSySecretKey12345",
+            "keep: task-1234567890 /api/hooks/hook-id-1",
+          ].join(" | ");
+
+          const redactedCause = Cause.pretty(redactCauseCredentials(Cause.die(new Error(payload))));
+
+          yield* Effect.annotateCurrentSpan({
+            "http.request.header.authorization": "Bearer bearer-tok-999",
+            "custom.detail": payload,
+          }).pipe(
+            Effect.tap(() => Effect.logInfo(payload)),
+            Effect.withSpan("provider.request"),
+            Effect.provideService(Tracer.Tracer, tracer),
+            Effect.provide(Logger.layer([Logger.tracerLogger], { mergeWithExisting: false })),
+          );
+          yield* sink.close();
+
+          const written = yield* fileSystem.readFileString(tracePath);
+          const exported = delegates
+            .map((span) =>
+              JSON.stringify({
+                attributes: Object.fromEntries(span.attributes),
+                events: span.events.map(([name, , attributes]) => ({ name, attributes })),
+              }),
+            )
+            .join("\n");
+
+          for (const text of [redactedCause, written, exported]) {
+            for (const secret of secrets) {
+              assert.notInclude(text, secret);
+            }
+            assert.include(text, "safe=ok");
+            assert.include(text, "task-1234567890");
+            assert.include(text, "/api/hooks/hook-id-1/<redacted>");
+          }
+        }),
     );
 
     it.effect("drops only the invalid trace record when serialization fails", () =>

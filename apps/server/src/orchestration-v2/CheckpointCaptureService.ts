@@ -37,6 +37,7 @@ export interface CheckpointCaptureServiceV2Shape {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly scopeId: CheckpointScopeId;
+    readonly skipCheckpoint?: boolean;
   }) => Effect.Effect<void, CheckpointCaptureExecutionError>;
 }
 
@@ -64,6 +65,7 @@ export const layer: Layer.Layer<
       readonly threadId: ThreadId;
       readonly runId: RunId;
       readonly scopeId: CheckpointScopeId;
+      readonly skipCheckpoint?: boolean;
     }) {
       const { run, rootNode, scope, providerThread, preservedCheckpointOrdinals, sideChat } =
         yield* projections.getCheckpointCaptureContext(input.threadId, input);
@@ -73,7 +75,7 @@ export const layer: Layer.Layer<
       // A checkpoint on a settled run proves this at-least-once effect already committed.
       if (
         run !== undefined &&
-        run.checkpointId !== null &&
+        (input.skipCheckpoint === true || run.checkpointId !== null) &&
         (run.status === "completed" || stopped)
       ) {
         return;
@@ -100,6 +102,50 @@ export const layer: Layer.Layer<
       }
 
       const capturedAt = yield* DateTime.now;
+      // Omit delegatedCompletion to preserve cohort writes made after capture loaded the run.
+      const { delegatedCompletion: _delegatedCompletion, ...runWithoutDelegatedCompletion } = run;
+      const commandId = CommandId.make(`command:effect:checkpoint.capture:${run.id}`);
+      if (input.skipCheckpoint === true) {
+        yield* eventSink.commitCommand({
+          commandId,
+          threadId: input.threadId,
+          commandType: "checkpoint.capture",
+          acceptedAt: capturedAt,
+          effects: [],
+          events: [
+            {
+              id: yield* ids.allocate.event({ threadId: input.threadId, commandId }),
+              type: "run.updated",
+              threadId: input.threadId,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: capturedAt,
+              payload: {
+                ...runWithoutDelegatedCompletion,
+                status: "completed",
+                completedAt: capturedAt,
+              },
+            },
+            {
+              id: yield* ids.allocate.event({ threadId: input.threadId, commandId }),
+              type: "node.updated" as const,
+              threadId: input.threadId,
+              runId: run.id,
+              nodeId: rootNode.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: capturedAt,
+              payload: {
+                ...rootNode,
+                status: "completed" as const,
+                completedAt: capturedAt,
+                checkpointScopeId: scope.id,
+              },
+            },
+          ],
+        });
+        return;
+      }
       const baselineOrdinalWithinScope = Math.max(0, run.ordinal - 1);
       const isPreserved = (ordinalWithinScope: number) =>
         preservedCheckpointOrdinals.includes(ordinalWithinScope);
@@ -127,9 +173,6 @@ export const layer: Layer.Layer<
         capturedAt,
         forceMissing: sideChat,
       });
-      // Omit delegatedCompletion to preserve cohort writes made after capture loaded the run.
-      const { delegatedCompletion: _delegatedCompletion, ...runWithoutDelegatedCompletion } = run;
-      const commandId = CommandId.make(`command:effect:checkpoint.capture:${run.id}`);
       yield* eventSink.commitCommand({
         commandId,
         threadId: input.threadId,

@@ -167,3 +167,43 @@ it("renders file read dual-column card and subdued thinking rail without icons",
     "核对结论",
   );
 });
+
+it("unwraps coop_tool_call to real tool card with screenshot media and renders coop_tool_help as muted single-line collapsible row", async () => {
+  await using screen = await render(
+    <div>
+      <ClaudeToolCallCard
+        toolName="mcp__coop-code__coop_tool_call"
+        title="mcp__coop-code__coop_tool_call"
+        rawInput={{ tool: "preview_snapshot", args: { fullPage: true } }}
+        rawOutput={{ ok: true }}
+        mediaSlot={<img alt="Preview snapshot" src="data:image/png;base64,iVBORw0KGgo=" />}
+      />
+      <ClaudeToolCallCard
+        toolName="mcp__coop-code__coop_tool_help"
+        rawInput={{ group: "browser" }}
+        rawOutput={"preview_open(url: string)\npreview_snapshot(fullPage?: boolean)"}
+      />
+    </div>,
+  );
+
+  const snapshotTrigger = screen.getByRole("button", { name: "Snapshot the preview page" });
+  expect(screen.container.textContent).not.toContain("coop_tool_call");
+  await userEvent.click(snapshotTrigger);
+  await expect.element(screen.getByText("工具 · preview_snapshot")).toBeVisible();
+  expect(screen.container.textContent).toContain("fullPage:");
+  await expect.element(screen.getByRole("img", { name: "Preview snapshot" })).toBeVisible();
+
+  const helpContainer = screen.container.querySelector("[data-coop-tool-help='true']");
+  expect(helpContainer).not.toBeNull();
+  expect(screen.container.querySelector("[data-coop-tool-help-body='true']")).toBeNull();
+  const helpTrigger = screen.getByRole("button", {
+    name: "Inspect available Co-op Code tools · browser",
+  });
+  await expect.element(helpTrigger).toHaveAttribute("aria-expanded", "false");
+
+  await userEvent.click(helpTrigger);
+  await expect.element(helpTrigger).toHaveAttribute("aria-expanded", "true");
+  const helpBody = screen.container.querySelector("[data-coop-tool-help-body='true']");
+  expect(helpBody?.textContent).toContain("preview_open(url: string)");
+  expect(helpBody?.textContent).toContain("preview_snapshot(fullPage?: boolean)");
+});

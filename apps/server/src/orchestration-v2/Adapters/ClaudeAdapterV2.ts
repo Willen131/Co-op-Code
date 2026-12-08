@@ -99,9 +99,11 @@ import {
   TrimmedNonEmptyString,
   defaultInstanceIdForDriver,
   isCompactionCommandMessage,
+  parseDelegatedAttachmentIdsThreadTags,
   parseGoalCommand,
   type MessageId,
   type ModelSelection,
+  type MountedMcpProfile,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderCapabilities,
@@ -162,7 +164,11 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { resolveAttachmentPath } from "../../attachmentStore.ts";
+import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
+import {
+  extractCandidatePathsFromToolInput,
+  isBlockedReadOnlyPathAccess,
+} from "../ReadOnlyGuard.ts";
 import { snapshotMcpApp } from "../../mcpApps/McpAppSnapshot.ts";
 import { resolveClaudeSdkExecutablePath } from "../../provider/Drivers/ClaudeExecutable.ts";
 import * as ProviderInstallationGate from "../../provider/ProviderInstallationGate.ts";
@@ -214,8 +220,12 @@ import {
   type ClaudeScopedLimitNames,
 } from "../../provider/claudeUsageLimits.ts";
 import {
+  COOP_CODE_BROWSER_TOOL_INSTRUCTIONS,
   COOP_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH,
   COOP_CODE_ORCHESTRATION_INSTRUCTIONS,
+  coopOrchestrationSectionsForProfile,
+  shouldIncludeBrowserInstructionsForProfile,
+  shouldIncludeDeviceInstructionsForProfile,
 } from "@coop-code/provider-core/server/orchestrationInstructions";
 import { buildRuntimeInstructions } from "@coop-code/provider-core/server/runtimeInstructions";
 import {
@@ -678,7 +688,13 @@ export interface ClaudeAgentSdkQueryPresetTools {
 }
 export type ClaudeAgentSdkQueryTools = ClaudeAgentSdkQueryToolList | ClaudeAgentSdkQueryPresetTools;
 
-export const CLAUDE_READ_ONLY_ALLOWED_TOOLS = ["Read", "Glob", "Grep"] as const;
+export const CLAUDE_READ_ONLY_ALLOWED_TOOLS = [
+  "Read",
+  "Glob",
+  "Grep",
+  "WebSearch",
+  "WebFetch",
+] as const;
 
 function claudeAgentSdkQueryToolsForSdk(
   tools: ClaudeAgentSdkQueryTools,
@@ -799,7 +815,7 @@ export class ClaudeConversationNotFoundError extends Schema.TaggedError<ClaudeCo
   }
 }
 
-export class ClaudeCodeStartupExitError extends Schema.TaggedError<ClaudeCodeStartupExitError>()(
+class ClaudeCodeStartupExitError extends Schema.TaggedError<ClaudeCodeStartupExitError>()(
   "ClaudeCodeStartupExitError",
   {
     status: Schema.String,
@@ -1145,6 +1161,7 @@ export interface ClaudeAgentSdkLoggedQueryOptions {
   readonly hasCanUseTool?: true;
   readonly hasEnvironment?: true;
   readonly hasMcpServers?: true;
+  readonly strictMcpConfig?: true;
 }
 
 export type ClaudeAgentSdkProtocolLogEvent =
@@ -1299,6 +1316,7 @@ export function loggedClaudeQueryOptions(
     ...(options.canUseTool === undefined ? {} : { hasCanUseTool: true }),
     ...(options.env === undefined ? {} : { hasEnvironment: true }),
     ...(options.mcpServers === undefined ? {} : { hasMcpServers: true }),
+    ...(options.strictMcpConfig === true ? { strictMcpConfig: true } : {}),
   };
 }
 
@@ -2261,8 +2279,10 @@ export function makeClaudeQueryOptions(input: {
   readonly sdkSettings?: string | ClaudeSdkSettings;
   readonly environment?: NodeJS.ProcessEnv;
   readonly mcpServers?: ClaudeQueryOptions["mcpServers"];
+  readonly strictMcpConfig?: boolean;
   /** The thread's Co-op Code MCP session holds the `device` capability. */
   readonly deviceToolsAvailable?: boolean;
+  readonly mountedProfile?: MountedMcpProfile;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
   readonly disallowedTools?: ReadonlyArray<string>;
@@ -2365,7 +2385,23 @@ export function makeClaudeQueryOptions(input: {
               : { ENABLE_TOOL_SEARCH: input.toolSearchOverride }),
           },
         } as ClaudeSdkSettings);
-  const deviceInstructions = input.mcpServers !== undefined && input.deviceToolsAvailable === true;
+  const browserInstructions =
+    input.mcpServers !== undefined &&
+    input.mountedProfile?.tier === "smart_tiered" &&
+    shouldIncludeBrowserInstructionsForProfile(true, input.mountedProfile);
+  const deviceInstructions =
+    input.mcpServers !== undefined &&
+    shouldIncludeDeviceInstructionsForProfile(
+      input.deviceToolsAvailable === true,
+      input.mountedProfile,
+    );
+  const orchestrationBlock =
+    input.mountedProfile === undefined || input.mountedProfile.tier === "full_eager"
+      ? COOP_CODE_ORCHESTRATION_INSTRUCTIONS
+      : `\n\n${coopOrchestrationSectionsForProfile(input.mountedProfile).join("\n\n")}\n`;
+  const includeBackgroundWait = input.mountedProfile?.tier !== "readonly_leaf";
+  const strictMcpConfig =
+    input.strictMcpConfig === true || input.mountedProfile?.tier === "readonly_leaf";
   const options: ClaudeAgentSdkQueryOptions = {
     model: compiledSelection.apiModelId,
     // Coop names threads; a supplied title skips Claude's redundant naming request.
@@ -2415,6 +2451,7 @@ export function makeClaudeQueryOptions(input: {
       : {}),
     ...(input.environment === undefined ? {} : { env: input.environment }),
     ...(input.mcpServers === undefined ? {} : { mcpServers: input.mcpServers }),
+    ...(strictMcpConfig ? { strictMcpConfig: true } : {}),
     systemPrompt: {
       type: "preset" as const,
       preset: "claude_code" as const,
@@ -2422,8 +2459,9 @@ export function makeClaudeQueryOptions(input: {
         buildRuntimeInstructions({ harness: "Claude Code" }) +
           (input.mcpServers === undefined
             ? ""
-            : COOP_CODE_ORCHESTRATION_INSTRUCTIONS +
-              CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS +
+            : orchestrationBlock +
+              (browserInstructions ? `\n${COOP_CODE_BROWSER_TOOL_INSTRUCTIONS.trim()}\n` : "") +
+              (includeBackgroundWait ? CLAUDE_BACKGROUND_WAIT_INSTRUCTIONS : "") +
               CLAUDE_SEND_TO_USER_INSTRUCTIONS +
               (deviceInstructions
                 ? `\n${COOP_CODE_DEVICE_TOOL_INSTRUCTIONS_WITH_TOOL_SEARCH}\n`
@@ -2448,7 +2486,7 @@ export function makeClaudeQueryOptions(input: {
   };
   const additionalDirectories = [
     ...(input.cwd === null ? [] : [input.cwd]),
-    ...(input.attachmentsDir === undefined ? [] : [input.attachmentsDir]),
+    ...(input.attachmentsDir === undefined || strictMcpConfig ? [] : [input.attachmentsDir]),
     ...claudeLaunchArgDirectories(input.settings?.launchArgs),
   ];
   const withDirectories =
@@ -2558,6 +2596,7 @@ export const CLAUDE_READ_ONLY_COOP_MCP_ALLOWED_TOOLS: ReadonlyArray<string> = [
   "mcp__coop-code__html_preview",
   "mcp__coop-code__html_render",
   "mcp__coop-code__send_to_user",
+  "mcp__coop-code__coop_web_fetch",
 ];
 
 // request_secret can wait an hour; exceed Claude's default 60 s timeout.
@@ -3418,6 +3457,42 @@ function readOnlyPolicyAllowsGlobalReads(
     runtimePolicy.sandboxPolicy !== undefined &&
     isClaudeRuntimeReadOnlyFullAccessSandboxPolicy(runtimePolicy.sandboxPolicy)
   );
+}
+
+function resolveClaudeReadOnlyAllowedAttachmentPaths(input: {
+  readonly runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+  readonly appThread: OrchestrationV2AppThread;
+  readonly attachments: ReadonlyArray<ChatAttachment>;
+  readonly attachmentsDir: string;
+}): ReadonlySet<string> {
+  const allowed = new Set<string>();
+  const policy = input.runtimePolicy.sandboxPolicy;
+  if (typeof policy === "object" && policy !== null && "allowedAttachmentPaths" in policy) {
+    const rawPaths = (policy as { readonly allowedAttachmentPaths?: unknown })
+      .allowedAttachmentPaths;
+    if (Array.isArray(rawPaths)) {
+      for (const candidate of rawPaths) {
+        if (typeof candidate === "string" && candidate.trim().length > 0) {
+          allowed.add(candidate);
+        }
+      }
+    }
+  }
+  for (const attachmentId of parseDelegatedAttachmentIdsThreadTags(input.appThread.tags)) {
+    const resolved = resolveAttachmentPathById({
+      attachmentsDir: input.attachmentsDir,
+      attachmentId,
+    });
+    if (resolved !== null) allowed.add(resolved);
+  }
+  for (const attachment of input.attachments) {
+    const resolved = resolveAttachmentPath({
+      attachmentsDir: input.attachmentsDir,
+      attachment,
+    });
+    if (resolved !== null) allowed.add(resolved);
+  }
+  return allowed;
 }
 
 function permissionModeForClaudeRuntimePolicy(
@@ -12576,6 +12651,39 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
 
+          if (sandboxPolicyKindForClaudeRuntimePolicy(context.input.runtimePolicy) === "readOnly") {
+            const candidatePaths = extractCandidatePathsFromToolInput(toolInput);
+            if (candidatePaths.length > 0) {
+              const allowedAttachmentPaths = resolveClaudeReadOnlyAllowedAttachmentPaths({
+                runtimePolicy: context.input.runtimePolicy,
+                appThread: context.input.appThread,
+                attachments: context.input.message.attachments,
+                attachmentsDir,
+              });
+              const turnCwd = context.input.runtimePolicy.cwd;
+              const expandedPaths = candidatePaths.flatMap((candidate) =>
+                turnCwd !== null && !path.isAbsolute(candidate)
+                  ? [candidate, path.resolve(turnCwd, candidate)]
+                  : [candidate],
+              );
+              if (
+                expandedPaths.some((targetPath) =>
+                  isBlockedReadOnlyPathAccess({
+                    targetPath,
+                    attachmentsDir,
+                    allowedAttachmentPaths,
+                  }),
+                )
+              ) {
+                return {
+                  behavior: "deny",
+                  message: "Read-only session cannot access unauthorized attachments directory.",
+                  toolUseID: callbackOptions.toolUseID,
+                } satisfies PermissionResult;
+              }
+            }
+          }
+
           if (
             context.input.runtimePolicy.interactionMode === "plan" &&
             context.input.runtimePolicy.approvalPolicy === "never"
@@ -13009,10 +13117,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 return pendingWake !== undefined && (yield* pendingWake) ? { continue: false } : {};
               }),
             );
+          const readOnlySandbox =
+            sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly";
           const mcpOverrides = claudeMcpQueryOverrides({
             mcpSession,
-            readOnlySandbox:
-              sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
+            readOnlySandbox,
             ...(queryPolicy.allowedTools === undefined
               ? {}
               : { allowedTools: queryPolicy.allowedTools }),
@@ -13173,7 +13282,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             ...(mcpOverrides.mcpServers === undefined
               ? {}
               : { mcpServers: mcpOverrides.mcpServers }),
+            ...(readOnlySandbox || mcpSession?.mountedProfile?.tier === "readonly_leaf"
+              ? { strictMcpConfig: true }
+              : {}),
             deviceToolsAvailable: mcpSession?.capabilities?.has("device") === true,
+            ...(mcpSession?.mountedProfile === undefined
+              ? {}
+              : { mountedProfile: mcpSession.mountedProfile }),
             permissionMode: queryPolicy.permissionMode,
             ...(queryPolicy.allowDangerouslySkipPermissions === undefined
               ? {}

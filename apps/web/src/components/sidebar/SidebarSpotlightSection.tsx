@@ -4,6 +4,7 @@ import { memo, type ReactNode, type MouseEvent as ReactMouseEvent } from "react"
 
 import { Kbd } from "../ui/kbd";
 import { contextMenuSourceOf } from "../../contextMenuSource";
+import { isMeaningfulGitBranch } from "./threadSidebarFusion.logic";
 import type { SidebarThreadViewModel } from "./threadSidebarFusion.types";
 
 export interface SidebarSpotlightSectionProps {
@@ -20,11 +21,14 @@ export interface SidebarSpotlightSectionProps {
     position: { x: number; y: number },
     source: ContextMenuSource,
   ) => void;
+  readonly revealActiveRow?:
+    | ((row: HTMLElement, threadKey: string) => (() => void) | undefined)
+    | undefined;
 }
 
 function formatSubline(thread: SidebarThreadViewModel): string {
   const branch = thread.gitBranch?.trim();
-  if (branch && branch !== "main" && branch !== "master") {
+  if (branch && isMeaningfulGitBranch(branch)) {
     return `${thread.folderName} · ${branch}`;
   }
   return thread.folderName;
@@ -88,6 +92,7 @@ export const SidebarSpotlightSection = memo(function SidebarSpotlightSection({
   activeThreadId,
   onSelectThread,
   onContextMenu,
+  revealActiveRow,
 }: SidebarSpotlightSectionProps) {
   const gt = useGT();
 
@@ -108,6 +113,14 @@ export const SidebarSpotlightSection = memo(function SidebarSpotlightSection({
           return (
             <button
               key={thread.id}
+              ref={
+                isActive && revealActiveRow
+                  ? (row) => {
+                      if (row === null) return;
+                      return revealActiveRow(row, thread.id);
+                    }
+                  : undefined
+              }
               type="button"
               data-sidebar-row={thread.id}
               data-sidebar-spotlight-card=""

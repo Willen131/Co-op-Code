@@ -32,7 +32,7 @@ const openCodeTextGenerationErrorContext = {
   cwd: Schema.String,
 };
 
-export class OpenCodeTextGenerationSessionRequestError extends Schema.TaggedError<OpenCodeTextGenerationSessionRequestError>()(
+class OpenCodeTextGenerationSessionRequestError extends Schema.TaggedError<OpenCodeTextGenerationSessionRequestError>()(
   "OpenCodeTextGenerationSessionRequestError",
   {
     ...openCodeTextGenerationErrorContext,
@@ -44,7 +44,7 @@ export class OpenCodeTextGenerationSessionRequestError extends Schema.TaggedErro
   }
 }
 
-export class OpenCodeTextGenerationSessionPayloadError extends Schema.TaggedError<OpenCodeTextGenerationSessionPayloadError>()(
+class OpenCodeTextGenerationSessionPayloadError extends Schema.TaggedError<OpenCodeTextGenerationSessionPayloadError>()(
   "OpenCodeTextGenerationSessionPayloadError",
   openCodeTextGenerationErrorContext,
 ) {
@@ -60,7 +60,7 @@ const openCodePromptErrorContext = {
   modelId: Schema.String,
 };
 
-export class OpenCodeTextGenerationPromptRequestError extends Schema.TaggedError<OpenCodeTextGenerationPromptRequestError>()(
+class OpenCodeTextGenerationPromptRequestError extends Schema.TaggedError<OpenCodeTextGenerationPromptRequestError>()(
   "OpenCodeTextGenerationPromptRequestError",
   {
     ...openCodePromptErrorContext,
@@ -111,7 +111,7 @@ function openCodePromptResponseErrorDetail(error: OpenCodeTextGenerationPromptRe
   return "OpenCode could not generate the text.";
 }
 
-export class OpenCodeTextGenerationEmptyOutputError extends Schema.TaggedError<OpenCodeTextGenerationEmptyOutputError>()(
+class OpenCodeTextGenerationEmptyOutputError extends Schema.TaggedError<OpenCodeTextGenerationEmptyOutputError>()(
   "OpenCodeTextGenerationEmptyOutputError",
   {
     ...openCodePromptErrorContext,

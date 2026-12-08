@@ -33,6 +33,7 @@ import { formatChatTimestampTooltip, formatUpcomingTimestamp } from "../../times
 import { Button } from "../ui/button";
 import { ActivityInnerWell, ActivityNestedCard, ActivityRowTrigger } from "./ActivityPrimitives";
 import { ChatMarkdownAssetImage } from "./ChatMarkdownMedia";
+import { unwrapCoopGatewayWorkEntry } from "./coopGatewayTool.logic";
 import {
   threadReadTargetId,
   threadReadTargetTitle,
@@ -67,9 +68,10 @@ type ThreadReadStatus = (typeof THREAD_READ_STATUSES)[number];
 // The label arrives resolved (or still English), so its status is found by resolving each one.
 function threadReadStatus(
   label: string,
-  entry: TimelineWorkEntry,
+  rawEntry: TimelineWorkEntry,
   resolve: MessageResolver,
 ): ThreadReadStatus | null {
+  const entry = unwrapCoopGatewayWorkEntry(rawEntry);
   const payload = entry.structuredPayload;
   if (payload?.type !== "dynamic_tool") return null;
   if (coopToolResultIndicatesFailure(payload.output)) return "failed";
@@ -408,11 +410,12 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
     );
   }
 
-  const baseLabel = displayLabel ?? workEntryDisplayLabel(workEntry, workspaceRoot, m);
-  const threadLabel = threadReadLabel(baseLabel, workEntry, threadTarget, m);
-  const viewedImagePath = workEntryViewedImagePath(workEntry);
+  const normalizedWorkEntry = unwrapCoopGatewayWorkEntry(workEntry);
+  const baseLabel = displayLabel ?? workEntryDisplayLabel(normalizedWorkEntry, workspaceRoot, m);
+  const threadLabel = threadReadLabel(baseLabel, normalizedWorkEntry, threadTarget, m);
+  const viewedImagePath = workEntryViewedImagePath(normalizedWorkEntry);
 
-  if (toolGroupAction(workEntry) === "read" && !viewedImagePath && !threadLabel) {
+  if (toolGroupAction(normalizedWorkEntry) === "read" && !viewedImagePath && !threadLabel) {
     return (
       <TimelineFileReadEntryRow
         workEntry={workEntry}

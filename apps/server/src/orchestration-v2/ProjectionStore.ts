@@ -134,7 +134,7 @@ import {
   type ThreadHistoryPrefix,
 } from "./threadHistoryPaging.ts";
 
-export class ProjectionStoreApplyEventError extends Schema.TaggedError<ProjectionStoreApplyEventError>()(
+class ProjectionStoreApplyEventError extends Schema.TaggedError<ProjectionStoreApplyEventError>()(
   "ProjectionStoreApplyEventError",
   {
     eventType: Schema.String,
@@ -146,7 +146,7 @@ export class ProjectionStoreApplyEventError extends Schema.TaggedError<Projectio
   }
 }
 
-export class ProjectionStoreSetupError extends Schema.TaggedError<ProjectionStoreSetupError>()(
+class ProjectionStoreSetupError extends Schema.TaggedError<ProjectionStoreSetupError>()(
   "ProjectionStoreSetupError",
   {
     cause: Schema.optional(Schema.Defect()),
@@ -944,6 +944,34 @@ function upsertById<T extends { readonly id: string }>(items: ReadonlyArray<T>, 
   return updated;
 }
 
+class IndexedCollection<T extends { readonly id: string }> {
+  readonly items: Array<T>;
+  private readonly indexById: Map<string, number>;
+
+  constructor(source: ReadonlyArray<T>) {
+    this.items = [...source];
+    this.indexById = new Map();
+    for (let i = 0; i < source.length; i += 1) {
+      this.indexById.set(source[i]!.id, i);
+    }
+  }
+
+  get(id: string): T | undefined {
+    const idx = this.indexById.get(id);
+    return idx === undefined ? undefined : this.items[idx];
+  }
+
+  upsert(next: T): void {
+    const idx = this.indexById.get(next.id);
+    if (idx === undefined) {
+      this.indexById.set(next.id, this.items.length);
+      this.items.push(next);
+    } else {
+      this.items[idx] = next;
+    }
+  }
+}
+
 /** Adapters resend whole rosters without runs, so a task keeps the run it first appeared under. */
 function attributePendingBackgroundTasks(
   next: OrchestrationV2ProviderThread,
@@ -1219,6 +1247,233 @@ export function applyToProjection(
         contextTransfers: upsertById(base.contextTransfers, event.payload),
       };
   }
+}
+
+export function applyEventsToProjection(
+  projection: OrchestrationV2ThreadProjection,
+  events: ReadonlyArray<OrchestrationV2DomainEvent>,
+): OrchestrationV2ThreadProjection {
+  if (events.length === 0) return projection;
+  if (events.length === 1) return applyToProjection(projection, events[0]!);
+
+  let thread = projection.thread;
+  let updatedAt = projection.updatedAt;
+  let recomputeVisibleTurnItems = false;
+
+  let runs: IndexedCollection<OrchestrationV2Run> | undefined;
+  let attempts: IndexedCollection<OrchestrationV2ThreadProjection["attempts"][number]> | undefined;
+  let nodes: IndexedCollection<OrchestrationV2ExecutionNode> | undefined;
+  let subagents: IndexedCollection<OrchestrationV2Subagent> | undefined;
+  let providerSessions:
+    | Array<OrchestrationV2ThreadProjection["providerSessions"][number]>
+    | undefined;
+  let providerThreads: IndexedCollection<OrchestrationV2ProviderThread> | undefined;
+  let providerTurns: IndexedCollection<OrchestrationV2ProviderTurn> | undefined;
+  let runtimeRequests: IndexedCollection<OrchestrationV2RuntimeRequest> | undefined;
+  let messages: IndexedCollection<OrchestrationV2ConversationMessage> | undefined;
+  let plans: IndexedCollection<OrchestrationV2PlanArtifact> | undefined;
+  let turnItems: IndexedCollection<OrchestrationV2TurnItem> | undefined;
+  let checkpointScopes: IndexedCollection<OrchestrationV2CheckpointScope> | undefined;
+  let checkpoints: IndexedCollection<OrchestrationV2Checkpoint> | undefined;
+  let contextHandoffs:
+    | IndexedCollection<OrchestrationV2ThreadProjection["contextHandoffs"][number]>
+    | undefined;
+  let contextTransfers: IndexedCollection<OrchestrationV2ContextTransfer> | undefined;
+
+  const touchBase = (occurredAt: OrchestrationV2DomainEvent["occurredAt"]) => {
+    thread = { ...thread, updatedAt: occurredAt };
+    updatedAt = occurredAt;
+  };
+
+  for (const event of events) {
+    switch (event.type) {
+      case "thread.pull-request-link-updated":
+        thread = applyThreadPullRequestLinkUpdate(thread, event.payload);
+        break;
+      case "thread.created":
+      case "thread.archived":
+      case "thread.unarchived":
+      case "thread.deleted":
+      case "thread.settled":
+      case "thread.unsettled":
+      case "thread.snoozed":
+      case "thread.unsnoozed":
+      case "thread.auto-settle-set":
+      case "thread.pinned":
+      case "thread.unpinned":
+      case "thread.pin-reordered":
+      case "thread.metadata-updated":
+      case "thread.runtime-mode-updated":
+      case "thread.interaction-mode-updated":
+      case "thread.model-selection-updated":
+      case "thread.provider-switched":
+      case "thread.guest-share-updated":
+        thread = event.payload;
+        updatedAt = event.occurredAt;
+        break;
+      case "thread.active-reordered":
+      case "thread.tags-updated":
+      case "thread.pull-request-synced":
+      case "thread.issue-synced":
+        thread = event.payload;
+        updatedAt = event.payload.updatedAt;
+        break;
+      case "thread.visited":
+      case "thread.marked-unread":
+        thread = event.payload;
+        break;
+      case "thread.visit-recorded":
+        thread = applyOrchestrationV2ThreadVisit(thread, event.payload);
+        break;
+      case "run.created":
+      case "run.updated":
+        touchBase(event.occurredAt);
+        runs ??= new IndexedCollection(projection.runs);
+        runs.upsert(preserveRunRecordedFields(runs.get(event.payload.id), event.payload));
+        recomputeVisibleTurnItems = true;
+        break;
+      case "run.background-work-cancelled": {
+        touchBase(event.occurredAt);
+        runs ??= new IndexedCollection(projection.runs);
+        const cur = runs.get(event.payload.runId);
+        if (cur !== undefined) {
+          runs.upsert({
+            ...cur,
+            restartCancelledBackgroundWork: event.payload.restartCancelledBackgroundWork,
+          });
+        }
+        break;
+      }
+      case "run-attempt.created":
+      case "run-attempt.updated":
+        touchBase(event.occurredAt);
+        attempts ??= new IndexedCollection(projection.attempts);
+        attempts.upsert(event.payload);
+        recomputeVisibleTurnItems = true;
+        break;
+      case "node.updated":
+        touchBase(event.occurredAt);
+        nodes ??= new IndexedCollection(projection.nodes);
+        nodes.upsert(event.payload);
+        break;
+      case "subagent.updated":
+        touchBase(event.occurredAt);
+        subagents ??= new IndexedCollection(projection.subagents);
+        subagents.upsert(
+          preserveCompletionDelivery(subagents.get(event.payload.id), event.payload),
+        );
+        break;
+      case "provider-session.attached":
+      case "provider-session.updated":
+        touchBase(event.occurredAt);
+        providerSessions = upsertById(
+          providerSessions ?? projection.providerSessions,
+          event.payload,
+        );
+        break;
+      case "provider-session.detached":
+        touchBase(event.occurredAt);
+        providerSessions = (providerSessions ?? projection.providerSessions).filter(
+          (session) => session.id !== event.payload.providerSessionId,
+        );
+        break;
+      case "provider-thread.updated":
+        touchBase(event.occurredAt);
+        if (
+          event.payload.appThreadId === thread.id &&
+          !isQueuedProviderThreadPlaceholder(event.payload)
+        ) {
+          thread = { ...thread, activeProviderThreadId: event.payload.id };
+        }
+        providerThreads ??= new IndexedCollection(projection.providerThreads);
+        providerThreads.upsert(
+          attributePendingBackgroundTasks(
+            event.payload,
+            providerThreads.get(event.payload.id),
+            event.runId,
+          ),
+        );
+        break;
+      case "provider-turn.updated": {
+        touchBase(event.occurredAt);
+        providerTurns ??= new IndexedCollection(projection.providerTurns);
+        const cur = providerTurns.get(event.payload.id);
+        const tokenUsage = event.payload.tokenUsage ?? cur?.tokenUsage;
+        providerTurns.upsert({
+          ...event.payload,
+          ...(tokenUsage === undefined ? {} : { tokenUsage }),
+        });
+        break;
+      }
+      case "runtime-request.updated":
+        touchBase(event.occurredAt);
+        runtimeRequests ??= new IndexedCollection(projection.runtimeRequests);
+        runtimeRequests.upsert(event.payload);
+        break;
+      case "message.updated":
+        touchBase(event.occurredAt);
+        messages ??= new IndexedCollection(projection.messages);
+        messages.upsert(event.payload);
+        break;
+      case "turn-item.updated":
+        touchBase(event.occurredAt);
+        turnItems ??= new IndexedCollection(projection.turnItems);
+        turnItems.upsert(event.payload);
+        recomputeVisibleTurnItems = true;
+        break;
+      case "plan.updated":
+        touchBase(event.occurredAt);
+        plans ??= new IndexedCollection(projection.plans);
+        plans.upsert(event.payload);
+        break;
+      case "checkpoint-scope.created":
+        touchBase(event.occurredAt);
+        checkpointScopes ??= new IndexedCollection(projection.checkpointScopes);
+        checkpointScopes.upsert(event.payload);
+        break;
+      case "checkpoint.captured":
+        touchBase(event.occurredAt);
+        checkpoints ??= new IndexedCollection(projection.checkpoints);
+        checkpoints.upsert(event.payload);
+        break;
+      case "checkpoint.rollback-requested":
+        touchBase(event.occurredAt);
+        break;
+      case "context-handoff.updated":
+        touchBase(event.occurredAt);
+        contextHandoffs ??= new IndexedCollection(projection.contextHandoffs);
+        contextHandoffs.upsert(event.payload);
+        break;
+      case "context-transfer.created":
+      case "context-transfer.updated":
+        touchBase(event.occurredAt);
+        contextTransfers ??= new IndexedCollection(projection.contextTransfers);
+        contextTransfers.upsert(event.payload);
+        break;
+    }
+  }
+
+  const next: OrchestrationV2ThreadProjection = {
+    ...projection,
+    thread,
+    updatedAt,
+    ...(runs === undefined ? {} : { runs: runs.items }),
+    ...(attempts === undefined ? {} : { attempts: attempts.items }),
+    ...(nodes === undefined ? {} : { nodes: nodes.items }),
+    ...(subagents === undefined ? {} : { subagents: subagents.items }),
+    ...(providerSessions === undefined ? {} : { providerSessions }),
+    ...(providerThreads === undefined ? {} : { providerThreads: providerThreads.items }),
+    ...(providerTurns === undefined ? {} : { providerTurns: providerTurns.items }),
+    ...(runtimeRequests === undefined ? {} : { runtimeRequests: runtimeRequests.items }),
+    ...(messages === undefined ? {} : { messages: messages.items }),
+    ...(plans === undefined ? {} : { plans: plans.items }),
+    ...(turnItems === undefined ? {} : { turnItems: turnItems.items }),
+    ...(checkpointScopes === undefined ? {} : { checkpointScopes: checkpointScopes.items }),
+    ...(checkpoints === undefined ? {} : { checkpoints: checkpoints.items }),
+    ...(contextHandoffs === undefined ? {} : { contextHandoffs: contextHandoffs.items }),
+    ...(contextTransfers === undefined ? {} : { contextTransfers: contextTransfers.items }),
+  };
+  return recomputeVisibleTurnItems ? withLocalVisibleTurnItems(next) : next;
 }
 
 type PayloadRow = {
@@ -5158,7 +5413,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     WHERE source_thread_id = child.thread_id
                       AND target_thread_id = json_extract(child.payload_json, '$.lineage.parentThreadId')
                       AND type = 'subagent_result'
-                  )))
+                  )) OR EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runtime_requests AS req
+                    WHERE req.thread_id = child.thread_id
+                      AND req.status = 'pending'
+                      AND json_extract(req.payload_json, '$.kind') = 'user_input'
+                      AND json_extract(req.payload_json, '$.responseCapability.type') = 'message'
+                  ))
               `;
             case "restart-continuations":
               return sql`

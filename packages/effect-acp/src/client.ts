@@ -123,6 +123,9 @@ export class AcpClient extends Context.Service<
       readonly setSessionModel: (
         payload: AcpSchema.SetSessionModelRequest,
       ) => Effect.Effect<AcpSchema.SetSessionModelResponse, AcpError.AcpError>;
+      readonly unstableSetSessionModel: (
+        payload: AcpSchema.SetSessionModelRequest,
+      ) => Effect.Effect<AcpSchema.SetSessionModelResponse, AcpError.AcpError>;
       /**
        * Selects a session mode on ACP v1 agents, which predate mode config
        * options. ACP v2 fails with method-not-found; use `setSessionConfigOption`.
@@ -371,6 +374,22 @@ function normalizeConfigOptions(
   });
 }
 
+function normalizeCompatConfigOptions(
+  options:
+    | ReadonlyArray<AcpSchemaV1.SessionConfigOption | AcpSchemaV2.SessionConfigOption>
+    | null
+    | undefined,
+): ReadonlyArray<AcpSchema.SessionConfigOption> | null | undefined {
+  if (options == null) return options;
+  return options.flatMap((option) => {
+    if ("configId" in option) {
+      const normalized = normalizeConfigOption(option);
+      return normalized === undefined ? [] : [normalized];
+    }
+    return [option as AcpSchema.SessionConfigOption];
+  });
+}
+
 function normalizeSessionUpdate(
   notification: AcpSchemaV2.UpdateSessionNotification,
 ): AcpSchema.SessionNotification {
@@ -379,6 +398,10 @@ function normalizeSessionUpdate(
     sessionId: notification.sessionId,
     ...(notification._meta === undefined ? {} : { _meta: notification._meta }),
   };
+
+  if ((update.sessionUpdate as string) === "plan") {
+    return { ...base, update } as unknown as AcpSchema.SessionNotification;
+  }
 
   switch (update.sessionUpdate) {
     case "user_message_chunk":
@@ -1235,10 +1258,31 @@ export const make = Effect.fn("effect-acp/AcpClient.make")(function* (
           ? callRpc(
               AcpRpcs.V1_AGENT_METHODS.session_set_model,
               rpc[AcpRpcs.V1_AGENT_METHODS.session_set_model](payload),
+            ).pipe(
+              Effect.map((response) => {
+                const configOptions = normalizeCompatConfigOptions(response.configOptions);
+                return {
+                  ...(response._meta === undefined ? {} : { _meta: response._meta }),
+                  ...(configOptions === undefined ? {} : { configOptions }),
+                };
+              }),
             )
           : Effect.fail(
               AcpError.AcpRequestError.methodNotFound(AcpRpcs.V1_AGENT_METHODS.session_set_model),
             ),
+      unstableSetSessionModel: (payload) =>
+        callRpc(
+          AcpRpcs.V1_AGENT_METHODS.unstable_session_set_model,
+          rpc[AcpRpcs.V1_AGENT_METHODS.unstable_session_set_model](payload),
+        ).pipe(
+          Effect.map((response) => {
+            const configOptions = normalizeCompatConfigOptions(response.configOptions);
+            return {
+              ...(response._meta === undefined ? {} : { _meta: response._meta }),
+              ...(configOptions === undefined ? {} : { configOptions }),
+            };
+          }),
+        ),
       setSessionMode: (payload) =>
         negotiatedProtocolGeneration === 1
           ? callRpc(

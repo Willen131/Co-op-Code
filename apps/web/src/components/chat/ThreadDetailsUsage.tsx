@@ -2,7 +2,12 @@ import type {
   ThreadStructure,
   ThreadStructureVisibleTurnItem,
 } from "@coop-code/client-runtime/state/shell";
-import { contextConnectors, contextOutputs, contextSpace } from "./threadDetailsContext.logic";
+import {
+  contextConnectors,
+  contextOutputs,
+  resolveThreadContextBudget,
+  resolveThreadPresetMaxContextTokens,
+} from "./threadDetailsContext.logic";
 import { BookOpenIcon, FileTextIcon, PlugIcon } from "lucide-react";
 import type {
   EnvironmentId,
@@ -34,6 +39,8 @@ export interface ThreadDetailsUsageInput {
   readonly turnItems?: ReadonlyArray<ThreadStructureVisibleTurnItem> | undefined;
   readonly modelConfig?: { readonly maxContextTokens?: number | undefined } | null | undefined;
   readonly skills?: ReadonlyArray<ServerProviderSkill> | undefined;
+  readonly threadTags?: ReadonlyArray<string> | undefined;
+  readonly presetMaxContextTokens?: number | null | undefined;
   readonly onCompactContext?: (() => void) | undefined;
   readonly compactDisabled?: boolean | undefined;
   readonly threadRef?: ScopedThreadRef | null | undefined;
@@ -89,15 +96,24 @@ export function ThreadDetailsContext({
         ? `${(value / 1e3).toFixed(1).replace(/\.0$/, "")}k`
         : String(Math.round(value));
 
-  const maxTokens = usage?.maxTokens ?? d?.modelConfig?.maxContextTokens ?? 0;
+  const modelMaxTokens = usage?.maxTokens ?? d?.modelConfig?.maxContextTokens ?? 0;
   const used = usage?.usedTokens;
-  const compactAt =
+  const rawCompactAt =
     usage?.compactsAutomatically === false ? null : (usage?.autoCompactThreshold ?? null);
-  const totalUsed = used ?? 0;
-  const space = contextSpace(totalUsed, maxTokens, compactAt);
-  const usedPct = maxTokens ? Math.min(100, Math.round((100 * totalUsed) / maxTokens)) : 0;
+  const presetMaxContextTokens =
+    d?.presetMaxContextTokens ?? resolveThreadPresetMaxContextTokens(d?.threadTags);
+  const budget = resolveThreadContextBudget({
+    usedTokens: used,
+    modelMaxTokens,
+    presetMaxContextTokens,
+    autoCompactThreshold: rawCompactAt,
+  });
+  const maxTokens = budget.effectiveMaxTokens;
+  const compactAt = budget.effectiveCompactAt;
+  const space = budget.space;
+  const usedPct = budget.usedPercent;
   const formatPct = (value: number) =>
-    maxTokens ? ((100 * value) / maxTokens).toFixed(1) + "%" : "–";
+    maxTokens ? Math.min(100, (100 * value) / maxTokens).toFixed(1) + "%" : "–";
   const rows: ContextSegment[] =
     used == null
       ? []
@@ -219,6 +235,18 @@ export function ThreadDetailsContext({
               </div>
             ))}
           </div>
+          {budget.usesPresetCap && budget.presetCap !== null ? (
+            <span className="text-2xs tabular-nums text-muted-foreground">
+              {budget.modelMaxTokens > 0
+                ? gt("Preset cap {presetCap} · Model window {modelWindow}", {
+                    presetCap: formatTokens(budget.presetCap),
+                    modelWindow: formatTokens(budget.modelMaxTokens),
+                  })
+                : gt("Preset cap {presetCap}", {
+                    presetCap: formatTokens(budget.presetCap),
+                  })}
+            </span>
+          ) : null}
           {lastTurnUsage.length > 0 ? (
             <div className="grid gap-1 border-t border-border/60 pt-2">
               <span className="font-medium">{gt("Last turn")}</span>

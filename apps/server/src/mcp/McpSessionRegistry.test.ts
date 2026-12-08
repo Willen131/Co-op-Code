@@ -261,3 +261,62 @@ it.effect.each(["provider-session", "thread", "all"] as const)(
       expect(yield* registry.resolve(token)).toBeUndefined();
     }),
 );
+
+it.effect("defaults mountedProfile to smart_tiered and forces readonly_leaf on readOnly", () =>
+  Effect.gen(function* () {
+    const registry = yield* makeRegistry(() => 1_000);
+    const defaultIssued = yield* registry.issue({
+      threadId: ThreadId.make("thread-default-profile"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      capabilities: new Set(["preview", "device"]),
+    });
+    expect(defaultIssued.config.mountedProfile).toEqual({
+      tier: "smart_tiered",
+      prewarmedGroups: [],
+    });
+    expect(defaultIssued.config.readOnly).toBe(false);
+    const defaultToken = defaultIssued.config.authorizationHeader.replace(/^Bearer\s+/, "");
+    const defaultScope = yield* registry.resolve(defaultToken);
+    expect(defaultScope?.thread.mountedProfile).toEqual({
+      tier: "smart_tiered",
+      prewarmedGroups: [],
+    });
+    expect(defaultScope?.thread.readOnly).toBe(false);
+
+    const prewarmedIssued = yield* registry.issue({
+      threadId: ThreadId.make("thread-prewarmed-profile"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      capabilities: new Set(["preview"]),
+      mountedProfile: { tier: "smart_tiered", prewarmedGroups: ["browser", "preview"] },
+    });
+    expect(prewarmedIssued.config.mountedProfile).toEqual({
+      tier: "smart_tiered",
+      prewarmedGroups: ["browser", "preview"],
+    });
+
+    const readOnlyIssued = yield* registry.issue({
+      threadId: ThreadId.make("thread-readonly-leaf"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      capabilities: new Set(["preview", "device"]),
+      mountedProfile: { tier: "full_eager", prewarmedGroups: ["browser", "devices"] },
+      readOnly: true,
+    });
+    expect(readOnlyIssued.config.readOnly).toBe(true);
+    expect(readOnlyIssued.config.mountedProfile).toEqual({
+      tier: "readonly_leaf",
+      prewarmedGroups: [],
+    });
+    expect(readOnlyIssued.config.browserToolsAvailable).toBe(false);
+    expect(readOnlyIssued.config.capabilities?.has("preview")).toBe(false);
+    expect(readOnlyIssued.config.capabilities?.has("device")).toBe(false);
+    const readOnlyToken = readOnlyIssued.config.authorizationHeader.replace(/^Bearer\s+/, "");
+    const readOnlyScope = yield* registry.resolve(readOnlyToken);
+    expect(readOnlyScope?.thread.readOnly).toBe(true);
+    expect(readOnlyScope?.thread.mountedProfile).toEqual({
+      tier: "readonly_leaf",
+      prewarmedGroups: [],
+    });
+    expect(readOnlyScope?.capabilities.has("preview")).toBe(false);
+    expect(readOnlyScope?.capabilities.has("device")).toBe(false);
+  }),
+);

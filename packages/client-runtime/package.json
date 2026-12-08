@@ -155,6 +155,10 @@
       "types": "./src/operations/index.ts",
       "default": "./src/operations/index.ts"
     },
+    "./operations/commands": {
+      "types": "./src/operations/commands.ts",
+      "default": "./src/operations/commands.ts"
+    },
     "./operations/projects": {
       "types": "./src/operations/projects.ts",
       "default": "./src/operations/projects.ts"

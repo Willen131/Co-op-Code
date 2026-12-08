@@ -17,7 +17,7 @@ const secretStoreErrorContext = {
   cause: Schema.Defect(),
 };
 
-export class SecretStoreSecureError extends Schema.TaggedError<SecretStoreSecureError>()(
+class SecretStoreSecureError extends Schema.TaggedError<SecretStoreSecureError>()(
   "SecretStoreSecureError",
   {
     ...secretStoreErrorContext,
@@ -50,7 +50,7 @@ export class SecretStoreReadError extends Schema.TaggedError<SecretStoreReadErro
   }
 }
 
-export class SecretStoreTemporaryPathError extends Schema.TaggedError<SecretStoreTemporaryPathError>()(
+class SecretStoreTemporaryPathError extends Schema.TaggedError<SecretStoreTemporaryPathError>()(
   "SecretStoreTemporaryPathError",
   {
     ...secretStoreErrorContext,
@@ -72,7 +72,7 @@ export class SecretStorePersistError extends Schema.TaggedError<SecretStorePersi
   }
 }
 
-export class SecretStoreRandomGenerationError extends Schema.TaggedError<SecretStoreRandomGenerationError>()(
+class SecretStoreRandomGenerationError extends Schema.TaggedError<SecretStoreRandomGenerationError>()(
   "SecretStoreRandomGenerationError",
   {
     ...secretStoreErrorContext,
@@ -83,7 +83,7 @@ export class SecretStoreRandomGenerationError extends Schema.TaggedError<SecretS
   }
 }
 
-export class SecretStoreConcurrentReadError extends Schema.TaggedError<SecretStoreConcurrentReadError>()(
+class SecretStoreConcurrentReadError extends Schema.TaggedError<SecretStoreConcurrentReadError>()(
   "SecretStoreConcurrentReadError",
   {
     resource: Schema.String,
@@ -94,7 +94,7 @@ export class SecretStoreConcurrentReadError extends Schema.TaggedError<SecretSto
   }
 }
 
-export class SecretStoreRemoveError extends Schema.TaggedError<SecretStoreRemoveError>()(
+class SecretStoreRemoveError extends Schema.TaggedError<SecretStoreRemoveError>()(
   "SecretStoreRemoveError",
   {
     ...secretStoreErrorContext,
@@ -157,9 +157,9 @@ export const make = Effect.gen(function* () {
     ),
   );
 
-  // Some names carry text from outside the server; one with a separator would leave the directory.
+  // Some names carry text from outside the server; allow only safe single-segment filenames.
   const resolveSecretPath = (name: string): Effect.Effect<string, SecretStoreNameError> =>
-    /[/\\\0]/.test(name)
+    !/^[A-Za-z0-9._-]+$/.test(name) || name === "." || name === ".."
       ? Effect.fail(new SecretStoreNameError({ resource: `secret ${JSON.stringify(name)}` }))
       : Effect.succeed(path.join(serverConfig.secretsDir, `${name}.bin`));
   const emptySecretRepair = yield* Semaphore.make(1);

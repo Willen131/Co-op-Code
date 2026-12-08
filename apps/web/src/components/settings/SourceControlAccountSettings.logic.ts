@@ -1,9 +1,9 @@
 import type { SourceControlProviderAuth } from "@coop-code/contracts";
 import type { HostCredentialSettings } from "@coop-code/client-runtime/source-control-clients";
 
-export type DiscoveredAccount = NonNullable<SourceControlProviderAuth["accounts"]>[number];
+type DiscoveredAccount = NonNullable<SourceControlProviderAuth["accounts"]>[number];
 
-export interface HostAccountGroup {
+interface HostAccountGroup {
   readonly host: string;
   readonly activeAccount: string | null;
   readonly selectable: ReadonlyArray<string>;

@@ -88,18 +88,45 @@ function forEachMentionMatch(
   });
 }
 
+function excludeOverlappingRanges<T extends { readonly start: number; readonly end: number }>(
+  sortedItems: ReadonlyArray<T>,
+  sortedExcluded: ReadonlyArray<{ readonly start: number; readonly end: number }>,
+): T[] {
+  if (sortedItems.length === 0 || sortedExcluded.length === 0) return sortedItems.slice();
+  const result: T[] = [];
+  let excludedIndex = 0;
+  for (const item of sortedItems) {
+    while (
+      excludedIndex < sortedExcluded.length &&
+      sortedExcluded[excludedIndex]!.end <= item.start
+    ) {
+      excludedIndex += 1;
+    }
+    const current = sortedExcluded[excludedIndex];
+    if (current === undefined || current.start >= item.end) {
+      result.push(item);
+    }
+  }
+  return result;
+}
+
 // Like `$skill`, a typed reference waits for whitespace so `gpt-6` cannot chip while typing `gpt-6.1`.
 function collectModelTokens(text: string, inlineTokens: ReadonlyArray<ComposerInlineToken>) {
   const mentions = collectComposerModelMentions(text).filter((mention) =>
     /\s/.test(text[mention.end] ?? ""),
   );
   if (mentions.length === 0) return [];
-  const taken = [...inlineTokens, ...composerMathRanges(text)];
-  return mentions
-    .filter(
-      (mention) => !taken.some((range) => mention.start < range.end && mention.end > range.start),
-    )
-    .map((mention) => ({ ...mention, type: "model" as const }));
+  const mathRanges = composerMathRanges(text);
+  const taken =
+    mathRanges.length === 0
+      ? inlineTokens
+      : inlineTokens.length === 0
+        ? mathRanges
+        : [...inlineTokens, ...mathRanges].sort((left, right) => left.start - right.start);
+  return excludeOverlappingRanges(mentions, taken).map((mention) => ({
+    ...mention,
+    type: "model" as const,
+  }));
 }
 
 export function collectComposerPromptInlineTokens(text: string) {
@@ -117,13 +144,10 @@ export function collectComposerPromptInlineTokens(text: string) {
   const links = [
     ...citations.map((match) => ({ ...match, type: "citation" as const })),
     ...references.map((match) => ({ ...match, type: "context-reference" as const })),
-  ];
-  return [
-    ...tokens.filter(
-      (token) => !links.some((link) => token.start < link.end && token.end > link.start),
-    ),
-    ...links,
   ].sort((left, right) => left.start - right.start);
+  return [...excludeOverlappingRanges(tokens, links), ...links].sort(
+    (left, right) => left.start - right.start,
+  );
 }
 
 function splitPromptTextIntoComposerSegments(text: string): ComposerPromptSegment[] {

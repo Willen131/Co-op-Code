@@ -87,6 +87,35 @@ describe("nativeChildWork.logic", () => {
     ]);
   });
 
+  it("pairs interleaved explicit toolCallId, ERROR_MESSAGE, and FIFO results without double-matching", () => {
+    const timeline = buildNativeChildTimeline(
+      makeChild([
+        makeStep({
+          index: 1,
+          type: "PLANNER_RESPONSE",
+          toolCalls: [
+            { id: "c1", name: "read_file", input: '{"Path":"a.ts"}' },
+            { id: "c2", name: "read_file", input: '{"Path":"b.ts"}' },
+            { id: "c3", name: "read_file", input: '{"Path":"c.ts"}' },
+          ],
+        }),
+        makeStep({ index: 2, type: "ERROR_MESSAGE", toolCallId: "c2", error: "permission denied" }),
+        makeStep({ index: 3, type: "GENERIC", text: "content A" }),
+        makeStep({ index: 4, type: "GENERIC", toolCallId: "c1", text: "late duplicate" }),
+        makeStep({ index: 5, type: "GENERIC", text: "content C" }),
+      ]),
+    );
+    expect(timeline.map((item) => item.kind)).toEqual(["tool-group", "unattributed"]);
+    const group = timeline[0];
+    expect(group?.kind).toBe("tool-group");
+    if (group?.kind !== "tool-group") return;
+    expect(group.calls.map((call) => [call.id, call.resultText, call.resultError])).toEqual([
+      ["c1", "content A", null],
+      ["c2", null, "permission denied"],
+      ["c3", "content C", null],
+    ]);
+  });
+
   it("emits excess, conflicting, or cross-turn results as unattributed without mispairing", () => {
     const timeline = buildNativeChildTimeline(
       makeChild([

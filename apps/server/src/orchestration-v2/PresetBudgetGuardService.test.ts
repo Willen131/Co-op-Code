@@ -2,12 +2,16 @@ import { assert, describe, it, vi } from "@effect/vitest";
 import {
   EventId,
   formatMaxContextTokensThreadTag,
+  formatMaxToolCallsThreadTag,
   formatMaxTurnsFallbackThreadTag,
+  formatPresetThreadTag,
+  formatRelayOriginBaseCommitThreadTag,
   NodeId,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
@@ -15,6 +19,7 @@ import {
   RunAttemptId,
   RunId,
   THREAD_TAG_RELAY_NEEDED,
+  THREAD_TAG_TOOL_BUDGET_WRAP,
   ThreadId,
   TurnItemId,
 } from "@coop-code/contracts";
@@ -28,7 +33,6 @@ import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as PresetBudgetGuard from "./PresetBudgetGuardService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 
 const NOW = DateTime.makeUnsafe("2026-12-06T08:00:00Z");
 const PARENT_ID = ThreadId.make("thread:parent");
@@ -44,6 +48,7 @@ function makeProjection(options: {
   readonly tags: ReadonlyArray<string>;
   readonly usedTokens?: number;
   readonly completedTools: number;
+  readonly turnItems?: ReadonlyArray<Record<string, unknown>>;
 }): OrchestrationV2ThreadProjection {
   return {
     thread: {
@@ -80,14 +85,17 @@ function makeProjection(options: {
           : { tokenUsage: { usedTokens: options.usedTokens, updatedAt: "2026-12-06T08:00:00Z" } }),
       },
     ],
-    turnItems: Array.from({ length: options.completedTools }, (_, idx) => ({
-      id: TurnItemId.make(`item:tool-${idx + 1}`),
-      nodeId: NodeId.make(`node:tool-${idx + 1}`),
-      runId: RUN_ID,
-      type: "command_execution",
-      status: "completed",
-      input: "rg foo",
-    })),
+    turnItems:
+      options.turnItems ??
+      Array.from({ length: options.completedTools }, (_, idx) => ({
+        id: TurnItemId.make(`item:tool-${idx + 1}`),
+        nodeId: NodeId.make(`node:tool-${idx + 1}`),
+        runId: RUN_ID,
+        ordinal: idx + 1,
+        type: "command_execution",
+        status: "completed",
+        input: `rg foo-${idx + 1}`,
+      })),
     nodes: [],
   } as unknown as OrchestrationV2ThreadProjection;
 }
@@ -111,7 +119,6 @@ describe("PresetBudgetGuardService", () => {
           completedTools: 0,
         });
         const dispatched: Array<OrchestrationV2ServerCommand> = [];
-        const interrupt = vi.fn(() => Effect.void);
         const prepareProviderHandoff = vi.fn(() =>
           Effect.succeed({
             summaryText: "Completed A; remaining B.",
@@ -134,9 +141,9 @@ describe("PresetBudgetGuardService", () => {
                 },
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: () => Effect.succeed(currentProjection.thread as never),
                 getThreadRecords: () => Effect.succeed(currentProjection as never),
               }),
-              Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({ interrupt }),
               Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({ prepareProviderHandoff }),
             ),
           ),
@@ -150,7 +157,6 @@ describe("PresetBudgetGuardService", () => {
           // 0 completed tools: must NOT trigger despite 96% token usage.
           yield* guard.handle(sampleEvent);
           assert.equal(dispatched.length, 0);
-          assert.equal(interrupt.mock.calls.length, 0);
 
           // 1 completed tool at 85%: idempotent soft steer + relay-needed tag.
           currentProjection = makeProjection({
@@ -170,17 +176,29 @@ describe("PresetBudgetGuardService", () => {
             ),
           );
 
-          // 100% cap: graceful interrupt + ContextHandoffService extraction + relay-needed tag.
+          // 100% cap: dispatches run.interrupt + ContextHandoffService extraction + relay-needed tag.
           currentProjection = makeProjection({
             tags: [formatMaxContextTokensThreadTag(100_000)],
             usedTokens: 100_000,
             completedTools: 2,
           });
           yield* guard.handle(sampleEvent);
-          assert.equal(interrupt.mock.calls.length, 1);
+          const interrupts = dispatched.filter((cmd) => cmd.type === "run.interrupt");
+          assert.equal(interrupts.length, 1);
+          assert.equal(interrupts[0]?.runId, RUN_ID);
           assert.equal(prepareProviderHandoff.mock.calls.length, 1);
           const latestHandoff = yield* guard.getLatestHandoff(CHILD_ID);
           assert.equal(latestHandoff?.summaryText, "Completed A; remaining B.");
+
+          // thread.deleted evicts cached handoff.
+          yield* guard.handle({
+            id: EventId.make("event:thread-deleted"),
+            type: "thread.deleted",
+            threadId: CHILD_ID,
+            occurredAt: NOW,
+            payload: currentProjection.thread as never,
+          });
+          assert.isUndefined(yield* guard.getLatestHandoff(CHILD_ID));
         }).pipe(Effect.provide(testLayer));
       }),
   );
@@ -192,7 +210,6 @@ describe("PresetBudgetGuardService", () => {
         completedTools: 3,
       });
       const dispatched: Array<OrchestrationV2ServerCommand> = [];
-      const interrupt = vi.fn(() => Effect.void);
       const testLayer = PresetBudgetGuard.layer.pipe(
         Layer.provide(
           Layer.mergeAll(
@@ -204,9 +221,9 @@ describe("PresetBudgetGuardService", () => {
               },
             }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: () => Effect.succeed(currentProjection.thread as never),
               getThreadRecords: () => Effect.succeed(currentProjection as never),
             }),
-            Layer.mock(ProviderTurnControlService.ProviderTurnControlServiceV2)({ interrupt }),
             Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
               prepareProviderHandoff: () =>
                 Effect.succeed({
@@ -226,7 +243,171 @@ describe("PresetBudgetGuardService", () => {
           completedTools: 5,
         });
         yield* guard.handle(sampleEvent);
-        assert.equal(interrupt.mock.calls.length, 1);
+        assert.equal(dispatched.filter((c) => c.type === "run.interrupt").length, 1);
+      }).pipe(Effect.provide(testLayer));
+    }),
+  );
+
+  it.effect("skips streaming text events and main threads without loading thread records", () =>
+    Effect.gen(function* () {
+      const getThread = vi.fn(() =>
+        Effect.succeed({
+          id: PARENT_ID,
+          lineage: { parentThreadId: null, rootThreadId: PARENT_ID, relationshipToParent: null },
+          archivedAt: null,
+          deletedAt: null,
+          tags: [],
+        } as never),
+      );
+      const getThreadRecords = vi.fn(() => Effect.die("unexpected getThreadRecords"));
+      const testLayer = PresetBudgetGuard.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.empty }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({ getThread, getThreadRecords }),
+            Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const guard = yield* PresetBudgetGuard.PresetBudgetGuardService;
+        yield* guard.handle({
+          id: EventId.make("event:streaming-text"),
+          type: "turn-item.updated",
+          threadId: CHILD_ID,
+          occurredAt: NOW,
+          payload: { type: "assistant_message", status: "running" } as never,
+        });
+        assert.equal(getThread.mock.calls.length, 0);
+        assert.equal(getThreadRecords.mock.calls.length, 0);
+
+        yield* guard.handle({ ...sampleEvent, threadId: PARENT_ID });
+        yield* guard.handle({ ...sampleEvent, threadId: PARENT_ID });
+        assert.equal(getThread.mock.calls.length, 1);
+        assert.equal(getThreadRecords.mock.calls.length, 0);
+      }).pipe(Effect.provide(testLayer));
+    }),
+  );
+
+  it.effect(
+    "enforces 85% tool-step wrap-up and 100% hard interrupt even when tokens are below cap",
+    () =>
+      Effect.gen(function* () {
+        const tags = [
+          formatPresetThreadTag("researcher"),
+          formatMaxContextTokensThreadTag(200_000),
+          formatMaxToolCallsThreadTag(10),
+          formatRelayOriginBaseCommitThreadTag("deadbeef1234"),
+        ];
+        let currentProjection = makeProjection({ tags, usedTokens: 15_000, completedTools: 9 });
+        const dispatched: Array<OrchestrationV2ServerCommand> = [];
+        const prepareProviderHandoff = vi.fn(
+          (
+            _input: Parameters<
+              ContextHandoffService.ContextHandoffServiceV2["Service"]["prepareProviderHandoff"]
+            >[0],
+          ) => Effect.succeed({ summaryText: "Tool cap handoff" } as OrchestrationV2ContextHandoff),
+        );
+        const testLayer = PresetBudgetGuard.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.mock(Orchestrator.OrchestratorV2)({
+                streamDomainEvents: Stream.empty,
+                dispatch: (cmd) => {
+                  dispatched.push(cmd);
+                  return Effect.succeed({ sequence: 1, storedEvents: [] });
+                },
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: () => Effect.succeed(currentProjection.thread as never),
+                getThreadRecords: () => Effect.succeed(currentProjection as never),
+              }),
+              Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({ prepareProviderHandoff }),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const guard = yield* PresetBudgetGuard.PresetBudgetGuardService;
+          yield* guard.handle(sampleEvent);
+          assert.isTrue(
+            dispatched.some(
+              (cmd) =>
+                cmd.type === "thread.tag.set" &&
+                cmd.tag === THREAD_TAG_TOOL_BUDGET_WRAP &&
+                cmd.tagged,
+            ),
+          );
+          const steer = dispatched.find((cmd) => cmd.type === "message.dispatch");
+          assert.include(steer?.text ?? "", "[BUDGET WRAP-UP]");
+
+          currentProjection = makeProjection({ tags, usedTokens: 18_000, completedTools: 10 });
+          yield* guard.handle(sampleEvent);
+          const interrupt = dispatched.find((cmd) => cmd.type === "run.interrupt");
+          assert.equal(interrupt?.reason, "Tool step budget hard limit reached.");
+          assert.equal(
+            prepareProviderHandoff.mock.calls[0]?.[0]?.relayOriginBaseCommit,
+            "deadbeef1234",
+          );
+        }).pipe(Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect("interrupts immediately on 3 consecutive identical tool calls", () =>
+    Effect.gen(function* () {
+      const repeatedItems = [1, 2, 3].map((idx) => ({
+        id: TurnItemId.make(`item:loop-${idx}`),
+        nodeId: NodeId.make(`node:loop-${idx}`),
+        runId: RUN_ID,
+        ordinal: idx,
+        type: "dynamic_tool",
+        status: "completed",
+        toolName: "read_file",
+        input: { path: "src/same.ts", startLine: 1 },
+      }));
+      assert.isTrue(
+        PresetBudgetGuard.detectRepeatedToolCallLoop(
+          repeatedItems as unknown as ReadonlyArray<OrchestrationV2TurnItem>,
+        ),
+      );
+      assert.isFalse(
+        PresetBudgetGuard.detectRepeatedToolCallLoop(
+          repeatedItems.slice(0, 2) as unknown as ReadonlyArray<OrchestrationV2TurnItem>,
+        ),
+      );
+
+      const currentProjection = makeProjection({
+        tags: [formatPresetThreadTag("researcher")],
+        usedTokens: 5_000,
+        completedTools: 3,
+        turnItems: repeatedItems,
+      });
+      const dispatched: Array<OrchestrationV2ServerCommand> = [];
+      const testLayer = PresetBudgetGuard.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(Orchestrator.OrchestratorV2)({
+              streamDomainEvents: Stream.empty,
+              dispatch: (cmd) => {
+                dispatched.push(cmd);
+                return Effect.succeed({ sequence: 1, storedEvents: [] });
+              },
+            }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: () => Effect.succeed(currentProjection.thread as never),
+              getThreadRecords: () => Effect.succeed(currentProjection as never),
+            }),
+            Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
+              prepareProviderHandoff: () =>
+                Effect.succeed({ summaryText: "Loop handoff" } as OrchestrationV2ContextHandoff),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const guard = yield* PresetBudgetGuard.PresetBudgetGuardService;
+        yield* guard.handle(sampleEvent);
+        const interrupt = dispatched.find((cmd) => cmd.type === "run.interrupt");
+        assert.equal(interrupt?.reason, "Repeated identical tool call loop detected.");
       }).pipe(Effect.provide(testLayer));
     }),
   );

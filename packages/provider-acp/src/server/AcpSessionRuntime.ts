@@ -1040,7 +1040,10 @@ const terminateWindowsProcessTreeWithTaskkill = (
     Effect.gen(function* () {
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const taskkill = yield* spawner.spawn(
-        ChildProcess.make("taskkill", ["/PID", String(pid), "/T", "/F"]),
+        ChildProcess.make("taskkill", ["/PID", String(pid), "/T", "/F"], {
+          stdin: "ignore",
+          windowsHide: true,
+        }),
       );
       const outputFiber = yield* Stream.decodeText(taskkill.all).pipe(
         Stream.mkString,
@@ -1517,6 +1520,7 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
           ? {}
           : { detached: options.ownDetachedProcessGroup && hostPlatform !== "win32" }),
         shell: containedSpawnCommand.shell,
+        windowsHide: true,
       }),
     )
     .pipe(
@@ -1691,6 +1695,22 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
       runtimeScope,
       Effect.uninterruptible(forceTerminateOwnedProcessGroup).pipe(
         Effect.ignoreCause({ log: true }),
+      ),
+    );
+  } else if (hostPlatform === "win32") {
+    yield* Scope.addFinalizer(
+      runtimeScope,
+      child.isRunning.pipe(
+        Effect.flatMap((running) =>
+          running
+            ? terminateWindowsProcessTreeWithTaskkill(Number(child.pid)).pipe(
+                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                Effect.timeoutOption("3 seconds"),
+                Effect.asVoid,
+              )
+            : Effect.void,
+        ),
+        Effect.ignore,
       ),
     );
   }
@@ -2963,6 +2983,21 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             "session/set_model",
             payload,
             acp.agent.setSessionModel(payload),
+          ).pipe(
+            Effect.catchIf(
+              (error) => error._tag === "AcpRequestError" && error.code === -32601,
+              () =>
+                runLoggedSessionWrite(
+                  "unstable_setSessionModel",
+                  payload,
+                  acp.agent.unstableSetSessionModel(payload),
+                ),
+            ),
+            Effect.tap((response) =>
+              response.configOptions != null
+                ? updateConfigOptions({ configOptions: response.configOptions })
+                : Effect.void,
+            ),
           );
         }),
       ),
@@ -3074,11 +3109,10 @@ const handleSessionUpdate =
             lastEmittedDetailLength: tracked?.lastEmittedDetailLength,
             skippedSinceEmit: tracked?.skippedSinceEmit ?? 0,
           });
-          const next = new Map(current);
           if (nextToolCall.status === "completed" || nextToolCall.status === "failed") {
-            next.delete(nextToolCall.toolCallId);
+            current.delete(nextToolCall.toolCallId);
           } else {
-            next.set(nextToolCall.toolCallId, {
+            current.set(nextToolCall.toolCallId, {
               state: nextToolCall,
               lastEmittedDetailLength: decision.emit
                 ? toolCallProgressLength(nextToolCall)
@@ -3086,7 +3120,10 @@ const handleSessionUpdate =
               skippedSinceEmit: decision.skippedSinceEmit,
             });
           }
-          return [{ merged: nextToolCall, decision, active: tracked !== undefined }, next] as const;
+          return [
+            { merged: nextToolCall, decision, active: tracked !== undefined },
+            current,
+          ] as const;
         });
         if (!decision.emit) {
           continue;

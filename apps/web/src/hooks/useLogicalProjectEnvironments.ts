@@ -41,6 +41,15 @@ export function useLogicalProjectEnvironments(
     });
   };
   if (scratchDraft) {
+    const projectsByEnvironmentId = new Map<EnvironmentId, EnvironmentProject[]>();
+    for (const project of allProjects) {
+      const bucket = projectsByEnvironmentId.get(project.environmentId);
+      if (bucket) {
+        bucket.push(project);
+      } else {
+        projectsByEnvironmentId.set(project.environmentId, [project]);
+      }
+    }
     for (const environment of environments) {
       const scratchRoot = availableScratchWorkspaceRoot(
         environment.connection.phase,
@@ -51,10 +60,9 @@ export function useLogicalProjectEnvironments(
       const scratchProject =
         environment.environmentId === activeProject.environmentId
           ? activeProject
-          : allProjects.find(
-              (p) =>
-                p.environmentId === environment.environmentId && isScratchProject(p, scratchRoot),
-            );
+          : projectsByEnvironmentId
+              .get(environment.environmentId)
+              ?.find((p) => isScratchProject(p, scratchRoot));
       pushEnvironment(environment.environmentId, scratchProject?.id ?? null);
     }
   } else {

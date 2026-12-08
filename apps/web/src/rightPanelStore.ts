@@ -3,7 +3,14 @@ import {
   scopedThreadKey,
   scopeThreadRef,
 } from "@coop-code/client-runtime/environment";
-import { EnvironmentId, RunId, ThreadId, type ScopedThreadRef } from "@coop-code/contracts";
+import { registerFirstTurnPrewarmGroupsResolver } from "@coop-code/client-runtime/operations/commands";
+import {
+  EnvironmentId,
+  RunId,
+  ThreadId,
+  type McpExtensionToolGroup,
+  type ScopedThreadRef,
+} from "@coop-code/contracts";
 import { msg } from "gt-react";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
@@ -141,6 +148,9 @@ interface RightPanelStoreState {
   threadPanelVisibilityByThreadKey: Record<string, ThreadPanelVisibility>;
   userActionRevisionByThreadKey: Record<string, number>;
   closeRevisionByThreadKey: Record<string, number>;
+  dismissedBrowserPaneRunIdByThreadKey: Record<string, RunId>;
+  dismissBrowserPaneForRun: (ref: ScopedThreadRef, runId: RunId) => void;
+  isBrowserPaneDismissedForRun: (ref: ScopedThreadRef, runId: RunId) => boolean;
   getUserActionRevision: (ref: ScopedThreadRef) => number;
   markUserAction: (ref: ScopedThreadRef) => number;
   /** Refused if the user chose a panel after expectedUserActionRevision was read. */
@@ -731,6 +741,21 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
       threadPanelVisibilityByThreadKey: {},
       userActionRevisionByThreadKey: {},
       closeRevisionByThreadKey: {},
+      dismissedBrowserPaneRunIdByThreadKey: {},
+      dismissBrowserPaneForRun: (ref, runId) =>
+        set((state) => {
+          const threadKey = scopedThreadKey(rightPanelHostRef(ref));
+          if (state.dismissedBrowserPaneRunIdByThreadKey[threadKey] === runId) return state;
+          return {
+            dismissedBrowserPaneRunIdByThreadKey: {
+              ...state.dismissedBrowserPaneRunIdByThreadKey,
+              [threadKey]: runId,
+            },
+          };
+        }),
+      isBrowserPaneDismissedForRun: (ref, runId) =>
+        get().dismissedBrowserPaneRunIdByThreadKey[scopedThreadKey(rightPanelHostRef(ref))] ===
+        runId,
       getUserActionRevision: (ref) =>
         get().userActionRevisionByThreadKey[scopedThreadKey(ref)] ?? 0,
       markUserAction: (ref) => {
@@ -1269,7 +1294,8 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             !(threadKey in state.byThreadKey) &&
             !(threadKey in state.threadPanelVisibilityByThreadKey) &&
             !(threadKey in state.userActionRevisionByThreadKey) &&
-            !(threadKey in state.closeRevisionByThreadKey)
+            !(threadKey in state.closeRevisionByThreadKey) &&
+            !(threadKey in state.dismissedBrowserPaneRunIdByThreadKey)
           ) {
             return state;
           }
@@ -1280,11 +1306,14 @@ export const useRightPanelStore = create<RightPanelStoreState>()(
             state.userActionRevisionByThreadKey;
           const { [threadKey]: _closeRevision, ...closeRevisionByThreadKey } =
             state.closeRevisionByThreadKey;
+          const { [threadKey]: _dismissedBrowserRun, ...dismissedBrowserPaneRunIdByThreadKey } =
+            state.dismissedBrowserPaneRunIdByThreadKey;
           return {
             byThreadKey,
             threadPanelVisibilityByThreadKey,
             userActionRevisionByThreadKey,
             closeRevisionByThreadKey,
+            dismissedBrowserPaneRunIdByThreadKey,
           };
         }),
     }),
@@ -1395,3 +1424,45 @@ export function selectSelectedRightPanelSurface(
   const state = selectThreadRightPanelState(byThreadKey, ref);
   return state.surfaces.find((surface) => surface.id === state.activeSurfaceId) ?? null;
 }
+
+export function selectBrowserPaneDismissedForRun(
+  dismissedByThreadKey: Record<string, RunId>,
+  ref: ScopedThreadRef | null | undefined,
+  runId: RunId | null | undefined,
+): boolean {
+  if (!ref || !runId) return false;
+  return dismissedByThreadKey[scopedThreadKey(rightPanelHostRef(ref))] === runId;
+}
+
+export function selectFirstTurnPrewarmGroups(
+  byThreadKey: Record<string, ThreadRightPanelState>,
+  ref: ScopedThreadRef | null | undefined,
+): ReadonlyArray<McpExtensionToolGroup> | undefined {
+  const state = selectThreadRightPanelState(byThreadKey, ref ? rightPanelHostRef(ref) : null);
+  if (!state.isOpen) return undefined;
+  const activeSurface = state.surfaces.find((surface) => surface.id === state.activeSurfaceId);
+  const groups = new Set<McpExtensionToolGroup>();
+  if (
+    activeSurface?.kind === "preview" ||
+    state.surfaces.some((surface) => surface.kind === "preview") ||
+    state.surfaces.length === 0
+  ) {
+    groups.add("browser");
+    groups.add("preview");
+  }
+  if (
+    activeSurface?.kind === "device" ||
+    state.surfaces.some((surface) => surface.kind === "device")
+  ) {
+    groups.add("devices");
+  }
+  return groups.size > 0 ? [...groups] : undefined;
+}
+
+registerFirstTurnPrewarmGroupsResolver(({ environmentId, threadId }) => {
+  if (environmentId === undefined) return undefined;
+  return selectFirstTurnPrewarmGroups(
+    useRightPanelStore.getState().byThreadKey,
+    scopeThreadRef(environmentId, threadId),
+  );
+});

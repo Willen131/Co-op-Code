@@ -2878,6 +2878,140 @@ describe("CursorAdapterV2", () => {
       ),
   );
 
+  it.effect(
+    "reopens Cursor agent when threadId MCP binding changes so previous thread MCP never leaks",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-mcp-iso-" });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadA = ThreadId.make("cursor-mcp-iso-a");
+        const threadB = ThreadId.make("cursor-mcp-iso-b");
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("cursor-iso-env"),
+          threadId: threadA,
+          providerSessionId: "cursor-iso-a",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43200/mcp/a",
+          authorizationHeader: "Bearer cursor-a",
+          browserToolsAvailable: false,
+        });
+        yield* mcpSessions.set({
+          environmentId: EnvironmentId.make("cursor-iso-env"),
+          threadId: threadB,
+          providerSessionId: "cursor-iso-b",
+          providerInstanceId: instanceId,
+          endpoint: "http://127.0.0.1:43200/mcp/b",
+          authorizationHeader: "Bearer cursor-b",
+          browserToolsAvailable: false,
+        });
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd,
+        });
+        const openedThreads: Array<{ readonly threadId: ThreadId; readonly mcpServers: unknown }> =
+          [];
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          environment: { HOME: cwd },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: (input) =>
+              Effect.sync(() => {
+                openedThreads.push({
+                  threadId: input.threadId,
+                  mcpServers: input.options.mcpServers,
+                });
+                return {
+                  agentId: "native-cursor-iso",
+                  listMessages: Effect.succeed([]),
+                  close: Effect.void,
+                  send: () => Effect.die("sent"),
+                };
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd })),
+        );
+        const runtime = yield* adapter.openSession({
+          threadId: threadA,
+          providerSessionId: ProviderSessionId.make("cursor-iso-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId: threadA,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        yield* Effect.exit(
+          runtime.startTurn({
+            threadId: threadB,
+            providerThread,
+            runId: RunId.make("run-iso-b"),
+            attemptId: RunAttemptId.make("attempt-iso-b"),
+            rootNodeId: NodeId.make("root-iso-b"),
+            providerTurnOrdinal: 1,
+            runOrdinal: 1,
+            appThread: {
+              id: threadB,
+              projectId: ProjectId.make("cursor-iso-project"),
+              title: "Thread B",
+              createdBy: "user",
+              creationSource: "web",
+              providerInstanceId: instanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              branchPullRequest: null,
+              activeOrderKey: null,
+              activeProviderThreadId: providerThread.id,
+              lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadB },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              deletedAt: null,
+              settledAt: null,
+              settledOverride: null,
+              lastVisitedAt: null,
+              snoozedUntil: null,
+              pinnedAt: null,
+              pinOrderKey: null,
+              tags: [],
+            },
+            modelSelection,
+            runtimePolicy,
+            message: {
+              messageId: MessageId.make("msg-iso-b"),
+              text: "Switch thread",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          }),
+        );
+        assert.equal(openedThreads.length, 2);
+        assert.equal(openedThreads[0]?.threadId, threadA);
+        assert.equal(openedThreads[1]?.threadId, threadB);
+        assert.deepEqual(
+          openedThreads[1]?.mcpServers,
+          cursorMcpServers(yield* mcpSessions.read(threadB)),
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
+
   it("recognizes direct and SDK-wrapped abort failures as cancellation", () => {
     assert.isTrue(CursorAgentSdk.isCursorCancellationError({ name: "AbortError" }));
     assert.isTrue(

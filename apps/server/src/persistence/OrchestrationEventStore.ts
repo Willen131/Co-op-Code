@@ -220,9 +220,8 @@ function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, u
   };
 }
 
-const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent")(function* (
-  row: ApplicationEventRow,
-) {
+// Per-row replay decoders stay untraced to avoid allocating a span per event row.
+const rowToV2StoredEvent = Effect.fnUntraced(function* (row: ApplicationEventRow) {
   const payload = yield* decodeJson(row.payload_json);
   const metadata = yield* decodeJson(row.metadata_json);
   const values =
@@ -248,9 +247,7 @@ const rowToV2StoredEvent = Effect.fn("OrchestrationEventStore.rowToV2StoredEvent
   });
 });
 
-const rowToProjectEvent = Effect.fn("OrchestrationEventStore.rowToProjectEvent")(function* (
-  row: ApplicationEventRow,
-) {
+const rowToProjectEvent = Effect.fnUntraced(function* (row: ApplicationEventRow) {
   return yield* decodeProjectEvent({
     sequence: row.sequence,
     eventId: row.event_id,
@@ -790,7 +787,7 @@ const makeEventStore = Effect.gen(function* () {
             WHEN event_type = 'turn-item.updated'
             THEN json_extract(payload_json, '$.type')
           END AS turn_item_type
-        FROM orchestration_events
+        FROM orchestration_events INDEXED BY idx_orchestration_events_application_high_water
         WHERE sequence > ${afterSequence}
           AND sequence <= ${input.throughSequence}
           AND (

@@ -12,7 +12,11 @@ import {
 import type { RuntimeMode } from "@coop-code/contracts";
 import { envTrampoline, supportsEnvChdir } from "@coop-code/shared/envTrampoline";
 import * as HostProcess from "@coop-code/shared/HostProcess";
-import { SpawnExecutableResolution } from "@coop-code/shared/shell";
+import {
+  npmNodeShimScript,
+  npmShimExecutable,
+  SpawnExecutableResolution,
+} from "@coop-code/shared/shell";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -109,16 +113,56 @@ function windowsEnvironmentValue(environment: NodeJS.ProcessEnv, name: string) {
   return key === undefined ? undefined : environment[key];
 }
 
+const WINDOWS_SHELL_UNSAFE_CHARS = /[\u0000-\u001f\u007f%"!]/;
+
+function assertSafeWindowsCmdToken(value: string, label: string): void {
+  if (WINDOWS_SHELL_UNSAFE_CHARS.test(value)) {
+    throw new Error(
+      `Refusing to pass control characters, '%', '!', or '"' in Windows .cmd/.bat ${label}.`,
+    );
+  }
+}
+
+function escapeWindowsCmdToken(value: string): string {
+  assertSafeWindowsCmdToken(value, "argument");
+  // Arguments with whitespace are quoted by libuv; others need cmd metacharacters escaped.
+  return /\s/.test(value) ? value : value.replace(/[()&<>@^|]/g, "^$&");
+}
+
+function isWindowsCmdLaunch(launch: MuseLaunch): boolean {
+  return (
+    /(?:^|[\\/])cmd(?:\.exe)?$/i.test(launch.command) &&
+    launch.args[0]?.toLowerCase() === "/d" &&
+    launch.args[1]?.toLowerCase() === "/c"
+  );
+}
+
 /** Resolve Windows launchers with PATHEXT and run .cmd/.bat under cmd.exe; SDK spawn has no shell. */
 export const museLaunch = Effect.fn("museLaunch")(function* (
   binaryPath: string,
   environment?: NodeJS.ProcessEnv,
-): Effect.fn.Return<MuseLaunch> {
+): Effect.fn.Return<MuseLaunch, MuseSdkError> {
   if ((yield* HostProcess.Platform) !== "win32") return { command: binaryPath, args: [] };
   const env = environment ?? (yield* HostProcess.Environment);
   const resolveExecutable = yield* SpawnExecutableResolution;
   const resolved = resolveExecutable(binaryPath, "win32", env) ?? binaryPath;
   if (!/\.(?:cmd|bat)$/i.test(resolved)) return { command: resolved, args: [] };
+  const shimExecutable = npmShimExecutable(resolved);
+  if (shimExecutable !== undefined) return { command: shimExecutable, args: [] };
+  const nodeShim = npmNodeShimScript(resolved);
+  if (nodeShim !== undefined) {
+    const nodeExecutable =
+      nodeShim.bundledNode ?? resolveExecutable("node", "win32", env) ?? "node";
+    return { command: nodeExecutable, args: [nodeShim.scriptPath] };
+  }
+  if (WINDOWS_SHELL_UNSAFE_CHARS.test(resolved)) {
+    return yield* new MuseSdkError({
+      operation: "launch",
+      cause: new Error(
+        `Refusing to pass control characters, '%', '!', or '"' in Windows .cmd/.bat launcher path.`,
+      ),
+    });
+  }
   const systemRoot = windowsEnvironmentValue(env, "SystemRoot");
   return {
     command:
@@ -170,9 +214,19 @@ export async function createMuseSdkHost(
 ): Promise<MuseSdkHost> {
   options.signal?.throwIfAborted();
   const launch = options.launch ?? { command: options.binaryPath, args: [] };
+  const trailingArgs = [...(options.launchArgs ?? []), ...museServeArgs(options)];
+  let spawnArgs: ReadonlyArray<string>;
+  if (isWindowsCmdLaunch(launch)) {
+    for (const token of launch.args.slice(2)) {
+      assertSafeWindowsCmdToken(token, "launcher");
+    }
+    spawnArgs = [...launch.args, ...trailingArgs.map(escapeWindowsCmdToken)];
+  } else {
+    spawnArgs = [...launch.args, ...trailingArgs];
+  }
   const handshake = spawn({
     command: launch.command,
-    args: [...launch.args, ...(options.launchArgs ?? []), ...museServeArgs(options)],
+    args: spawnArgs,
     ...(options.cwd ? { cwd: options.cwd } : {}),
     env: options.environment ?? makeMuseEnvironment(),
     shutdownTimeoutMs: 10_000,

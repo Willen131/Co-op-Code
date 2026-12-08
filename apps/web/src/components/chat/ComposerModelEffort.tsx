@@ -18,6 +18,7 @@ import {
 } from "../../hooks/useApiDelegationSettingsUpdate";
 import { serverEnvironment } from "../../state/server";
 import { m, type MessageResolver } from "~/i18n/messages";
+import { PROVIDER_SETUP_MESSAGES } from "~/i18n/providerSetupMessages";
 import { cn } from "~/lib/utils";
 import {
   Menu,
@@ -333,7 +334,9 @@ function EffortLevels(props: { traits: TraitsSelectionInput; bars?: boolean | un
       </>
     );
   }
-  if (!effort && others.length === 0) return <NoEffortRow />;
+  if (!effort && others.length === 0) {
+    return <NoEffortRow capabilitiesUnprobed={traits.capabilitiesUnprobed} />;
+  }
   // Ultrathink in the prompt locks the levels; the first option then holds the tab stop.
   const locked =
     effort?.descriptor.id === traits.primarySelectDescriptor?.id && traits.ultrathinkInBodyText;
@@ -740,10 +743,15 @@ function OptionSwitchRow(props: {
   );
 }
 
-function NoEffortRow() {
+function NoEffortRow(props: { capabilitiesUnprobed?: boolean }) {
+  const resolve = useMessages();
   return (
     <div className="flex h-8 items-center px-2 text-muted-foreground text-sm">
-      <T>No effort levels</T>
+      {props.capabilitiesUnprobed ? (
+        resolve(PROVIDER_SETUP_MESSAGES.optionsLoadOnSwitch)
+      ) : (
+        <T>No effort levels</T>
+      )}
     </div>
   );
 }

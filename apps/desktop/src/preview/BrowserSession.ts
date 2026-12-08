@@ -43,13 +43,22 @@ const NEVER_EXTERNAL_PROTOCOLS: ReadonlySet<string> = new Set([
   "about:",
   "blob:",
   "chrome:",
+  "cmd:",
   "data:",
   "devtools:",
   "file:",
   "filesystem:",
+  "ftp:",
+  "hcp:",
   "http:",
   "https:",
   "javascript:",
+  "ms-msdt:",
+  "ms-officecmd:",
+  "search-ms:",
+  "shell:",
+  "smb:",
+  "vbscript:",
   "view-source:",
 ]);
 
@@ -193,14 +202,6 @@ export const BrowserSessionGetSessionError = Schema.Union([
   BrowserSessionCreationError,
 ]);
 export type BrowserSessionGetSessionError = typeof BrowserSessionGetSessionError.Type;
-
-export const BrowserSessionError = Schema.Union([
-  BrowserSessionPartitionDerivationError,
-  BrowserSessionCreationError,
-  BrowserSessionStorageClearError,
-  BrowserSessionCacheClearError,
-]);
-export type BrowserSessionError = typeof BrowserSessionError.Type;
 
 export class BrowserSession extends Context.Service<
   BrowserSession,

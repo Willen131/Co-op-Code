@@ -7,14 +7,14 @@ import {
   type ThemePreference,
 } from "../../themePalette";
 
-export type ThemeEditorSessionInput = {
+type ThemeEditorSessionInput = {
   editingThemeId: string | null;
   seedThemeId: string | null;
   seedName: string | null;
   initialAppearance: ThemeAppearance;
 };
 
-export type ThemeEditorSession = ThemeEditorSessionInput & {
+type ThemeEditorSession = ThemeEditorSessionInput & {
   id: number;
 };
 

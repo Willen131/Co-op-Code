@@ -2,6 +2,7 @@ import {
   type AuthMcpClientAccess,
   type EnvironmentId,
   McpCapabilityUnavailableError,
+  type MountedMcpProfile,
   OrchestratorMcpFailure,
   PreviewAutomationUnavailableError,
   type ProviderInstanceId,
@@ -32,6 +33,8 @@ export interface McpThreadCaller {
   readonly providerInstanceId: ProviderInstanceId;
   /** A delegated child task; its parent owns the work it hands back. */
   readonly subagent?: boolean;
+  readonly mountedProfile?: MountedMcpProfile;
+  readonly readOnly?: boolean;
 }
 
 export interface McpClientCaller {

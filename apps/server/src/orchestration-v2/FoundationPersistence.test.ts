@@ -3792,6 +3792,46 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 
+  it.effect(
+    "cancels targeted effectIds without disturbing sibling effects of the same type and cleans up interrupted awaitSettled",
+    () =>
+      Effect.gen(function* () {
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make("thread:targeted-cancel");
+        const commandId = CommandId.make("command:targeted-cancel");
+        const targetId = "effect:targeted-cancel:a";
+        const keepId = "effect:targeted-cancel:b";
+        yield* outbox.enqueue([
+          { id: targetId, commandId, threadId, request: { type: "terminal.cleanup" } },
+          { id: keepId, commandId, threadId, request: { type: "terminal.cleanup" } },
+        ]);
+        const waiter = yield* outbox.awaitSettled(keepId).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* Fiber.interrupt(waiter);
+
+        const cancelled = yield* outbox.cancelUnsettled({
+          threadId,
+          effectTypes: [],
+          effectIds: [targetId],
+          reason: "cancel only target",
+        });
+        assert.deepEqual(cancelled, [targetId]);
+        yield* outbox.signalCancellations(cancelled);
+
+        const target = yield* outbox.get(targetId);
+        const kept = yield* outbox.get(keepId);
+        assert.isTrue(Option.exists(target, (effect) => effect.status === "cancelled"));
+        assert.isTrue(Option.exists(kept, (effect) => effect.status === "pending"));
+
+        const claimed = yield* outbox.claimNext({ workerId: "targeted-worker" });
+        assert.isTrue(Option.exists(claimed, (effect) => effect.id === keepId));
+        const secondWaiter = yield* outbox.awaitSettled(keepId).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* outbox.succeed({ effectId: keepId, workerId: "targeted-worker" });
+        yield* Fiber.join(secondWaiter);
+      }),
+  );
+
   it.effect.each([
     { type: "terminal.cleanup" },
     { type: "provider-runtime.continue", sourceRunId: RunId.make("run:restart-replay") },

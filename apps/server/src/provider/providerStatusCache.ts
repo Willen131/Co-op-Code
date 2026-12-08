@@ -15,14 +15,48 @@ const decodeProviderStatusCache = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ServerProviderSchema),
 );
 
+const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean =>
+  (model.capabilities?.optionDescriptors?.length ?? 0) > 0;
+
 const mergeProviderModels = (
   fallbackModels: ReadonlyArray<ServerProvider["models"][number]>,
   cachedModels: ReadonlyArray<ServerProvider["models"][number]>,
 ): ReadonlyArray<ServerProvider["models"][number]> => {
+  const cachedBySlug = new Map(cachedModels.map((model) => [model.slug, model] as const));
   const fallbackSlugs = new Set(fallbackModels.map((model) => model.slug));
+  const hydratedFallbackModels = fallbackModels.map((model) => {
+    const cachedModel = cachedBySlug.get(model.slug);
+    if (!cachedModel || model.capabilitiesProbed === true || hasModelCapabilities(model)) {
+      return model;
+    }
+    if (model.capabilitiesProbed === false) {
+      if (cachedModel.capabilitiesProbed === true || hasModelCapabilities(cachedModel)) {
+        return {
+          ...model,
+          capabilities: cachedModel.capabilities,
+          capabilitiesProbed: true,
+        };
+      }
+      return model;
+    }
+    if (cachedModel.capabilitiesProbed === true) {
+      return {
+        ...model,
+        capabilities: cachedModel.capabilities,
+        capabilitiesProbed: true,
+      };
+    }
+    if (hasModelCapabilities(cachedModel)) {
+      return {
+        ...model,
+        capabilities: cachedModel.capabilities,
+      };
+    }
+    return model;
+  });
   // Settings already supply current custom models; cached rows could resurrect removed ones.
   return [
-    ...fallbackModels,
+    ...hydratedFallbackModels,
     ...cachedModels.filter((model) => !model.isCustom && !fallbackSlugs.has(model.slug)),
   ];
 };
@@ -76,7 +110,16 @@ export const hydrateCachedProvider = (input: {
     return input.fallbackProvider;
   }
 
-  const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;
+  const {
+    message: _fallbackMessage,
+    installState: _fallbackInstallState,
+    ...fallbackWithoutMessage
+  } = input.fallbackProvider;
+  const persistedInstallState =
+    input.cachedProvider.installState !== undefined &&
+    input.cachedProvider.installState.phase !== "installing"
+      ? input.cachedProvider.installState
+      : undefined;
   const hydratedProvider: ServerProvider = {
     ...fallbackWithoutMessage,
     models: mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models),
@@ -87,6 +130,7 @@ export const hydrateCachedProvider = (input: {
     checkedAt: input.cachedProvider.checkedAt,
     slashCommands: input.cachedProvider.slashCommands,
     skills: input.cachedProvider.skills,
+    ...(persistedInstallState === undefined ? {} : { installState: persistedInstallState }),
   };
 
   return input.cachedProvider.message
@@ -136,7 +180,11 @@ export const writeProviderStatusCache = (input: {
   readonly filePath: string;
   readonly provider: ServerProvider;
 }) => {
-  const { updateState: _updateState, ...cacheableProvider } = input.provider;
+  const { updateState: _updateState, ...withoutUpdateState } = input.provider;
+  const cacheableProvider =
+    withoutUpdateState.installState?.phase === "installing"
+      ? (({ installState: _installState, ...rest }) => rest)(withoutUpdateState)
+      : withoutUpdateState;
   return writeFileStringAtomically({
     filePath: input.filePath,
     contents: `${JSON.stringify(cacheableProvider, null, 2)}\n`,

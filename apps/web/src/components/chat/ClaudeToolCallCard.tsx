@@ -1,5 +1,6 @@
+import { resolveCoopMcpToolPresentation } from "@coop-code/shared/coopMcpToolPresentation";
 import { T, useGT } from "gt-react";
-import { CheckIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, CopyIcon, ExternalLinkIcon } from "lucide-react";
 import { useState } from "react";
 
 import { useCopyToClipboard } from "~/hooks/useCopyToClipboard";
@@ -8,6 +9,11 @@ import { cn } from "~/lib/utils";
 import { ActivityStatusDot } from "./TimelineRowParts";
 import { ActivityInnerWell, ActivityNestedCard, ActivityRowTrigger } from "./ActivityPrimitives";
 import "./claudeToolCards.css";
+import {
+  formatCoopToolHelpSummary,
+  isGatewayPlaceholderTitle,
+  unwrapDynamicToolFields,
+} from "./coopGatewayTool.logic";
 import {
   extractScalarBadges,
   formatGenericToolHeader,
@@ -367,9 +373,12 @@ export function ClaudeToolCallCard(props: ClaudeToolCallCardProps) {
   const [showRawJson, setShowRawJson] = useState(false);
   const { copyToClipboard, isCopied } = useCopyToClipboard({ timeout: 1500 });
 
-  const isDelegate = isApiDelegateTool(props.toolName);
+  const unwrappedGateway = unwrapDynamicToolFields(props.toolName, props.rawInput, props.title);
+  const effectiveToolName = unwrappedGateway.toolName;
+  const effectiveRawInput = unwrappedGateway.input;
+  const isDelegate = isApiDelegateTool(effectiveToolName);
   const delegateData = isDelegate
-    ? parseApiDelegateData(props.rawInput, props.rawOutput, {
+    ? parseApiDelegateData(effectiveRawInput, props.rawOutput, {
         pollCount: props.pollCount,
         workspaceRoot: props.workspaceRoot,
       })
@@ -381,7 +390,7 @@ export function ClaudeToolCallCard(props: ClaudeToolCallCardProps) {
   const hasBodyContent =
     isDelegate ||
     hasSearchMode ||
-    hasNonEmptyToolInput(props.rawInput) ||
+    hasNonEmptyToolInput(effectiveRawInput) ||
     displayOutput !== null ||
     parsedError !== null ||
     Boolean(props.pendingOutput) ||
@@ -393,12 +402,20 @@ export function ClaudeToolCallCard(props: ClaudeToolCallCardProps) {
     Boolean(props.failed) || parsedError !== null || Boolean(delegateData?.isFailedStatus);
   const warning = !failed && (Boolean(props.warning) || Boolean(delegateData?.isWarningStatus));
 
+  const resolvedPropTitle =
+    unwrappedGateway.isUnwrappedCall && isGatewayPlaceholderTitle(props.title, props.toolName)
+      ? undefined
+      : props.title;
+  const coopDisplayTitle = unwrappedGateway.isUnwrappedCall
+    ? resolveCoopMcpToolPresentation(effectiveToolName, effectiveRawInput)?.displayName
+    : undefined;
   const rowTitle = delegateData
     ? delegateData.hasSpecificTitle
       ? delegateData.collapsedTitle
-      : (props.title ?? delegateData.collapsedTitle)
-    : (props.title ??
-      formatGenericToolTitle(props.toolName, props.fileSearchPattern, props.webSearchPatterns));
+      : (resolvedPropTitle ?? delegateData.collapsedTitle)
+    : (resolvedPropTitle ??
+      coopDisplayTitle ??
+      formatGenericToolTitle(effectiveToolName, props.fileSearchPattern, props.webSearchPatterns));
 
   const headerCategory = delegateData
     ? (props.headerCategory ?? delegateData.headerCategory)
@@ -407,12 +424,12 @@ export function ClaudeToolCallCard(props: ClaudeToolCallCardProps) {
         (props.fileSearchResults !== undefined
           ? TOOL_CARD_UI_LABELS.fileSearchHeader
           : TOOL_CARD_UI_LABELS.webSearchHeader))
-      : (props.headerCategory ?? formatGenericToolHeader(props.toolName));
+      : (props.headerCategory ?? formatGenericToolHeader(effectiveToolName));
 
   const searchCount =
     (props.fileSearchResults?.length ?? 0) + (props.webSearchResults?.length ?? 0);
   const copyText = resolveCopyText(
-    props.rawInput,
+    effectiveRawInput,
     displayOutput?.text ?? null,
     parsedError?.rawText ?? null,
   );
@@ -434,9 +451,73 @@ export function ClaudeToolCallCard(props: ClaudeToolCallCardProps) {
     (delegateData &&
       !showRawJson &&
       (delegateData.objective || delegateData.contextRefs.length > 0)) ||
-    ((!delegateData || showRawJson) && hasNonEmptyToolInput(props.rawInput)) ||
+    ((!delegateData || showRawJson) && hasNonEmptyToolInput(effectiveRawInput)) ||
     hasSearchMode,
   );
+
+  if (unwrappedGateway.isHelp) {
+    const helpLabel = formatCoopToolHelpSummary(props.title, effectiveRawInput);
+    return (
+      <div
+        data-coop-tool-help="true"
+        data-work-entry-id={props.workEntryId}
+        data-v2-item-type={props.v2ItemType}
+        data-v2-item-visibility={props.v2ItemVisibility}
+        className="min-w-0 py-0.5"
+      >
+        <button
+          type="button"
+          disabled={!canExpand}
+          aria-expanded={canExpand ? isExpanded : undefined}
+          aria-label={props.accessibleLabel ?? helpLabel}
+          onClick={canExpand ? handleToggle : undefined}
+          style={failed ? { color: "var(--cmd-trigger-error)" } : undefined}
+          className={cn(
+            "flex max-w-full min-w-0 items-center gap-1 rounded py-0.5 text-left text-xs leading-4 text-muted-foreground/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+            canExpand && "cursor-pointer hover:text-muted-foreground",
+          )}
+        >
+          {props.running ? <ActivityStatusDot /> : null}
+          <span className="min-w-0 truncate">{props.labelNode ?? helpLabel}</span>
+          {canExpand ? (
+            <ChevronDownIcon
+              aria-hidden
+              className={cn(
+                "size-3 shrink-0 opacity-60 motion-safe:transition-transform",
+                isExpanded ? "rotate-0" : "-rotate-90",
+              )}
+            />
+          ) : null}
+        </button>
+        {isExpanded ? (
+          <div
+            data-coop-tool-help-body="true"
+            className="mt-1 border-s border-border/50 ps-2.5 text-xs text-muted-foreground select-text"
+          >
+            <GenericToolBody
+              rawInput={effectiveRawInput}
+              displayOutput={displayOutput}
+              suppressOutput={parsedError !== null}
+            />
+            {parsedError !== null ? (
+              <ToolErrorWell error={parsedError} hasPrecedingContent={hasPrecedingBody} />
+            ) : null}
+            {props.pendingOutput ? (
+              <div
+                className="mt-1.5 flex items-center gap-1.5 font-sans text-xs italic"
+                style={{ color: "var(--cmd-header-text)" }}
+              >
+                <ActivityStatusDot />
+                <span>
+                  <T>Loading output…</T>
+                </span>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    );
+  }
 
   return (
     <ActivityRowTrigger
@@ -527,7 +608,7 @@ export function ClaudeToolCallCard(props: ClaudeToolCallCardProps) {
             />
           ) : (
             <GenericToolBody
-              rawInput={props.rawInput}
+              rawInput={effectiveRawInput}
               displayOutput={displayOutput}
               suppressOutput={parsedError !== null}
             />

@@ -6,6 +6,7 @@ import { Fragment, useEffect, useRef, useState } from "react";
 import { m } from "~/i18n/messages";
 import { FileSurfaceLoading } from "../fileSurfaceChrome";
 import { OfficePages, type PaintPage } from "./OfficePages";
+import { externalUrl } from "./links";
 import { rasterize } from "./vector-pictures";
 import { createWorkerClient } from "./worker-rpc";
 import {
@@ -118,7 +119,8 @@ export default function WordDocument(props: {
   if (!opened) return <FileSurfaceLoading />;
   const follow = (link: WordLink) => {
     if (link.kind === "external") {
-      window.open(link.url, "_blank", "noopener,noreferrer");
+      const safe = externalUrl(link.url);
+      if (safe) window.open(safe, "_blank", "noopener,noreferrer");
       return;
     }
     void opened.engine

@@ -199,6 +199,40 @@ describe("SpawnWorker", () => {
       });
       const exited = new Promise((resolve) => direct.once("exit", () => resolve(direct.killed)));
       expect(yield* Effect.promise(() => exited)).toBe(true);
+
+      // Pending stdin writes and end settle when a child exits or closes, and closeSharedPool cleans up.
+      const quick = SpawnWorker.spawnPiped(process.execPath, ["-e", "process.exit(0)"], {});
+      const quickDone = new Promise<void>((resolve) => {
+        quick.stdin.on("error", () => {});
+        quick.stdin.write("late", () => {});
+        quick.once("close", () => {
+          expect(quick.stdin.destroyed).toBe(true);
+          resolve();
+        });
+      });
+      yield* Effect.promise(() => quickDone);
+
+      const treeParent = SpawnWorker.spawnPiped(
+        process.execPath,
+        [
+          "-e",
+          `const { spawn } = require('node:child_process');
+           spawn(process.execPath, ['-e', 'process.stdin.resume()'], { stdio: ['ignore', 'inherit', 'inherit'] });
+           process.stdout.write('parent-ready');
+           process.stdin.resume();`,
+        ],
+        {},
+      );
+      const treeClosed = new Promise<void>((resolve) => {
+        treeParent.stdout.once("data", () => {
+          treeParent.kill("SIGKILL");
+        });
+        treeParent.stdout.resume();
+        treeParent.once("close", () => resolve());
+      });
+      yield* Effect.promise(() => treeClosed);
+
+      SpawnWorker.closeSharedPool();
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 });

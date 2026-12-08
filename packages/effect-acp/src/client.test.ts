@@ -905,6 +905,31 @@ it.layer(NodeServices.layer)("effect-acp client", (it) => {
         }),
       );
       yield* Fiber.join(selectModel);
+      const selectUnstableModel = yield* acp.agent
+        .unstableSetSessionModel({ sessionId: session.sessionId, modelId: "native-model" })
+        .pipe(Effect.forkScoped);
+      const unstableSelection = yield* Queue.take(output).pipe(
+        Effect.flatMap(
+          Schema.decodeEffect(
+            Schema.fromJsonString(
+              jsonRpcRequest(
+                "unstable_setSessionModel",
+                Schema.Struct({ sessionId: Schema.String, modelId: Schema.String }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.equal(unstableSelection.params.modelId, "native-model");
+      yield* Queue.offer(
+        input,
+        yield* encodeJsonl(jsonRpcResponse(Schema.Unknown), {
+          jsonrpc: "2.0",
+          id: unstableSelection.id,
+          result: {},
+        }),
+      );
+      yield* Fiber.join(selectUnstableModel);
       const selectMode = yield* acp.agent
         .setSessionMode({ sessionId: session.sessionId, modeId: "yolo" })
         .pipe(Effect.forkScoped);
@@ -1833,5 +1858,43 @@ it.effect("returns method-not-found when SDK elicitation has no question handler
     );
     const response = yield* decodeWireError(yield* Queue.take(output));
     assert.equal(response.error.code, -32601);
+  }),
+);
+
+it.effect("preserves standard ACP plan session updates without priority on v2 client", () =>
+  Effect.gen(function* () {
+    const { stdio, input } = yield* makeInMemoryStdio();
+    const acp = yield* AcpClient.make(stdio);
+    const received =
+      yield* Deferred.make<Parameters<Parameters<typeof acp.handleSessionUpdate>[0]>[0]>();
+    yield* acp.handleSessionUpdate((notification) =>
+      Deferred.succeed(received, notification).pipe(Effect.asVoid),
+    );
+    yield* Queue.offer(
+      input,
+      yield* encodeJsonl(jsonRpcNotification("session/update", Schema.Unknown), {
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "session-plan-1",
+          update: {
+            sessionUpdate: "plan",
+            entries: [
+              { content: "Inspect protocol", status: "completed" },
+              { content: "Emit plan", priority: "high", status: "in_progress" },
+            ],
+          },
+        },
+      }),
+    );
+    const notification = yield* Deferred.await(received);
+    assert.equal(notification.sessionId, "session-plan-1");
+    assert.equal(notification.update.sessionUpdate, "plan");
+    if (notification.update.sessionUpdate === "plan") {
+      assert.deepEqual(notification.update.entries, [
+        { content: "Inspect protocol", status: "completed" },
+        { content: "Emit plan", priority: "high", status: "in_progress" },
+      ]);
+    }
   }),
 );

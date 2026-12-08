@@ -38,6 +38,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import type { ChatShortcutCommands } from "./useChatShortcuts";
 interface RightPanelActionsInput {
   readonly activeThreadRef: ScopedThreadRef | null;
+  readonly activeRunId: RunId | null;
   readonly activeProject: EnvironmentProject | null;
   readonly activeRightPanelSurface: RightPanelSurface | null;
   readonly activePreviewState: ThreadPreviewState;
@@ -72,6 +73,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   const {
     closeRightPanelSurface,
     activeThreadRef,
+    activeRunId,
     activeProject,
     activeRightPanelSurface,
     activePreviewState,
@@ -167,6 +169,12 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   const openFileSurfaceStable = useStableCallback(openFileSurface);
   const closePreviewPanel = () => {
     if (activeThreadRef) {
+      if (
+        activeRunId !== null &&
+        (previewPanelOpen || activeRightPanelSurface?.kind === "preview")
+      ) {
+        useRightPanelStore.getState().dismissBrowserPaneForRun(activeThreadRef, activeRunId);
+      }
       if (activeRightPanelSurface?.kind === "preview" && activeRightPanelSurface.resourceId) {
         usePreviewMiniPlayerStore
           .getState()
@@ -183,6 +191,13 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     }
   };
   const closePreviewPanelStable = useStableCallback(closePreviewPanel);
+  const handleCloseRightPanelSurface = (surface: RightPanelSurface) => {
+    if (activeThreadRef && activeRunId !== null && surface.kind === "preview") {
+      useRightPanelStore.getState().dismissBrowserPaneForRun(activeThreadRef, activeRunId);
+    }
+    closeRightPanelSurface(surface);
+  };
+  const closeRightPanelSurfaceStable = useStableCallback(handleCloseRightPanelSurface);
   const togglePreviewPanel = () => {
     if (!activeThreadRef || !browserAvailable) return;
     if (previewPanelOpen) {
@@ -320,7 +335,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     "threadPanel.toggle": () => toggleThreadPanel(),
     "rightPanel.close": ({ event }) => {
       if (!activeRightPanelSurface) return false;
-      if (!event.repeat) closeRightPanelSurface(activeRightPanelSurface);
+      if (!event.repeat) handleCloseRightPanelSurface(activeRightPanelSurface);
     },
     "diff.toggle": () => onToggleDiff(),
   } satisfies ChatShortcutCommands;
@@ -334,6 +349,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
     addPullRequestSurfaceStable,
     addPullRequestsSurfaceStable,
     closePreviewPanelStable,
+    closeRightPanelSurfaceStable,
     copyRightPanelFilePathStable,
     createBrowserSurface,
     createBrowserSurfaceStable,

@@ -2,11 +2,13 @@ import {
   CommandId,
   DEFAULT_SCHEDULED_TASK_IDLE_DELAY_SECONDS,
   hasSilentOnPassThreadTag,
+  type OrchestrationV2DomainEvent,
   type ProjectId,
   type ScheduledTask,
   type ScheduledTaskId,
   type ThreadId,
 } from "@coop-code/contracts";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -78,6 +80,70 @@ export const layerGitCommitHeadProbe = Layer.effect(
         if (!(yield* fs.exists(workspaceRoot).pipe(Effect.orElseSucceed(() => false)))) {
           return { kind: "ignored", reason: "not_repo" };
         }
+        const checkGitDirState = Effect.fnUntraced(function* (
+          rawGitDir: string,
+          rawCommonDir: string,
+        ) {
+          const [gitDir, commonDir] = yield* Effect.all([
+            normalizePath(rawGitDir),
+            normalizePath(rawCommonDir),
+          ]);
+          if (gitDir !== commonDir) {
+            return { kind: "ignored", reason: "linked_worktree" } as const;
+          }
+          const [rebaseMerge, rebaseApply, mergeHead] = yield* Effect.all([
+            fs.exists(path.join(gitDir, "rebase-merge")).pipe(Effect.orElseSucceed(() => false)),
+            fs.exists(path.join(gitDir, "rebase-apply")).pipe(Effect.orElseSucceed(() => false)),
+            fs.exists(path.join(gitDir, "MERGE_HEAD")).pipe(Effect.orElseSucceed(() => false)),
+          ]);
+          if (rebaseMerge || rebaseApply || mergeHead) {
+            return { kind: "ignored", reason: "merge_or_rebase" } as const;
+          }
+          return null;
+        });
+
+        // Steady-state single git invocation covering git-dir, common-dir, symbolic ref, and HEAD sha.
+        const combined = yield* git
+          .execute({
+            operation: "GitCommitHeadProbe.headState",
+            cwd: workspaceRoot,
+            args: [
+              "rev-parse",
+              "--path-format=absolute",
+              "--git-dir",
+              "--git-common-dir",
+              "--symbolic-full-name",
+              "HEAD",
+              "HEAD",
+            ],
+            allowNonZeroExit: true,
+          })
+          .pipe(Effect.orElseSucceed(() => null));
+        if (combined !== null && combined.exitCode === 0) {
+          const lines = combined.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0);
+          const [rawGitDir, rawCommonDir, fullRef, commitSha] = lines;
+          if (rawGitDir && rawCommonDir) {
+            const dirIssue = yield* checkGitDirState(rawGitDir, rawCommonDir);
+            if (dirIssue !== null) return dirIssue;
+            if (
+              fullRef &&
+              commitSha &&
+              fullRef.startsWith(BRANCH_REF_PREFIX) &&
+              !fullRef.startsWith(CHECKPOINT_REF_PREFIX) &&
+              /^[0-9a-f]{40,}$/i.test(commitSha)
+            ) {
+              return {
+                kind: "commit",
+                branch: fullRef.slice(BRANCH_REF_PREFIX.length),
+                commitSha,
+              };
+            }
+          }
+        }
+
         const dirs = yield* git
           .execute({
             operation: "GitCommitHeadProbe.gitDirs",
@@ -96,21 +162,8 @@ export const layerGitCommitHeadProbe = Layer.effect(
         if (!rawGitDir || !rawCommonDir) {
           return { kind: "ignored", reason: "not_repo" };
         }
-        const [gitDir, commonDir] = yield* Effect.all([
-          normalizePath(rawGitDir),
-          normalizePath(rawCommonDir),
-        ]);
-        if (gitDir !== commonDir) {
-          return { kind: "ignored", reason: "linked_worktree" };
-        }
-        const [rebaseMerge, rebaseApply, mergeHead] = yield* Effect.all([
-          fs.exists(path.join(gitDir, "rebase-merge")).pipe(Effect.orElseSucceed(() => false)),
-          fs.exists(path.join(gitDir, "rebase-apply")).pipe(Effect.orElseSucceed(() => false)),
-          fs.exists(path.join(gitDir, "MERGE_HEAD")).pipe(Effect.orElseSucceed(() => false)),
-        ]);
-        if (rebaseMerge || rebaseApply || mergeHead) {
-          return { kind: "ignored", reason: "merge_or_rebase" };
-        }
+        const dirIssue = yield* checkGitDirState(rawGitDir, rawCommonDir);
+        if (dirIssue !== null) return dirIssue;
         const symRef = yield* git
           .execute({
             operation: "GitCommitHeadProbe.symbolicRef",
@@ -159,9 +212,29 @@ function isGitCommitTask(task: ScheduledTask): boolean {
 }
 
 interface ActiveTaskCheckState {
+  readonly projectId: ProjectId;
   readonly commitSha: string;
   readonly fiber: Fiber.Fiber<void, never>;
   readonly runningThreadId: Ref.Ref<ThreadId | null>;
+  readonly runToken: symbol;
+}
+
+function isRelevantProjectWorkloadEvent(
+  event: OrchestrationV2DomainEvent,
+  projectId: ProjectId,
+): boolean {
+  switch (event.type) {
+    case "run.created":
+    case "run.updated":
+      return true;
+    case "thread.deleted":
+    case "thread.archived":
+    case "thread.unarchived":
+    case "thread.tags-updated":
+      return event.payload.projectId === projectId;
+    default:
+      return false;
+  }
 }
 
 interface WatchedProjectEntry {
@@ -201,9 +274,12 @@ const start = Effect.gen(function* () {
     "GitCommitSilentCheckMonitor.waitForProjectIdleWindow",
   )(function* (projectId: ProjectId, idleDelaySeconds: number) {
     const delay = Duration.seconds(Math.max(0, idleDelaySeconds));
+    const workloadEvents = threadManagement.streamDomainEvents.pipe(
+      Stream.filter((event) => isRelevantProjectWorkloadEvent(event, projectId)),
+    );
     while (true) {
       if (yield* hasActiveProjectWorkload(projectId)) {
-        yield* threadManagement.streamDomainEvents.pipe(
+        yield* workloadEvents.pipe(
           Stream.filterEffect(() =>
             hasActiveProjectWorkload(projectId).pipe(Effect.map((busy) => !busy)),
           ),
@@ -212,7 +288,7 @@ const start = Effect.gen(function* () {
         );
       }
       if (Duration.toMillis(delay) === 0) return;
-      const becameBusy = yield* threadManagement.streamDomainEvents.pipe(
+      const becameBusy = yield* workloadEvents.pipe(
         Stream.filterEffect(() => hasActiveProjectWorkload(projectId)),
         Stream.take(1),
         Stream.runDrain,
@@ -259,6 +335,8 @@ const start = Effect.gen(function* () {
   )(function* (task: ScheduledTask, workspaceRoot: string, branch: string, commitSha: string) {
     yield* cancelTaskCheck(task.projectId, task.id, commitSha);
     const runningThreadId = yield* Ref.make<ThreadId | null>(null);
+    const runToken = Symbol("silent-check-run");
+    let completed = false;
     const run = Effect.gen(function* () {
       yield* waitForProjectIdleWindow(
         task.projectId,
@@ -284,18 +362,39 @@ const start = Effect.gen(function* () {
       }
     }).pipe(
       Effect.catchCause((cause) =>
-        Effect.logWarning("Silent git commit check failed", {
-          taskId: task.id,
-          commitSha,
-          cause,
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.void
+          : Effect.logWarning("Silent git commit check failed", {
+              taskId: task.id,
+              commitSha,
+              cause,
+            }),
+      ),
+      Effect.ensuring(
+        Effect.gen(function* () {
+          completed = true;
+          yield* Ref.set(runningThreadId, null);
+          yield* SynchronizedRef.update(taskStatesRef, (states) => {
+            const entry = states.get(task.id);
+            if (entry === undefined || entry.runToken !== runToken) return states;
+            const next = new Map(states);
+            next.delete(task.id);
+            return next;
+          });
         }),
       ),
-      Effect.ensuring(Ref.set(runningThreadId, null)),
     );
     const fiber = yield* Effect.forkIn(run, monitorScope);
     yield* SynchronizedRef.update(taskStatesRef, (states) => {
+      if (completed) return states;
       const next = new Map(states);
-      next.set(task.id, { commitSha, fiber, runningThreadId });
+      next.set(task.id, {
+        projectId: task.projectId,
+        commitSha,
+        fiber,
+        runningThreadId,
+        runToken,
+      });
       return next;
     });
   });
@@ -360,7 +459,9 @@ const start = Effect.gen(function* () {
   ) {
     const grouped = new Map<ProjectId, ScheduledTask[]>();
     const activeTaskIds = new Set<ScheduledTaskId>();
+    const taskById = new Map<ScheduledTaskId, ScheduledTask>();
     for (const task of tasks) {
+      taskById.set(task.id, task);
       if (!isGitCommitTask(task)) continue;
       activeTaskIds.add(task.id);
       const list = grouped.get(task.projectId) ?? [];
@@ -370,21 +471,14 @@ const start = Effect.gen(function* () {
     yield* Ref.set(tasksByProjectRef, grouped);
 
     const states = yield* SynchronizedRef.get(taskStatesRef);
-    for (const [taskId] of states) {
+    for (const [taskId, state] of states) {
       if (!activeTaskIds.has(taskId)) {
-        const owner = tasks.find((candidate) => candidate.id === taskId);
-        if (owner !== undefined) {
-          yield* cancelTaskCheck(owner.projectId, taskId, "disabled");
-        } else {
-          const removed = yield* SynchronizedRef.modify(taskStatesRef, (map) => {
-            const entry = map.get(taskId) ?? null;
-            if (entry === null) return [null, map] as const;
-            const next = new Map(map);
-            next.delete(taskId);
-            return [entry, next] as const;
-          });
-          if (removed !== null) yield* Fiber.interrupt(removed.fiber).pipe(Effect.ignore);
-        }
+        const owner = taskById.get(taskId);
+        yield* cancelTaskCheck(
+          owner?.projectId ?? state.projectId,
+          taskId,
+          owner !== undefined ? "disabled" : "deleted",
+        );
       }
     }
 
@@ -400,16 +494,11 @@ const start = Effect.gen(function* () {
       }
     }
 
+    const currentWatches = yield* SynchronizedRef.get(watchedProjectsRef);
     for (const [projectId] of grouped) {
+      if (currentWatches.has(projectId)) continue;
       const workspaceRoot = yield* headProbe.resolveProjectMainWorktree(projectId);
       if (workspaceRoot === null) continue;
-      const current = (yield* SynchronizedRef.get(watchedProjectsRef)).get(projectId);
-      if (current !== undefined && sameWorkspacePath(current.workspaceRoot, workspaceRoot)) {
-        continue;
-      }
-      if (current !== undefined) {
-        yield* Fiber.interrupt(current.fiber).pipe(Effect.ignore);
-      }
       const fiber = yield* Effect.forkIn(watchProject(projectId, workspaceRoot), monitorScope);
       yield* SynchronizedRef.update(watchedProjectsRef, (map) => {
         const next = new Map(map);

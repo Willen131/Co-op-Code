@@ -1,11 +1,21 @@
 import { AgentScope } from "@coop-code/shared/AgentScope";
-import { apiDelegationInstructions } from "../mcp/toolkits/apiDelegation/instructions.ts";
+import {
+  apiDelegationDisabledNotice,
+  apiDelegationInstructions,
+  apiDelegationInstructionsFingerprint,
+} from "../mcp/toolkits/apiDelegation/instructions.ts";
 import { withInlineContext } from "./ContextHandoffDelivery.ts";
 import * as KeyedLock from "@coop-code/shared/KeyedLock";
+import { mergePrewarmToolGroups } from "@coop-code/shared/mcpToolPrewarm";
 import { resolveProjectSettings } from "@coop-code/shared/projectSettings";
 import {
+  DEFAULT_MCP_TOOL_LOADING_MODE,
+  hasReadOnlyThreadTag,
   isOrchestrationV2WorkActive,
+  parsePresetThreadTag,
+  type McpExtensionToolGroup,
   ModelSelection,
+  type MountedMcpProfile,
   type OrchestrationV2AppThread,
   OrchestrationV2DomainEvent,
   OrchestrationV2ProviderSession,
@@ -225,6 +235,11 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 ]);
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
+export interface ProviderSessionMcpLaunchContext {
+  readonly readOnly?: boolean;
+  readonly prewarmToolGroups?: ReadonlyArray<McpExtensionToolGroup>;
+}
+
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
@@ -235,6 +250,7 @@ export interface ProviderSessionManagerV2Shape {
     readonly resumeFromSession?: OrchestrationV2ProviderSession;
     readonly initialNativeThreadId?: string;
     readonly initialProviderItemIdentityVersion?: 2;
+    readonly mcpLaunchContext?: ProviderSessionMcpLaunchContext;
   }) => Effect.Effect<
     ProviderAdapter.ProviderAdapterV2SessionRuntime,
     ProviderSessionManagerV2Error
@@ -307,6 +323,13 @@ export class ProviderSessionManagerV2 extends Context.Service<
   ProviderSessionManagerV2Shape
 >()("@coop-code/server/orchestration-v2/ProviderSessionManager/ProviderSessionManagerV2") {}
 
+interface DeliveredApiDelegation {
+  readonly fingerprint: string;
+  readonly providerThreadId: ProviderThreadId;
+  readonly nativeThreadKey: string | null;
+  readonly modelKey: string;
+}
+
 interface LiveSessionEntry {
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
@@ -315,6 +338,7 @@ interface LiveSessionEntry {
   readonly linkedEnvironmentsByThread: ReadonlyMap<ThreadId, boolean | null>;
   /** Scope revocation to recorded credential ids so superseded sessions cannot revoke replacements opened before detach. */
   readonly mcpCredentialIdByThread: ReadonlyMap<ThreadId, string>;
+  readonly deliveredApiDelegationByThread: ReadonlyMap<ThreadId, DeliveredApiDelegation>;
   readonly supportsMultipleProviderThreads: boolean;
   readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
   readonly exposedRuntime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
@@ -391,6 +415,18 @@ function sessionScopedArtifactThreadId(
   }
 }
 
+function nativeThreadKey(
+  providerThread: Pick<OrchestrationV2ProviderThread, "nativeThreadRef">,
+): string | null {
+  return providerThread.nativeThreadRef === null
+    ? null
+    : `${providerThread.nativeThreadRef.driver}:${providerThread.nativeThreadRef.nativeId}`;
+}
+
+function apiDelegationModelKey(modelSelection: ModelSelection): string {
+  return `${modelSelection.instanceId}\u0000${modelSelection.model}`;
+}
+
 function providerThreadRuntimeKey(
   providerThread: Parameters<
     ProviderAdapter.ProviderAdapterV2SessionRuntime["resumeThread"]
@@ -447,38 +483,6 @@ export const layerWithOptions = (
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
-      const prepareApiDelegation = Effect.fn("ProviderSessionManagerV2.prepareApiDelegation")(
-        function* (input: ProviderAdapter.ProviderAdapterV2TurnInput) {
-          if (Option.isNone(serverSettings)) return input;
-          const request = input.message.text.slice(input.inlineContextLength ?? 0).trimStart();
-          if (request.length === 0 || request.startsWith("/")) return input;
-          const settings = yield* serverSettings.value.getSettings.pipe(
-            Effect.orElseSucceed(() => undefined),
-          );
-          if (!settings?.apiDelegation?.enabled) return input;
-          const { specialists = [], rule } = settings.apiDelegation;
-          const target = defaultApiDelegationProfile(settings.apiDelegation);
-          const activeSpecialists = specialists.filter(
-            ({ instanceId }) => textGeneratorForSelection(settings, instanceId)?.enabled,
-          );
-          if (
-            (activeSpecialists.length === 0 &&
-              (!target || !textGeneratorForSelection(settings, target.instanceId)?.enabled)) ||
-            !(yield* mcpSessions.read(input.threadId))
-          )
-            return input;
-          const instructions = apiDelegationInstructions(rule, activeSpecialists);
-          if (!instructions) return input;
-          const text = withInlineContext(instructions, input.message.text);
-          if (text.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) return input;
-          return {
-            ...input,
-            message: { ...input.message, text },
-            inlineContextLength:
-              (input.inlineContextLength ?? 0) + text.length - input.message.text.length,
-          };
-        },
-      );
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
@@ -546,6 +550,12 @@ export const layerWithOptions = (
           Effect.orElseSucceed(() => null),
         );
       });
+      const readMcpToolLoadingMode = Option.isNone(serverSettings)
+        ? Effect.succeed(DEFAULT_MCP_TOOL_LOADING_MODE)
+        : serverSettings.value.getSettings.pipe(
+            Effect.map((settings) => settings.mcpToolLoadingMode),
+            Effect.orElseSucceed(() => DEFAULT_MCP_TOOL_LOADING_MODE),
+          );
       const layerScope = yield* Effect.scope;
       // Group signals stop providers before restart capture; drop post-signal events so recovery owns that state.
       const shutdownSignal = { received: false };
@@ -599,10 +609,36 @@ export const layerWithOptions = (
       const isMcpCredentialReserved = (threadId: ThreadId, mcpCredentialId: string) =>
         (mcpCredentialReservations.get(mcpReservationKey(threadId, mcpCredentialId)) ?? 0) > 0;
       const mcpPrepareLock = yield* KeyedLock.make<ThreadId>();
+      const normalizePrewarmGroupsForComparison = (
+        groups: ReadonlyArray<McpExtensionToolGroup>,
+      ): ReadonlyArray<McpExtensionToolGroup> => {
+        const hasBrowserOrPreview = groups.some(
+          (group) => group === "browser" || group === "preview",
+        );
+        return mergePrewarmToolGroups(
+          groups,
+          hasBrowserOrPreview ? (["browser", "preview"] as const) : undefined,
+        );
+      };
+      const isSameMountedMcpProfile = (
+        left: MountedMcpProfile | undefined,
+        right: MountedMcpProfile,
+      ): boolean => {
+        if (left === undefined || left.tier !== right.tier) return false;
+        if (left.tier !== "smart_tiered") return true;
+        const normalizedLeft = normalizePrewarmGroupsForComparison(left.prewarmedGroups);
+        const normalizedRight = normalizePrewarmGroupsForComparison(right.prewarmedGroups);
+        return (
+          normalizedLeft.length === normalizedRight.length &&
+          normalizedLeft.every((group, index) => group === normalizedRight[index])
+        );
+      };
       /** Serialize prepares per thread so concurrent rotations cannot revoke each other's credentials. */
       const prepareMcpSession = (
         threadId: ThreadId,
         providerInstanceId: ProviderInstanceId,
+        launchContext?: ProviderSessionMcpLaunchContext,
+        prepareOptions?: { readonly reuseExistingProfile?: boolean },
       ): Effect.Effect<PreparedMcpCredential> =>
         options.configureMcp === false
           ? mcpSessions
@@ -611,19 +647,65 @@ export const layerWithOptions = (
           : mcpPrepareLock.withLock(
               threadId,
               Effect.gen(function* () {
+                const reuseExistingProfile = prepareOptions?.reuseExistingProfile ?? true;
                 // Live providers build MCP clients once; reuse credentials across workspace handoffs.
                 const { browser: browserToolsAvailable, device: deviceToolsAvailable } =
                   yield* agentAccessSettings(threadId);
+                const threadRecord = yield* projectionStore
+                  .getThread(threadId)
+                  .pipe(Effect.orElseSucceed(() => undefined));
+                const subagent = threadRecord?.lineage.relationshipToParent === "subagent";
+                const existing = yield* mcpSessions.read(threadId);
+                const threadHasReadOnlyTag =
+                  threadRecord !== undefined && hasReadOnlyThreadTag(threadRecord.tags);
+                const threadPresetId =
+                  threadRecord !== undefined ? parsePresetThreadTag(threadRecord.tags) : undefined;
+                const threadHasReadOnlyPreset =
+                  !threadHasReadOnlyTag &&
+                  threadPresetId !== undefined &&
+                  Option.isSome(serverSettings)
+                    ? yield* serverSettings.value.getSettings.pipe(
+                        Effect.map(
+                          (settings) =>
+                            settings.agentPresets.find(
+                              (candidate) => candidate.id === threadPresetId,
+                            )?.readOnly === true,
+                        ),
+                        Effect.orElseSucceed(() => false),
+                      )
+                    : false;
+                const existingReadOnly =
+                  existing?.readOnly === true || existing?.mountedProfile?.tier === "readonly_leaf";
+                // Read-only is sticky/monotonic for tagged threads, read-only presets, and live read-only sessions.
+                const readOnly =
+                  threadHasReadOnlyTag ||
+                  threadHasReadOnlyPreset ||
+                  launchContext?.readOnly === true ||
+                  (reuseExistingProfile && existingReadOnly);
+                const effectiveBrowserToolsAvailable = readOnly ? false : browserToolsAvailable;
+                const effectiveDeviceToolsAvailable = readOnly ? false : deviceToolsAvailable;
                 const capabilities = new Set<
                   import("../mcp/McpInvocationContext.ts").McpCapability
                 >(["orchestration", "worktree", "pull-requests", "issues"]);
-                if (browserToolsAvailable) capabilities.add("preview");
-                if (deviceToolsAvailable) capabilities.add("device");
-                const subagent = yield* projectionStore.getThread(threadId).pipe(
-                  Effect.map((thread) => thread.lineage.relationshipToParent === "subagent"),
-                  Effect.orElseSucceed(() => false),
-                );
-                const existing = yield* mcpSessions.read(threadId);
+                if (effectiveBrowserToolsAvailable) capabilities.add("preview");
+                if (effectiveDeviceToolsAvailable) capabilities.add("device");
+                const mcpToolLoadingMode = readOnly
+                  ? DEFAULT_MCP_TOOL_LOADING_MODE
+                  : yield* readMcpToolLoadingMode;
+                const desiredMountedProfile: MountedMcpProfile = readOnly
+                  ? { tier: "readonly_leaf", prewarmedGroups: [] }
+                  : mcpToolLoadingMode === "eager"
+                    ? { tier: "full_eager", prewarmedGroups: [] }
+                    : {
+                        tier: "smart_tiered",
+                        prewarmedGroups: mergePrewarmToolGroups(
+                          launchContext?.prewarmToolGroups,
+                        ).filter(
+                          (group) =>
+                            (group !== "browser" || effectiveBrowserToolsAvailable) &&
+                            (group !== "devices" || effectiveDeviceToolsAvailable),
+                        ),
+                      };
                 if (existing !== undefined) {
                   // Reserve before async validation so release cannot revoke between validation and reservation.
                   reserveMcpCredential(threadId, existing.providerSessionId);
@@ -638,14 +720,22 @@ export const layerWithOptions = (
                         ),
                       ),
                     );
+                  const existingProfile =
+                    resolved?.thread.mountedProfile ?? existing.mountedProfile;
+                  const profileMatches =
+                    reuseExistingProfile ||
+                    isSameMountedMcpProfile(existingProfile, desiredMountedProfile);
+                  // Keep live sessions' locked mountedProfile untouched across subsequent turns.
                   if (
                     resolved !== undefined &&
                     resolved.thread.threadId === threadId &&
                     resolved.thread.providerInstanceId === providerInstanceId &&
-                    resolved.capabilities.has("preview") === browserToolsAvailable &&
-                    resolved.capabilities.has("device") === deviceToolsAvailable &&
+                    resolved.capabilities.has("preview") === effectiveBrowserToolsAvailable &&
+                    resolved.capabilities.has("device") === effectiveDeviceToolsAvailable &&
                     // A credential issued while the lineage read failed is replaced once it works.
-                    (resolved.thread.subagent === true) === subagent
+                    (resolved.thread.subagent === true) === subagent &&
+                    (resolved.thread.readOnly === true) === readOnly &&
+                    profileMatches
                   ) {
                     return { mcpCredentialId: existing.providerSessionId, issued: false };
                   }
@@ -655,12 +745,16 @@ export const layerWithOptions = (
                 const credential = yield* mcpSessionRegistry.issue({
                   threadId,
                   providerInstanceId,
-                  browserToolsAvailable,
+                  browserToolsAvailable: effectiveBrowserToolsAvailable,
                   capabilities,
                   subagent,
+                  readOnly,
+                  mountedProfile: desiredMountedProfile,
                 });
                 yield* mcpSessions.set({
                   ...credential.config,
+                  mountedProfile: credential.config.mountedProfile ?? desiredMountedProfile,
+                  readOnly: credential.config.readOnly ?? readOnly,
                   hasPendingWake: projectionStore
                     .getThreadRecords(threadId, ["runs", "subagents"])
                     .pipe(
@@ -1708,12 +1802,15 @@ export const layerWithOptions = (
           loadedProviderThreadKeyByThread.delete(input.threadId);
           const linkedEnvironmentsByThread = new Map(entry.linkedEnvironmentsByThread);
           linkedEnvironmentsByThread.delete(input.threadId);
+          const deliveredApiDelegationByThread = new Map(entry.deliveredApiDelegationByThread);
+          deliveredApiDelegationByThread.delete(input.threadId);
           const updated = new Map(current);
           updated.set(key, {
             ...entry,
             attachedThreadIds,
             loadedProviderThreadKeyByThread,
             linkedEnvironmentsByThread,
+            deliveredApiDelegationByThread,
           });
           return updated;
         });
@@ -1757,6 +1854,7 @@ export const layerWithOptions = (
         readonly threadId: ThreadId;
         readonly providerThreadKey: string;
         readonly linkedEnvironments: boolean | null | undefined;
+        readonly clearApiDelegation?: boolean;
       }) =>
         Ref.update(sessions, (current) => {
           const key = sessionKey(input.providerSessionId);
@@ -1773,14 +1871,206 @@ export const layerWithOptions = (
           ) {
             linkedEnvironmentsByThread.set(input.threadId, input.linkedEnvironments);
           }
+          const deliveredApiDelegationByThread =
+            input.clearApiDelegation === true &&
+            entry.deliveredApiDelegationByThread.has(input.threadId)
+              ? (() => {
+                  const next = new Map(entry.deliveredApiDelegationByThread);
+                  next.delete(input.threadId);
+                  return next;
+                })()
+              : entry.deliveredApiDelegationByThread;
           const updated = new Map(current);
           updated.set(key, {
             ...entry,
             loadedProviderThreadKeyByThread,
             linkedEnvironmentsByThread,
+            deliveredApiDelegationByThread,
           });
           return updated;
         });
+
+      const setDeliveredApiDelegation = (input: {
+        readonly providerSessionId: ProviderSessionId;
+        readonly threadId: ThreadId;
+        readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+        readonly delivered: DeliveredApiDelegation;
+      }) =>
+        Ref.update(sessions, (current) => {
+          const key = sessionKey(input.providerSessionId);
+          const entry = current.get(key);
+          if (entry?.runtime !== input.runtime) return current;
+          const deliveredApiDelegationByThread = new Map(entry.deliveredApiDelegationByThread);
+          deliveredApiDelegationByThread.set(input.threadId, input.delivered);
+          return new Map(current).set(key, { ...entry, deliveredApiDelegationByThread });
+        });
+
+      const clearDeliveredApiDelegation = (input: {
+        readonly providerSessionId: ProviderSessionId;
+        readonly runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime;
+        readonly threadId?: ThreadId | null;
+        readonly providerThreadId?: ProviderThreadId;
+        readonly onlyIfModelDiffers?: string;
+      }) =>
+        Ref.update(sessions, (current) => {
+          const key = sessionKey(input.providerSessionId);
+          const entry = current.get(key);
+          if (entry?.runtime !== input.runtime || entry.deliveredApiDelegationByThread.size === 0) {
+            return current;
+          }
+          let changed = false;
+          const deliveredApiDelegationByThread = new Map(entry.deliveredApiDelegationByThread);
+          const shouldClear = (delivered: DeliveredApiDelegation | undefined) =>
+            delivered !== undefined &&
+            (input.onlyIfModelDiffers === undefined ||
+              delivered.modelKey !== input.onlyIfModelDiffers);
+          if (
+            input.threadId !== undefined &&
+            input.threadId !== null &&
+            shouldClear(deliveredApiDelegationByThread.get(input.threadId))
+          ) {
+            deliveredApiDelegationByThread.delete(input.threadId);
+            changed = true;
+          }
+          if (input.providerThreadId !== undefined) {
+            for (const [threadId, delivered] of deliveredApiDelegationByThread) {
+              if (delivered.providerThreadId === input.providerThreadId && shouldClear(delivered)) {
+                deliveredApiDelegationByThread.delete(threadId);
+                changed = true;
+              }
+            }
+          }
+          return changed
+            ? new Map(current).set(key, { ...entry, deliveredApiDelegationByThread })
+            : current;
+        });
+
+      const prepareApiDelegation = Effect.fn("ProviderSessionManagerV2.prepareApiDelegation")(
+        function* (
+          providerSessionId: ProviderSessionId,
+          runtime: ProviderAdapter.ProviderAdapterV2SessionRuntime,
+          input: ProviderAdapter.ProviderAdapterV2TurnInput,
+        ) {
+          const unchanged = { turnInput: input, commit: Effect.void };
+          if (Option.isNone(serverSettings)) return unchanged;
+          if (input.appThread.lineage.relationshipToParent === "subagent") return unchanged;
+          const request = input.message.text.slice(input.inlineContextLength ?? 0).trimStart();
+          if (request.length === 0 || request.startsWith("/")) return unchanged;
+          const settings = yield* serverSettings.value.getSettings.pipe(
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (settings === undefined) return unchanged;
+          const entry = (yield* Ref.get(sessions)).get(sessionKey(providerSessionId));
+          const rawDelivered =
+            entry?.runtime === runtime
+              ? entry.deliveredApiDelegationByThread.get(input.threadId)
+              : undefined;
+          const currentNativeKey = nativeThreadKey(input.providerThread);
+          const currentModelKey = apiDelegationModelKey(input.modelSelection);
+          const delivered =
+            rawDelivered !== undefined &&
+            rawDelivered.providerThreadId === input.providerThread.id &&
+            (rawDelivered.nativeThreadKey === null ||
+              rawDelivered.nativeThreadKey === currentNativeKey) &&
+            rawDelivered.modelKey === currentModelKey
+              ? rawDelivered
+              : undefined;
+          const apiDelegation = settings.apiDelegation;
+          const enabled = apiDelegation?.enabled === true;
+          const specialists = apiDelegation?.specialists ?? [];
+          const rule = apiDelegation?.rule;
+          const target = apiDelegation ? defaultApiDelegationProfile(apiDelegation) : undefined;
+          const activeSpecialists = enabled
+            ? specialists.filter(
+                ({ instanceId }) => textGeneratorForSelection(settings, instanceId)?.enabled,
+              )
+            : [];
+          const hasAvailableDelegate =
+            enabled &&
+            (activeSpecialists.length > 0 ||
+              (target !== undefined &&
+                textGeneratorForSelection(settings, target.instanceId)?.enabled === true));
+          if (!hasAvailableDelegate) {
+            if (delivered === undefined) {
+              return rawDelivered === undefined
+                ? unchanged
+                : {
+                    turnInput: input,
+                    commit: clearDeliveredApiDelegation({
+                      providerSessionId,
+                      runtime,
+                      threadId: input.threadId,
+                    }),
+                  };
+            }
+            const text = withInlineContext(apiDelegationDisabledNotice, input.message.text);
+            if (text.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) return unchanged;
+            return {
+              turnInput: {
+                ...input,
+                message: { ...input.message, text },
+                inlineContextLength:
+                  (input.inlineContextLength ?? 0) + text.length - input.message.text.length,
+              },
+              commit: clearDeliveredApiDelegation({
+                providerSessionId,
+                runtime,
+                threadId: input.threadId,
+              }),
+            };
+          }
+          if (!(yield* mcpSessions.read(input.threadId))) return unchanged;
+          const instructions = apiDelegationInstructions(rule, activeSpecialists);
+          if (!instructions) {
+            return rawDelivered === undefined
+              ? unchanged
+              : {
+                  turnInput: input,
+                  commit: clearDeliveredApiDelegation({
+                    providerSessionId,
+                    runtime,
+                    threadId: input.threadId,
+                  }),
+                };
+          }
+          const fingerprint = apiDelegationInstructionsFingerprint(instructions);
+          if (delivered !== undefined && delivered.fingerprint === fingerprint) {
+            return {
+              turnInput: input,
+              commit:
+                delivered.nativeThreadKey === null && currentNativeKey !== null
+                  ? setDeliveredApiDelegation({
+                      providerSessionId,
+                      runtime,
+                      threadId: input.threadId,
+                      delivered: { ...delivered, nativeThreadKey: currentNativeKey },
+                    })
+                  : Effect.void,
+            };
+          }
+          const text = withInlineContext(instructions, input.message.text);
+          if (text.length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS) return unchanged;
+          return {
+            turnInput: {
+              ...input,
+              message: { ...input.message, text },
+              inlineContextLength:
+                (input.inlineContextLength ?? 0) + text.length - input.message.text.length,
+            },
+            commit: setDeliveredApiDelegation({
+              providerSessionId,
+              runtime,
+              threadId: input.threadId,
+              delivered: {
+                fingerprint,
+                providerThreadId: input.providerThread.id,
+                nativeThreadKey: currentNativeKey,
+                modelKey: currentModelKey,
+              },
+            }),
+          };
+        },
+      );
 
       const loadNatively = <A, E>(load: Effect.Effect<A, E>) =>
         readLinkedEnvironments.pipe(
@@ -1793,6 +2083,7 @@ export const layerWithOptions = (
         readonly providerSessionId: ProviderSessionId;
         readonly threadId: ThreadId;
         readonly providerInstanceId: ProviderInstanceId;
+        readonly mcpLaunchContext?: ProviderSessionMcpLaunchContext;
       }) =>
         Effect.suspend(() => {
           let attachedTo: ProviderAdapter.ProviderAdapterV2SessionRuntime | undefined;
@@ -1812,7 +2103,12 @@ export const layerWithOptions = (
               Effect.uninterruptible,
             );
             if (attached !== undefined) {
-              const prepared = yield* prepareMcpSession(input.threadId, input.providerInstanceId);
+              const prepared = yield* prepareMcpSession(
+                input.threadId,
+                input.providerInstanceId,
+                input.mcpLaunchContext,
+                { reuseExistingProfile: true },
+              );
               preparedForCleanup = prepared;
               if (prepared.mcpCredentialId !== undefined) {
                 const mcpCredentialId = prepared.mcpCredentialId;
@@ -2103,12 +2399,17 @@ export const layerWithOptions = (
                   latest.loadedProviderThreadKeyByThread,
                 );
                 loadedProviderThreadKeyByThread.delete(input.threadId);
+                const deliveredApiDelegationByThread = new Map(
+                  latest.deliveredApiDelegationByThread,
+                );
+                deliveredApiDelegationByThread.delete(input.threadId);
                 const idleThreadUnloads = new Map(latest.idleThreadUnloads);
                 idleThreadUnloads.delete(input.threadId);
                 const updated = new Map(current);
                 updated.set(key, {
                   ...latest,
                   loadedProviderThreadKeyByThread,
+                  deliveredApiDelegationByThread,
                   idleThreadUnloads,
                 });
                 return [true, updated] as const;
@@ -2211,9 +2512,15 @@ export const layerWithOptions = (
                 latest.loadedProviderThreadKeyByThread,
               );
               loadedProviderThreadKeyByThread.delete(input.threadId);
+              const deliveredApiDelegationByThread = new Map(latest.deliveredApiDelegationByThread);
+              deliveredApiDelegationByThread.delete(input.threadId);
               return [
                 true,
-                new Map(current).set(key, { ...latest, loadedProviderThreadKeyByThread }),
+                new Map(current).set(key, {
+                  ...latest,
+                  loadedProviderThreadKeyByThread,
+                  deliveredApiDelegationByThread,
+                }),
               ] as const;
             });
             if (!unloading) return;
@@ -2410,6 +2717,7 @@ export const layerWithOptions = (
                     runtimePolicy: input.runtimePolicy,
                   }),
                   linkedEnvironments,
+                  clearApiDelegation: true,
                 }),
               ),
               Effect.map(({ loaded }) => loaded),
@@ -2457,10 +2765,13 @@ export const layerWithOptions = (
                   ? Effect.succeed({
                       loaded: input.providerThread,
                       linkedEnvironments: undefined,
+                      reloaded: false,
                     })
-                  : loadNatively(runtime.resumeThread(input)),
+                  : loadNatively(runtime.resumeThread(input)).pipe(
+                      Effect.map((result) => ({ ...result, reloaded: true })),
+                    ),
               ),
-              Effect.tap(({ loaded: providerThread, linkedEnvironments }) =>
+              Effect.tap(({ loaded: providerThread, linkedEnvironments, reloaded }) =>
                 markProviderThreadLoaded({
                   providerSessionId,
                   threadId,
@@ -2475,6 +2786,7 @@ export const layerWithOptions = (
                       : { runtimePolicy: input.runtimePolicy }),
                   }),
                   linkedEnvironments,
+                  clearApiDelegation: reloaded,
                 }),
               ),
               Effect.map(({ loaded }) => loaded),
@@ -2505,6 +2817,7 @@ export const layerWithOptions = (
                       : { runtimePolicy: input.runtimePolicy }),
                   }),
                   linkedEnvironments,
+                  clearApiDelegation: true,
                 }),
               ),
               Effect.map(({ loaded }) => loaded),
@@ -2556,8 +2869,10 @@ export const layerWithOptions = (
                     ),
                   ),
                   () =>
-                    prepareApiDelegation(input).pipe(
-                      Effect.flatMap(runtime.startTurn),
+                    prepareApiDelegation(providerSessionId, runtime, input).pipe(
+                      Effect.flatMap(({ turnInput, commit }) =>
+                        runtime.startTurn(turnInput).pipe(Effect.tap(() => commit)),
+                      ),
                       turnMetrics("send", input.modelSelection.model),
                     ),
                   (_, exit) =>
@@ -2613,6 +2928,94 @@ export const layerWithOptions = (
                   .pipe(turnMetrics("runtime-request-response")),
               ),
             ),
+          ...(runtime.compactThread === undefined
+            ? {}
+            : {
+                compactThread: (input: ProviderAdapter.ProviderAdapterV2TurnInput) =>
+                  runtime.compactThread!(input).pipe(
+                    Effect.tap(() =>
+                      clearDeliveredApiDelegation({
+                        providerSessionId,
+                        runtime,
+                        threadId: input.threadId,
+                        providerThreadId: input.providerThread.id,
+                      }),
+                    ),
+                  ),
+              }),
+          rollbackThread: (input) =>
+            runtime.rollbackThread(input).pipe(
+              Effect.tap(() =>
+                clearDeliveredApiDelegation({
+                  providerSessionId,
+                  runtime,
+                  threadId: input.providerThread.appThreadId,
+                  providerThreadId: input.providerThread.id,
+                }),
+              ),
+            ),
+          ...(runtime.applyModelSelection === undefined
+            ? {}
+            : {
+                applyModelSelection: (
+                  input: Parameters<
+                    NonNullable<
+                      ProviderAdapter.ProviderAdapterV2SessionRuntime["applyModelSelection"]
+                    >
+                  >[0],
+                ) =>
+                  runtime.applyModelSelection!(input).pipe(
+                    Effect.tap(() =>
+                      clearDeliveredApiDelegation({
+                        providerSessionId,
+                        runtime,
+                        threadId: input.providerThread.appThreadId,
+                        providerThreadId: input.providerThread.id,
+                        onlyIfModelDiffers: apiDelegationModelKey(input.modelSelection),
+                      }),
+                    ),
+                  ),
+              }),
+          ...(runtime.injectHistory === undefined
+            ? {}
+            : {
+                injectHistory: (
+                  input: Parameters<
+                    NonNullable<ProviderAdapter.ProviderAdapterV2SessionRuntime["injectHistory"]>
+                  >[0],
+                ) =>
+                  runtime.injectHistory!(input).pipe(
+                    Effect.tap((injected) =>
+                      injected
+                        ? clearDeliveredApiDelegation({
+                            providerSessionId,
+                            runtime,
+                            threadId: input.providerThread.appThreadId,
+                            providerThreadId: input.providerThread.id,
+                          })
+                        : Effect.void,
+                    ),
+                  ),
+              }),
+          ...(runtime.unloadThread === undefined
+            ? {}
+            : {
+                unloadThread: (
+                  input: Parameters<
+                    NonNullable<ProviderAdapter.ProviderAdapterV2SessionRuntime["unloadThread"]>
+                  >[0],
+                ) =>
+                  runtime.unloadThread!(input).pipe(
+                    Effect.tap(() =>
+                      clearDeliveredApiDelegation({
+                        providerSessionId,
+                        runtime,
+                        threadId: input.providerThread.appThreadId,
+                        providerThreadId: input.providerThread.id,
+                      }),
+                    ),
+                  ),
+              }),
         };
       };
 
@@ -2894,23 +3297,100 @@ export const layerWithOptions = (
               ),
               Effect.andThen(
                 Effect.gen(function* () {
-                  if (
-                    event.type === "provider_thread.updated" &&
-                    event.providerThread.status === "error"
-                  ) {
+                  if (event.type === "provider_thread.updated") {
                     const threadId = event.providerThread.appThreadId;
-                    yield* Ref.update(sessions, (sessions) => {
-                      const key = sessionKey(entry.runtime.providerSessionId);
-                      const latest = sessions.get(key);
-                      if (latest?.runtime !== entry.runtime || threadId === null) return sessions;
-                      const loadedProviderThreadKeyByThread = new Map(
-                        latest.loadedProviderThreadKeyByThread,
-                      );
-                      loadedProviderThreadKeyByThread.delete(threadId);
-                      return new Map(sessions).set(key, {
-                        ...latest,
-                        loadedProviderThreadKeyByThread,
+                    if (event.providerThread.status === "error") {
+                      yield* Ref.update(sessions, (sessions) => {
+                        const key = sessionKey(entry.runtime.providerSessionId);
+                        const latest = sessions.get(key);
+                        if (latest?.runtime !== entry.runtime) return sessions;
+                        const loadedProviderThreadKeyByThread = new Map(
+                          latest.loadedProviderThreadKeyByThread,
+                        );
+                        const deliveredApiDelegationByThread = new Map(
+                          latest.deliveredApiDelegationByThread,
+                        );
+                        if (threadId !== null) {
+                          loadedProviderThreadKeyByThread.delete(threadId);
+                          deliveredApiDelegationByThread.delete(threadId);
+                        }
+                        for (const [
+                          candidateThreadId,
+                          delivered,
+                        ] of deliveredApiDelegationByThread) {
+                          if (delivered.providerThreadId === event.providerThread.id) {
+                            deliveredApiDelegationByThread.delete(candidateThreadId);
+                          }
+                        }
+                        return new Map(sessions).set(key, {
+                          ...latest,
+                          loadedProviderThreadKeyByThread,
+                          deliveredApiDelegationByThread,
+                        });
                       });
+                    } else if (threadId !== null) {
+                      const nextNativeKey = nativeThreadKey(event.providerThread);
+                      yield* Ref.update(sessions, (sessions) => {
+                        const key = sessionKey(entry.runtime.providerSessionId);
+                        const latest = sessions.get(key);
+                        if (latest?.runtime !== entry.runtime) return sessions;
+                        const delivered = latest.deliveredApiDelegationByThread.get(threadId);
+                        if (
+                          delivered === undefined ||
+                          delivered.providerThreadId !== event.providerThread.id
+                        ) {
+                          return sessions;
+                        }
+                        if (delivered.nativeThreadKey === null && nextNativeKey !== null) {
+                          const deliveredApiDelegationByThread = new Map(
+                            latest.deliveredApiDelegationByThread,
+                          );
+                          deliveredApiDelegationByThread.set(threadId, {
+                            ...delivered,
+                            nativeThreadKey: nextNativeKey,
+                          });
+                          return new Map(sessions).set(key, {
+                            ...latest,
+                            deliveredApiDelegationByThread,
+                          });
+                        }
+                        if (
+                          delivered.nativeThreadKey !== null &&
+                          nextNativeKey !== delivered.nativeThreadKey
+                        ) {
+                          const deliveredApiDelegationByThread = new Map(
+                            latest.deliveredApiDelegationByThread,
+                          );
+                          deliveredApiDelegationByThread.delete(threadId);
+                          return new Map(sessions).set(key, {
+                            ...latest,
+                            deliveredApiDelegationByThread,
+                          });
+                        }
+                        return sessions;
+                      });
+                    }
+                  } else if (
+                    event.type === "turn_item.updated" &&
+                    event.turnItem.type === "compaction" &&
+                    event.turnItem.status === "completed"
+                  ) {
+                    yield* clearDeliveredApiDelegation({
+                      providerSessionId: entry.runtime.providerSessionId,
+                      runtime: entry.runtime,
+                      threadId: event.turnItem.threadId,
+                      ...(event.turnItem.providerThreadId === null
+                        ? {}
+                        : { providerThreadId: event.turnItem.providerThreadId }),
+                    });
+                  } else if (
+                    event.type === "turn.terminal" &&
+                    event.threadDisposition === "broken"
+                  ) {
+                    yield* clearDeliveredApiDelegation({
+                      providerSessionId: entry.runtime.providerSessionId,
+                      runtime: entry.runtime,
+                      providerThreadId: event.providerThreadId,
                     });
                   }
                   // Requests and recovered background commands can arrive before a run subscribes.
@@ -3068,6 +3548,9 @@ export const layerWithOptions = (
                   providerSessionId: input.providerSessionId,
                   threadId: input.threadId,
                   providerInstanceId: existing.runtime.instanceId,
+                  ...(input.mcpLaunchContext === undefined
+                    ? {}
+                    : { mcpLaunchContext: input.mcpLaunchContext }),
                 });
                 yield* touchActivity(input.providerSessionId);
                 return existing.exposedRuntime;
@@ -3087,6 +3570,8 @@ export const layerWithOptions = (
               const prepared = yield* prepareMcpSession(
                 input.threadId,
                 input.modelSelection.instanceId,
+                input.mcpLaunchContext,
+                { reuseExistingProfile: false },
               );
               const mcpCredentialId = prepared.mcpCredentialId;
               let reservationDropped = mcpCredentialId === undefined;
@@ -3168,6 +3653,7 @@ export const layerWithOptions = (
                   mcpCredentialId === undefined
                     ? new Map()
                     : new Map([[input.threadId, mcpCredentialId]]),
+                deliveredApiDelegationByThread: new Map(),
                 supportsMultipleProviderThreads:
                   runtime.providerSession.capabilities.sessions
                     .supportsMultipleProviderThreadsPerSession,
@@ -3406,12 +3892,15 @@ export const layerWithOptions = (
                   : entry.mcpCredentialIdByThread;
               const idleThreadUnloads = new Map(entry.idleThreadUnloads);
               idleThreadUnloads.delete(input.threadId);
+              const deliveredApiDelegationByThread = new Map(entry.deliveredApiDelegationByThread);
+              deliveredApiDelegationByThread.delete(input.threadId);
               const updatedEntry = {
                 ...entry,
                 attachedThreadIds,
                 loadedProviderThreadKeyByThread,
                 linkedEnvironmentsByThread,
                 mcpCredentialIdByThread,
+                deliveredApiDelegationByThread,
                 idleThreadUnloads,
               };
               const updated = new Map(current);
@@ -3511,7 +4000,13 @@ export const layerWithOptions = (
             }
             const loadedProviderThreadKeyByThread = new Map(entry.loadedProviderThreadKeyByThread);
             loadedProviderThreadKeyByThread.delete(input.threadId);
-            return new Map(current).set(key, { ...entry, loadedProviderThreadKeyByThread });
+            const deliveredApiDelegationByThread = new Map(entry.deliveredApiDelegationByThread);
+            deliveredApiDelegationByThread.delete(input.threadId);
+            return new Map(current).set(key, {
+              ...entry,
+              loadedProviderThreadKeyByThread,
+              deliveredApiDelegationByThread,
+            });
           }),
         // Stored suggestions can outlive a deleted thread, so check the thread before serving one.
         subscribePromptSuggestion: (threadId) =>

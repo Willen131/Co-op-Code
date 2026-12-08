@@ -87,7 +87,9 @@ export const make = Effect.gen(function* () {
       if (managed.some(within)) return true;
 
       const projects = yield* projectStore.listShells().pipe(Effect.orElseSucceed(() => []));
+      const projectsById = new Map<string, (typeof projects)[number]>();
       for (const project of projects) {
+        projectsById.set(project.id, project);
         if (within(yield* resolveRoot(project.workspaceRoot))) return true;
       }
 
@@ -101,34 +103,37 @@ export const make = Effect.gen(function* () {
         NodeSqliteClient.readOnly,
         Effect.orElseSucceed(() => []),
       );
-      const projectWorktrees = new Map<string, ReadonlyArray<string>>();
+      const projectWorktrees = new Map<string, ReadonlySet<string>>();
       const isProjectWorktree = Effect.fnUntraced(function* (
         projectId: string,
-        worktreePath: string,
+        realWorktree: string,
       ) {
-        const project = projects.find((candidate) => candidate.id === projectId);
+        const project = projectsById.get(projectId);
         if (project === undefined) return false;
         let listed = projectWorktrees.get(projectId);
         if (listed === undefined) {
           listed = yield* git.listWorktreePaths(project.workspaceRoot).pipe(
             Effect.flatMap((paths) => Effect.forEach(paths, resolveRoot)),
-            Effect.map((paths) => paths.filter((listedPath) => listedPath !== null)),
-            Effect.orElseSucceed((): ReadonlyArray<string> => []),
+            Effect.map(
+              (paths) =>
+                new Set(paths.filter((listedPath): listedPath is string => listedPath !== null)),
+            ),
+            Effect.orElseSucceed((): ReadonlySet<string> => new Set()),
           );
           projectWorktrees.set(projectId, listed);
         }
-        const real = yield* resolveRoot(worktreePath);
-        return real !== null && listed.includes(real);
+        return listed.has(realWorktree);
       });
       for (const { worktreePath, projectId } of threads) {
         // Relative paths use server cwd; managed paths still need resolution to reject symlinks elsewhere.
         if (!path.isAbsolute(worktreePath)) continue;
-        if (!within(yield* resolveRoot(worktreePath))) continue;
+        const realWorktree = yield* resolveRoot(worktreePath);
+        if (!within(realWorktree) || realWorktree === null) continue;
         const lexical = path.resolve(worktreePath);
         if (managedDirectories.some((directory) => isWithinRoot(path, lexical, directory))) {
           return true;
         }
-        if (yield* isProjectWorktree(projectId, worktreePath)) return true;
+        if (yield* isProjectWorktree(projectId, realWorktree)) return true;
       }
       return false;
     },

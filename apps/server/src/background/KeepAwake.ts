@@ -12,6 +12,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as HostProcess from "@coop-code/shared/HostProcess";
+import * as NodeSqliteClient from "@coop-code/shared/nodeSqliteClient";
 
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -158,6 +159,7 @@ export const layer = Layer.effectDiscard(
         WHERE status IN ('preparing', 'starting', 'running')
       ) AS active
     `.pipe(
+      NodeSqliteClient.readOnly,
       Effect.map((rows) => rows[0]?.active === 1),
       retryWithBackoff("keep-awake could not read active runs"),
     );

@@ -235,6 +235,7 @@ export interface EffectOutboxV2Shape {
   readonly cancelUnsettled: (input: {
     readonly threadId: ThreadId;
     readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
+    readonly effectIds?: ReadonlyArray<string>;
     readonly reason: string;
   }) => Effect.Effect<ReadonlyArray<string>, EffectOutboxError>;
   readonly signalCancellations: (effectIds: ReadonlyArray<string>) => Effect.Effect<void>;
@@ -321,15 +322,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
     const sql = yield* SqlClient.SqlClient;
     const available = yield* Queue.dropping<void>(64);
     const cancellationSignals = new Map<string, Deferred.Deferred<void>>();
-    const settledSignals = new Map<string, Deferred.Deferred<void>>();
+    const settledSignals = new Map<
+      string,
+      { readonly deferred: Deferred.Deferred<void>; waiters: number }
+    >();
     const signalSettled = (effectIds: ReadonlyArray<string>) =>
       Effect.forEach(
         effectIds,
         (effectId) => {
-          const signal = settledSignals.get(effectId);
-          if (signal === undefined) return Effect.void;
+          const entry = settledSignals.get(effectId);
+          if (entry === undefined) return Effect.void;
           settledSignals.delete(effectId);
-          return Deferred.succeed(signal, undefined);
+          return Deferred.succeed(entry.deferred, undefined);
         },
         { discard: true },
       );
@@ -339,60 +343,53 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Array.from({ length: Math.min(64, Math.max(0, Math.floor(count))) }, () => undefined),
       ).pipe(Effect.asVoid);
     // Retry backoff must block later effects so turns cannot race a pending rollback.
-    const claimableCandidatePredicate = (
-      availableBefore?: string,
-      excludeRestartContinuations = false,
-      maxRunningTitleGenerations?: number,
-    ) =>
-      sql`
-        ${
-          availableBefore === undefined
-            ? sql`1 = 1`
-            : sql`candidate.available_at <= ${availableBefore}`
-        }
-        AND candidate.status = 'pending'
-        AND NOT EXISTS (
-          SELECT 1
-          FROM orchestration_v2_effect_outbox AS active
-          WHERE active.thread_id = candidate.thread_id
-            AND (
-              active.status = 'running'
-              OR (
-                active.status = 'pending'
-                AND active.rowid < candidate.rowid
-                AND ${
-                  excludeRestartContinuations
-                    ? sql`active.effect_type != 'provider-runtime.continue'`
-                    : sql`1 = 1`
-                }
-              )
-            )
-            AND (
-              (
-                candidate.effect_type = 'thread-title.generate'
-                AND active.effect_type = 'thread-title.generate'
-              )
-              OR
-              (
-                candidate.effect_type != 'thread-title.generate'
-                AND active.effect_type != 'thread-title.generate'
-              )
-            )
+    const claimableCandidatesCte = (excludeRestartContinuations = false) => sql`
+      WITH
+        busy_lanes AS (
+          SELECT DISTINCT
+            thread_id,
+            CASE WHEN effect_type = 'thread-title.generate' THEN 1 ELSE 0 END AS lane
+          FROM orchestration_v2_effect_outbox
+          WHERE status = 'running'
+        ),
+        lane_heads AS (
+          SELECT MIN(rowid) AS head_rowid
+          FROM orchestration_v2_effect_outbox
+          WHERE status = 'pending'
+            AND ${
+              excludeRestartContinuations
+                ? sql`effect_type != 'provider-runtime.continue'`
+                : sql`1 = 1`
+            }
+          GROUP BY
+            thread_id,
+            CASE WHEN effect_type = 'thread-title.generate' THEN 1 ELSE 0 END
         )
-        AND ${
-          maxRunningTitleGenerations === undefined
-            ? sql`1 = 1`
-            : sql`(
-                candidate.effect_type != 'thread-title.generate'
-                OR (
-                  SELECT COUNT(*)
-                  FROM orchestration_v2_effect_outbox AS running_title
-                  WHERE running_title.status = 'running'
-                    AND running_title.effect_type = 'thread-title.generate'
-                ) < ${maxRunningTitleGenerations}
-              )`
-        }
-      `;
+    `;
+    const claimableCandidateFilter = (
+      availableBefore?: string,
+      maxRunningTitleGenerations?: number,
+    ) => sql`
+      busy_lanes.thread_id IS NULL
+      AND ${
+        availableBefore === undefined
+          ? sql`1 = 1`
+          : sql`candidate.available_at <= ${availableBefore}`
+      }
+      AND ${
+        maxRunningTitleGenerations === undefined
+          ? sql`1 = 1`
+          : sql`(
+              candidate.effect_type != 'thread-title.generate'
+              OR (
+                SELECT COUNT(*)
+                FROM orchestration_v2_effect_outbox AS running_title
+                WHERE running_title.status = 'running'
+                  AND running_title.effect_type = 'thread-title.generate'
+              ) < ${maxRunningTitleGenerations}
+            )`
+      }
+    `;
 
     const cancellationSignal = (effectId: string) => {
       const existing = cancellationSignals.get(effectId);
@@ -498,9 +495,17 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           ),
         ),
       cancelUnsettled: Effect.fn("EffectOutbox.cancelUnsettled")(
-        function* ({ threadId, effectTypes, reason }) {
-          if (effectTypes.length === 0) return [];
+        function* ({ threadId, effectTypes, effectIds, reason }) {
+          const hasTypes = effectTypes.length > 0;
+          const hasIds = effectIds !== undefined && effectIds.length > 0;
+          if (!hasTypes && !hasIds) return [];
           const now = DateTime.formatIso(yield* DateTime.now);
+          const filter =
+            hasTypes && hasIds
+              ? sql`(effect_type IN ${sql.in(effectTypes)} OR effect_id IN ${sql.in(effectIds)})`
+              : hasTypes
+                ? sql`effect_type IN ${sql.in(effectTypes)}`
+                : sql`effect_id IN ${sql.in(effectIds!)}`;
           const rows = yield* sql<{ readonly effect_id: string }>`
             UPDATE orchestration_v2_effect_outbox
             SET
@@ -511,7 +516,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               last_error = ${reason}
             WHERE thread_id = ${threadId}
               AND status IN ('pending', 'running')
-              AND effect_type IN ${sql.in(effectTypes)}
+              AND ${filter}
             RETURNING effect_id
           `;
           return rows.map(({ effect_id }) => effect_id);
@@ -537,13 +542,28 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         }),
       awaitSettled: Effect.fn("EffectOutbox.awaitSettled")(function* (effectId) {
         // Registered before the read, so a settle right after it still resolves.
-        const signal = settledSignals.get(effectId) ?? Deferred.makeUnsafe<void>();
-        settledSignals.set(effectId, signal);
-        const effect = yield* service.get(effectId);
-        if (Option.exists(effect, ({ status }) => status === "pending" || status === "running")) {
-          return yield* Deferred.await(signal);
-        }
-        yield* signalSettled([effectId]);
+        const entry = settledSignals.get(effectId) ?? {
+          deferred: Deferred.makeUnsafe<void>(),
+          waiters: 0,
+        };
+        entry.waiters += 1;
+        settledSignals.set(effectId, entry);
+        yield* Effect.gen(function* () {
+          const effect = yield* service.get(effectId);
+          if (Option.exists(effect, ({ status }) => status === "pending" || status === "running")) {
+            return yield* Deferred.await(entry.deferred);
+          }
+          yield* signalSettled([effectId]);
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              entry.waiters -= 1;
+              if (entry.waiters <= 0 && settledSignals.get(effectId) === entry) {
+                settledSignals.delete(effectId);
+              }
+            }),
+          ),
+        );
       }),
       reconcileAfterProcessLoss: Effect.gen(function* () {
         const now = DateTime.formatIso(yield* DateTime.now);
@@ -585,6 +605,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           const nowIso = DateTime.formatIso(now);
           // Idle claims return empty; tracing their full SQL on every poll overwhelms useful traces.
           const claimStatement = sql<EffectRow>`
+            ${claimableCandidatesCte(excludeRestartContinuations)}
             UPDATE orchestration_v2_effect_outbox
             SET
               status = 'running',
@@ -594,13 +615,13 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               last_error = NULL
             WHERE effect_id = (
               SELECT candidate.effect_id
-              FROM orchestration_v2_effect_outbox AS candidate
-              WHERE ${claimableCandidatePredicate(
-                nowIso,
-                excludeRestartContinuations,
-                maxRunningTitleGenerations,
-              )}
-                AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
+              FROM lane_heads
+              JOIN orchestration_v2_effect_outbox AS candidate
+                ON candidate.rowid = lane_heads.head_rowid
+              LEFT JOIN busy_lanes
+                ON busy_lanes.thread_id = candidate.thread_id
+                AND busy_lanes.lane = CASE WHEN candidate.effect_type = 'thread-title.generate' THEN 1 ELSE 0 END
+              WHERE ${claimableCandidateFilter(nowIso, maxRunningTitleGenerations)}
               ORDER BY candidate.available_at ASC, candidate.created_at ASC, candidate.effect_id ASC
               LIMIT 1
             )
@@ -637,9 +658,15 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           maxRunningTitleGenerations,
         }: { readonly maxRunningTitleGenerations?: number } = {}) {
           const rows = yield* sql<{ readonly available_at: string | null }>`
+            ${claimableCandidatesCte(false)}
             SELECT MIN(candidate.available_at) AS available_at
-            FROM orchestration_v2_effect_outbox AS candidate
-            WHERE ${claimableCandidatePredicate(undefined, false, maxRunningTitleGenerations)}
+            FROM lane_heads
+            JOIN orchestration_v2_effect_outbox AS candidate
+              ON candidate.rowid = lane_heads.head_rowid
+            LEFT JOIN busy_lanes
+              ON busy_lanes.thread_id = candidate.thread_id
+              AND busy_lanes.lane = CASE WHEN candidate.effect_type = 'thread-title.generate' THEN 1 ELSE 0 END
+            WHERE ${claimableCandidateFilter(undefined, maxRunningTitleGenerations)}
           `.pipe(NodeSqliteClient.readOnly, Effect.withTracerEnabled(false));
           const availableAt = rows[0]?.available_at;
           if (availableAt === undefined || availableAt === null) return Option.none();

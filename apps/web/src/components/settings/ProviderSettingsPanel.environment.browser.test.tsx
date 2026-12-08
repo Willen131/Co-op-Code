@@ -645,3 +645,128 @@ describe("EnvironmentProviderSettings health check interval", () => {
     expect(state.updateSettings).not.toHaveBeenCalled();
   });
 });
+
+describe("EnvironmentProviderSettings ACP install feedback", () => {
+  const acpId = ProviderInstanceId.make("acp_kimi");
+
+  function acpProvider(overrides: Partial<ServerProvider>): ServerProvider {
+    return {
+      instanceId: acpId,
+      driver: ProviderDriverKind.make("acpRegistry"),
+      displayName: "Kimi CLI",
+      enabled: true,
+      installed: false,
+      version: null,
+      status: "warning",
+      auth: { status: "unknown" },
+      checkedAt: "2026-07-24T12:00:00.000Z",
+      models: [],
+      slashCommands: [],
+      skills: [],
+      ...overrides,
+    };
+  }
+
+  function configureAcpSettings() {
+    state.settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      providerInstances: {
+        ...DEFAULT_UNIFIED_SETTINGS.providerInstances,
+        [acpId]: {
+          driver: ProviderDriverKind.make("acpRegistry"),
+          displayName: "Kimi CLI",
+          enabled: true,
+        },
+      },
+    };
+  }
+
+  it("shows installing spinner, elapsed time, and hides empty models until ready", async () => {
+    await setup();
+    configureAcpSettings();
+    using _now = vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-07-24T12:00:12.000Z"));
+    await setProviders([
+      acpProvider({
+        installState: { phase: "installing", startedAt: "2026-07-24T12:00:00.000Z" },
+      }),
+    ]);
+
+    await using _screen = await render(panel({ targetInstanceId: acpId }));
+    const detail = page.elementLocator(document.querySelector("[data-provider-detail]")!);
+    await expect
+      .element(detail.getByText("First-time dependency installation may take 1–3 minutes."))
+      .toBeVisible();
+    await expect.element(detail.getByText(/Elapsed 12s/).first()).toBeVisible();
+    await expect.element(detail.getByText("0 models")).not.toBeInTheDocument();
+
+    await setProviders([
+      acpProvider({
+        installed: true,
+        status: "ready",
+        auth: { status: "authenticated", label: "API key" },
+        installState: { phase: "ready" },
+        models: [{ slug: "kimi-k2", name: "Kimi K2", isCustom: false, capabilities: null }],
+      }),
+    ]);
+    await expect.element(detail.getByText("Kimi K2")).toBeVisible();
+  });
+
+  it("renders timeout diagnostic details and triggers per-instance retry install", async () => {
+    await setup();
+    configureAcpSettings();
+    await setProviders([
+      acpProvider({
+        status: "error",
+        installState: {
+          phase: "install_timeout",
+          message: "Timed out downloading ACP package.",
+          diagnostic: "npm ERR! network ETIMEDOUT registry.npmjs.org",
+        },
+      }),
+    ]);
+
+    await using _screen = await render(panel({ targetInstanceId: acpId }));
+    const detail = page.elementLocator(document.querySelector("[data-provider-detail]")!);
+    await expect.element(detail.getByText("Timed out downloading ACP package.")).toBeVisible();
+    await expect.element(detail.getByText("0 models")).not.toBeInTheDocument();
+
+    await userEvent.click(detail.getByText("Diagnostic details"));
+    await expect
+      .element(detail.getByText("npm ERR! network ETIMEDOUT registry.npmjs.org"))
+      .toBeVisible();
+
+    await userEvent.click(detail.getByRole("button", { name: "Retry install" }));
+    expect(state.refresh).toHaveBeenCalledWith({
+      environmentId,
+      input: { instanceId: acpId, refreshModels: true, reloadSecrets: true },
+    });
+  });
+
+  it("distinguishes auth/probe failures and hides retry action in readOnly mode", async () => {
+    await setup();
+    configureAcpSettings();
+    await setProviders([
+      acpProvider({
+        installed: true,
+        status: "warning",
+        installState: {
+          phase: "auth_failed",
+          message: "Invalid API token.",
+          diagnostic: "HTTP 401 Unauthorized",
+        },
+      }),
+    ]);
+
+    await using _screen = await render(panel({ targetInstanceId: acpId, readOnly: true }));
+    const detail = page.elementLocator(document.querySelector("[data-provider-detail]")!);
+    await expect
+      .element(detail.getByText("Authentication or configuration error").first())
+      .toBeVisible();
+    await expect
+      .element(detail.getByText("Check your API key, environment variables, or launch arguments."))
+      .toBeVisible();
+    await expect
+      .element(detail.getByRole("button", { name: "Retry install" }))
+      .not.toBeInTheDocument();
+  });
+});

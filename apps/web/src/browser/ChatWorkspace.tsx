@@ -1,6 +1,7 @@
 import { CHAT_BROWSER_PARTITION, resolveChatShortcut } from "@coop-code/contracts";
 import { useLocalStorage, writeLocalStorageValue } from "../hooks/useLocalStorage";
 import { ChatSiteDialog } from "./ChatSiteDialog";
+import { isWebUrl } from "./webUrl";
 import {
   chatTabList,
   EMPTY_CHAT_TABS,
@@ -472,7 +473,7 @@ function ChatBrowser({ chat }: { chat: boolean }) {
 
   function open(site: ChatSite, force = false) {
     if (!desktop) {
-      window.open(site.url, "_blank", "noopener,noreferrer");
+      if (isWebUrl(site.url)) window.open(site.url, "_blank", "noopener,noreferrer");
       return;
     }
     const existing = !force && tabs.find((t) => t.url === site.url);

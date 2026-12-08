@@ -74,6 +74,22 @@ export function formatSubagentDisplayTitle(title: string): string {
   return name.replace(/(^|\s)\S/gu, (letter) => letter.toUpperCase()) || displayTitle;
 }
 
+function stripLeadingQualifier(label: string, qualifier: string | undefined): string {
+  const trimmedQualifier = qualifier?.trim();
+  if (!trimmedQualifier || label.length <= trimmedQualifier.length) return label;
+  if (label.slice(0, trimmedQualifier.length).toLowerCase() !== trimmedQualifier.toLowerCase()) {
+    return label;
+  }
+  const afterQualifier = label.slice(trimmedQualifier.length);
+  const afterSpaces = afterQualifier.trimStart();
+  const separator = afterSpaces[0];
+  if (separator === "." || separator === ":" || separator === "/" || separator === "-") {
+    return afterSpaces.slice(1).trim() || label;
+  }
+  if (afterSpaces.length === afterQualifier.length) return label;
+  return afterSpaces.trim() || label;
+}
+
 export function resolveSubagentMetadata(
   input: {
     readonly model: string | null;
@@ -105,18 +121,7 @@ export function resolveSubagentMetadata(
     : model
       ? formatModelSlugName(model)
       : resolve(msg("Not reported"));
-  const qualifier = catalogModel?.subProvider?.trim();
-  const modelLabel = qualifier
-    ? reportedLabel
-        .replace(
-          new RegExp(
-            `^${qualifier.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s*[.:/-]\\s*|\\s+)`,
-            "iu",
-          ),
-          "",
-        )
-        .trim() || reportedLabel
-    : reportedLabel;
+  const modelLabel = stripLeadingQualifier(reportedLabel, catalogModel?.subProvider);
   const parentWorkspace = input.parentThread?.worktreePath ?? input.parentProject?.workspaceRoot;
   const childWorkspace = input.childThread?.worktreePath ?? input.childProject?.workspaceRoot;
   const workspace = [

@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { classifyToolActivity, dynamicToolSurface, mergeToolActivityData } from "./toolActivity.ts";
+import {
+  classifyToolActivity,
+  deriveToolActivityPresentation,
+  dynamicToolSurface,
+  dynamicToolTitle,
+  mergeToolActivityData,
+} from "./toolActivity.ts";
 
 describe("toolActivity", () => {
   it("classifies from kind and toolName without sniffing titles", () => {
@@ -44,5 +50,40 @@ describe("toolActivity", () => {
       expect(dynamicToolSurface(name, { code: "await fs.readFile(path);" })).toBeUndefined();
     }
     expect(dynamicToolSurface("github.js", { code: "await sky.click(app);" })).toBeUndefined();
+  });
+
+  it("formats normalized plan tool summaries instead of raw prefixed names", () => {
+    expect(
+      dynamicToolTitle("Run mcp_coop-code_task_plan", {
+        steps: [
+          { title: "Inspect timeline", status: "completed" },
+          { title: "Fix dedup", status: "in_progress" },
+        ],
+      }),
+    ).toBe("Fix dedup (1/2)");
+    expect(
+      dynamicToolTitle("todowrite", {
+        todos: [{ content: "Verify tests", status: "in_progress", activeForm: "Verifying tests" }],
+      }),
+    ).toBe("Verifying tests (0/1)");
+    expect(
+      dynamicToolTitle("write_todos", {
+        todos: [{ content: "Audit diff", status: "pending" }],
+      }),
+    ).toBe("Audit diff (0/1)");
+    expect(dynamicToolTitle("Run mcp_coop-code_task_plan", {})).toBe("Task plan");
+    expect(
+      deriveToolActivityPresentation({
+        itemType: "dynamic_tool_call",
+        title: "Run mcp_coop-code_task_plan",
+        data: {
+          toolName: "mcp_coop-code_task_plan",
+          rawInput: {
+            toolSummary: "Updating audit checklist",
+            steps: [{ title: "Step 1", status: "in_progress" }],
+          },
+        },
+      }),
+    ).toEqual({ summary: "Updating audit checklist" });
   });
 });

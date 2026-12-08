@@ -33,6 +33,7 @@ import {
   type SupervisorConnectionState,
 } from "../connection/model.ts";
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
+import { registerFirstTurnPrewarmGroupsResolver } from "../operations/commands.ts";
 import type { RpcSession } from "../rpc/session.ts";
 import { createThreadEnvironmentAtoms } from "./threadCommands.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
@@ -753,6 +754,88 @@ describe("remote thread lifecycle commands", () => {
       expect(snoozed?.pendingRuntimeRequest).toEqual(USER_INPUT);
       yield* Deferred.succeed(request.reply, { sequence: 2 });
       expect((yield* Fiber.join(result))._tag).toBe("Success");
+    }),
+  );
+});
+
+describe("startTurn first-turn prewarm signal", () => {
+  it.effect("treats an unhydrated thread shell as first turn and skips hydrated follow-ups", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const unregister = registerFirstTurnPrewarmGroupsResolver(() => ["browser", "preview"]);
+      yield* Effect.addFinalizer(() => Effect.sync(unregister));
+
+      const unhydratedThreadId = ThreadId.make("unhydrated-thread");
+      const unhydratedSend = yield* Effect.forkChild(
+        Effect.exit(
+          h.commands.startTurn.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: {
+              threadId: unhydratedThreadId,
+              message: {
+                messageId: MessageId.make("msg-unhydrated"),
+                role: "user",
+                text: "Open preview",
+                attachments: [],
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              dispatchMode: "start",
+            },
+          }),
+        ),
+        { startImmediately: true },
+      );
+      const firstRequest = yield* Queue.take(h.requests);
+      yield* Deferred.succeed(firstRequest.reply, { sequence: 1 });
+      expect((yield* Fiber.join(unhydratedSend))._tag).toBe("Success");
+      expect(
+        firstRequest.command.type === "message.dispatch" ? firstRequest.command.context : undefined,
+      ).toEqual({
+        version: 1,
+        records: [],
+        prewarmToolGroups: ["browser", "preview"],
+      });
+
+      h.registry.set(h.snapshotAtom(ENVIRONMENT_ID), {
+        ...SNAPSHOT,
+        snapshotSequence: 2,
+        threads: [
+          {
+            ...SNAPSHOT.threads[0]!,
+            latestRunId: RunId.make("prior-run"),
+            itemCount: 1,
+          },
+        ],
+      });
+      const followupSend = yield* Effect.forkChild(
+        Effect.exit(
+          h.commands.startTurn.run(h.registry, {
+            environmentId: ENVIRONMENT_ID,
+            input: {
+              threadId: THREAD_ID,
+              message: {
+                messageId: MessageId.make("msg-followup"),
+                role: "user",
+                text: "Follow up",
+                attachments: [],
+              },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              dispatchMode: "start",
+            },
+          }),
+        ),
+        { startImmediately: true },
+      );
+      const secondRequest = yield* Queue.take(h.requests);
+      yield* Deferred.succeed(secondRequest.reply, { sequence: 2 });
+      expect((yield* Fiber.join(followupSend))._tag).toBe("Success");
+      expect(
+        secondRequest.command.type === "message.dispatch"
+          ? secondRequest.command.context
+          : undefined,
+      ).toBeUndefined();
     }),
   );
 });

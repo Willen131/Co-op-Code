@@ -345,7 +345,20 @@ describe("BrowserSession", () => {
       assert.isFalse(yield* request("zoommtg://zoom.us/join"));
       assert.strictEqual(showMessageBox.mock.calls.length, 2);
 
-      for (const url of ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,x"]) {
+      for (const url of [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "data:text/html,x",
+        "cmd:/c calc",
+        "ms-msdt:/id PCWDiagnostic",
+        "search-ms:query=secret",
+        "smb://attacker/share",
+        "ms-officecmd:oof",
+        "vbscript:msgbox(1)",
+        "shell:Desktop",
+        "hcp://system",
+        "ftp://example.com/file",
+      ]) {
         assert.isFalse(yield* request(url), `${url} must never open externally`);
       }
       assert.strictEqual(showMessageBox.mock.calls.length, 2);

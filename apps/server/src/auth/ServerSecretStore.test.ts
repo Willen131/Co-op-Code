@@ -188,7 +188,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("ServerSecretStor
     Effect.gen(function* () {
       const secretStore = yield* ServerSecretStore.ServerSecretStore;
       const value = new TextEncoder().encode("planted");
-      for (const name of ["marker-x/../session-signing-key", "marker-x\\..\\session-signing-key"]) {
+      for (const name of [
+        "marker-x/../session-signing-key",
+        "marker-x\\..\\session-signing-key",
+        "",
+        ".",
+        "..",
+        "session:ads",
+        "bad name",
+      ]) {
         for (const write of [secretStore.create, secretStore.set]) {
           assert.equal((yield* write(name, value).pipe(Effect.flip))._tag, "SecretStoreNameError");
         }

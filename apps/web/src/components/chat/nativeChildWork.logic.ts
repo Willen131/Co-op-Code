@@ -2,6 +2,7 @@ import type {
   OrchestrationV2NativeChildStep,
   OrchestrationV2NativeChildWork,
 } from "@coop-code/contracts";
+import { COOP_TOOL_CALL_NAME, unwrapCoopGatewayToolCall } from "@coop-code/shared/mcpToolPrewarm";
 
 import type { NativeChildToolFamily } from "./nativeChildWorkMessages";
 import {
@@ -160,6 +161,7 @@ interface MutableToolCallEntry {
   resultError: string | null;
   resultTruncated: boolean;
   pendingState: NativeChildCallPendingState;
+  matched: boolean;
 }
 
 type RawTimelineNode =
@@ -227,14 +229,34 @@ export function buildNativeChildTimeline(
   const isChildFinished = child.status === "completed" || child.status === "interrupted";
   const rawNodes: Array<RawTimelineNode> = [];
   let pendingQueue: Array<MutableToolCallEntry> = [];
+  let pendingHead = 0;
+  const pendingById = new Map<string, MutableToolCallEntry>();
   const closedUnpaired: Array<MutableToolCallEntry> = [];
   let turnId = 0;
 
-  const closePendingTurn = () => {
-    if (pendingQueue.length > 0) {
-      closedUnpaired.push(...pendingQueue);
-      pendingQueue = [];
+  const peekPendingHead = (): MutableToolCallEntry | undefined => {
+    while (pendingHead < pendingQueue.length && pendingQueue[pendingHead]!.matched) {
+      pendingHead += 1;
     }
+    return pendingQueue[pendingHead];
+  };
+
+  const takePendingById = (callId: string): MutableToolCallEntry | undefined => {
+    const matched = pendingById.get(callId);
+    if (matched === undefined || matched.matched) return undefined;
+    matched.matched = true;
+    pendingById.delete(callId);
+    return matched;
+  };
+
+  const closePendingTurn = () => {
+    for (let i = pendingHead; i < pendingQueue.length; i++) {
+      const call = pendingQueue[i]!;
+      if (!call.matched) closedUnpaired.push(call);
+    }
+    pendingQueue = [];
+    pendingHead = 0;
+    pendingById.clear();
     turnId += 1;
   };
 
@@ -352,14 +374,23 @@ export function buildNativeChildTimeline(
         const trimmedId = call.id?.trim() ? call.id.trim() : null;
         const stableId = trimmedId ?? `${step.index}:${callOrdinal}`;
         const parsedArgs = parseToolInputArgs(call.input);
-        const paths = extractToolPaths(call.input, parsedArgs);
+        const unwrapped = unwrapCoopGatewayToolCall(call.name, parsedArgs ?? call.input);
+        const isUnwrappedCall =
+          unwrapped !== null && !unwrapped.isHelp && unwrapped.tool !== COOP_TOOL_CALL_NAME;
+        const effectiveName = isUnwrappedCall ? unwrapped.tool : call.name;
+        const effectiveParsedArgs = isUnwrappedCall ? (unwrapped.args ?? parsedArgs) : parsedArgs;
+        const effectiveInputRaw =
+          isUnwrappedCall && unwrapped.args !== undefined
+            ? JSON.stringify(unwrapped.args, null, 2)
+            : call.input;
+        const paths = extractToolPaths(effectiveInputRaw, effectiveParsedArgs);
         const entry: MutableToolCallEntry = {
           stableId,
           callKey: `call:${cid}:${stableId}`,
           id: trimmedId,
-          name: call.name,
-          family: classifyNativeChildToolFamily(call.name),
-          inputRaw: call.input,
+          name: effectiveName,
+          family: classifyNativeChildToolFamily(effectiveName),
+          inputRaw: effectiveInputRaw,
           paths,
           displayPath: paths[0] ?? null,
           sourceStepStatus: step.status,
@@ -368,22 +399,22 @@ export function buildNativeChildTimeline(
           resultError: null,
           resultTruncated: false,
           pendingState: "interrupted",
+          matched: false,
         };
         rawNodes.push({ kind: "tool-call", call: entry });
         pendingQueue.push(entry);
+        if (trimmedId !== null && !pendingById.has(trimmedId)) {
+          pendingById.set(trimmedId, entry);
+        }
       });
       continue;
     }
 
     const explicitCallId = step.toolCallId?.trim() ? step.toolCallId.trim() : null;
     if (upperType === "ERROR_MESSAGE") {
-      const matchedIdx =
-        explicitCallId !== null
-          ? pendingQueue.findIndex((entry) => entry.id === explicitCallId)
-          : -1;
-      if (matchedIdx >= 0) {
-        const [matched] = pendingQueue.splice(matchedIdx, 1);
-        if (matched) attachResultToCall(matched, step);
+      const matched = explicitCallId !== null ? takePendingById(explicitCallId) : undefined;
+      if (matched !== undefined) {
+        attachResultToCall(matched, step);
       } else {
         closePendingTurn();
         const text = errorText ?? bodyText;
@@ -404,10 +435,9 @@ export function buildNativeChildTimeline(
     }
 
     if (explicitCallId !== null) {
-      const matchedIdx = pendingQueue.findIndex((entry) => entry.id === explicitCallId);
-      if (matchedIdx >= 0) {
-        const [matched] = pendingQueue.splice(matchedIdx, 1);
-        if (matched) attachResultToCall(matched, step);
+      const matched = takePendingById(explicitCallId);
+      if (matched !== undefined) {
+        attachResultToCall(matched, step);
         continue;
       }
       rawNodes.push({
@@ -425,9 +455,13 @@ export function buildNativeChildTimeline(
       continue;
     }
 
-    const head = pendingQueue[0];
+    const head = peekPendingHead();
     if (head !== undefined && isCompatibleResultStepType(step.type, head.name, head.family)) {
-      pendingQueue.shift();
+      head.matched = true;
+      pendingHead += 1;
+      if (head.id !== null && pendingById.get(head.id) === head) {
+        pendingById.delete(head.id);
+      }
       attachResultToCall(head, step);
       continue;
     }
@@ -449,7 +483,9 @@ export function buildNativeChildTimeline(
   for (const call of closedUnpaired) {
     call.pendingState = "interrupted";
   }
-  for (const call of pendingQueue) {
+  for (let i = pendingHead; i < pendingQueue.length; i++) {
+    const call = pendingQueue[i]!;
+    if (call.matched) continue;
     call.pendingState =
       !isChildFinished && (child.status === "running" || isInProgressStatus(call.sourceStepStatus))
         ? "waiting"

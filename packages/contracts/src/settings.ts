@@ -24,7 +24,12 @@ import {
   TrimmedNonEmptyString,
   TrimmedString,
 } from "./baseSchemas.ts";
-import { AgentPresetSchema, DEFAULT_QUOTA_COOLDOWN_MINUTES } from "./agentPreset.ts";
+import {
+  AgentPresetSchema,
+  DEFAULT_MCP_TOOL_LOADING_MODE,
+  DEFAULT_QUOTA_COOLDOWN_MINUTES,
+  McpToolLoadingMode,
+} from "./agentPreset.ts";
 export * from "./agentPreset.ts";
 import { DEFAULT_MEMORY_MAX_BYTES, MemoryMaxBytes } from "./projectMemory.ts";
 import { UsageLimitSourceId } from "./usageLimitSourceId.ts";
@@ -1573,6 +1578,9 @@ export const ServerSettings = Schema.Struct({
   memoryMaxBytes: MemoryMaxBytes.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_MEMORY_MAX_BYTES)),
   ),
+  mcpToolLoadingMode: McpToolLoadingMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_MCP_TOOL_LOADING_MODE)),
+  ),
   defaultRuntimeMode: RuntimeMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE)),
   ),
@@ -2041,6 +2049,7 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1440 })),
   ),
   memoryMaxBytes: Schema.optionalKey(MemoryMaxBytes),
+  mcpToolLoadingMode: Schema.optionalKey(McpToolLoadingMode),
   /** Replaces each project's override set; null removes it. Omitted providerInstances retains its stored value. */
   projectSettingsOverrides: Schema.optionalKey(
     Schema.Record(

@@ -23,7 +23,6 @@ import {
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Base64 from "effect/encoding/Base64";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -34,6 +33,20 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { makeStaleWhileRevalidate } from "../environment/staleWhileRevalidate.ts";
+import {
+  buildBrowserLaunch,
+  encodeUtf16LeBase64,
+  escapePowerShellStringLiteral,
+  isAllowedBrowserUrl,
+  isUncOrUrlTarget,
+  POWERSHELL_ARGUMENTS_PREFIX,
+  type ProcessLaunch,
+  resolveCommandEditorArgs,
+  resolvePowerShellPath,
+  resolveWindowsRoot,
+  shouldUseWindowsHostFromWsl,
+  WINDOWS_POWERSHELL_DETACHED,
+} from "./externalLauncherHelpers.ts";
 import { WindowsVerbatimSpawn } from "./windowsVerbatimSpawn.ts";
 export {
   ExternalLauncherError,
@@ -53,38 +66,8 @@ interface EditorLaunch {
   readonly detached?: boolean;
 }
 
-interface ProcessLaunch {
-  readonly command: string;
-  readonly args: ReadonlyArray<string>;
-  readonly options: ChildProcess.CommandOptions;
-}
-
-interface TargetPathAndPosition {
-  readonly path: string;
-  readonly line: string;
-  readonly column: Option.Option<string>;
-}
-
-// cmd shims reparse %* after escaping is gone; newlines and quotes can expose shell operators.
+// cmd shims reparse %* after escaping is gone; newlines, % and quotes can expose shell operators.
 const WINDOWS_SHIM_UNSAFE_ARG_PATTERN = /[\u0000-\u001f\u007f%"]/;
-const TARGET_WITH_POSITION_PATTERN = /^(.*?):(\d+)(?::(\d+))?$/;
-const POWERSHELL_ARGUMENTS_PREFIX = [
-  "-NoProfile",
-  "-NonInteractive",
-  "-ExecutionPolicy",
-  "Bypass",
-  "-EncodedCommand",
-] as const;
-
-// Detached Windows PowerShell exits 0 without executing; only WSL interop keeps detached launches.
-const WINDOWS_POWERSHELL_DETACHED = false;
-
-const DETACHED_IGNORE_STDIO_OPTIONS = {
-  detached: true,
-  stdin: "ignore",
-  stdout: "ignore",
-  stderr: "ignore",
-} as const satisfies ChildProcess.CommandOptions;
 
 const compactEnv = (input: Record<string, Option.Option<string>>): NodeJS.ProcessEnv =>
   Object.fromEntries(
@@ -124,137 +107,8 @@ const CommandLookupEnvConfig = Config.all({
 const readBrowserLaunchEnv = BrowserLaunchEnvConfig.pipe(Effect.orElseSucceed(() => ({})));
 const readCommandLookupEnv = CommandLookupEnvConfig.pipe(Effect.orElseSucceed(() => ({})));
 
-function parseTargetPathAndPosition(target: string): Option.Option<TargetPathAndPosition> {
-  const match = TARGET_WITH_POSITION_PATTERN.exec(target);
-  if (!match?.[1] || !match[2]) {
-    return Option.none();
-  }
-
-  return Option.some({
-    path: match[1],
-    line: match[2],
-    column: Option.fromUndefinedOr(match[3]),
-  });
-}
-
-function resolveCommandEditorArgs(
-  editor: (typeof EDITORS)[number],
-  target: string,
-  isDirectory: boolean,
-  projectRoot: string | undefined,
-  position: LaunchEditorInput["position"],
-): ReadonlyArray<string> {
-  const parsedTarget =
-    position === undefined
-      ? parseTargetPathAndPosition(target)
-      : Option.fromUndefinedOr(position.line).pipe(
-          Option.map((line) => ({
-            path: target,
-            line: String(line),
-            column: Option.fromUndefinedOr(position.column).pipe(Option.map(String)),
-          })),
-        );
-  const positionedTarget = Option.match(parsedTarget, {
-    onNone: () => target,
-    onSome: ({ path, line, column }) => [path, line, ...Option.toArray(column)].join(":"),
-  });
-
-  switch (editor.launchStyle) {
-    case "direct-path":
-      return [positionedTarget];
-    case "goto":
-      // An existing folder wins over a position: `build:2026` is a legal folder name.
-      // Without a window flag, VS Code's window settings may replace the user's last active window.
-      if (isDirectory) return ["--new-window", target];
-      // VS Code splits every numeric colon segment, including ones inside the filename.
-      if (
-        position !== undefined &&
-        target.split(":").some((segment) => !Number.isNaN(Number(segment)))
-      )
-        return [target];
-      return Option.isSome(parsedTarget) ? ["--goto", positionedTarget] : [target];
-    case "line-column":
-      return Option.match(parsedTarget, {
-        onNone: () => [target],
-        onSome: ({ path, line, column }) => [
-          // Only positioned targets get the root: a folder target would open as a second project.
-          ...(projectRoot === undefined ? [] : [projectRoot]),
-          "--line",
-          line,
-          // JetBrains IDEs count `--column` from 0; targets count columns from 1.
-          ...Option.match(column, {
-            onNone: () => [],
-            onSome: (value) => ["--column", String(Math.max(0, Number(value) - 1))],
-          }),
-          path,
-        ],
-      });
-  }
-}
-
-function encodeUtf16LeBase64(input: string): string {
-  const bytes = new Uint8Array(input.length * 2);
-  for (let index = 0; index < input.length; index += 1) {
-    const code = input.charCodeAt(index);
-    bytes[index * 2] = code & 0xff;
-    bytes[index * 2 + 1] = code >>> 8;
-  }
-  return Base64.encode(bytes);
-}
-
-function escapePowerShellStringLiteral(input: string): string {
-  // PowerShell also recognises typographic apostrophes as single-quote delimiters.
-  return `'${input.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
-}
-
-function resolveWindowsRoot(env: NodeJS.ProcessEnv): string {
-  return env.SYSTEMROOT || env.windir || String.raw`C:\Windows`;
-}
-
-function resolvePowerShellPath(env: NodeJS.ProcessEnv = {}): string {
-  return `${resolveWindowsRoot(env)}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
-}
-
-function resolveWslPowerShellPath(): string {
-  return "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe";
-}
-
 // WSL automount roots vary; resolve PowerShell via PATH to match launchEditor's availability check.
 const WSL_POWERSHELL_COMMAND = "powershell.exe";
-
-function shouldUseWindowsHostFromWsl(
-  platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv = {},
-): boolean {
-  return (
-    platform === "linux" &&
-    (env.WSL_DISTRO_NAME !== undefined || env.WSL_INTEROP !== undefined) &&
-    env.SSH_CONNECTION === undefined &&
-    env.SSH_TTY === undefined &&
-    env.container === undefined
-  );
-}
-
-function resolveWindowsBrowserLaunch(
-  target: string,
-  command: string,
-  detached: boolean,
-): ProcessLaunch {
-  const encodedCommand = encodeUtf16LeBase64(
-    `$ProgressPreference = 'SilentlyContinue'; Start ${escapePowerShellStringLiteral(target)}`,
-  );
-  return {
-    command,
-    args: [...POWERSHELL_ARGUMENTS_PREFIX, encodedCommand],
-    options: {
-      detached,
-      shell: false,
-      stdin: "ignore",
-      stdout: "ignore",
-      stderr: "ignore",
-    },
-  };
-}
 
 function hasGraphicalLinuxSession(env: NodeJS.ProcessEnv): boolean {
   return [env.DISPLAY, env.WAYLAND_DISPLAY].some(
@@ -426,38 +280,6 @@ export const resolveWslFileManagerPath = Effect.fn("externalLauncher.resolveWslF
   },
 );
 
-function buildBrowserLaunch(
-  target: string,
-  platform: NodeJS.Platform,
-  env: NodeJS.ProcessEnv = {},
-): ProcessLaunch {
-  if (platform === "darwin") {
-    return {
-      command: "open",
-      args: [target],
-      options: DETACHED_IGNORE_STDIO_OPTIONS,
-    };
-  }
-
-  if (platform === "win32") {
-    return resolveWindowsBrowserLaunch(
-      target,
-      resolvePowerShellPath(env),
-      WINDOWS_POWERSHELL_DETACHED,
-    );
-  }
-
-  if (shouldUseWindowsHostFromWsl(platform, env)) {
-    return resolveWindowsBrowserLaunch(target, resolveWslPowerShellPath(), true);
-  }
-
-  return {
-    command: "xdg-open",
-    args: [target],
-    options: DETACHED_IGNORE_STDIO_OPTIONS,
-  };
-}
-
 const buildAvailableEditors = Effect.fn("externalLauncher.buildAvailableEditors")(function* (
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
@@ -601,6 +423,10 @@ const resolveEditorLaunch = Effect.fn("resolveEditorLaunch")(function* (
     return yield* new ExternalLauncherUnsupportedEditorError({ editor: input.editor });
   }
 
+  if (isUncOrUrlTarget(target)) {
+    return yield* new ExternalLauncherUnsupportedTargetError({ editor: editorDef.id });
+  }
+
   if (input.reveal === true) {
     if (/["\u0000-\u001f\u007f]/.test(target)) {
       return yield* new ExternalLauncherUnsupportedTargetError({ editor: editorDef.id });
@@ -608,16 +434,12 @@ const resolveEditorLaunch = Effect.fn("resolveEditorLaunch")(function* (
     return yield* resolveFileManagerRevealLaunch(target, platform, env, command);
   }
 
-  const isUncOrUrlTarget =
-    /^(?:\\\\|\/\/)/.test(target) ||
-    (/^[a-z][a-z0-9+.-]+:/i.test(target) && !/^[a-z]:[\\/]/i.test(target));
   const hasExecutableExtension =
     /\.(?:exe|bat|cmd|com|ps1|vbs|vbe|js|jse|wsf|wsh|msc|msi|scr|pif|lnk|hta|cpl|jar|app|sh|command)$/i.test(
       target.trimEnd(),
     );
   const targetStat = yield* (yield* FileSystem.FileSystem).stat(target).pipe(Effect.option);
   if (
-    isUncOrUrlTarget ||
     hasExecutableExtension ||
     (Option.isSome(targetStat) && targetStat.value.type !== "Directory")
   ) {
@@ -930,6 +752,14 @@ const launchAndUnref = Effect.fn("externalLauncher.launchAndUnref")(function* (
 const launchBrowser = Effect.fn("externalLauncher.launchBrowser")(function* (
   target: string,
 ): Effect.fn.Return<void, ExternalLauncherError, ChildProcessSpawner.ChildProcessSpawner> {
+  if (!isAllowedBrowserUrl(target)) {
+    return yield* new ExternalLauncherBrowserSpawnError({
+      target,
+      command: "",
+      args: [],
+      cause: new Error("Browser launch target must use http: or https: URL scheme."),
+    });
+  }
   const launch = yield* resolveBrowserLaunch(target);
   return yield* launchAndUnref(
     launch,

@@ -40,6 +40,11 @@ import { modelSelectionsEqual } from "@coop-code/shared/model";
 import { type SelfInvocation, selfInvocationArgs } from "@coop-code/shared/nodeRuntime";
 import { resolveCoopMcpToolId } from "@coop-code/shared/coopMcpToolPresentation";
 import {
+  isPlanManagementToolName,
+  mergePlanInputPayloads,
+  parsePlanRecord,
+} from "@coop-code/shared/planToolNormalizer";
+import {
   compactDynamicToolOutput,
   htmlRenderFromToolItem,
   mcpToolResultOutput,
@@ -1478,6 +1483,14 @@ function acpBackendWebSearch(
   return { query, results: [...urls].map((url) => ({ url })) };
 }
 
+function countChar(text: string, target: string): number {
+  let count = 0;
+  for (let index = text.indexOf(target); index !== -1; index = text.indexOf(target, index + 1)) {
+    count += 1;
+  }
+  return count;
+}
+
 // Prose citations end in punctuation or a closing bracket that is not part of the URL.
 function trimCitationUrl(raw: string): string {
   let url = raw;
@@ -1485,7 +1498,7 @@ function trimCitationUrl(raw: string): string {
     const trimmed = url.replace(/[.,;:]+$/u, "");
     const close = trimmed.at(-1);
     const open = close === ")" ? "(" : close === "]" ? "[" : undefined;
-    if (open && close && trimmed.split(open).length < trimmed.split(close).length) {
+    if (open && close && countChar(trimmed, open) < countChar(trimmed, close)) {
       url = trimmed.slice(0, -1);
     } else if (trimmed === url) {
       return url;
@@ -2874,6 +2887,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         let runtimeScope: Scope.Closeable | undefined;
         let runtime!: AcpSessionRuntime.AcpSessionRuntime["Service"];
         let runtimeMcpBridge: AcpMcpOverAcpBridge | undefined;
+        let runtimeMcpBindingKey: string | undefined;
+        const acpMcpBindingKey = (mcpContext: AcpMcpContext): string | undefined =>
+          mcpContext.endpoint === undefined || mcpContext.authorization === undefined
+            ? undefined
+            : `${mcpContext.endpoint}\0${mcpContext.authorization}`;
         yield* Effect.addFinalizer(() =>
           runtimeScope === undefined
             ? Effect.void
@@ -4664,8 +4682,26 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
           } else if (mcpIdentity !== undefined) {
             const toolName = `${mcpIdentity.server}.${mcpIdentity.tool}`;
+            const planContentRecord = (() => {
+              const parsed = parsePlanRecord(toolCall.data.content);
+              return parsed !== null &&
+                (Array.isArray(parsed.steps) ||
+                  Array.isArray(parsed.todos) ||
+                  Array.isArray(parsed.plan))
+                ? parsed
+                : null;
+            })();
+            const planMergedInput = isPlanManagementToolName(toolName)
+              ? mergePlanInputPayloads(planContentRecord, rawInput, mcpIdentity.input)
+              : null;
             const input =
-              mcpIdentity.input ?? unknownRecord(rawInputRecord?.arguments) ?? rawInputRecord ?? {};
+              (planMergedInput !== null && Object.keys(planMergedInput).length > 0
+                ? planMergedInput
+                : undefined) ??
+              mcpIdentity.input ??
+              unknownRecord(rawInputRecord?.arguments) ??
+              rawInputRecord ??
+              {};
             let output = rawOutput === undefined ? undefined : acpMcpToolCallOutput(rawOutput);
             const isHtmlRender = resolveCoopMcpToolId(toolName) === HTML_RENDER_TOOL_NAME;
             const isError =
@@ -4874,11 +4910,34 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ...(inputVariant === "monitor" ? { monitor: true } : {}),
                   };
                 } else {
+                  const fallbackToolName = toolCall.title ?? toolCall.kind ?? null;
+                  const planFallbackInput = isPlanManagementToolName(
+                    fallbackToolName ??
+                      (typeof toolCall.data.title === "string" ? toolCall.data.title : null),
+                  )
+                    ? mergePlanInputPayloads(
+                        (() => {
+                          const parsed = parsePlanRecord(toolCall.data.content);
+                          return parsed !== null &&
+                            (Array.isArray(parsed.steps) ||
+                              Array.isArray(parsed.todos) ||
+                              Array.isArray(parsed.plan))
+                            ? parsed
+                            : null;
+                        })(),
+                        rawInput,
+                      )
+                    : null;
                   turnItem = {
                     ...base,
                     type: "dynamic_tool",
-                    toolName: toolCall.title ?? toolCall.kind ?? null,
-                    input: rawInput ?? {},
+                    toolName: fallbackToolName,
+                    input:
+                      (planFallbackInput !== null && Object.keys(planFallbackInput).length > 0
+                        ? planFallbackInput
+                        : undefined) ??
+                      rawInput ??
+                      {},
                     ...(rawOutput === undefined ? {} : { output: rawOutput }),
                   };
                 }
@@ -7100,9 +7159,20 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
 
         const wireAcpRuntimeMcpHandlers = Effect.fnUntraced(function* (
           targetRuntime: AcpSessionRuntime.AcpSessionRuntime["Service"],
-          mcpBridge: AcpMcpOverAcpBridge | undefined,
+          getMcpBridge: () => AcpMcpOverAcpBridge | undefined,
         ) {
-          if (mcpBridge === undefined) return;
+          if (getMcpBridge() === undefined) return;
+          const requireBridge = Effect.suspend(() => {
+            const bridge = getMcpBridge();
+            return bridge === undefined
+              ? Effect.fail(
+                  new EffectAcpErrors.AcpRequestError({
+                    code: -32603,
+                    errorMessage: "No active MCP bridge for current thread.",
+                  }),
+                )
+              : Effect.succeed(bridge);
+          });
           const mapMcpBridgeError = Effect.mapError(
             (error: Error) =>
               new EffectAcpErrors.AcpRequestError({
@@ -7112,16 +7182,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }),
           );
           yield* targetRuntime.handleMcpConnect((request) =>
-            mcpBridge.connect(request).pipe(mapMcpBridgeError),
+            requireBridge.pipe(
+              Effect.flatMap((bridge) => bridge.connect(request).pipe(mapMcpBridgeError)),
+            ),
           );
           yield* targetRuntime.handleMcpMessage((request) =>
-            mcpBridge.message(request).pipe(mapMcpBridgeError),
+            requireBridge.pipe(
+              Effect.flatMap((bridge) => bridge.message(request).pipe(mapMcpBridgeError)),
+            ),
           );
           yield* targetRuntime.handleMcpNotification((request) =>
-            mcpBridge.notification(request).pipe(mapMcpBridgeError),
+            requireBridge.pipe(
+              Effect.flatMap((bridge) => bridge.notification(request).pipe(mapMcpBridgeError)),
+            ),
           );
           yield* targetRuntime.handleMcpDisconnect((request) =>
-            mcpBridge.disconnect(request).pipe(mapMcpBridgeError),
+            requireBridge.pipe(
+              Effect.flatMap((bridge) => bridge.disconnect(request).pipe(mapMcpBridgeError)),
+            ),
           );
         });
 
@@ -7225,7 +7303,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
           }
           if (handlerOptions.mcp !== false) {
-            yield* wireAcpRuntimeMcpHandlers(targetRuntime, runtimeMcpBridge);
+            yield* wireAcpRuntimeMcpHandlers(targetRuntime, () => runtimeMcpBridge);
           }
           if (handlerOptions.terminals !== false) {
             yield* wireAcpRuntimeTerminalHandlers(targetRuntime);
@@ -7664,6 +7742,21 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           return mcpBridge;
         });
 
+        const syncRuntimeMcpBridge = Effect.fnUntraced(function* (mcpContext: AcpMcpContext) {
+          const nextKey = acpMcpBindingKey(mcpContext);
+          if (nextKey === runtimeMcpBindingKey) return;
+          if (runtimeMcpBridge !== undefined) {
+            yield* runtimeMcpBridge.dispose.pipe(Effect.ignore);
+            runtimeMcpBridge = undefined;
+          }
+          runtimeMcpBindingKey = nextKey;
+          if (runtimeScope === undefined) return;
+          runtimeMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, runtimeScope);
+          if (runtimeMcpBridge !== undefined) {
+            yield* wireAcpRuntimeMcpHandlers(runtime, () => runtimeMcpBridge);
+          }
+        });
+
         const spawnAcpRuntime = Effect.fnUntraced(function* (
           threadId: ThreadId | null,
           resumeSessionId?: string,
@@ -7674,6 +7767,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           runtimeScope = yield* Scope.make();
           const mcpContext = yield* readMcpContext(threadId);
           runtimeMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, runtimeScope);
+          runtimeMcpBindingKey = acpMcpBindingKey(mcpContext);
           const runtimeGeneration = yield* Ref.get(runtimeCallbackGeneration);
           openAgentRequests = new Set();
           runtime = yield* flavor
@@ -7751,9 +7845,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               stagedSessionUpdates.push(notification);
             });
           let replacementMcpBridge: AcpMcpOverAcpBridge | undefined;
+          let replacementMcpBindingKey: string | undefined;
           const startup = Effect.gen(function* () {
             const mcpContext = yield* readMcpContext(threadId);
             replacementMcpBridge = yield* makeRuntimeMcpBridge(mcpContext, replacementScope);
+            replacementMcpBindingKey = acpMcpBindingKey(mcpContext);
             const replacementRuntime = yield* flavor
               .makeRuntime(
                 makeRuntimeInput(
@@ -7774,7 +7870,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* replacementRuntime.handleSessionUpdate((notification) =>
               Effect.suspend(() => handleCandidateSessionUpdate(notification)),
             );
-            yield* wireAcpRuntimeMcpHandlers(replacementRuntime, replacementMcpBridge);
+            yield* wireAcpRuntimeMcpHandlers(replacementRuntime, () =>
+              runtime === replacementRuntime ? runtimeMcpBridge : replacementMcpBridge,
+            );
             const started = yield* replacementRuntime.start();
             return { replacementRuntime, started };
           });
@@ -7822,6 +7920,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   runtime = replacementExit.value.replacementRuntime;
                   runtimeScope = replacementScope;
                   runtimeMcpBridge = replacementMcpBridge;
+                  runtimeMcpBindingKey = replacementMcpBindingKey;
                   openAgentRequests = replacementAgentRequests;
                   yield* Ref.set(runtimeCallbackGeneration, replacementGeneration);
                   prepareTerminalEnvironment(
@@ -7978,6 +8077,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           const mcpContext = yield* readMcpContext(threadId);
           const activationOptions = acpMcpActivation(mcpContext);
           prepareTerminalEnvironment(mcpContext, sessionId);
+          yield* syncRuntimeMcpBridge(mcpContext);
           yield* Ref.set(loadingSessionId, sessionId);
           const activated = yield* Effect.gen(function* () {
             return canLoadSession
@@ -8877,6 +8977,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             interactionMode: turnInput.runtimePolicy.interactionMode,
             hasCoopMcp: mcpSession !== undefined,
             hasDeviceTools: mcpSession?.capabilities?.has("device") === true,
+            ...(mcpSession?.mountedProfile === undefined
+              ? {}
+              : { mountedProfile: mcpSession.mountedProfile }),
           } satisfies CoopAcpInstructionState;
           const userText =
             flavor.rewriteUserText === undefined
@@ -9210,6 +9313,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               yield* Ref.set(activeSelection, turnInput.modelSelection);
               yield* Ref.set(activeInteractionMode, turnInput.runtimePolicy.interactionMode);
             } else {
+              const turnMcpContext = yield* readMcpContext(turnInput.threadId);
+              if (acpMcpBindingKey(turnMcpContext) !== runtimeMcpBindingKey) {
+                prepareTerminalEnvironment(turnMcpContext, requestedSessionId);
+                rememberTerminalEnvironment(requestedSessionId, turnMcpContext);
+                yield* syncRuntimeMcpBridge(turnMcpContext);
+              }
               const configuredSelection = yield* Ref.get(activeSelection);
               const configuredInteractionMode = yield* Ref.get(activeInteractionMode);
               if (

@@ -1,5 +1,4 @@
 :root {
-  --sidebar-fusion-bg: #f5f4ef;
   --sidebar-fusion-hover: #ebe9e1;
   --sidebar-fusion-active: #e2dfd5;
   --sidebar-fusion-text: #3d3b36;
@@ -24,7 +23,6 @@
 }
 
 .dark {
-  --sidebar-fusion-bg: #181715;
   --sidebar-fusion-hover: #22211f;
   --sidebar-fusion-active: #2c2b28;
   --sidebar-fusion-text: #d4d2ca;

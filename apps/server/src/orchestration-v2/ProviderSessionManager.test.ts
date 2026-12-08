@@ -3,8 +3,11 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { AgentScope } from "@coop-code/shared/AgentScope";
+import { detectPrewarmToolGroupsFromPrompt } from "@coop-code/shared/mcpToolPrewarm";
 import {
+  CheckpointId,
   EnvironmentId,
+  formatPresetThreadTag,
   type ModelSelection,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
@@ -13,12 +16,14 @@ import {
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2TurnItem,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type Project,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   type ProviderSessionId,
   RunId,
+  THREAD_TAG_READ_ONLY,
   ThreadId,
   TurnItemId,
 } from "@coop-code/contracts";
@@ -59,6 +64,11 @@ import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import {
+  apiDelegationDisabledNotice,
+  apiDelegationInstructions,
+} from "../mcp/toolkits/apiDelegation/instructions.ts";
+import { withInlineContext } from "./ContextHandoffDelivery.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
@@ -276,6 +286,7 @@ function makeThreadCreatedEvent(input: {
   readonly now: DateTime.Utc;
   readonly projectId?: ProjectId;
   readonly delegatedBy?: ThreadId;
+  readonly tags?: ReadonlyArray<string>;
 }) {
   return Effect.gen(function* () {
     const projectId =
@@ -316,6 +327,7 @@ function makeThreadCreatedEvent(input: {
       settledAt: null,
       lastVisitedAt: null,
       deletedAt: null,
+      ...(input.tags === undefined ? {} : { tags: input.tags }),
     };
     return {
       id: yield* input.idAllocator.allocate.event({ threadId: input.threadId }),
@@ -485,6 +497,24 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly hangSessionScopeClose?: boolean;
     readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly onStartTurn?: (
+      input: ProviderAdapter.ProviderAdapterV2TurnInput,
+    ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+    readonly onCompactThread?: (
+      input: ProviderAdapter.ProviderAdapterV2TurnInput,
+    ) => Effect.Effect<void>;
+    readonly onRollbackThread?: (
+      input: ProviderAdapter.ProviderAdapterV2RollbackThreadInput,
+    ) => Effect.Effect<ProviderAdapter.ProviderAdapterV2ThreadSnapshot>;
+    readonly onApplyModelSelection?: (input: {
+      readonly providerThread: OrchestrationV2ProviderThread;
+      readonly modelSelection: ModelSelection;
+    }) => Effect.Effect<void>;
+    readonly onInjectHistory?: (
+      input: ProviderAdapter.ProviderAdapterV2HistoricalContext & {
+        readonly providerThread: OrchestrationV2ProviderThread;
+      },
+    ) => Effect.Effect<boolean>;
     readonly interruptTurn?: Effect.Effect<void>;
     readonly beforeUnload?: Effect.Effect<void>;
     readonly unloads?: Queue.Queue<string>;
@@ -607,7 +637,19 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
               ...current,
               resumeCount: current.resumeCount + 1,
             })).pipe(Effect.as(threadInput.providerThread)),
-          startTurn: () => options.startTurn ?? Effect.void,
+          startTurn: (turnInput) =>
+            options.onStartTurn !== undefined
+              ? options.onStartTurn(turnInput)
+              : (options.startTurn ?? Effect.void),
+          ...(options.onCompactThread === undefined
+            ? {}
+            : { compactThread: options.onCompactThread }),
+          ...(options.onApplyModelSelection === undefined
+            ? {}
+            : { applyModelSelection: options.onApplyModelSelection }),
+          ...(options.onInjectHistory === undefined
+            ? {}
+            : { injectHistory: options.onInjectHistory }),
           steerTurn: () => Effect.void,
           interruptTurn: () =>
             Ref.update(state, (current) => ({
@@ -637,7 +679,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             ),
           respondToRuntimeRequest: () => Effect.void,
           readThreadSnapshot: () => unimplemented("readThreadSnapshot unused in test"),
-          rollbackThread: () => unimplemented("rollbackThread unused in test"),
+          rollbackThread: (rollbackInput) =>
+            options.onRollbackThread !== undefined
+              ? options.onRollbackThread(rollbackInput)
+              : unimplemented("rollbackThread unused in test"),
           forkThread: () => unimplemented("forkThread unused in test"),
         } satisfies ProviderAdapter.ProviderAdapterV2SessionRuntime;
       }),
@@ -673,6 +718,24 @@ function layerTest(input: {
   readonly backgroundTasksEndWithProcess?: boolean;
   readonly hangSessionScopeClose?: boolean;
   readonly startTurn?: Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly onStartTurn?: (
+    input: ProviderAdapter.ProviderAdapterV2TurnInput,
+  ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterProtocolError>;
+  readonly onCompactThread?: (
+    input: ProviderAdapter.ProviderAdapterV2TurnInput,
+  ) => Effect.Effect<void>;
+  readonly onRollbackThread?: (
+    input: ProviderAdapter.ProviderAdapterV2RollbackThreadInput,
+  ) => Effect.Effect<ProviderAdapter.ProviderAdapterV2ThreadSnapshot>;
+  readonly onApplyModelSelection?: (input: {
+    readonly providerThread: OrchestrationV2ProviderThread;
+    readonly modelSelection: ModelSelection;
+  }) => Effect.Effect<void>;
+  readonly onInjectHistory?: (
+    input: ProviderAdapter.ProviderAdapterV2HistoricalContext & {
+      readonly providerThread: OrchestrationV2ProviderThread;
+    },
+  ) => Effect.Effect<boolean>;
   readonly interruptTurn?: Effect.Effect<void>;
   readonly beforeUnload?: Effect.Effect<void>;
   readonly unloads?: Queue.Queue<string>;
@@ -725,6 +788,13 @@ function layerTest(input: {
         ? {}
         : { hangSessionScopeClose: input.hangSessionScopeClose }),
       ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+      ...(input.onStartTurn === undefined ? {} : { onStartTurn: input.onStartTurn }),
+      ...(input.onCompactThread === undefined ? {} : { onCompactThread: input.onCompactThread }),
+      ...(input.onRollbackThread === undefined ? {} : { onRollbackThread: input.onRollbackThread }),
+      ...(input.onApplyModelSelection === undefined
+        ? {}
+        : { onApplyModelSelection: input.onApplyModelSelection }),
+      ...(input.onInjectHistory === undefined ? {} : { onInjectHistory: input.onInjectHistory }),
       ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
       ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
       ...(input.unloads === undefined ? {} : { unloads: input.unloads }),
@@ -5786,4 +5856,1423 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
     });
     assert.isTrue(child?.capabilities?.has("device"));
   }),
+);
+
+const API_DELEGATION_GENERATOR_ID = ProviderInstanceId.make("gen-api-delegate");
+
+function makeApiDelegationSettingsOverrides(input: {
+  readonly enabled?: boolean;
+  readonly generatorEnabled?: boolean;
+  readonly rule?: string;
+  readonly specialists?: ReadonlyArray<{
+    readonly name: string;
+    readonly instanceId: ProviderInstanceId;
+    readonly model: string;
+    readonly allowWorkspaceContext?: boolean;
+    readonly allowWorkspaceWrites?: boolean;
+  }>;
+}) {
+  return {
+    textGenerators: {
+      [API_DELEGATION_GENERATOR_ID]: {
+        kind: "openaiCompatible" as const,
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "test-key",
+        enabled: input.generatorEnabled ?? true,
+      },
+    },
+    apiDelegation: {
+      enabled: input.enabled ?? true,
+      target: {
+        instanceId: API_DELEGATION_GENERATOR_ID,
+        model: "expert-v1",
+      },
+      rule: input.rule ?? "Delegate deep research tasks.",
+      ...(input.specialists === undefined ? {} : { specialists: input.specialists }),
+    },
+  };
+}
+
+function makeTurnInput(input: {
+  readonly idAllocator: IdAllocator.IdAllocatorV2["Service"];
+  readonly appThread: OrchestrationV2AppThread;
+  readonly threadId: ThreadId;
+  readonly providerThread: OrchestrationV2ProviderThread;
+  readonly ordinal: number;
+  readonly text: string;
+  readonly inlineContextLength?: number;
+  readonly selection?: ModelSelection;
+}) {
+  return Effect.gen(function* () {
+    const runId = input.idAllocator.derive.run({
+      threadId: input.threadId,
+      ordinal: input.ordinal,
+    });
+    return {
+      appThread: input.appThread,
+      threadId: input.threadId,
+      runId,
+      runOrdinal: input.ordinal,
+      providerTurnOrdinal: input.ordinal,
+      attemptId: input.idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+      rootNodeId: input.idAllocator.derive.rootNode({ runId }),
+      providerThread: input.providerThread,
+      message: {
+        createdBy: "user",
+        creationSource: "web",
+        messageId: yield* input.idAllocator.allocate.message({
+          threadId: input.threadId,
+          ordinal: input.ordinal,
+        }),
+        text: input.text,
+        attachments: [],
+      },
+      ...(input.inlineContextLength === undefined
+        ? {}
+        : { inlineContextLength: input.inlineContextLength }),
+      modelSelection: input.selection ?? modelSelection,
+      runtimePolicy,
+    } satisfies ProviderAdapter.ProviderAdapterV2TurnInput;
+  });
+}
+
+it.effect(
+  "ProviderSessionManagerV2 deduplicates apiDelegation across unchanged turns while preserving inlineContextLength and MCP",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const turns = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>>([]);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest(
+            makeApiDelegationSettingsOverrides({ rule: "Delegate external lookups." }),
+          ),
+        ),
+      );
+      const expectedInstructions = apiDelegationInstructions("Delegate external lookups.", []);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-api-delegation-dedup");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const appThread = (yield* projectionStore.getThreadProjection(threadId)).thread;
+        const initialMcp = yield* mcpSessions.read(threadId);
+        assert.isDefined(initialMcp);
+
+        yield* runtime.startTurn(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread,
+            threadId,
+            providerThread,
+            ordinal: 1,
+            text: "Check docs with $my-skill",
+          }),
+        );
+        yield* runtime.startTurn(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread,
+            threadId,
+            providerThread,
+            ordinal: 2,
+            text: "Now run $second-skill",
+          }),
+        );
+        const prefix = "[prior context]\n";
+        yield* runtime.startTurn(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread,
+            threadId,
+            providerThread,
+            ordinal: 3,
+            text: `${prefix}Finish with $third-skill`,
+            inlineContextLength: prefix.length,
+          }),
+        );
+
+        const captured = yield* Ref.get(turns);
+        assert.equal(captured.length, 3);
+        const expectedTurn1 = withInlineContext(expectedInstructions, "Check docs with $my-skill");
+        assert.equal(captured[0]!.message.text, expectedTurn1);
+        assert.equal(
+          captured[0]!.message.text.slice(captured[0]!.inlineContextLength ?? 0),
+          "Check docs with $my-skill",
+        );
+        assert.equal(captured[1]!.message.text, "Now run $second-skill");
+        assert.isUndefined(captured[1]!.inlineContextLength);
+        assert.equal(captured[2]!.message.text, `${prefix}Finish with $third-skill`);
+        assert.equal(captured[2]!.inlineContextLength, prefix.length);
+        assert.equal(
+          captured[2]!.message.text.slice(captured[2]!.inlineContextLength ?? 0),
+          "Finish with $third-skill",
+        );
+        const finalMcp = yield* mcpSessions.read(threadId);
+        assert.equal(finalMcp?.providerSessionId, initialMcp?.providerSessionId);
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            onStartTurn: (turnInput) => Ref.update(turns, (list) => [...list, turnInput]),
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 re-injects apiDelegation once when rule or specialists change",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const turns = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>>([]);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest(makeApiDelegationSettingsOverrides({ rule: "Rule v1." })),
+        ),
+      );
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-api-delegation-config-change");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const appThread = (yield* projectionStore.getThreadProjection(threadId)).thread;
+        const run = (ordinal: number, text: string) =>
+          makeTurnInput({ idAllocator, appThread, threadId, providerThread, ordinal, text }).pipe(
+            Effect.flatMap(runtime.startTurn),
+          );
+
+        yield* run(1, "Turn 1");
+        yield* run(2, "Turn 2");
+        yield* settings.updateSettings({ apiDelegation: { rule: "Rule v2." } });
+        yield* run(3, "Turn 3");
+        yield* run(4, "Turn 4");
+        const specialists = [
+          {
+            name: "Researcher",
+            instanceId: API_DELEGATION_GENERATOR_ID,
+            model: "expert-v2",
+            allowWorkspaceContext: true,
+          },
+        ];
+        yield* settings.updateSettings({ apiDelegation: { specialists } });
+        yield* run(5, "Turn 5");
+        yield* run(6, "Turn 6");
+
+        const captured = yield* Ref.get(turns);
+        assert.equal(captured.length, 6);
+        assert.equal(
+          captured[0]!.message.text,
+          withInlineContext(apiDelegationInstructions("Rule v1.", []), "Turn 1"),
+        );
+        assert.equal(captured[1]!.message.text, "Turn 2");
+        assert.equal(
+          captured[2]!.message.text,
+          withInlineContext(apiDelegationInstructions("Rule v2.", []), "Turn 3"),
+        );
+        assert.equal(captured[3]!.message.text, "Turn 4");
+        assert.equal(
+          captured[4]!.message.text,
+          withInlineContext(apiDelegationInstructions("Rule v2.", specialists), "Turn 5"),
+        );
+        assert.equal(captured[5]!.message.text, "Turn 6");
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            onStartTurn: (turnInput) => Ref.update(turns, (list) => [...list, turnInput]),
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 converges mid-session apiDelegation disable and re-enable without polluting uninstructed sessions",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const turns = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>>([]);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest(makeApiDelegationSettingsOverrides({ rule: "Rule A." })),
+        ),
+      );
+      const fullInstructions = apiDelegationInstructions("Rule A.", []);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const instructedThreadId = ThreadId.make("thread-api-delegation-instructed");
+        const uninstructedThreadId = ThreadId.make("thread-api-delegation-uninstructed");
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: instructedThreadId, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: uninstructedThreadId, now }),
+          ],
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const instructedProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: instructedThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-instructed",
+        });
+        const uninstructedProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: uninstructedThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-uninstructed",
+        });
+        const runtime = yield* manager.open({
+          threadId: instructedThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const instructedAppThread = (yield* projectionStore.getThreadProjection(instructedThreadId))
+          .thread;
+        const uninstructedAppThread = (yield* projectionStore.getThreadProjection(
+          uninstructedThreadId,
+        )).thread;
+        const sendInstructed = (ordinal: number, text: string) =>
+          makeTurnInput({
+            idAllocator,
+            appThread: instructedAppThread,
+            threadId: instructedThreadId,
+            providerThread: instructedProviderThread,
+            ordinal,
+            text,
+          }).pipe(Effect.flatMap(runtime.startTurn));
+
+        yield* sendInstructed(1, "Turn 1");
+        yield* settings.updateSettings({ apiDelegation: { enabled: false } });
+        yield* sendInstructed(2, "Turn 2");
+        yield* sendInstructed(3, "Turn 3");
+        yield* runtime.startTurn(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread: uninstructedAppThread,
+            threadId: uninstructedThreadId,
+            providerThread: uninstructedProviderThread,
+            ordinal: 1,
+            text: "Never instructed",
+          }),
+        );
+        yield* settings.updateSettings({ apiDelegation: { enabled: true } });
+        yield* sendInstructed(4, "Turn 4");
+        yield* settings.updateSettings({
+          textGenerators: {
+            [API_DELEGATION_GENERATOR_ID]: {
+              kind: "openaiCompatible",
+              baseUrl: "https://api.example.com/v1",
+              apiKey: "test-key",
+              enabled: false,
+            },
+          },
+        });
+        yield* sendInstructed(5, "Turn 5");
+        yield* sendInstructed(6, "Turn 6");
+
+        const captured = yield* Ref.get(turns);
+        assert.equal(captured.length, 7);
+        assert.equal(captured[0]!.message.text, withInlineContext(fullInstructions, "Turn 1"));
+        assert.equal(
+          captured[1]!.message.text,
+          withInlineContext(apiDelegationDisabledNotice, "Turn 2"),
+        );
+        assert.equal(
+          captured[1]!.message.text.slice(captured[1]!.inlineContextLength ?? 0),
+          "Turn 2",
+        );
+        assert.equal(captured[2]!.message.text, "Turn 3");
+        assert.equal(captured[3]!.message.text, "Never instructed");
+        assert.equal(captured[4]!.message.text, withInlineContext(fullInstructions, "Turn 4"));
+        assert.equal(
+          captured[5]!.message.text,
+          withInlineContext(apiDelegationDisabledNotice, "Turn 5"),
+        );
+        assert.equal(captured[6]!.message.text, "Turn 6");
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            onStartTurn: (turnInput) => Ref.update(turns, (list) => [...list, turnInput]),
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 skips apiDelegation without committing fingerprint on slash commands or over-limit Turn 1",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const turns = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>>([]);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest(makeApiDelegationSettingsOverrides({ rule: "Skip check." })),
+        ),
+      );
+      const fullInstructions = apiDelegationInstructions("Skip check.", []);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const slashThreadId = ThreadId.make("thread-api-delegation-slash");
+        const overLimitThreadId = ThreadId.make("thread-api-delegation-over-limit");
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: slashThreadId, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: overLimitThreadId, now }),
+          ],
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const slashProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: slashThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-slash",
+        });
+        const overLimitProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: overLimitThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-over-limit",
+        });
+        const runtime = yield* manager.open({
+          threadId: slashThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const slashAppThread = (yield* projectionStore.getThreadProjection(slashThreadId)).thread;
+        const overLimitAppThread = (yield* projectionStore.getThreadProjection(overLimitThreadId))
+          .thread;
+
+        yield* runtime.startTurn(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread: slashAppThread,
+            threadId: slashThreadId,
+            providerThread: slashProviderThread,
+            ordinal: 1,
+            text: "/status",
+          }),
+        );
+        yield* runtime.startTurn(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread: slashAppThread,
+            threadId: slashThreadId,
+            providerThread: slashProviderThread,
+            ordinal: 2,
+            text: "Normal request",
+          }),
+        );
+        yield* runtime.startTurn(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread: slashAppThread,
+            threadId: slashThreadId,
+            providerThread: slashProviderThread,
+            ordinal: 3,
+            text: "Follow up",
+          }),
+        );
+
+        const hugeText = "x".repeat(PROVIDER_SEND_TURN_MAX_INPUT_CHARS - 10);
+        yield* runtime.startTurn(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread: overLimitAppThread,
+            threadId: overLimitThreadId,
+            providerThread: overLimitProviderThread,
+            ordinal: 1,
+            text: hugeText,
+          }),
+        );
+        yield* runtime.startTurn(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread: overLimitAppThread,
+            threadId: overLimitThreadId,
+            providerThread: overLimitProviderThread,
+            ordinal: 2,
+            text: "Fits cleanly",
+          }),
+        );
+
+        const captured = yield* Ref.get(turns);
+        assert.equal(captured.length, 5);
+        assert.equal(captured[0]!.message.text, "/status");
+        assert.equal(
+          captured[1]!.message.text,
+          withInlineContext(fullInstructions, "Normal request"),
+        );
+        assert.equal(captured[2]!.message.text, "Follow up");
+        assert.equal(captured[3]!.message.text, hugeText);
+        assert.equal(
+          captured[4]!.message.text,
+          withInlineContext(fullInstructions, "Fits cleanly"),
+        );
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            onStartTurn: (turnInput) => Ref.update(turns, (list) => [...list, turnInput]),
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 leaves apiDelegation fingerprint uncommitted when runtime.startTurn fails",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const failNext = yield* Ref.make(true);
+      const turns = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>>([]);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest(makeApiDelegationSettingsOverrides({ rule: "Retry check." })),
+        ),
+      );
+      const fullInstructions = apiDelegationInstructions("Retry check.", []);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-api-delegation-start-failure");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const appThread = (yield* projectionStore.getThreadProjection(threadId)).thread;
+        const attemptTurn = (ordinal: number, text: string) =>
+          makeTurnInput({ idAllocator, appThread, threadId, providerThread, ordinal, text }).pipe(
+            Effect.flatMap(runtime.startTurn),
+          );
+
+        const firstFailure = yield* attemptTurn(1, "First try").pipe(Effect.flip);
+        assert.instanceOf(firstFailure, ProviderAdapter.ProviderAdapterProtocolError);
+        yield* Ref.set(failNext, false);
+        yield* attemptTurn(1, "First retry");
+        yield* attemptTurn(2, "Second turn");
+
+        yield* settings.updateSettings({ apiDelegation: { enabled: false } });
+        yield* Ref.set(failNext, true);
+        const disableFailure = yield* attemptTurn(3, "Disable try").pipe(Effect.flip);
+        assert.instanceOf(disableFailure, ProviderAdapter.ProviderAdapterProtocolError);
+        yield* Ref.set(failNext, false);
+        yield* attemptTurn(3, "Disable retry");
+        yield* attemptTurn(4, "After disable");
+
+        const captured = yield* Ref.get(turns);
+        assert.equal(captured.length, 6);
+        assert.equal(captured[0]!.message.text, withInlineContext(fullInstructions, "First try"));
+        assert.equal(captured[1]!.message.text, withInlineContext(fullInstructions, "First retry"));
+        assert.equal(captured[2]!.message.text, "Second turn");
+        assert.equal(
+          captured[3]!.message.text,
+          withInlineContext(apiDelegationDisabledNotice, "Disable try"),
+        );
+        assert.equal(
+          captured[4]!.message.text,
+          withInlineContext(apiDelegationDisabledNotice, "Disable retry"),
+        );
+        assert.equal(captured[5]!.message.text, "After disable");
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            onStartTurn: (turnInput) =>
+              Ref.update(turns, (list) => [...list, turnInput]).pipe(
+                Effect.andThen(Ref.get(failNext)),
+                Effect.flatMap((shouldFail) =>
+                  shouldFail
+                    ? Effect.fail(
+                        new ProviderAdapter.ProviderAdapterProtocolError({
+                          driver: CODEX_DRIVER,
+                          detail: "429 quota exceeded",
+                        }),
+                      )
+                    : Effect.void,
+                ),
+              ),
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 resets apiDelegation fingerprint on session reopen, thread switch, and model switch",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const turns = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>>([]);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest(makeApiDelegationSettingsOverrides({ rule: "Reset A." })),
+        ),
+      );
+      const fullInstructions = apiDelegationInstructions("Reset A.", []);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-api-delegation-reset-session");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const threadV1 = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-v1",
+        });
+        const threadV2 = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-v2",
+        });
+        const appThread = (yield* projectionStore.getThreadProjection(threadId)).thread;
+        let runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const run = (
+          ordinal: number,
+          text: string,
+          providerThread = threadV1,
+          selection = modelSelection,
+        ) =>
+          makeTurnInput({
+            idAllocator,
+            appThread,
+            threadId,
+            providerThread,
+            ordinal,
+            text,
+            selection,
+          }).pipe(Effect.flatMap(runtime.startTurn));
+
+        yield* run(1, "Initial");
+        yield* run(2, "Deduped");
+
+        yield* manager.close(providerSessionId);
+        runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* run(3, "After reopen");
+
+        yield* run(4, "After providerThread switch", threadV2);
+
+        const altModel = { ...modelSelection, model: "gpt-5.4-mini" };
+        yield* run(5, "After direct model change", threadV2, altModel);
+
+        yield* runtime.applyModelSelection!({
+          providerThread: threadV2,
+          modelSelection,
+        });
+        yield* run(6, "After applyModelSelection", threadV2, modelSelection);
+
+        const captured = yield* Ref.get(turns);
+        assert.equal(captured.length, 6);
+        assert.equal(captured[0]!.message.text, withInlineContext(fullInstructions, "Initial"));
+        assert.equal(captured[1]!.message.text, "Deduped");
+        assert.equal(
+          captured[2]!.message.text,
+          withInlineContext(fullInstructions, "After reopen"),
+        );
+        assert.equal(
+          captured[3]!.message.text,
+          withInlineContext(fullInstructions, "After providerThread switch"),
+        );
+        assert.equal(
+          captured[4]!.message.text,
+          withInlineContext(fullInstructions, "After direct model change"),
+        );
+        assert.equal(
+          captured[5]!.message.text,
+          withInlineContext(fullInstructions, "After applyModelSelection"),
+        );
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            onStartTurn: (turnInput) => Ref.update(turns, (list) => [...list, turnInput]),
+            onApplyModelSelection: () => Effect.void,
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 resets apiDelegation fingerprint on compaction, handoff, rollback, and forgetLoadedProviderThread",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const turns = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>>([]);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest(makeApiDelegationSettingsOverrides({ rule: "Reset B." })),
+        ),
+      );
+      const fullInstructions = apiDelegationInstructions("Reset B.", []);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-api-delegation-reset-lifecycle");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const appThread = (yield* projectionStore.getThreadProjection(threadId)).thread;
+        yield* runtime.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const run = (ordinal: number, text: string) =>
+          makeTurnInput({ idAllocator, appThread, threadId, providerThread, ordinal, text }).pipe(
+            Effect.flatMap(runtime.startTurn),
+          );
+
+        yield* run(1, "Baseline");
+        yield* runtime.compactThread!(
+          yield* makeTurnInput({
+            idAllocator,
+            appThread,
+            threadId,
+            providerThread,
+            ordinal: 2,
+            text: "/compact",
+          }),
+        );
+        yield* run(3, "After compactThread");
+
+        const subscription = yield* runtime.subscribeEvents!;
+        const eventQueue = (yield* Ref.get(state)).eventQueues.get(String(providerSessionId))!;
+        const run3Id = idAllocator.derive.run({ threadId, ordinal: 3 });
+        const compactionEvent = {
+          type: "turn_item.updated" as const,
+          driver: CODEX_DRIVER,
+          turnItem: {
+            id: TurnItemId.make("item-compaction-complete"),
+            threadId,
+            runId: run3Id,
+            nodeId: idAllocator.derive.rootNode({ runId: run3Id }),
+            providerThreadId: providerThread.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            type: "compaction" as const,
+            driver: CODEX_DRIVER,
+            status: "completed" as const,
+            title: "Context compacted",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          },
+        } satisfies ProviderAdapter.ProviderAdapterV2Event;
+        const waitedCompaction = yield* subscription.events.pipe(
+          Stream.filter((event) => event.type === "turn_item.updated"),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* Queue.offer(eventQueue, compactionEvent);
+        assert.isTrue(Option.isSome(yield* Fiber.join(waitedCompaction)));
+        yield* subscription.close;
+        yield* run(4, "After compaction event");
+
+        yield* runtime.injectHistory!({
+          providerThread,
+          messages: [],
+          context: "Handoff summary",
+        });
+        yield* run(5, "After injectHistory");
+
+        yield* runtime.rollbackThread({
+          providerThread,
+          target: {
+            type: "thread_start",
+            checkpointId: CheckpointId.make("checkpoint-start"),
+            appRunOrdinal: 0,
+          },
+          providerThreadTurns: [],
+        });
+        yield* run(6, "After rollbackThread");
+
+        yield* manager.forgetLoadedProviderThread({
+          providerSessionId,
+          threadId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* run(7, "After forgetLoadedProviderThread");
+
+        const captured = yield* Ref.get(turns);
+        assert.equal(captured.length, 6);
+        assert.equal(captured[0]!.message.text, withInlineContext(fullInstructions, "Baseline"));
+        assert.equal(
+          captured[1]!.message.text,
+          withInlineContext(fullInstructions, "After compactThread"),
+        );
+        assert.equal(
+          captured[2]!.message.text,
+          withInlineContext(fullInstructions, "After compaction event"),
+        );
+        assert.equal(
+          captured[3]!.message.text,
+          withInlineContext(fullInstructions, "After injectHistory"),
+        );
+        assert.equal(
+          captured[4]!.message.text,
+          withInlineContext(fullInstructions, "After rollbackThread"),
+        );
+        assert.equal(
+          captured[5]!.message.text,
+          withInlineContext(fullInstructions, "After forgetLoadedProviderThread"),
+        );
+      });
+
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            onStartTurn: (turnInput) => Ref.update(turns, (list) => [...list, turnInput]),
+            onCompactThread: () => Effect.void,
+            onInjectHistory: () => Effect.succeed(true),
+            onRollbackThread: ({ providerThread }) =>
+              Effect.succeed({
+                providerThread,
+                providerTurns: [],
+                messages: [],
+                runtimeRequests: [],
+              }),
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 skips apiDelegation in subagents and clears delivered state on secret-redacted rules",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const turns = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterV2TurnInput>>([]);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest(makeApiDelegationSettingsOverrides({ rule: "Rule clean." })),
+        ),
+      );
+      const cleanInstructions = apiDelegationInstructions("Rule clean.", []);
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const parentThreadId = ThreadId.make("thread-api-delegation-parent");
+        const childThreadId = ThreadId.make("thread-api-delegation-subagent");
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: parentThreadId, now }),
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId: childThreadId,
+              now,
+              delegatedBy: parentThreadId,
+            }),
+          ],
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const parentProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: parentThreadId,
+          providerSessionId,
+          now,
+        });
+        const childProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: childThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-child",
+        });
+        const runtime = yield* manager.open({
+          threadId: parentThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const parentAppThread = (yield* projectionStore.getThreadProjection(parentThreadId)).thread;
+        const childAppThread = (yield* projectionStore.getThreadProjection(childThreadId)).thread;
+        yield* runtime.resumeThread({
+          providerThread: parentProviderThread,
+          threadId: parentThreadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({
+          providerThread: childProviderThread,
+          threadId: childThreadId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        yield* makeTurnInput({
+          idAllocator,
+          appThread: childAppThread,
+          threadId: childThreadId,
+          providerThread: childProviderThread,
+          ordinal: 1,
+          text: "Child task",
+        }).pipe(Effect.flatMap(runtime.startTurn));
+        yield* makeTurnInput({
+          idAllocator,
+          appThread: parentAppThread,
+          threadId: parentThreadId,
+          providerThread: parentProviderThread,
+          ordinal: 1,
+          text: "Parent 1",
+        }).pipe(Effect.flatMap(runtime.startTurn));
+        yield* settings.updateSettings({
+          apiDelegation: { rule: "Use token sk-testsecret123456" },
+        });
+        yield* makeTurnInput({
+          idAllocator,
+          appThread: parentAppThread,
+          threadId: parentThreadId,
+          providerThread: parentProviderThread,
+          ordinal: 2,
+          text: "Parent 2",
+        }).pipe(Effect.flatMap(runtime.startTurn));
+        yield* settings.updateSettings({ apiDelegation: { rule: "Rule clean." } });
+        yield* makeTurnInput({
+          idAllocator,
+          appThread: parentAppThread,
+          threadId: parentThreadId,
+          providerThread: parentProviderThread,
+          ordinal: 3,
+          text: "Parent 3",
+        }).pipe(Effect.flatMap(runtime.startTurn));
+
+        const captured = yield* Ref.get(turns);
+        assert.equal(captured.length, 4);
+        assert.equal(captured[0]!.message.text, "Child task");
+        assert.equal(captured[1]!.message.text, withInlineContext(cleanInstructions, "Parent 1"));
+        assert.equal(captured[2]!.message.text, "Parent 2");
+        assert.equal(captured[3]!.message.text, withInlineContext(cleanInstructions, "Parent 3"));
+      });
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            onStartTurn: (turnInput) => Ref.update(turns, (list) => [...list, turnInput]),
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 locks mountedProfile on live sessions and applies readonly/eager tiers on fresh issuance",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest({
+            enableAgentBrowserAccess: true,
+            enableDeviceSupport: false,
+            enableAgentDeviceAccess: false,
+          }),
+        ),
+      );
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread-mcp-profile-lock");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: {
+            readOnly: false,
+            prewarmToolGroups: ["preview", "devices"],
+          },
+        });
+        const firstMcp = yield* mcpSessions.read(threadId);
+        assert.isDefined(firstMcp);
+        assert.deepEqual(firstMcp?.mountedProfile, {
+          tier: "smart_tiered",
+          prewarmedGroups: ["preview"],
+        });
+
+        // Subsequent turn with new prewarm groups must preserve the live credential & profile.
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: {
+            readOnly: false,
+            prewarmToolGroups: ["browser", "preview", "devices"],
+          },
+        });
+        const secondMcp = yield* mcpSessions.read(threadId);
+        assert.equal(secondMcp?.providerSessionId, firstMcp?.providerSessionId);
+        assert.deepEqual(secondMcp?.mountedProfile, {
+          tier: "smart_tiered",
+          prewarmedGroups: ["preview"],
+        });
+
+        // Fresh issuance in readOnly mode locks readonly_leaf and strips preview/device capabilities.
+        yield* manager.release({ providerSessionId, reason: "runtime_error" });
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: {
+            readOnly: true,
+            prewarmToolGroups: ["browser", "preview"],
+          },
+        });
+        const readOnlyMcp = yield* mcpSessions.read(threadId);
+        assert.equal(readOnlyMcp?.readOnly, true);
+        assert.equal(readOnlyMcp?.browserToolsAvailable, false);
+        assert.equal(readOnlyMcp?.capabilities?.has("preview"), false);
+        assert.equal(readOnlyMcp?.capabilities?.has("device"), false);
+        assert.deepEqual(readOnlyMcp?.mountedProfile, {
+          tier: "readonly_leaf",
+          prewarmedGroups: [],
+        });
+
+        // Fresh issuance under eager mode locks full_eager.
+        yield* manager.release({ providerSessionId, reason: "runtime_error" });
+        yield* settings.updateSettings({ mcpToolLoadingMode: "eager" });
+        yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: {
+            readOnly: false,
+            prewarmToolGroups: ["browser"],
+          },
+        });
+        const eagerMcp = yield* mcpSessions.read(threadId);
+        assert.deepEqual(eagerMcp?.mountedProfile, {
+          tier: "full_eager",
+          prewarmedGroups: [],
+        });
+      });
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 rotates stale draft MCP profiles before adapter.openSession and locks live sessions",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const mcpConfigs = yield* Ref.make<
+        ReadonlyArray<McpProviderSession.McpProviderSessionConfig | undefined>
+      >([]);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest({
+            enableAgentBrowserAccess: true,
+            enableDeviceSupport: false,
+            enableAgentDeviceAccess: false,
+          }),
+        ),
+      );
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const mcpRegistry = yield* McpSessionRegistry.McpSessionRegistry;
+        const now = yield* DateTime.now;
+
+        const closedPanelThreadId = ThreadId.make("thread-closed-panel-prewarm");
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: closedPanelThreadId, now }),
+          ],
+        });
+        const staleCredential = yield* mcpRegistry.issue({
+          threadId: closedPanelThreadId,
+          providerInstanceId: modelSelection.instanceId,
+          browserToolsAvailable: true,
+          capabilities: new Set([
+            "orchestration",
+            "worktree",
+            "pull-requests",
+            "issues",
+            "preview",
+          ] as const),
+          subagent: false,
+          readOnly: false,
+          mountedProfile: { tier: "smart_tiered", prewarmedGroups: [] },
+        });
+        yield* mcpSessions.set({
+          ...staleCredential.config,
+          mountedProfile: { tier: "smart_tiered", prewarmedGroups: [] },
+          readOnly: false,
+        });
+        const staleToken = staleCredential.config.authorizationHeader.replace(/^Bearer\s+/, "");
+
+        const firstSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const closedPanelGroups = detectPrewarmToolGroupsFromPrompt(
+          "用内置浏览器打开 https://example.com 看看页面标题是什么",
+        );
+        yield* manager.open({
+          threadId: closedPanelThreadId,
+          providerSessionId: firstSessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: { readOnly: false, prewarmToolGroups: closedPanelGroups },
+        });
+
+        const openedConfigs = yield* Ref.get(mcpConfigs);
+        assert.equal(openedConfigs.length, 1);
+        assert.notEqual(
+          openedConfigs[0]?.providerSessionId,
+          staleCredential.config.providerSessionId,
+        );
+        assert.deepEqual(openedConfigs[0]?.mountedProfile, {
+          tier: "smart_tiered",
+          prewarmedGroups: ["browser", "preview"],
+        });
+        assert.isUndefined(yield* mcpRegistry.resolve(staleToken));
+
+        // Subsequent turn on the live session keeps its locked credential and mountedProfile.
+        yield* manager.open({
+          threadId: closedPanelThreadId,
+          providerSessionId: firstSessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: { readOnly: false, prewarmToolGroups: [] },
+        });
+        const lockedMcp = yield* mcpSessions.read(closedPanelThreadId);
+        assert.equal(lockedMcp?.providerSessionId, openedConfigs[0]?.providerSessionId);
+        assert.deepEqual(lockedMcp?.mountedProfile, {
+          tier: "smart_tiered",
+          prewarmedGroups: ["browser", "preview"],
+        });
+
+        // Fresh native session for blank preview panel writes prewarmed profile before adapter.openSession.
+        const openPanelThreadId = ThreadId.make("thread-open-panel-prewarm");
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: openPanelThreadId, now }),
+          ],
+        });
+        const secondSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId: openPanelThreadId,
+        });
+        yield* manager.open({
+          threadId: openPanelThreadId,
+          providerSessionId: secondSessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: {
+            readOnly: false,
+            prewarmToolGroups: ["browser", "preview"],
+          },
+        });
+        const allOpenedConfigs = yield* Ref.get(mcpConfigs);
+        assert.equal(allOpenedConfigs.length, 2);
+        assert.deepEqual(allOpenedConfigs[1]?.mountedProfile, {
+          tier: "smart_tiered",
+          prewarmedGroups: ["browser", "preview"],
+        });
+      });
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            mcpConfigs,
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2 keeps readOnly sticky and monotonic across follow-up turns, read-only presets, and restart recovery",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const settings = yield* ServerSettings.ServerSettingsService.pipe(
+        Effect.provide(
+          ServerSettings.layerTest({
+            enableAgentBrowserAccess: true,
+            enableDeviceSupport: false,
+            enableAgentDeviceAccess: false,
+            agentPresets: [
+              {
+                id: "reviewer",
+                name: "Reviewer",
+                modelSelection,
+                readOnly: true,
+                maxContextTokens: null,
+                maxTurnsFallback: 15,
+                instructions: "",
+              },
+            ],
+          }),
+        ),
+      );
+      const effect = Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+        const now = yield* DateTime.now;
+        const taggedThreadId = ThreadId.make("thread-sticky-ro-tag");
+        const presetThreadId = ThreadId.make("thread-sticky-ro-preset");
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId: taggedThreadId,
+              now,
+              tags: [THREAD_TAG_READ_ONLY],
+            }),
+            yield* makeThreadCreatedEvent({
+              idAllocator,
+              threadId: presetThreadId,
+              now,
+              tags: [formatPresetThreadTag("reviewer")],
+            }),
+          ],
+        });
+        const sessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+
+        // Turn 1 + Turn 2 + restart recovery on THREAD_TAG_READ_ONLY never downgrades even if readOnly: false is passed.
+        yield* manager.open({
+          threadId: taggedThreadId,
+          providerSessionId: sessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: { readOnly: false, prewarmToolGroups: ["browser"] },
+        });
+        assert.equal((yield* mcpSessions.read(taggedThreadId))?.readOnly, true);
+        assert.equal(
+          (yield* mcpSessions.read(taggedThreadId))?.mountedProfile?.tier,
+          "readonly_leaf",
+        );
+
+        yield* manager.release({ providerSessionId: sessionId, reason: "runtime_error" });
+        yield* manager.open({
+          threadId: taggedThreadId,
+          providerSessionId: sessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: { readOnly: false, prewarmToolGroups: ["browser"] },
+        });
+        assert.equal((yield* mcpSessions.read(taggedThreadId))?.readOnly, true);
+        assert.equal(
+          (yield* mcpSessions.read(taggedThreadId))?.mountedProfile?.tier,
+          "readonly_leaf",
+        );
+
+        // Read-only preset thread stays read-only across follow-up turns and restart recovery.
+        const presetSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId: presetThreadId,
+        });
+        yield* manager.open({
+          threadId: presetThreadId,
+          providerSessionId: presetSessionId,
+          modelSelection,
+          runtimePolicy,
+          mcpLaunchContext: { readOnly: false, prewarmToolGroups: ["browser"] },
+        });
+        assert.equal((yield* mcpSessions.read(presetThreadId))?.readOnly, true);
+        assert.equal(
+          (yield* mcpSessions.read(presetThreadId))?.mountedProfile?.tier,
+          "readonly_leaf",
+        );
+      });
+      yield* effect.pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            serverSettingsLayer: Layer.succeed(ServerSettings.ServerSettingsService, settings),
+          }),
+        ),
+      );
+    }),
 );

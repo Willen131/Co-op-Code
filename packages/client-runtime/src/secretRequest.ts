@@ -46,17 +46,34 @@ function trimPunctuation(link: string): string {
   return link.slice(0, end);
 }
 
+const TRAILING_EMPHASIS_RUN = /(\*{1,3}|_{1,3})$/u;
+
+const EMPHASIS_PATTERNS = new Map<string, { readonly opener: RegExp; readonly closed: RegExp }>(
+  (["*", "**", "***", "_", "__", "___"] as const).map((run) => {
+    const escaped = run.replaceAll("*", "\\*");
+    return [
+      run,
+      {
+        // Nested emphasis (`**_url_**`) opens one run right after another.
+        opener: new RegExp(`(?:^|[\\s(*_])${escaped}(?=\\S|$)`, "gu"),
+        closed: new RegExp(`\\S${escaped}(?:[\\s.,;:!?)]|$)`, "u"),
+      },
+    ];
+  }),
+);
+
 /** Drops a closing `*` or `_` run only when the same run opened emphasis before the link and is still open. */
 function trimEmphasis(link: string, before: string) {
-  const run = /(\*{1,3}|_{1,3})$/u.exec(link)?.[1];
+  const run = TRAILING_EMPHASIS_RUN.exec(link)?.[1];
   if (run === undefined) return link;
-  const escaped = run.replaceAll("*", "\\*");
-  // Nested emphasis (`**_url_**`) opens one run right after another.
-  const opener = [...before.matchAll(new RegExp(`(?:^|[\\s(*_])${escaped}(?=\\S|$)`, "gu"))].at(-1);
+  const patterns = EMPHASIS_PATTERNS.get(run);
+  if (patterns === undefined) return link;
+  let opener: RegExpExecArray | undefined;
+  for (const match of before.matchAll(patterns.opener)) {
+    opener = match;
+  }
   if (opener === undefined) return link;
-  const closed = new RegExp(`\\S${escaped}(?:[\\s.,;:!?)]|$)`, "u").test(
-    before.slice(opener.index + opener[0].length),
-  );
+  const closed = patterns.closed.test(before.slice(opener.index + opener[0].length));
   return closed ? link : trimPunctuation(link.slice(0, -run.length));
 }
 

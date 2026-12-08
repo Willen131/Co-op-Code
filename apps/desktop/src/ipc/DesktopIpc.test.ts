@@ -9,9 +9,9 @@ vi.mock("electron", () => ({}));
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopIpc from "./DesktopIpc.ts";
 
-it.effect("answers only the main window's top frame", () =>
+it.effect("answers only the main window's top frame on a trusted desktop origin", () =>
   Effect.gen(function* () {
-    const mainFrame = {};
+    const mainFrame = { url: "coop-code://app/threads" };
     const invoke = new Map<string, DesktopIpc.DesktopIpcHandleListener>();
     const sync = new Map<string, DesktopIpc.DesktopIpcSyncListener>();
     const ipc = yield* DesktopIpc.DesktopIpc.pipe(
@@ -42,26 +42,50 @@ it.effect("answers only the main window's top frame", () =>
     );
     yield* ipc.handleSync({ channel: "token-sync", handler: () => Effect.succeed("secret") });
 
-    const senders = {
-      app: { sender: { id: 1 }, senderFrame: mainFrame },
-      appSubframe: { sender: { id: 1 }, senderFrame: {} },
-      previewGuest: { sender: { id: 2 }, senderFrame: {} },
-    };
-    const results: Record<string, unknown> = {};
-    for (const [name, sender] of Object.entries(senders)) {
-      const event = { ...sender, returnValue: "unset" as unknown };
-      sync.get("token-sync")!(event);
-      results[name] = [
-        yield* Effect.promise(() =>
-          Promise.resolve(invoke.get("token")!(sender, undefined)).catch(() => "rejected"),
-        ),
-        event.returnValue,
-      ];
+    const callBoth = (sender: DesktopIpc.DesktopIpcInvokeEvent) =>
+      Effect.gen(function* () {
+        const event = { ...sender, returnValue: "unset" as unknown };
+        sync.get("token-sync")!(event);
+        return [
+          yield* Effect.promise(() =>
+            Promise.resolve(invoke.get("token")!(sender, undefined)).catch(() => "rejected"),
+          ),
+          event.returnValue,
+        ] as const;
+      });
+
+    assert.deepEqual(yield* callBoth({ sender: { id: 1 }, senderFrame: mainFrame }), [
+      "secret",
+      "secret",
+    ]);
+    mainFrame.url = "coop-code-dev://app/threads?id=1";
+    assert.deepEqual(yield* callBoth({ sender: { id: 1 }, senderFrame: mainFrame }), [
+      "secret",
+      "secret",
+    ]);
+
+    for (const untrustedUrl of [
+      "https://evil.example/",
+      "coop-code://other/",
+      "file:///etc/passwd",
+      "",
+    ]) {
+      mainFrame.url = untrustedUrl;
+      assert.deepEqual(
+        yield* callBoth({ sender: { id: 1 }, senderFrame: mainFrame }),
+        ["rejected", undefined],
+        untrustedUrl,
+      );
     }
-    assert.deepEqual(results, {
-      app: ["secret", "secret"],
-      appSubframe: ["rejected", undefined],
-      previewGuest: ["rejected", undefined],
-    });
+
+    mainFrame.url = "coop-code://app/threads";
+    assert.deepEqual(
+      yield* callBoth({ sender: { id: 1 }, senderFrame: { url: "coop-code://app/threads" } }),
+      ["rejected", undefined],
+    );
+    assert.deepEqual(yield* callBoth({ sender: { id: 2 }, senderFrame: mainFrame }), [
+      "rejected",
+      undefined,
+    ]);
   }),
 );

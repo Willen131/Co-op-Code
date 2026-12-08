@@ -2438,4 +2438,127 @@ describe("acpRegistryManagedBinaryDirectories", () => {
       );
     },
   );
+
+  it.live("cleans up staging dirs and terminates grandchild pipes on install timeout", () => {
+    const agent = makeAgent({ npx: { package: "@example/acp@1.2.3" } });
+    return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "coop-acp-registry-timeout-",
+      });
+      const toolchain = yield* makeFakeNpmToolchain(cacheDir);
+      const environment = {
+        ...toolchain.environment,
+        COOP_CODE_ACP_REGISTRY_INSTALL_TIMEOUT_MS: "400",
+        FAKE_NPM_STDERR_BANNER: "npm warn slow mirror fetching @example/acp",
+        FAKE_NPM_SPAWN_GRANDCHILD_MS: "20000",
+      };
+      const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+        cacheDir,
+        toolsDir: path.join(cacheDir, "tools"),
+        registryUrl,
+      }).pipe(Effect.provideService(HostProcess.Environment, environment));
+
+      const error = yield* catalog.ensureInstalled!(settings(), cacheDir, environment).pipe(
+        Effect.flip,
+      );
+
+      expect(error.reason).toBe("install_timeout");
+      expect(error.diagnostic).toContain("slow mirror fetching @example/acp");
+      const opError = AcpRegistrySupport.toAcpRegistryOperationError(error);
+      expect(opError.reason).toBe("install_timeout");
+      expect(opError.diagnostic).toContain("slow mirror fetching @example/acp");
+
+      const versionDir = path.join(cacheDir, "tools", "example-agent", "1.2.3");
+      const entries = yield* fileSystem
+        .readDirectory(versionDir)
+        .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+      expect(entries.filter((entry) => entry.startsWith(".installing-"))).toEqual([]);
+      expect(entries).not.toContain("npm");
+
+      const state = yield* catalog.getInstallState!(settings());
+      expect(state._tag).toBe("Some");
+      if (state._tag === "Some") {
+        expect(state.value.phase).toBe("install_timeout");
+        expect(state.value.diagnostic).toContain("slow mirror fetching @example/acp");
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerResolver((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent)))),
+        ),
+      ),
+    );
+  });
+
+  it.live(
+    "shares a singleflight install across concurrent callers and survives waiter interruption",
+    () => {
+      const agent = makeAgent({ npx: { package: "@example/acp@1.2.3" } });
+      return Effect.gen(function* () {
+        expect(AcpRegistrySupport.DEFAULT_ACP_REGISTRY_INSTALL_TIMEOUT_MS).toBe(300_000);
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cacheDir = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "coop-acp-registry-singleflight-",
+        });
+        const toolchain = yield* makeFakeNpmToolchain(cacheDir);
+        const environment = {
+          ...toolchain.environment,
+          FAKE_NPM_INSTALL_DELAY_MS: "450",
+        };
+        const catalog = yield* AcpRegistrySupport.makeAcpRegistryCatalog({
+          cacheDir,
+          toolsDir: path.join(cacheDir, "tools"),
+          registryUrl,
+        }).pipe(Effect.provideService(HostProcess.Environment, environment));
+
+        const sawInstalling = yield* Deferred.make<void>();
+        const phases: Array<string> = [];
+        const watcher = yield* catalog.subscribeInstallState!(settings(), (state) =>
+          Effect.gen(function* () {
+            phases.push(state.phase);
+            if (state.phase === "installing") {
+              yield* Deferred.succeed(sawInstalling, undefined).pipe(Effect.ignore);
+            }
+          }),
+        ).pipe(Effect.forkScoped);
+
+        const firstWaiter = yield* catalog.ensureInstalled!(settings(), cacheDir, environment).pipe(
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(sawInstalling);
+
+        const secondWaiter = yield* catalog.ensureInstalled!(
+          settings(),
+          cacheDir,
+          environment,
+        ).pipe(Effect.forkScoped);
+        // Interrupting the first caller (e.g. a refresh) must not kill the shared install.
+        yield* Fiber.interrupt(firstWaiter);
+
+        const resolved = yield* Fiber.join(secondWaiter);
+        yield* Fiber.interrupt(watcher).pipe(Effect.ignore);
+
+        expect(resolved.spawn.command).toBe(toolchain.executablePath);
+        const npmLog = yield* fileSystem.readFileString(toolchain.logPath);
+        expect(npmLog.match(/^install --global /gmu)).toHaveLength(1);
+        expect(phases).toContain("installing");
+        expect(phases).toContain("ready");
+
+        const versionDir = path.join(cacheDir, "tools", "example-agent", "1.2.3");
+        const entries = yield* fileSystem.readDirectory(versionDir);
+        expect(entries.filter((entry) => entry.startsWith(".installing-"))).toEqual([]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerResolver((request) =>
+            Effect.succeed(HttpClientResponse.fromWeb(request, new Response(makeRegistry(agent)))),
+          ),
+        ),
+      );
+    },
+  );
 });

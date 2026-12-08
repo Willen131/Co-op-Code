@@ -2,10 +2,12 @@ import { runRanAfter } from "@coop-code/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@coop-code/shared/projectSettings";
 import {
   CommandId,
+  hasReadOnlyThreadTag,
   isProviderNativeSubagentThread,
   type OrchestrationV2DomainEvent,
   type ProviderThreadId,
   type RunAttemptId,
+  type RunId,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -278,9 +280,21 @@ export const make = Effect.gen(function* () {
     ) {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored);
+      const isReadOnlyThread = hasReadOnlyThreadTag(projection.thread.tags ?? []);
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
+      const interruptedWaitingRunIds = new Set<RunId>();
+      const interruptedWaitingCheckpointEffectIds = new Set<string>();
+      const doNotContinueWaitingRunIds = new Set<RunId>();
+      let hasPreservedWaitingRun = false;
       for (const run of nonterminalRuns(projection)) {
         if (run.status === "waiting") {
+          if (isReadOnlyThread) {
+            interruptedWaitingRunIds.add(run.id);
+            interruptedWaitingCheckpointEffectIds.add(`effect:checkpoint.capture:${run.id}`);
+            doNotContinueWaitingRunIds.add(run.id);
+            runs.push(run);
+            continue;
+          }
           const checkpointEffects = yield* outbox
             .listByCommandId(CommandId.make(`command:effect:checkpoint.capture:${run.id}`))
             .pipe(
@@ -293,33 +307,72 @@ export const make = Effect.gen(function* () {
                   }),
               ),
             );
-          const hasReplayableCheckpoint = checkpointEffects.some(
+          const replayableCheckpointEffects = checkpointEffects.filter(
             (effect) =>
               effect.request.type === "checkpoint.capture" &&
               effect.request.runId === run.id &&
               (effect.status === "pending" || effect.status === "running"),
           );
-          if (hasReplayableCheckpoint) continue;
+          const hasReplayableCheckpoint = replayableCheckpointEffects.length > 0;
+          const interruptRequestedInItems = (projection.turnItems ?? []).some(
+            (item) => item.runId === run.id && item.type === "run_interrupt_request",
+          );
+          const interruptRequested =
+            interruptRequestedInItems ||
+            (yield* projections.hasRunInterruptRequest(projection.thread.id, run.id).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new ProviderRuntimeRecoveryError({
+                    operation: "read-projections",
+                    threadId: projection.thread.id,
+                    cause,
+                  }),
+              ),
+            ));
+          if (hasReplayableCheckpoint && !interruptRequested) {
+            hasPreservedWaitingRun = true;
+            continue;
+          }
+          if (interruptRequested) {
+            doNotContinueWaitingRunIds.add(run.id);
+          }
+          interruptedWaitingRunIds.add(run.id);
+          interruptedWaitingCheckpointEffectIds.add(`effect:checkpoint.capture:${run.id}`);
+          for (const effect of replayableCheckpointEffects) {
+            interruptedWaitingCheckpointEffectIds.add(effect.id);
+          }
         }
         runs.push(run);
       }
       const pendingRequests = projection.runtimeRequests.filter(
         (request) => request.status === "pending",
       );
+      const userInputNodeIdsByRequestId = new Map<
+        OrchestrationV2ThreadProjection["runtimeRequests"][number]["id"],
+        Set<OrchestrationV2ThreadProjection["runtimeRequests"][number]["nodeId"]>
+      >();
+      for (const item of projection.turnItems ?? []) {
+        if (
+          item.type === "user_input_request" &&
+          item.nodeId !== null &&
+          item.questions.length > 0 &&
+          item.questions.every((question) => question.question.trim().length > 0)
+        ) {
+          let nodeIds = userInputNodeIdsByRequestId.get(item.requestId);
+          if (nodeIds === undefined) {
+            nodeIds = new Set();
+            userInputNodeIdsByRequestId.set(item.requestId, nodeIds);
+          }
+          nodeIds.add(item.nodeId);
+        }
+      }
       // The lost provider callback cannot resume; persisted questions can be
       // answered by a new user message in threads that accept messages.
       const questions = pendingRequests.filter(
         (request) =>
           request.kind === "user_input" &&
           request.responseCapability.type === "live" &&
-          projection.turnItems.some(
-            (item) =>
-              item.type === "user_input_request" &&
-              item.requestId === request.id &&
-              item.nodeId === request.nodeId &&
-              item.questions.length > 0 &&
-              item.questions.every((question) => question.question.trim().length > 0),
-          ) &&
+          (userInputNodeIdsByRequestId.get(request.id)?.has(request.nodeId) ?? false) &&
           !isProviderNativeSubagentThread(projection.thread),
       );
       const recoveredRequestIds = new Set(questions.map((request) => request.id));
@@ -579,7 +632,8 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
+      const keptRunIds = new Set(keptRuns.map((kept) => kept.id));
+      runs = runs.filter((run) => !keptRunIds.has(run.id));
       const heldRuns = [
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
@@ -691,7 +745,36 @@ export const make = Effect.gen(function* () {
           },
         });
       }
+      const groupByKey = <T, K>(
+        items: ReadonlyArray<T> | undefined,
+        getKey: (item: T) => K | null,
+      ) => {
+        const grouped = new Map<K, Array<T>>();
+        if (!items) return grouped;
+        for (const item of items) {
+          const key = getKey(item);
+          if (key === null) continue;
+          const bucket = grouped.get(key);
+          if (bucket === undefined) grouped.set(key, [item]);
+          else bucket.push(item);
+        }
+        return grouped;
+      };
+      const attemptsByRunId = groupByKey(projection.attempts, (candidate) => candidate.runId);
+      const attemptRunIdById = new Map(
+        (projection.attempts ?? []).map((attempt) => [attempt.id, attempt.runId]),
+      );
+      const nodesByRunId = groupByKey(projection.nodes, (candidate) => candidate.runId);
+      const providerTurnsByRunId = groupByKey(projection.providerTurns, (candidate) =>
+        candidate.runAttemptId === null
+          ? null
+          : (attemptRunIdById.get(candidate.runAttemptId) ?? null),
+      );
+      const messagesByRunId = groupByKey(projection.messages, (candidate) => candidate.runId);
+      const turnItemsByRunId = groupByKey(projection.turnItems, (candidate) => candidate.runId);
+      const unsentResumeRunIdSet = new Set(unsentResumeRunIds);
       for (const run of runs) {
+        const terminalStatus = interruptedWaitingRunIds.has(run.id) ? "interrupted" : "cancelled";
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -699,13 +782,10 @@ export const make = Effect.gen(function* () {
           runId: run.id,
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
-          payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+          payload: { ...run, status: terminalStatus, queuePosition: null, completedAt: now },
         });
-        for (const attempt of projection.attempts.filter(
-          (candidate) =>
-            candidate.runId === run.id &&
-            (candidate.status === "pending" || candidate.status === "running"),
-        )) {
+        for (const attempt of attemptsByRunId.get(run.id) ?? []) {
+          if (attempt.status !== "pending" && attempt.status !== "running") continue;
           events.push({
             id: yield* allocateEventId(),
             type: "run-attempt.updated",
@@ -714,18 +794,17 @@ export const make = Effect.gen(function* () {
             nodeId: attempt.rootNodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...attempt, status: "cancelled", completedAt: now },
+            payload: { ...attempt, status: terminalStatus, completedAt: now },
           });
         }
-        for (const node of projection.nodes.filter(
-          (candidate) =>
-            candidate.runId === run.id &&
-            !messageRequestNodeIds.has(candidate.id) &&
-            !delegatedTaskNodeIds.has(candidate.id) &&
-            (candidate.status === "pending" ||
-              candidate.status === "running" ||
-              candidate.status === "waiting"),
-        )) {
+        for (const node of nodesByRunId.get(run.id) ?? []) {
+          if (
+            messageRequestNodeIds.has(node.id) ||
+            delegatedTaskNodeIds.has(node.id) ||
+            (node.status !== "pending" && node.status !== "running" && node.status !== "waiting")
+          ) {
+            continue;
+          }
           events.push({
             id: yield* allocateEventId(),
             type: "node.updated",
@@ -734,17 +813,11 @@ export const make = Effect.gen(function* () {
             nodeId: node.id,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...node, status: "cancelled", completedAt: now },
+            payload: { ...node, status: terminalStatus, completedAt: now },
           });
         }
-        for (const providerTurn of projection.providerTurns.filter(
-          (candidate) =>
-            candidate.runAttemptId !== null &&
-            projection.attempts.some(
-              (attempt) => attempt.id === candidate.runAttemptId && attempt.runId === run.id,
-            ) &&
-            (candidate.status === "pending" || candidate.status === "running"),
-        )) {
+        for (const providerTurn of providerTurnsByRunId.get(run.id) ?? []) {
+          if (providerTurn.status !== "pending" && providerTurn.status !== "running") continue;
           events.push({
             id: yield* allocateEventId(),
             type: "provider-turn.updated",
@@ -753,12 +826,11 @@ export const make = Effect.gen(function* () {
             nodeId: providerTurn.nodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...providerTurn, status: "cancelled", completedAt: now },
+            payload: { ...providerTurn, status: terminalStatus, completedAt: now },
           });
         }
-        for (const message of projection.messages.filter(
-          (candidate) => candidate.runId === run.id && candidate.streaming,
-        )) {
+        for (const message of messagesByRunId.get(run.id) ?? []) {
+          if (!message.streaming) continue;
           events.push({
             id: yield* allocateEventId(),
             type: "message.updated",
@@ -770,25 +842,21 @@ export const make = Effect.gen(function* () {
             payload: { ...message, streaming: false, updatedAt: now },
           });
         }
-        for (const item of projection.turnItems.filter(
-          (candidate) =>
-            candidate.runId === run.id &&
-            !unsentResumePromptIds.has(candidate.id) &&
-            (candidate.nodeId === null || !messageRequestNodeIds.has(candidate.nodeId)) &&
-            !isAppOwnedDelegationItem(candidate) &&
+        for (const item of turnItemsByRunId.get(run.id) ?? []) {
+          if (
+            unsentResumePromptIds.has(item.id) ||
+            (item.nodeId !== null && messageRequestNodeIds.has(item.nodeId)) ||
+            isAppOwnedDelegationItem(item) ||
             // A link card waits on the user, not the run, and answers by message.
-            candidate.type !== "link_request" &&
+            item.type === "link_request" ||
             // The orchestrator queues a steer the provider never reported reading.
-            !(
-              candidate.type === "user_message" &&
-              candidate.status === "pending" &&
-              (candidate.inputIntent === "steer" ||
-                candidate.inputIntent === "promoted_queued_to_steer")
-            ) &&
-            (candidate.status === "pending" ||
-              candidate.status === "running" ||
-              candidate.status === "waiting"),
-        )) {
+            (item.type === "user_message" &&
+              item.status === "pending" &&
+              (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer")) ||
+            (item.status !== "pending" && item.status !== "running" && item.status !== "waiting")
+          ) {
+            continue;
+          }
           // Cut native subagents do not resume; record them for the continuation to restart.
           if (run.status === "waiting") recordCancelledBackgroundItem(item);
           else if (item.type === "subagent" && item.origin === "provider_native")
@@ -805,7 +873,7 @@ export const make = Effect.gen(function* () {
           });
         }
         // Queued runs and unsent resumes leave no visible turn behind, so there is nothing to explain.
-        if (run.status === "queued" || unsentResumeRunIds.includes(run.id)) continue;
+        if (run.status === "queued" || unsentResumeRunIdSet.has(run.id)) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "turn-item.updated",
@@ -1002,13 +1070,18 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      const continuationRun =
+      const candidateContinuationRun =
         continueAfterRestart && trigger === "startup"
           ? restartContinuationRun(
               { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
               now,
             )
           : undefined;
+      const continuationRun =
+        candidateContinuationRun !== undefined &&
+        doNotContinueWaitingRunIds.has(candidateContinuationRun.id)
+          ? undefined
+          : candidateContinuationRun;
       let processLossCount = 1;
       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
       if (
@@ -1079,7 +1152,13 @@ export const make = Effect.gen(function* () {
             events,
             effects,
             cancelUnsettledEffects: {
-              effectTypes: EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+              effectTypes:
+                interruptedWaitingRunIds.size > 0 && !hasPreservedWaitingRun
+                  ? [...EffectOutbox.PROCESS_BOUND_EFFECT_TYPES, "checkpoint.capture"]
+                  : EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+              ...(hasPreservedWaitingRun && interruptedWaitingCheckpointEffectIds.size > 0
+                ? { effectIds: [...interruptedWaitingCheckpointEffectIds] }
+                : {}),
               reason: detail,
             },
           })

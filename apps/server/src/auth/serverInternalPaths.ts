@@ -52,6 +52,6 @@ export const makeIsServerInternalPath = Effect.gen(function* () {
     if (isWithinRoot(path, file, attachmentsDir) || isWithinRoot(path, file, browserArtifactsDir)) {
       return false;
     }
-    return file === stateDir || path.dirname(file) === stateDir;
+    return isWithinRoot(path, file, stateDir);
   });
 });

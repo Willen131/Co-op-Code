@@ -12,6 +12,7 @@ export const V1_AGENT_METHODS = {
   logout: "logout",
   session_load: "session/load",
   session_set_model: "session/set_model",
+  unstable_session_set_model: "unstable_setSessionModel",
   session_set_mode: "session/set_mode",
 } as const;
 
@@ -266,9 +267,24 @@ const CompatSetSessionConfigOptionRpc = Rpc.make(AGENT_METHODS.session_set_confi
   error: AcpSchema.Error,
 });
 
+const CompatSetSessionModelResponse = Schema.Struct({
+  ...AcpCompat.SetSessionModelResponse.fields,
+  configOptions: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Array(Schema.Union([AcpSchemaV1.SessionConfigOption, AcpSchema.SessionConfigOption])),
+    ),
+  ),
+});
+
 const CompatSetSessionModelRpc = Rpc.make(V1_AGENT_METHODS.session_set_model, {
   payload: AcpCompat.SetSessionModelRequest,
-  success: AcpCompat.SetSessionModelResponse,
+  success: CompatSetSessionModelResponse,
+  error: AcpSchemaV1.Error,
+});
+
+const CompatUnstableSetSessionModelRpc = Rpc.make(V1_AGENT_METHODS.unstable_session_set_model, {
+  payload: AcpCompat.SetSessionModelRequest,
+  success: CompatSetSessionModelResponse,
   error: AcpSchemaV1.Error,
 });
 
@@ -281,6 +297,7 @@ const CompatSetSessionModeRpc = Rpc.make(V1_AGENT_METHODS.session_set_mode, {
 export const CompatAgentRpcs = RpcGroup.make(
   CompatInitializeRpc,
   CompatSetSessionModelRpc,
+  CompatUnstableSetSessionModelRpc,
   CompatSetSessionModeRpc,
   LoginRpc,
   CompatAuthenticateV1Rpc,

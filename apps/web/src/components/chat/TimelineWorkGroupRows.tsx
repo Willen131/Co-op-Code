@@ -58,6 +58,7 @@ import {
   type CollapsedActivityEntry,
 } from "./activityGroup.logic";
 import { ClaudeThinkingBody } from "./ClaudeThinkingBlock";
+import { unwrapCoopGatewayWorkEntry } from "./coopGatewayTool.logic";
 import { isApiDelegateTool, parseApiDelegateData } from "./toolCallDisplay.logic";
 import { formatWorkingTimerNow } from "./TimelineWorkGroupRows.logic";
 
@@ -511,18 +512,19 @@ export function LiveWorkEntryTimelineRow({
   const m = useMessages();
   const locale = useLocale();
   const preferCjk = /^zh\b/i.test(locale);
-  const threadTarget = useThreadReadTarget(row.entry, ctx.activeThreadEnvironmentId);
-  const rawLabel = liveWorkEntryLabel(row.entry, ctx.workspaceRoot, row.active, m);
-  const threadLabel = threadReadLabel(rawLabel, row.entry, threadTarget, m);
+  const normalizedEntry = unwrapCoopGatewayWorkEntry(row.entry);
+  const threadTarget = useThreadReadTarget(normalizedEntry, ctx.activeThreadEnvironmentId);
+  const rawLabel = liveWorkEntryLabel(normalizedEntry, ctx.workspaceRoot, row.active, m);
+  const threadLabel = threadReadLabel(rawLabel, normalizedEntry, threadTarget, m);
   const liveToolName =
-    row.entry.structuredPayload?.type === "dynamic_tool"
-      ? row.entry.structuredPayload.toolName
-      : (row.entry.toolTitle ?? null);
+    normalizedEntry.structuredPayload?.type === "dynamic_tool"
+      ? normalizedEntry.structuredPayload.toolName
+      : (normalizedEntry.toolTitle ?? null);
   const liveDelegate =
-    isApiDelegateTool(liveToolName) && row.entry.structuredPayload?.type === "dynamic_tool"
+    isApiDelegateTool(liveToolName) && normalizedEntry.structuredPayload?.type === "dynamic_tool"
       ? parseApiDelegateData(
-          row.entry.structuredPayload.input,
-          row.entry.structuredPayload.output,
+          normalizedEntry.structuredPayload.input,
+          normalizedEntry.structuredPayload.output,
           {
             workspaceRoot: ctx.workspaceRoot,
           },

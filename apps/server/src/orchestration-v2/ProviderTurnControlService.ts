@@ -11,7 +11,9 @@ import {
   withMessageSenderNote,
 } from "@coop-code/contracts";
 import type * as DateTime from "effect/DateTime";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -24,16 +26,8 @@ import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
-const yieldToRuntime = Effect.yieldNow.pipe(
-  Effect.andThen(
-    Effect.promise(
-      () =>
-        new Promise<void>((resolve) => {
-          setImmediate(resolve);
-        }),
-    ),
-  ),
-);
+const INTERRUPT_GRACE_PERIOD_MS = 3_000;
+const INTERRUPT_SETTLE_WAIT_MS = 2_000;
 
 export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnControlError>()(
   "ProviderTurnControlError",
@@ -229,6 +223,7 @@ export const layer: Layer.Layer<
               providerTurn?.status !== "running" && attempt?.status !== "running",
           ),
         );
+      if (yield* isSettled) return;
       const afterSequence = yield* eventSink.latestSequence({ threadId });
       if (yield* isSettled) return;
       yield* eventSink.stream({ threadId, afterSequence }).pipe(
@@ -301,16 +296,34 @@ export const layer: Layer.Layer<
                 cause: "The provider does not support stopping a native subagent.",
               });
             }
-            return yield* session.value.stopSubagent({
-              providerThread: loaded.providerThread,
-              nativeTaskId: input.subagent.nativeTaskId,
-              ...(input.subagent.requestedAt === undefined
-                ? {}
-                : { requestedAt: input.subagent.requestedAt }),
-            });
+            const subagent = input.subagent;
+            return yield* session.value
+              .stopSubagent({
+                providerThread: loaded.providerThread,
+                nativeTaskId: subagent.nativeTaskId,
+                ...(subagent.requestedAt === undefined
+                  ? {}
+                  : { requestedAt: subagent.requestedAt }),
+              })
+              .pipe(
+                Effect.timeoutOrElse({
+                  duration: Duration.millis(INTERRUPT_GRACE_PERIOD_MS),
+                  orElse: () =>
+                    Effect.fail(
+                      new ProviderTurnControlError({
+                        threadId: input.threadId,
+                        operation: "interrupt",
+                        providerTurnId: input.providerTurnId,
+                        unresponsive: true,
+                        cause: `Stopping native subagent ${subagent.nativeTaskId} timed out after ${INTERRUPT_GRACE_PERIOD_MS}ms.`,
+                      }),
+                    ),
+                }),
+              );
           }
           // Settled turns still reach adapters, which alone know whether background work remains.
-          yield* session.value
+          const interruptStartedAtMs = yield* Clock.currentTimeMillis;
+          const interrupted = yield* session.value
             .interruptTurn({
               providerThread: loaded.providerThread,
               providerTurnId: loaded.providerTurn.id,
@@ -329,15 +342,33 @@ export const layer: Layer.Layer<
                     }),
                   ),
               }),
+              Effect.timeoutOption(Duration.millis(INTERRUPT_GRACE_PERIOD_MS)),
             );
+          if (Option.isNone(interrupted)) {
+            yield* Effect.logWarning(
+              "Provider interrupt exceeded 3s grace period; proceeding to force-settle",
+              {
+                threadId: input.threadId,
+                providerThreadId: input.providerThreadId,
+                providerTurnId: input.providerTurnId,
+              },
+            );
+            return;
+          }
           if (loaded.providerTurn.status === "running") {
+            const elapsedMs = (yield* Clock.currentTimeMillis) - interruptStartedAtMs;
+            const remainingWaitMs = Math.min(
+              INTERRUPT_SETTLE_WAIT_MS,
+              Math.max(0, INTERRUPT_GRACE_PERIOD_MS - elapsedMs),
+            );
+            if (remainingWaitMs <= 0) return;
             // Let native terminal ingestion finalize the attempt before the Stop follow-up repairs it.
             const { runAttemptId } = loaded.providerTurn;
             yield* awaitSettled(input.threadId, {
               providerThreadId: input.providerThreadId,
               providerTurnId: input.providerTurnId,
               ...(runAttemptId === null ? {} : { attemptId: runAttemptId }),
-            }).pipe(Effect.timeoutOption("2 seconds"));
+            }).pipe(Effect.timeoutOption(Duration.millis(remainingWaitMs)));
           }
         },
         (effect, input) =>
@@ -372,37 +403,53 @@ export const layer: Layer.Layer<
             return;
           }
 
-          yield* loaded.session.value.interruptTurn({
-            providerThread: loaded.providerThread,
-            providerTurnId: loaded.providerTurn.id,
-          });
-
-          for (let remaining = 1_000; remaining > 0; remaining -= 1) {
-            const { providerTurn, attempt } = yield* projections.getProviderControlContext(
-              input.threadId,
-              {
-                providerThreadId: input.providerThreadId,
-                providerTurnId: input.providerTurnId,
-                attemptId: input.interruptedAttemptId,
-              },
-            );
-            if (
-              providerTurn !== undefined &&
-              providerTurn.status !== "running" &&
-              attempt !== undefined &&
-              attempt.status !== "running"
-            ) {
-              return;
-            }
-            // Yield through Node's event loop; detached ingestion cannot advance a deterministic Effect clock.
-            yield* yieldToRuntime;
+          const interruptStartedAtMs = yield* Clock.currentTimeMillis;
+          const interrupted = yield* loaded.session.value
+            .interruptTurn({
+              providerThread: loaded.providerThread,
+              providerTurnId: loaded.providerTurn.id,
+            })
+            .pipe(Effect.timeoutOption(Duration.millis(INTERRUPT_GRACE_PERIOD_MS)));
+          if (Option.isNone(interrupted)) {
+            return yield* new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "restart",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+              cause: `Provider turn ${input.providerTurnId} interrupt timed out after ${INTERRUPT_GRACE_PERIOD_MS}ms before restart.`,
+            });
           }
-          return yield* new ProviderTurnControlError({
-            threadId: input.threadId,
-            operation: "restart",
+
+          const elapsedMs = (yield* Clock.currentTimeMillis) - interruptStartedAtMs;
+          const remainingWaitMs = Math.max(0, INTERRUPT_GRACE_PERIOD_MS - elapsedMs);
+          const target = {
+            providerThreadId: input.providerThreadId,
             providerTurnId: input.providerTurnId,
-            cause: `Provider turn ${input.providerTurnId} did not terminalize before restart.`,
-          });
+            attemptId: input.interruptedAttemptId,
+          } as const;
+          const settled =
+            remainingWaitMs > 0
+              ? yield* awaitSettled(input.threadId, target).pipe(
+                  Effect.timeoutOption(Duration.millis(remainingWaitMs)),
+                )
+              : yield* projections
+                  .getProviderControlContext(input.threadId, target)
+                  .pipe(
+                    Effect.map(({ providerTurn, attempt }) =>
+                      providerTurn?.status !== "running" && attempt?.status !== "running"
+                        ? Option.some(undefined)
+                        : Option.none(),
+                    ),
+                  );
+          if (Option.isNone(settled)) {
+            return yield* new ProviderTurnControlError({
+              threadId: input.threadId,
+              operation: "restart",
+              providerTurnId: input.providerTurnId,
+              unresponsive: true,
+              cause: `Provider turn ${input.providerTurnId} did not terminalize before restart.`,
+            });
+          }
         },
         (effect, input) =>
           effect.pipe(

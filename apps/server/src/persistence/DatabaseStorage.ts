@@ -1,4 +1,5 @@
 import { DatabaseReclaimError, type DatabaseStorageStatus } from "@coop-code/contracts";
+import * as NodeSqliteClient from "@coop-code/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -19,7 +20,7 @@ import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenanc
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import { forkParked } from "../serverActivation.ts";
 
-// Bound each reclaim pass to one minute of churn.
+// Bound each reclaim pass to one minute of churn, querying freelist_count once per pass.
 const RECLAIM_PAGES_PER_PASS = 1024;
 const COMPACTION_INTERVAL = Duration.hours(6);
 
@@ -90,8 +91,12 @@ const make = Effect.gen(function* () {
   );
   const readPages = Effect.gen(function* () {
     const { pageSize, incrementalVacuum } = yield* readLayout;
-    const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
-    const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+    const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`.pipe(
+      NodeSqliteClient.readOnly,
+    );
+    const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`.pipe(
+      NodeSqliteClient.readOnly,
+    );
     return {
       databaseBytes: (pages[0]?.page_count ?? 0) * pageSize,
       reclaimableBytes: (free[0]?.freelist_count ?? 0) * pageSize,
@@ -121,11 +126,12 @@ const make = Effect.gen(function* () {
     let page = 0;
     return Effect.gen(function* () {
       if (!(yield* readLayout).incrementalVacuum) return;
-      // The driver steps once per statement; incremental_vacuum frees one page per step. Yield between pages.
-      for (; page < RECLAIM_PAGES_PER_PASS; page++) {
-        const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-        if ((free[0]?.freelist_count ?? 0) === 0) break;
+      const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+      const pagesToFree = Math.min(RECLAIM_PAGES_PER_PASS, free[0]?.freelist_count ?? 0);
+      // Query freelist_count once and yield between single-page steps to keep writer latency low.
+      while (page < pagesToFree) {
         yield* sql`PRAGMA incremental_vacuum(1)`;
+        page += 1;
         yield* Effect.yieldNow;
       }
     }).pipe(

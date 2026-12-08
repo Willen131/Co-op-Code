@@ -1,3 +1,4 @@
+import { COOP_TOOL_CALL_NAME, unwrapCoopGatewayToolCall } from "@coop-code/shared/mcpToolPrewarm";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 
 export interface IntegrationSourceLike {
@@ -194,8 +195,20 @@ function entryDelegateToolKind(
     entry.toolTitle,
     entry.label,
   ];
+  const rawInput =
+    payload?.input ??
+    projectedItem?.input ??
+    entry.input ??
+    data?.arguments ??
+    data?.input ??
+    data?.rawInput;
   for (const candidate of candidates) {
-    const kind = classifyDelegateToolKind(candidate);
+    const unwrapped = unwrapCoopGatewayToolCall(candidate, rawInput);
+    const effective =
+      unwrapped && !unwrapped.isHelp && unwrapped.tool !== COOP_TOOL_CALL_NAME
+        ? unwrapped.tool
+        : candidate;
+    const kind = classifyDelegateToolKind(effective);
     if (kind) return kind;
   }
   return null;
@@ -231,6 +244,7 @@ function extractDelegateRunIdFromValue(value: unknown, depth = 0): string | null
   for (const nestedKey of [
     "status_query",
     "structuredContent",
+    "args",
     "input",
     "arguments",
     "rawInput",

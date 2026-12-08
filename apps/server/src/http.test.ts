@@ -17,9 +17,17 @@ import * as Queue from "effect/Queue";
 import * as References from "effect/References";
 import * as Tracer from "effect/Tracer";
 import { HttpClient, HttpClientRequest, HttpRouter, HttpServerResponse } from "effect/http";
+import * as Etag from "effect/http/Etag";
+import * as HttpApi from "effect/http-api/HttpApi";
+import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
+import * as SqlClient from "effect/sql/SqlClient";
 import { ASSET_ROUTE_PREFIX } from "./assets/AssetAccess.ts";
 import { ATTACHMENT_UPLOAD_ROUTE_PREFIX } from "./assets/AttachmentUpload.ts";
 import { openMediaFile } from "./assets/MediaFile.ts";
+import {
+  enterProductionModeForTest,
+  restoreProductionModeForTest,
+} from "./auth/RpcAuthorization.ts";
 import { WEBHOOK_ROUTE_PREFIX } from "./scheduledTasks/ScheduledTaskService.ts";
 
 import {
@@ -28,12 +36,27 @@ import {
   injectMcpAppThemeBootstrap,
   MCP_APP_MAX_HTML_BYTES,
 } from "@coop-code/shared/mcpApp";
-import { ORCHESTRATION_PROTOCOL_HEADER } from "@coop-code/contracts";
+import {
+  AuthOrchestrationReadScope,
+  AuthSessionId,
+  EnvironmentAuthenticatedAuth,
+  EnvironmentAuthenticatedPrincipal,
+  EnvironmentHttpApi,
+  ORCHESTRATION_PROTOCOL_HEADER,
+  ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+} from "@coop-code/contracts";
 import { FILE_PREVIEW_SCROLL_SCRIPT } from "@coop-code/shared/htmlRender";
 
 import * as ServerConfig from "./config.ts";
+import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
+import * as OrchestrationHttp from "./orchestration-v2/http.ts";
+import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
+import * as ThreadManagementService from "./orchestration-v2/ThreadManagementService.ts";
+import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
+import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
 
 import {
+  assetBytesResponseHeaders,
   assetResponseHeaders,
   assetFileResponse,
   downloadContentDisposition,
@@ -897,6 +920,35 @@ describe("assetResponseHeaders", () => {
     expect(assetResponseHeaders("/attachments/user-image.SVG")).toHaveProperty(
       "Content-Security-Policy",
     );
+    expect(
+      assetResponseHeaders("/attachments/upload.bin", { mimeType: "image/svg+xml" }),
+    ).toMatchObject({
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      "Referrer-Policy": "no-referrer",
+      "X-Content-Type-Options": "nosniff",
+    });
+    expect(
+      assetResponseHeaders("/attachments/upload.bin", {
+        mimeType: "IMAGE/SVG+XML; charset=utf-8",
+      }),
+    ).toMatchObject({
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+      "Referrer-Policy": "no-referrer",
+    });
+  });
+
+  it("sets referrer-policy and SVG CSP on inline byte asset responses", () => {
+    expect(assetBytesResponseHeaders("image/png")).toEqual({
+      "cache-control": "private, max-age=3600",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+    });
+    expect(assetBytesResponseHeaders("IMAGE/SVG+XML; charset=utf-8")).toEqual({
+      "cache-control": "private, max-age=3600",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    });
   });
   it("serves inline attachment documents with their declared mime type", () => {
     expect(
@@ -998,4 +1050,61 @@ describe("isAllowedRequestHost", () => {
     expect(isAllowedRequestHost("evil.example:3773", baseConfig)).toBe(false);
     expect(isAllowedRequestHost("127.0.0.1.evil.example", baseConfig)).toBe(false);
   });
+});
+
+describe("orchestration threadSnapshot production gating", () => {
+  class OrchestrationTestApi extends HttpApi.make("environment").add(
+    EnvironmentHttpApi.groups.orchestration,
+  ) {}
+
+  it.effect("returns 404 for GET /api/orchestration/threads/:threadId outside dev/test mode", () =>
+    Effect.gen(function* () {
+      const routes = HttpApiBuilder.layer(OrchestrationTestApi).pipe(
+        Layer.provide(OrchestrationHttp.layer),
+        Layer.provide(
+          ServerConfig.ServerConfig.layerTest(process.cwd(), {
+            prefix: "coop-http-prod-gate-",
+          }),
+        ),
+        Layer.provide(
+          Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
+            effect.pipe(
+              Effect.provideService(EnvironmentAuthenticatedPrincipal, {
+                sessionId: AuthSessionId.make("prod-gate-session"),
+                subject: "prod-gate",
+                method: "bearer-access-token",
+                scopes: new Set([AuthOrchestrationReadScope]),
+              }),
+            ),
+          ),
+        ),
+        Layer.provide(Layer.succeed(SqlClient.SqlClient, {} as never)),
+        Layer.provide(Layer.mock(ServerEnvironment.ServerEnvironmentIdentity)({})),
+        Layer.provide(
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadSnapshot: () => Effect.die("threadSnapshot must not run in production"),
+          }),
+        ),
+        Layer.provide(Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({})),
+        Layer.provide(Layer.mock(ProjectStore.ProjectStoreV2)({})),
+        Layer.provide(Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({})),
+        Layer.provide(NodeHttpPlatform.layer),
+        Layer.provide(Etag.layerWeak),
+        Layer.provide(NodeServices.layer),
+      );
+      const { handler, dispose } = HttpRouter.toWebHandler(routes, { disableLogger: true });
+      yield* Effect.addFinalizer(() => Effect.promise(dispose));
+      yield* Effect.acquireRelease(Effect.sync(enterProductionModeForTest), (previous) =>
+        Effect.sync(() => restoreProductionModeForTest(previous)),
+      );
+      const response = yield* Effect.promise(() =>
+        handler(
+          new Request("http://localhost/api/orchestration/threads/thread-1", {
+            headers: { [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT },
+          }),
+        ),
+      );
+      expect(response.status).toBe(404);
+    }).pipe(Effect.scoped),
+  );
 });

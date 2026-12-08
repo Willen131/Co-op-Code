@@ -139,6 +139,10 @@
       "types": "./src/toolActivity.ts",
       "import": "./src/toolActivity.ts"
     },
+    "./planToolNormalizer": {
+      "types": "./src/planToolNormalizer.ts",
+      "import": "./src/planToolNormalizer.ts"
+    },
     "./terminalOutput": {
       "types": "./src/terminalOutput.ts",
       "import": "./src/terminalOutput.ts"
@@ -431,6 +435,10 @@
       "types": "./src/coopMcpToolPresentation.ts",
       "import": "./src/coopMcpToolPresentation.ts"
     },
+    "./mcpToolPrewarm": {
+      "types": "./src/mcpToolPrewarm.ts",
+      "import": "./src/mcpToolPrewarm.ts"
+    },
     "./Array": {
       "types": "./src/Array.ts",
       "import": "./src/Array.ts"
@@ -610,6 +618,10 @@
     "./paletteSearchCopy": {
       "types": "./src/paletteSearchCopy.ts",
       "import": "./src/paletteSearchCopy.ts"
+    },
+    "./visionOffload": {
+      "types": "./src/visionOffload.ts",
+      "import": "./src/visionOffload.ts"
     }
   },
   "scripts": {

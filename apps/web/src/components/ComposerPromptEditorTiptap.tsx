@@ -131,6 +131,7 @@ import { SkillChipPopover, skillPopoverDescription } from "./chat/SkillInlineTex
 import { AssistantCitationChip } from "./chat/AssistantCitationChip";
 import { ModelMentionChip, modelMentionKey, modelMentionKeysAtom } from "./chat/ModelMentionChip";
 import { resolveComposerPreset } from "./chat/composerPresetMentions";
+import { isImeComposing } from "./chat/composerCommandKey";
 import { getTimelinePageScrollKey } from "./chat/pageScrollController";
 import { ContextChip, ContextChipLabel } from "./ContextChip";
 import {
@@ -1199,7 +1200,8 @@ function ComposerPromptEditorTiptapInner(
         handleDOMEvents: {
           // Composer commands keep precedence; otherwise true skips the editor's keymaps without
           // preventDefault, so a bound app command still runs.
-          keydown: (_view, event) => {
+          keydown: (view, event) => {
+            if (isImeComposing(event, view.composing)) return false;
             if (!isRichTextFormattingShortcut(event)) return false;
             if (readCallbacks().onCommandKeyDown?.(event.key, event)) {
               event.preventDefault();
@@ -1210,6 +1212,13 @@ function ComposerPromptEditorTiptapInner(
           },
         },
         handleKeyDown: (view, event) => {
+          if (isImeComposing(event, view.composing)) {
+            if (event.key === "Enter") {
+              event.stopPropagation();
+              return true;
+            }
+            return false;
+          }
           // In a right-to-left line the start is on the right.
           const backArrow = caretLineDirection(view.state) === "rtl" ? "ArrowRight" : "ArrowLeft";
           const boundary = event.metaKey
@@ -1221,13 +1230,7 @@ function ComposerPromptEditorTiptapInner(
             : event.key === "Home" || event.key === "End"
               ? "lineboundary"
               : null;
-          if (
-            isMacPlatform(navigator.platform) &&
-            boundary &&
-            !event.altKey &&
-            !event.ctrlKey &&
-            !event.isComposing
-          ) {
+          if (isMacPlatform(navigator.platform) && boundary && !event.altKey && !event.ctrlKey) {
             if (
               isThreadNavigationShortcut(event, appAtomRegistry.get(primaryServerKeybindingsAtom), {
                 context: { editableFocus: true },
@@ -1275,7 +1278,6 @@ function ComposerPromptEditorTiptapInner(
             !event.altKey &&
             !event.metaKey &&
             !event.ctrlKey &&
-            !event.isComposing &&
             view.state.selection.empty
           ) {
             const { $from } = view.state.selection;
@@ -1338,10 +1340,6 @@ function ComposerPromptEditorTiptapInner(
               }
             }
           }
-          if (event.key === "Enter" && (event.isComposing || event.keyCode === 229)) {
-            event.stopPropagation();
-            return true;
-          }
           if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
             event.preventDefault();
             return true;
@@ -1358,13 +1356,7 @@ function ComposerPromptEditorTiptapInner(
               view.dispatch(tr),
             );
           }
-          if (
-            event.key === "Enter" &&
-            richText &&
-            !event.metaKey &&
-            !event.ctrlKey &&
-            !event.isComposing
-          ) {
+          if (event.key === "Enter" && richText && !event.metaKey && !event.ctrlKey) {
             if (selectionInOneCodeBlock(view.state)) {
               event.preventDefault();
               event.stopPropagation();

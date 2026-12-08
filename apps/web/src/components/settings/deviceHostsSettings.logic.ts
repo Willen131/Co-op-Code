@@ -3,7 +3,7 @@ import { msg } from "gt-react";
 
 import { m } from "../../i18n/messages";
 
-export interface DeviceHostEnvironment {
+interface DeviceHostEnvironment {
   readonly environmentId: EnvironmentId;
   readonly label: string;
   readonly hosts: ReadonlyArray<SshDeviceHostConfig>;

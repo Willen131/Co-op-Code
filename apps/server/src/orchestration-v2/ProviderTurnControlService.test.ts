@@ -17,12 +17,15 @@ import {
   ThreadId,
 } from "@coop-code/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
@@ -466,5 +469,207 @@ it.effect("steers a running turn with its sender and the thread's MCP app model 
     assert.deepEqual("appContext" in steered[0]! ? steered[0].appContext : undefined, [
       { key: "mcp_app_turn-item_call-1", text: "Pressed: blue" },
     ]);
+  }),
+);
+
+it.effect("returns after the 3-second grace period when interruptTurn blocks indefinitely", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("thread:interrupt-grace-period");
+    const sessionId = ProviderSessionId.make("provider-session:interrupt-grace-period");
+    const providerTurnId = ProviderTurnId.make("provider-turn:interrupt-grace-period");
+    const attemptId = RunAttemptId.make("run-attempt:interrupt-grace-period");
+    const providerThread = {
+      id: ProviderThreadId.make("provider-thread:interrupt-grace-period"),
+      driver,
+      providerInstanceId,
+      providerSessionId: sessionId,
+    } as OrchestrationV2ProviderThread;
+    const projection = makeProjection({ now, threadId, providerThread, providerTurnId, attemptId });
+    const interruptStarted = yield* Deferred.make<void>();
+    const runtime = {
+      instanceId: providerInstanceId,
+      driver,
+      providerSessionId: sessionId,
+      interruptTurn: () =>
+        Deferred.succeed(interruptStarted, undefined).pipe(Effect.andThen(Effect.never)),
+    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    const layerControl = ProviderTurnControlService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerProjectionStore(() =>
+            Effect.succeed({
+              providerThread,
+              providerTurn: projection.providerTurns[0]!,
+              attempt: projection.attempts[0]!,
+              message: undefined,
+              run: {
+                id: RunId.make("run:interrupt-grace-period"),
+                status: "running",
+                activeAttemptId: attemptId,
+              } as OrchestrationV2Run,
+            }),
+          ),
+          layerSessions(sessionId, runtime),
+          Layer.mock(EventSink.EventSinkV2)({}),
+          Layer.mock(McpAppModelContext.McpAppModelContext)({}),
+        ),
+      ),
+    );
+
+    const interrupting = yield* Effect.gen(function* () {
+      const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+      yield* control.interrupt({
+        threadId,
+        providerSessionId: sessionId,
+        providerThreadId: providerThread.id,
+        providerTurnId,
+      });
+    }).pipe(Effect.provide(layerControl), Effect.forkChild);
+
+    yield* Deferred.await(interruptStarted);
+    yield* TestClock.adjust("3 seconds");
+    const exit = yield* Fiber.await(interrupting);
+    assert.isTrue(Exit.isSuccess(exit));
+  }),
+);
+
+it.effect(
+  "bounds hung interruptTurn in interruptAndAwaitTerminal to 3 seconds without spinning",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:restart-interrupt-timeout");
+      const sessionId = ProviderSessionId.make("provider-session:restart-interrupt-timeout");
+      const providerTurnId = ProviderTurnId.make("provider-turn:restart-interrupt-timeout");
+      const attemptId = RunAttemptId.make("run-attempt:restart-interrupt-timeout");
+      const providerThread = {
+        id: ProviderThreadId.make("provider-thread:restart-interrupt-timeout"),
+        driver,
+        providerInstanceId,
+        providerSessionId: sessionId,
+      } as OrchestrationV2ProviderThread;
+      const projection = makeProjection({
+        now,
+        threadId,
+        providerThread,
+        providerTurnId,
+        attemptId,
+      });
+      const interruptStarted = yield* Deferred.make<void>();
+      let contextReads = 0;
+      const runtime = {
+        instanceId: providerInstanceId,
+        driver,
+        providerSessionId: sessionId,
+        interruptTurn: () =>
+          Deferred.succeed(interruptStarted, undefined).pipe(Effect.andThen(Effect.never)),
+      } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+      const layerControl = ProviderTurnControlService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            layerProjectionStore(() => {
+              contextReads += 1;
+              return Effect.succeed({
+                providerThread,
+                providerTurn: projection.providerTurns[0]!,
+                attempt: projection.attempts[0]!,
+                message: undefined,
+                run: {
+                  id: RunId.make("run:restart-interrupt-timeout"),
+                  status: "running",
+                  activeAttemptId: attemptId,
+                } as OrchestrationV2Run,
+              });
+            }),
+            layerSessions(sessionId, runtime),
+            Layer.mock(EventSink.EventSinkV2)({}),
+            Layer.mock(McpAppModelContext.McpAppModelContext)({}),
+          ),
+        ),
+      );
+
+      const restarting = yield* Effect.gen(function* () {
+        const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+        yield* control.interruptAndAwaitTerminal({
+          threadId,
+          providerSessionId: sessionId,
+          providerThreadId: providerThread.id,
+          providerTurnId,
+          interruptedAttemptId: attemptId,
+        });
+      }).pipe(Effect.provide(layerControl), Effect.forkChild);
+
+      yield* Deferred.await(interruptStarted);
+      yield* TestClock.adjust("3 seconds");
+      const exit = yield* Fiber.await(restarting);
+      assert.isTrue(Exit.isFailure(exit));
+      assert.equal(contextReads, 1);
+    }),
+);
+
+it.effect("bounds hung stopSubagent in interrupt to 3 seconds", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("thread:subagent-stop-timeout");
+    const sessionId = ProviderSessionId.make("provider-session:subagent-stop-timeout");
+    const providerTurnId = ProviderTurnId.make("provider-turn:subagent-stop-timeout");
+    const attemptId = RunAttemptId.make("run-attempt:subagent-stop-timeout");
+    const providerThread = {
+      id: ProviderThreadId.make("provider-thread:subagent-stop-timeout"),
+      driver,
+      providerInstanceId,
+      providerSessionId: sessionId,
+    } as OrchestrationV2ProviderThread;
+    const projection = makeProjection({ now, threadId, providerThread, providerTurnId, attemptId });
+    const stopStarted = yield* Deferred.make<void>();
+    const runtime = {
+      instanceId: providerInstanceId,
+      driver,
+      providerSessionId: sessionId,
+      stopSubagent: () =>
+        Deferred.succeed(stopStarted, undefined).pipe(Effect.andThen(Effect.never)),
+    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    const layerControl = ProviderTurnControlService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          layerProjectionStore(() =>
+            Effect.succeed({
+              providerThread,
+              providerTurn: projection.providerTurns[0]!,
+              attempt: projection.attempts[0]!,
+              message: undefined,
+              run: {
+                id: RunId.make("run:subagent-stop-timeout"),
+                status: "running",
+                activeAttemptId: attemptId,
+              } as OrchestrationV2Run,
+            }),
+          ),
+          layerSessions(sessionId, runtime),
+          Layer.mock(EventSink.EventSinkV2)({}),
+          Layer.mock(McpAppModelContext.McpAppModelContext)({}),
+        ),
+      ),
+    );
+
+    const stopping = yield* Effect.gen(function* () {
+      const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
+      yield* control.interrupt({
+        threadId,
+        providerSessionId: sessionId,
+        providerThreadId: providerThread.id,
+        providerTurnId,
+        subagent: {
+          id: NodeId.make("node:subagent-stop-timeout"),
+          nativeTaskId: "native-subagent-1",
+        },
+      });
+    }).pipe(Effect.provide(layerControl), Effect.forkChild);
+
+    yield* Deferred.await(stopStarted);
+    yield* TestClock.adjust("3 seconds");
+    const exit = yield* Fiber.await(stopping);
+    assert.isTrue(Exit.isFailure(exit));
   }),
 );

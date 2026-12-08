@@ -49,6 +49,7 @@ export class RunFinalizationService extends Context.Service<
       readonly threadId: ThreadId;
       readonly runId: RunId;
       readonly scopeId: CheckpointScopeId;
+      readonly skipCheckpoint?: boolean;
     }) => Effect.Effect<void, RunFinalizationError>;
   }
 >()("@coop-code/server/orchestration-v2/RunFinalizationService") {}
@@ -69,6 +70,7 @@ const make = Effect.gen(function* () {
           (cause) => new RunFinalizationError({ ...input, operation: "capture-checkpoint", cause }),
         ),
       );
+    if (input.skipCheckpoint === true) return;
     const projection = yield* projections
       .getCheckpointContext(input.threadId)
       .pipe(

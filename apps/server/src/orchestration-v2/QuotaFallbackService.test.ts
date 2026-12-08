@@ -170,6 +170,20 @@ describe("QuotaFallbackService", () => {
                 },
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getThread: () =>
+                  Effect.succeed({
+                    id: CHILD_ID,
+                    projectId: PROJECT_ID,
+                    worktreePath: "/tmp/worktree-child",
+                    lineage: {
+                      parentThreadId: PARENT_ID,
+                      rootThreadId: PARENT_ID,
+                      relationshipToParent: "subagent",
+                    },
+                    archivedAt: null,
+                    deletedAt: null,
+                    tags: [...currentTags],
+                  } as never),
                 getThreadRecords: () =>
                   Effect.succeed({
                     thread: {
@@ -282,4 +296,103 @@ describe("QuotaFallbackService", () => {
         }).pipe(Effect.provide(testLayer));
       }),
   );
+
+  it.effect("rejects main-thread failures via getThread without loading thread records", () =>
+    Effect.gen(function* () {
+      const getThreadRecords = vi.fn(() => Effect.die("unexpected getThreadRecords"));
+      const testLayer = QuotaFallback.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.empty }),
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThread: () =>
+                Effect.succeed({
+                  id: PARENT_ID,
+                  projectId: PROJECT_ID,
+                  worktreePath: null,
+                  lineage: {
+                    parentThreadId: null,
+                    rootThreadId: PARENT_ID,
+                    relationshipToParent: null,
+                  },
+                  archivedAt: null,
+                  deletedAt: null,
+                  tags: [],
+                } as never),
+              getThreadRecords,
+            }),
+            Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+            Layer.mock(ServerSettingsSvc.ServerSettingsService)({}),
+            Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+            Layer.mock(ProjectService.ProjectService)({}),
+            Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* QuotaFallback.QuotaFallbackService;
+        yield* service.handle({
+          id: EventId.make("evt:main-fail"),
+          type: "run.updated",
+          threadId: PARENT_ID,
+          occurredAt: NOW,
+          payload: makeFailedRun("run:main-1", INST_PRIMARY),
+        });
+        assert.equal(getThreadRecords.mock.calls.length, 0);
+      }).pipe(Effect.provide(testLayer));
+    }),
+  );
+
+  it("selectCompatibleFallbackCandidate prefers vision-capable models when requireVision is true and honors cooldowns", () => {
+    const instDeepseek = ProviderInstanceId.make("deepseek-primary");
+    const instQwen = ProviderInstanceId.make("qwen-coder");
+    const instClaude = ProviderInstanceId.make("claude-vision");
+    const instGemini = ProviderInstanceId.make("gemini-vision");
+
+    const candidates = [
+      { instanceId: instDeepseek, model: "deepseek-v4.1-flash[1m]" },
+      { instanceId: instClaude, model: "claude-sonnet-4-5" },
+      { instanceId: instQwen, model: "qwen3-coder" },
+      { instanceId: instGemini, model: "gemini-2.5-pro" },
+    ] as const;
+
+    // Without requireVision, picks first non-cooling-down candidate.
+    assert.deepEqual(
+      QuotaFallback.selectCompatibleFallbackCandidate({
+        candidates,
+        isCoolingDown: () => false,
+        requireVision: false,
+      }),
+      candidates[0],
+    );
+
+    // With requireVision, skips text-only deepseek and picks claude-sonnet-4-5.
+    assert.deepEqual(
+      QuotaFallback.selectCompatibleFallbackCandidate({
+        candidates,
+        isCoolingDown: () => false,
+        requireVision: true,
+      }),
+      candidates[1],
+    );
+
+    // When claude is cooling down and requireVision is true, skips qwen-coder and picks gemini-2.5-pro.
+    assert.deepEqual(
+      QuotaFallback.selectCompatibleFallbackCandidate({
+        candidates,
+        isCoolingDown: (id) => id === instClaude,
+        requireVision: true,
+      }),
+      candidates[3],
+    );
+
+    // When all candidates are cooling down, returns undefined.
+    assert.isUndefined(
+      QuotaFallback.selectCompatibleFallbackCandidate({
+        candidates,
+        isCoolingDown: () => true,
+        requireVision: true,
+      }),
+    );
+  });
 });

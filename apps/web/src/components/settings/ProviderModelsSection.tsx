@@ -11,6 +11,7 @@ import { type CustomModelDefinition, normalizeCustomModelSlug } from "@coop-code
 
 import { useStableCallback } from "../../hooks/useStableCallback";
 import type { MessageResolver } from "../../i18n/messages";
+import { PROVIDER_SETUP_MESSAGES } from "../../i18n/providerSetupMessages";
 import { cn } from "../../lib/utils";
 import { sortModelsForProviderInstance } from "../../modelOrdering";
 import { MAX_CUSTOM_MODEL_LENGTH } from "../../modelSelection";
@@ -54,14 +55,12 @@ function describeModelCapabilities(
         descriptor.options.some((option) => option.id === "fast" || option.label === "Fast")),
   );
   if (hasFastMode) labels.push(resolve(msg("Fast mode")));
-  if (
-    flagMissingReasoning &&
-    !model.isCustom &&
-    model.capabilities &&
-    !PROVIDER_ALIAS_SLUGS.has(model.slug) &&
-    !hasReasoningControl(model)
-  ) {
-    labels.push(resolve(msg("No reasoning")));
+  if (!model.isCustom && !PROVIDER_ALIAS_SLUGS.has(model.slug) && !hasReasoningControl(model)) {
+    if (model.capabilitiesProbed === false) {
+      labels.push(resolve(PROVIDER_SETUP_MESSAGES.optionsLoadOnSwitch));
+    } else if (flagMissingReasoning && model.capabilities) {
+      labels.push(resolve(msg("No reasoning")));
+    }
   }
   return labels;
 }

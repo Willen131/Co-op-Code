@@ -4,10 +4,13 @@ import {
   ProviderInstanceId,
   type ProviderOptionDescriptor,
   type ProviderOptionSelection,
+  type ServerProvider,
   type ServerProviderModel,
 } from "@coop-code/contracts";
+import { deriveProviderInstanceEntries } from "../../providerInstances";
+import { matchComposerModelItems } from "./composerModelMentions";
 import { getComposerProviderState, getComposerReasoningStep } from "./composerProviderState";
-import { readPromptUltrathink } from "./TraitsPicker";
+import { getTraitsSectionVisibility, readPromptUltrathink } from "./TraitsPicker";
 
 const PROVIDER: ProviderDriverKind = ProviderDriverKind.make("codex");
 const MODEL = "test-model";
@@ -397,5 +400,79 @@ describe("getComposerReasoningStep", () => {
         selections(["reasoningEffort", to]),
       );
     }
+  });
+});
+
+describe("unprobed capabilities across traits visibility and model mentions", () => {
+  const instanceId = ProviderInstanceId.make("acp-agent");
+  const driver = ProviderDriverKind.make("acpRegistry");
+  const models: ReadonlyArray<ServerProviderModel> = [
+    {
+      slug: "probed-empty",
+      name: "Probed Empty",
+      isCustom: false,
+      capabilitiesProbed: true,
+      capabilities: { optionDescriptors: [] },
+    },
+    {
+      slug: "unprobed-empty",
+      name: "Unprobed Empty",
+      isCustom: false,
+      capabilitiesProbed: false,
+      capabilities: null,
+    },
+    {
+      slug: "with-reasoning",
+      name: "With Reasoning",
+      isCustom: false,
+      capabilitiesProbed: false,
+      capabilities: {
+        optionDescriptors: [selectDescriptor("effort", [{ id: "high", label: "High" }])],
+      },
+    },
+  ];
+
+  it("exposes capabilitiesUnprobed on getTraitsSectionVisibility only when unprobed and empty", () => {
+    expect(
+      getTraitsSectionVisibility({ provider: driver, models, model: "probed-empty" })
+        .capabilitiesUnprobed,
+    ).toBe(false);
+    expect(
+      getTraitsSectionVisibility({ provider: driver, models, model: "with-reasoning" })
+        .capabilitiesUnprobed,
+    ).toBe(false);
+    expect(
+      getTraitsSectionVisibility({ provider: driver, models, model: "unprobed-empty" })
+        .capabilitiesUnprobed,
+    ).toBe(true);
+  });
+
+  it("appends options-load-on-switch hint in matchComposerModelItems only for unprobed models", () => {
+    const provider: ServerProvider = {
+      instanceId,
+      driver,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-01-01T00:00:00.000Z",
+      models: [...models],
+      slashCommands: [],
+      skills: [],
+    };
+    const instanceEntries = deriveProviderInstanceEntries([provider]);
+    const items = matchComposerModelItems({
+      instanceEntries,
+      modelOptionsByInstance: new Map([[instanceId, models]]),
+      query: "",
+      delegation: true,
+    });
+    const byModel = new Map(items.map((item) => [item.model, item.description]));
+    expect(byModel.get("unprobed-empty")).toContain("Options load on switch");
+    expect(byModel.get("unprobed-empty")).not.toContain("No reasoning");
+    expect(byModel.get("probed-empty")).not.toContain("Options load on switch");
+    expect(byModel.get("probed-empty")).not.toContain("No reasoning");
+    expect(byModel.get("with-reasoning")).not.toContain("Options load on switch");
   });
 });

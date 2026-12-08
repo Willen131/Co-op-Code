@@ -28,6 +28,7 @@ import { useLongLivedAssetUrl } from "~/assets/longLivedAssetUrls";
 import { APP_VERSION } from "~/branding";
 import { isConfirmDialogActive, requestConfirmDialog } from "~/confirmDialog";
 import { useHtmlRenderTheme } from "~/hooks/useHtmlRenderTheme";
+import { unwrapDynamicToolFields } from "./coopGatewayTool.logic";
 import { useStableCallback } from "~/hooks/useStableCallback";
 import { Button } from "~/components/ui/button";
 import { isElectron } from "~/env";
@@ -149,7 +150,11 @@ export function McpAppFrame(props: {
   const toolCall =
     storedItem?.type === "dynamic_tool"
       ? {
-          arguments: storedItem.input,
+          arguments: unwrapDynamicToolFields(
+            storedItem.toolName,
+            storedItem.input,
+            storedItem.title,
+          ).input,
           result: (storedItem.output as { readonly result?: unknown } | undefined)?.result as
             | McpAppCallToolResult
             | undefined,

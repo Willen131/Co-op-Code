@@ -1,3 +1,6 @@
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   defaultInstanceIdForDriver,
@@ -8,7 +11,12 @@ import {
 import { createModelCapabilities } from "@coop-code/shared/model";
 import { assert, it } from "@effect/vitest";
 
-import { hydrateCachedProvider, isCachedProviderCorrelated } from "./providerStatusCache.ts";
+import {
+  hydrateCachedProvider,
+  isCachedProviderCorrelated,
+  readProviderStatusCache,
+  writeProviderStatusCache,
+} from "./providerStatusCache.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
@@ -208,4 +216,134 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       fallbackCodex,
     );
   });
+
+  it("strips transient installing installState on hydration while keeping probed capabilities", () => {
+    const acpDriver = ProviderDriverKind.make("acpRegistry");
+    const instanceId = ProviderInstanceId.make("acpRegistry_demo");
+    const reasoningCapabilities = createModelCapabilities({
+      optionDescriptors: [
+        {
+          id: "reasoning",
+          label: "Reasoning",
+          type: "select",
+          options: [{ id: "high", label: "High", isDefault: true }],
+        },
+      ],
+    });
+    const fallbackAcp = makeProvider(acpDriver, {
+      instanceId,
+      installed: false,
+      status: "warning",
+      models: [
+        {
+          slug: "default",
+          name: "Default",
+          isCustom: false,
+          capabilities: null,
+          capabilitiesProbed: false,
+        },
+      ],
+    });
+    const cachedInstalling = makeProvider(acpDriver, {
+      instanceId,
+      installed: false,
+      status: "warning",
+      installState: {
+        phase: "installing",
+        startedAt: "2026-04-11T00:00:00.000Z",
+        packageId: "@demo/acp-agent",
+        message: "Installing ACP agent...",
+      },
+      models: [
+        {
+          slug: "default",
+          name: "Default",
+          isCustom: false,
+          capabilities: reasoningCapabilities,
+          capabilitiesProbed: true,
+        },
+        {
+          slug: "fast-no-reasoning",
+          name: "Fast",
+          isCustom: false,
+          capabilities: emptyCapabilities,
+          capabilitiesProbed: true,
+        },
+      ],
+    });
+
+    const hydrated = hydrateCachedProvider({
+      cachedProvider: cachedInstalling,
+      fallbackProvider: fallbackAcp,
+    });
+    assert.strictEqual(hydrated.installState, undefined);
+    assert.deepStrictEqual(hydrated.models, cachedInstalling.models);
+
+    const terminalInstallState = {
+      phase: "install_timeout",
+      startedAt: "2026-04-11T00:00:00.000Z",
+      finishedAt: "2026-04-11T00:05:00.000Z",
+      diagnostic: "npx timed out after 300s",
+    } as const;
+    const hydratedTerminal = hydrateCachedProvider({
+      cachedProvider: { ...cachedInstalling, installState: terminalInstallState },
+      fallbackProvider: fallbackAcp,
+    });
+    assert.deepStrictEqual(hydratedTerminal.installState, terminalInstallState);
+  });
+
+  it.effect("strips transient installing state when writing cache to disk", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-status-cache-" });
+      const filePath = path.join(tempDir, "acpRegistry_demo.json");
+      const acpDriver = ProviderDriverKind.make("acpRegistry");
+      const instanceId = ProviderInstanceId.make("acpRegistry_demo");
+      const probedModel = {
+        slug: "acp-probed",
+        name: "ACP Probed",
+        isCustom: false,
+        capabilities: createModelCapabilities({
+          optionDescriptors: [{ id: "thinking", label: "Thinking", type: "boolean" }],
+        }),
+        capabilitiesProbed: true,
+      } as const;
+
+      yield* writeProviderStatusCache({
+        filePath,
+        provider: makeProvider(acpDriver, {
+          instanceId,
+          installed: false,
+          status: "warning",
+          installState: {
+            phase: "installing",
+            startedAt: "2026-04-11T00:00:00.000Z",
+            packageId: "@demo/acp-agent",
+          },
+          models: [probedModel],
+        }),
+      });
+      const persistedInstalling = yield* readProviderStatusCache(filePath);
+      assert.strictEqual(persistedInstalling?.installState, undefined);
+      assert.deepStrictEqual(persistedInstalling?.models, [probedModel]);
+
+      const readyState = {
+        phase: "ready",
+        startedAt: "2026-04-11T00:00:00.000Z",
+        finishedAt: "2026-04-11T00:00:40.000Z",
+        packageId: "@demo/acp-agent",
+      } as const;
+      yield* writeProviderStatusCache({
+        filePath,
+        provider: makeProvider(acpDriver, {
+          instanceId,
+          installState: readyState,
+          models: [probedModel],
+        }),
+      });
+      const persistedReady = yield* readProviderStatusCache(filePath);
+      assert.deepStrictEqual(persistedReady?.installState, readyState);
+    }),
+  );
 });

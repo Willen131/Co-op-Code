@@ -33,6 +33,13 @@ import {
 } from "../../composer-list-continuation";
 import type { Dispatch, RefObject, SetStateAction } from "react";
 
+export function isImeComposing(
+  event: { readonly isComposing?: boolean; readonly keyCode?: number },
+  viewComposing?: boolean,
+): boolean {
+  return event.isComposing === true || event.keyCode === 229 || Boolean(viewComposing);
+}
+
 /**
  * The composer's key handling inside the editor: send shortcuts, the slash/mention menu,
  * prompt history on ArrowUp/ArrowDown, plan-mode toggle, prompt suggestions on Tab, and list continuation.
@@ -163,7 +170,7 @@ export function composerCommandKeyHandler(input: {
     direction: "backward" | "forward",
     event: KeyboardEvent,
   ): boolean => {
-    if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey || event.isComposing) {
+    if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey || isImeComposing(event)) {
       return false;
     }
     if (pendingUserInputs.length > 0) return false;
@@ -206,7 +213,7 @@ export function composerCommandKeyHandler(input: {
     event: KeyboardEvent,
     listEdit: (value: string, start: number, end: number) => ComposerListEdit | null,
   ): boolean => {
-    if (isLiteralPendingAnswer || event.isComposing) return false;
+    if (isLiteralPendingAnswer || isImeComposing(event)) return false;
     const selection = composerEditorRef.current?.readSelectionRange();
     const snapshot = readComposerSnapshot();
     if (!selection || selection.start !== selection.end || snapshot.value !== promptRef.current) {
@@ -222,6 +229,7 @@ export function composerCommandKeyHandler(input: {
   };
 
   const onComposerCommandKey = (key: string, event: KeyboardEvent, isTaskItem = false) => {
+    if (isImeComposing(event)) return false;
     const submissionIntent = composerSubmissionIntentForKey({
       event,
       keybindings,
@@ -239,7 +247,6 @@ export function composerCommandKeyHandler(input: {
     const menuIsActive =
       !isLiteralPendingAnswer && (composerMenuOpenRef.current || trigger !== null);
     if (key === "Escape") {
-      if (event.isComposing || event.keyCode === 229) return false;
       if (!menuIsActive && promptSuggestion !== null && promptRef.current.length === 0) {
         dismissPromptSuggestion();
         return true;
@@ -273,9 +280,7 @@ export function composerCommandKeyHandler(input: {
       !event.shiftKey &&
       !event.altKey &&
       !event.metaKey &&
-      !event.ctrlKey &&
-      !event.isComposing &&
-      event.keyCode !== 229
+      !event.ctrlKey
     ) {
       // The typing guard must see this draft, so an approval that lands next is not answered with it.
       return applyPromptReplacement(0, 0, promptSuggestion);

@@ -22,18 +22,22 @@ import {
   utf8ByteLength,
 } from "@coop-code/contracts";
 import { randomUuidV4 } from "@coop-code/provider-core/server/randomUuid";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Semaphore from "effect/Semaphore";
 
 import * as ServerConfig from "../config.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 
 export interface ProjectMemoryExtractorInput {
   readonly projectId: ProjectId;
@@ -99,6 +103,7 @@ function requireMemoryScope(input: {
 }
 
 const SAFE_DIRECT_PROJECT_ID = /^[A-Za-z0-9_-]+$/;
+const WINDOWS_RESERVED_DEVICE_NAME = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 
 export function resolveMemoryFilePath(
   path: Path.Path,
@@ -126,13 +131,19 @@ export function resolveMemoryFilePath(
     raw.includes("\\") ||
     raw.includes("..") ||
     lower === "_global" ||
-    lower === "_global.md"
+    lower === "_global.md" ||
+    WINDOWS_RESERVED_DEVICE_NAME.test(raw)
   ) {
     return Effect.fail(
       memoryError("Invalid project identifier for memory storage.", { projectId }),
     );
   }
   const encodedBase = SAFE_DIRECT_PROJECT_ID.test(raw) ? raw : encodeURIComponent(raw);
+  if (WINDOWS_RESERVED_DEVICE_NAME.test(encodedBase)) {
+    return Effect.fail(
+      memoryError("Invalid project identifier for memory storage.", { projectId }),
+    );
+  }
   const fileName = `${encodedBase}.md`;
   if (fileName.toLowerCase() === GLOBAL_MEMORY_FILENAME.toLowerCase()) {
     return Effect.fail(
@@ -232,6 +243,7 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
   const customExtractor = yield* ProjectMemoryExtractor;
   const textGenerationOption = yield* Effect.serviceOption(TextGeneration.TextGeneration);
@@ -243,42 +255,119 @@ const make = Effect.gen(function* () {
       )
     : Effect.succeed(DEFAULT_MEMORY_MAX_BYTES);
 
+  const scopeLocks = new Map<string, Semaphore.Semaphore>();
+  const withScopeLock = <A, E, R>(
+    scope: MemoryScope,
+    effect: Effect.Effect<A, E, R>,
+  ): Effect.Effect<A, E, R> => {
+    const key = scope.kind === "global" ? "global" : `project:${scope.projectId}`;
+    let lock = scopeLocks.get(key);
+    if (lock === undefined) {
+      lock = Semaphore.makeUnsafe(1);
+      scopeLocks.set(key, lock);
+    }
+    return lock.withPermits(1)(effect);
+  };
+
+  const enforceMode = (targetPath: string, mode: number) =>
+    platform === "win32" ? Effect.void : fs.chmod(targetPath, mode).pipe(Effect.ignore);
+
+  const lstatOrNull = (targetPath: string) =>
+    fs.lstat(targetPath).pipe(
+      Effect.catchIf(
+        (cause) => cause.reason._tag === "NotFound",
+        () => Effect.succeed(null),
+      ),
+    );
+
+  const emptyGetResult = (scope: MemoryScope, maxBytes: number): ProjectMemoryGetResult => ({
+    scope,
+    projectId: scope.kind === "project" ? scope.projectId : null,
+    content: "",
+    entries: [],
+    byteLength: 0,
+    maxBytes,
+    nearLimit: false,
+    overLimit: false,
+    updatedAt: null,
+  });
+
   const get: ProjectMemoryService["Service"]["get"] = Effect.fn("ProjectMemoryService.get")(
     function* (input) {
       const scope = yield* requireMemoryScope(input);
-      const { filePath } = yield* resolveMemoryFilePath(path, config.memoriesDir, scope);
+      const { dirPath, filePath } = yield* resolveMemoryFilePath(path, config.memoriesDir, scope);
       const maxBytes = yield* getMaxBytes;
       const projectId = scope.kind === "project" ? scope.projectId : null;
-      const exists = yield* fs
-        .exists(filePath)
+      const dirStat = yield* lstatOrNull(dirPath).pipe(
+        Effect.mapError((cause) =>
+          memoryError("Could not inspect memories directory.", scopeErrorContext(scope, cause)),
+        ),
+      );
+      if (dirStat === null) {
+        return emptyGetResult(scope, maxBytes);
+      }
+      if (dirStat.type === "SymbolicLink" || dirStat.type !== "Directory") {
+        return yield* memoryError(
+          "Memories directory must be a real directory.",
+          scopeErrorContext(scope),
+        );
+      }
+      const realDir = yield* fs
+        .realPath(dirPath)
         .pipe(
           Effect.mapError((cause) =>
-            memoryError("Could not inspect memory file.", scopeErrorContext(scope, cause)),
+            memoryError("Could not resolve memories directory.", scopeErrorContext(scope, cause)),
           ),
         );
-      if (!exists) {
-        return {
-          scope,
-          projectId,
-          content: "",
-          entries: [],
-          byteLength: 0,
-          maxBytes,
-          nearLimit: false,
-          overLimit: false,
-          updatedAt: null,
-        };
+      const fileStat = yield* lstatOrNull(filePath).pipe(
+        Effect.mapError((cause) =>
+          memoryError("Could not inspect memory file.", scopeErrorContext(scope, cause)),
+        ),
+      );
+      if (fileStat === null) {
+        return emptyGetResult(scope, maxBytes);
       }
-      const [content, stat] = yield* Effect.all([
-        fs.readFileString(filePath),
-        fs.stat(filePath),
-      ]).pipe(
+      if (fileStat.type === "SymbolicLink") {
+        return yield* memoryError(
+          "Memory file must not be a symbolic link.",
+          scopeErrorContext(scope),
+        );
+      }
+      if (fileStat.type !== "File") {
+        return yield* memoryError("Memory path is not a regular file.", scopeErrorContext(scope));
+      }
+      const realFile = yield* fs.realPath(filePath).pipe(
+        Effect.catchIf(
+          (cause) => cause.reason._tag === "NotFound",
+          () => Effect.succeed(null),
+        ),
+        Effect.mapError((cause) =>
+          memoryError("Could not resolve memory file.", scopeErrorContext(scope, cause)),
+        ),
+      );
+      if (realFile === null) {
+        return emptyGetResult(scope, maxBytes);
+      }
+      if (path.dirname(realFile) !== realDir || !isWithinRoot(path, realFile, realDir)) {
+        return yield* memoryError(
+          "Memory file resolves outside memories directory.",
+          scopeErrorContext(scope),
+        );
+      }
+      const content = yield* fs.readFileString(realFile).pipe(
+        Effect.catchIf(
+          (cause) => cause.reason._tag === "NotFound",
+          () => Effect.succeed(null),
+        ),
         Effect.mapError((cause) =>
           memoryError("Could not read memory file.", scopeErrorContext(scope, cause)),
         ),
       );
+      if (content === null) {
+        return emptyGetResult(scope, maxBytes);
+      }
       const byteLength = utf8ByteLength(content);
-      const updatedAt = Option.isSome(stat.mtime) ? stat.mtime.value.toISOString() : null;
+      const updatedAt = Option.isSome(fileStat.mtime) ? fileStat.mtime.value.toISOString() : null;
       return {
         scope,
         projectId,
@@ -293,27 +382,37 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const save: ProjectMemoryService["Service"]["save"] = Effect.fn("ProjectMemoryService.save")(
-    function* (input) {
-      const scope = yield* requireMemoryScope(input);
-      const { dirPath, fileName, filePath } = yield* resolveMemoryFilePath(
-        path,
-        config.memoriesDir,
-        scope,
+  const saveUnlocked = Effect.fnUntraced(function* (
+    scope: MemoryScope,
+    input: ProjectMemorySaveInput,
+  ) {
+    const { dirPath, fileName } = yield* resolveMemoryFilePath(path, config.memoriesDir, scope);
+    const maxBytes = yield* getMaxBytes;
+    const rawBytes = utf8ByteLength(input.content);
+    if (rawBytes > maxBytes && input.truncateToMaxBytes !== true) {
+      return yield* memoryError(
+        `Memory exceeds the ${maxBytes}-byte limit (${rawBytes} bytes). Merge and condense existing entries before saving.`,
+        scopeErrorContext(scope),
       );
-      const maxBytes = yield* getMaxBytes;
-      const rawBytes = utf8ByteLength(input.content);
-      if (rawBytes > maxBytes && input.truncateToMaxBytes !== true) {
+    }
+    const truncated = rawBytes > maxBytes;
+    const content = truncated
+      ? truncateUtf8LinesToMaxBytes(input.content, maxBytes)
+      : input.content;
+
+    const dirStat = yield* lstatOrNull(dirPath).pipe(
+      Effect.mapError((cause) =>
+        memoryError("Could not inspect memories directory.", scopeErrorContext(scope, cause)),
+      ),
+    );
+    if (dirStat !== null) {
+      if (dirStat.type === "SymbolicLink" || dirStat.type !== "Directory") {
         return yield* memoryError(
-          `Memory exceeds the ${maxBytes}-byte limit (${rawBytes} bytes). Merge and condense existing entries before saving.`,
+          "Memories directory must be a real directory.",
           scopeErrorContext(scope),
         );
       }
-      const truncated = rawBytes > maxBytes;
-      const content = truncated
-        ? truncateUtf8LinesToMaxBytes(input.content, maxBytes)
-        : input.content;
-
+    } else {
       yield* fs
         .makeDirectory(dirPath, { recursive: true })
         .pipe(
@@ -321,28 +420,68 @@ const make = Effect.gen(function* () {
             memoryError("Could not ensure memories directory.", scopeErrorContext(scope, cause)),
           ),
         );
-      const tempPath = path.join(dirPath, `.${fileName}.${yield* randomUuidV4}.tmp`);
-      yield* fs.writeFileString(tempPath, content).pipe(
-        Effect.andThen(fs.rename(tempPath, filePath)),
-        Effect.onError(() => fs.remove(tempPath, { force: true }).pipe(Effect.ignore)),
+    }
+    yield* enforceMode(dirPath, 0o700);
+    const realDir = yield* fs
+      .realPath(dirPath)
+      .pipe(
         Effect.mapError((cause) =>
-          memoryError("Could not atomically write memory file.", scopeErrorContext(scope, cause)),
+          memoryError("Could not resolve memories directory.", scopeErrorContext(scope, cause)),
         ),
       );
-      const byteLength = utf8ByteLength(content);
-      const updatedAt = DateTime.formatIso(yield* DateTime.now);
-      return {
-        scope,
-        projectId: scope.kind === "project" ? scope.projectId : null,
-        content,
-        entries: parseProjectMemoryEntries(content),
-        byteLength,
-        maxBytes,
-        nearLimit: byteLength >= nearMemoryLimitBytes(maxBytes),
-        overLimit: byteLength > maxBytes,
-        truncated,
-        updatedAt,
-      };
+    const targetPath = path.join(realDir, fileName);
+    if (path.dirname(targetPath) !== realDir || !isWithinRoot(path, targetPath, realDir)) {
+      return yield* memoryError(
+        "Project memory path escapes memories directory.",
+        scopeErrorContext(scope),
+      );
+    }
+    const existingStat = yield* lstatOrNull(targetPath).pipe(
+      Effect.mapError((cause) =>
+        memoryError("Could not inspect memory file.", scopeErrorContext(scope, cause)),
+      ),
+    );
+    if (existingStat !== null && existingStat.type === "SymbolicLink") {
+      return yield* memoryError(
+        "Memory file must not be a symbolic link.",
+        scopeErrorContext(scope),
+      );
+    }
+
+    const tempPath = path.join(realDir, `.${fileName}.${yield* randomUuidV4}.tmp`);
+    yield* fs.writeFileString(tempPath, content, { mode: 0o600 }).pipe(
+      Effect.andThen(enforceMode(tempPath, 0o600)),
+      Effect.andThen(fs.rename(tempPath, targetPath)),
+      Effect.andThen(enforceMode(targetPath, 0o600)),
+      Effect.onExit((exit) =>
+        Exit.isSuccess(exit)
+          ? Effect.void
+          : fs.remove(tempPath, { force: true }).pipe(Effect.ignore),
+      ),
+      Effect.mapError((cause) =>
+        memoryError("Could not atomically write memory file.", scopeErrorContext(scope, cause)),
+      ),
+    );
+    const byteLength = utf8ByteLength(content);
+    const updatedAt = DateTime.formatIso(yield* DateTime.now);
+    return {
+      scope,
+      projectId: scope.kind === "project" ? scope.projectId : null,
+      content,
+      entries: parseProjectMemoryEntries(content),
+      byteLength,
+      maxBytes,
+      nearLimit: byteLength >= nearMemoryLimitBytes(maxBytes),
+      overLimit: byteLength > maxBytes,
+      truncated,
+      updatedAt,
+    };
+  });
+
+  const save: ProjectMemoryService["Service"]["save"] = Effect.fn("ProjectMemoryService.save")(
+    function* (input) {
+      const scope = yield* requireMemoryScope(input);
+      return yield* withScopeLock(scope, saveUnlocked(scope, input));
     },
   );
 
@@ -364,32 +503,40 @@ const make = Effect.gen(function* () {
         projectId: input.sourceProjectId,
       });
     }
-    const currentGlobal = yield* get({ scope: { kind: "global" } });
-    const normalizedTarget = cleaned.toLowerCase();
-    const alreadyExists = currentGlobal.entries.some(
-      (entry) => entry.text.replace(/\s+/g, " ").trim().toLowerCase() === normalizedTarget,
+    return yield* withScopeLock(
+      { kind: "global" },
+      Effect.gen(function* () {
+        const currentGlobal = yield* get({ scope: { kind: "global" } });
+        const normalizedTarget = cleaned.toLowerCase();
+        const alreadyExists = currentGlobal.entries.some(
+          (entry) => entry.text.replace(/\s+/g, " ").trim().toLowerCase() === normalizedTarget,
+        );
+        if (alreadyExists) {
+          return {
+            alreadyExists: true,
+            globalMemory: currentGlobal,
+          };
+        }
+        const prefix =
+          currentGlobal.content.length === 0
+            ? ""
+            : currentGlobal.content.endsWith("\n")
+              ? currentGlobal.content
+              : `${currentGlobal.content}\n`;
+        const saved = yield* saveUnlocked(
+          { kind: "global" },
+          {
+            scope: { kind: "global" },
+            content: `${prefix}- ${cleaned}\n`,
+          },
+        );
+        const { truncated: _truncated, ...globalMemory } = saved;
+        return {
+          alreadyExists: false,
+          globalMemory,
+        };
+      }),
     );
-    if (alreadyExists) {
-      return {
-        alreadyExists: true,
-        globalMemory: currentGlobal,
-      };
-    }
-    const prefix =
-      currentGlobal.content.length === 0
-        ? ""
-        : currentGlobal.content.endsWith("\n")
-          ? currentGlobal.content
-          : `${currentGlobal.content}\n`;
-    const saved = yield* save({
-      scope: { kind: "global" },
-      content: `${prefix}- ${cleaned}\n`,
-    });
-    const { truncated: _truncated, ...globalMemory } = saved;
-    return {
-      alreadyExists: false,
-      globalMemory,
-    };
   });
   const extractFromThread: ProjectMemoryService["Service"]["extractFromThread"] = Effect.fn(
     "ProjectMemoryService.extractFromThread",

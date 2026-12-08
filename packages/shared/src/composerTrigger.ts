@@ -106,7 +106,10 @@ export function detectComposerPresetTrigger(
   // Exclude arithmetic multiplication such as `2 * 3`, `3.14 *`, or `(10) * 5`.
   const lineStart = Math.max(text.lastIndexOf("\n", tokenStart - 1) + 1, 0);
   const beforeOnLine = text.slice(lineStart, tokenStart);
-  if (/(?:^|[\s(+-])[0-9]+(?:\.[0-9]+)?\)?[ \t]+$/.test(beforeOnLine) && /^[0-9.]*$/.test(query)) {
+  if (
+    /(?:^|[\s(])[+-]?[0-9]+(?:\.[0-9]+)?\)?[ \t]+$/.test(beforeOnLine) &&
+    /^[0-9.]*$/.test(query)
+  ) {
     return null;
   }
   if (/^[0-9]+(?:\.[0-9]+)?$/.test(query)) {

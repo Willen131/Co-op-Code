@@ -59,7 +59,7 @@ export type SecretProviderTarget =
   | { readonly mode: "add" }
   | { readonly mode: "edit"; readonly id: SecretProviderId };
 
-export type SecretProviderDraftIssues = {
+type SecretProviderDraftIssues = {
   readonly [Field in keyof SecretProviderDraft]?: string;
 };
 

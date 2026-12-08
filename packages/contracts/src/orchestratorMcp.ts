@@ -55,7 +55,7 @@ export const OrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema
         : "clientRequestId must contain valid paired Unicode surrogates.",
     ),
   )
-  .annotate({ description: "Reuse it to retry the same call. A new call gets a new key." });
+  .annotate({ description: "Idempotency key; reuse only for retries." });
 
 // OpenCode 1.15 serializes nested MCP union objects as JSON strings; decode that form at the boundary.
 const OrchestratorMcpScheduleFromJsonString = Schema.fromJsonString(
@@ -98,7 +98,7 @@ export type OrchestratorMcpTargetOptions = typeof OrchestratorMcpTargetOptions.T
 export const OrchestratorMcpTarget = Schema.Struct({
   providerInstanceId: Schema.optional(
     ProviderInstanceId.annotate({
-      description: "Provider instance id from `orchestrator_capabilities`.",
+      description: "From `orchestrator_capabilities`.",
     }),
   ),
   driverKind: Schema.optional(
@@ -110,19 +110,17 @@ export const OrchestratorMcpTarget = Schema.Struct({
   options: Schema.optional(
     OrchestratorMcpTargetOptions.annotate({
       description:
-        "Options from `orchestrator_capabilities`, such as {effort:'max'}. Given values override inherited. [] or {} clears.",
+        "From `orchestrator_capabilities` (e.g. {effort:'max'}). Overrides inherited; {} clears.",
     }),
   ),
   environmentId: Schema.optional(
     EnvironmentId.annotate({
-      description:
-        "Linked environment to run in. Provider and model default to yours; others come from `orchestrator_capabilities` with this `environmentId`.",
+      description: "Linked environment; defaults to yours, others via `orchestrator_capabilities`.",
     }),
   ),
   projectId: Schema.optional(
     ProjectId.annotate({
-      description:
-        "With `environmentId`: its project to run in. Default: the one with this project's repository.",
+      description: "With `environmentId`: target project (default: matching repo).",
     }),
   ),
 });
@@ -178,40 +176,40 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   role: Schema.optional(OrchestratorMcpTaskRole),
   isolation: Schema.optional(
     Schema.Literals(["shared", "worktree"]).annotate({
-      description:
-        "'shared' (default): parent checkout. 'worktree': new prepared checkout from the parent commit, for a separate checkout or PR per child. Uncommitted edits stay out.",
+      description: "'shared' (default) or 'worktree' (isolated checkout from parent commit).",
     }),
   ),
   mode: Schema.optional(
     Schema.Literals(["async", "wait"]).annotate({
-      description:
-        "Default 'async'. 'wait' only if this turn needs the result. A question or approval ends the wait.",
+      description: "'async' (default) or 'wait' (ends on question/approval).",
     }),
   ),
   timeoutMs: Schema.optional(Schema.Finite).annotate({
-    description: "Mode 'wait' only. At most 45 s. A timeout does not cancel the child.",
+    description: "Wait timeout (max 45s).",
   }),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
   runtimeMode: Schema.optional(
     OrchestratorMcpRuntimeMode.annotate({
-      description:
-        "Omit unless the user asks for a supervised child. Narrow modes pause for human approval, not read-only. Above yours is rejected.",
+      description: "Optional narrower mode; above yours rejected.",
     }),
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   presetId: Schema.optional(TrimmedNonEmptyString).annotate({
-    description: "Optional preset ID from available presets catalog.",
+    description: "Preset ID.",
   }),
   skills: Schema.optional(Schema.Array(TrimmedNonEmptyString)).annotate({
-    description: "Optional skill names merged with preset skills.",
+    description: "Skills merged with preset.",
+  }),
+  attachmentIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)).annotate({
+    description: "Parent attachment IDs to forward.",
   }),
   continueFromThreadId: Schema.optional(ThreadId).annotate({
-    description: "Prior relay child thread ID to inherit its isolated worktree.",
+    description: "Prior relay child thread ID.",
   }),
   relayIndex: Schema.optional(
     Schema.Int.check(Schema.isBetween({ minimum: 0, maximum: 3 })),
   ).annotate({
-    description: "Relay baton index (0..3).",
+    description: "Relay index (0..3).",
   }),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
@@ -274,6 +272,8 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   continuedFromThreadId: Schema.optional(ThreadId),
   quotaFallbackUsed: Schema.optional(Schema.Boolean),
   quotaFallbackModel: Schema.optional(Schema.String),
+  modelFallbackNotice: Schema.optional(Schema.String),
+  relayOriginBaseCommit: Schema.optional(Schema.String),
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;

@@ -2,7 +2,34 @@ import { rankModelPickerSearch, type ModelPickerSearchableModel } from "./modelS
 
 const COMPOSER_MODEL_MENTION_LIMIT = 8;
 
-const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+const WORD_CHAR = /[\p{L}\p{N}]/u;
+
+function isPrecededByWordChar(text: string, index: number): boolean {
+  if (index <= 0) return false;
+  const prev = text.charCodeAt(index - 1);
+  if (prev < 128) {
+    return (prev >= 48 && prev <= 57) || (prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122);
+  }
+  const start =
+    prev >= 0xdc00 &&
+    prev <= 0xdfff &&
+    index >= 2 &&
+    text.charCodeAt(index - 2) >= 0xd800 &&
+    text.charCodeAt(index - 2) <= 0xdbff
+      ? index - 2
+      : index - 1;
+  return WORD_CHAR.test(text.slice(start, index));
+}
+
+function hasWordStartMatch(haystack: string, token: string): boolean {
+  let offset = 0;
+  while (true) {
+    const index = haystack.indexOf(token, offset);
+    if (index === -1) return false;
+    if (!isPrecededByWordChar(haystack, index)) return true;
+    offset = index + 1;
+  }
+}
 
 /** Mentions can't contain spaces, so `:`, `/` and `-` split words, as in `@gpt:traex`. */
 function mentionSearchQueries(query: string): ReadonlyArray<string> {
@@ -19,27 +46,32 @@ export function rankComposerModelMentions<T>(
   query: string,
   toSearchable: (candidate: T) => ModelPickerSearchableModel,
 ): T[] {
-  for (const words of mentionSearchQueries(query)) {
+  const queries = mentionSearchQueries(query);
+  if (queries.length === 0 || candidates.length === 0) return [];
+  const entries = candidates.map((candidate) => {
+    const searchable = toSearchable(candidate);
+    const haystack = [
+      searchable.name,
+      searchable.shortName,
+      searchable.subProvider,
+      searchable.driverKind,
+      searchable.providerDisplayName,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return { candidate, searchable, haystack };
+  });
+  for (const words of queries) {
     // Every word must start a word of the model's names. Fuzzy hits would push files out of the `@` menu.
-    const tokens = words
-      .toLowerCase()
-      .split(/\s+/u)
-      .map((token) => new RegExp(`(?:^|[^\\p{L}\\p{N}])${escapeRegExp(token)}`, "u"));
-    const literal = candidates.filter((candidate) => {
-      const model = toSearchable(candidate);
-      const haystack = [
-        model.name,
-        model.shortName,
-        model.subProvider,
-        model.driverKind,
-        model.providerDisplayName,
-      ]
-        .join(" ")
-        .toLowerCase();
-      return tokens.every((token) => token.test(haystack));
-    });
-    const ranked = rankModelPickerSearch(literal, words, toSearchable);
-    if (ranked.length > 0) return ranked.slice(0, COMPOSER_MODEL_MENTION_LIMIT);
+    const tokens = words.toLowerCase().split(/\s+/u);
+    const literal = entries.filter(({ haystack }) =>
+      tokens.every((token) => hasWordStartMatch(haystack, token)),
+    );
+    if (literal.length === 0) continue;
+    const ranked = rankModelPickerSearch(literal, words, (entry) => entry.searchable);
+    if (ranked.length > 0) {
+      return ranked.slice(0, COMPOSER_MODEL_MENTION_LIMIT).map((entry) => entry.candidate);
+    }
   }
   return [];
 }

@@ -1078,13 +1078,35 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             : {}),
         });
 
-        const mcpSession = yield* mcpSessions.read(input.threadId);
-        const hasCoopMcp = mcpSession !== undefined && !connection.external;
-        const orchestrationSystemPrompt = coopOrchestrationSystemPrompt(
-          hasCoopMcp,
-          mcpSession?.capabilities?.has("device") === true,
-        );
-        if (hasCoopMcp) {
+        let mountedCoopMcp:
+          | {
+              readonly threadId: ThreadId;
+              readonly endpoint: string;
+              readonly authorizationHeader: string;
+            }
+          | undefined;
+        let orchestrationSystemPrompt = coopOrchestrationSystemPrompt(false, false);
+        const syncCoopMcpForThread = Effect.fnUntraced(function* (threadId: ThreadId) {
+          const mcpSession = yield* mcpSessions.read(threadId);
+          const hasCoopMcp = mcpSession !== undefined && !connection.external;
+          orchestrationSystemPrompt = coopOrchestrationSystemPrompt(
+            hasCoopMcp,
+            mcpSession?.capabilities?.has("device") === true,
+            mcpSession?.mountedProfile === undefined
+              ? undefined
+              : { mountedProfile: mcpSession.mountedProfile },
+          );
+          if (!hasCoopMcp) {
+            return;
+          }
+          if (
+            mountedCoopMcp !== undefined &&
+            mountedCoopMcp.threadId === threadId &&
+            mountedCoopMcp.endpoint === mcpSession.endpoint &&
+            mountedCoopMcp.authorizationHeader === mcpSession.authorizationHeader
+          ) {
+            return;
+          }
           yield* OpenCodeRuntime.runOpenCodeSdk("mcp.add", () =>
             client.mcp.add({
               name: "coop-code",
@@ -1096,7 +1118,13 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               },
             }),
           );
-        }
+          mountedCoopMcp = {
+            threadId,
+            endpoint: mcpSession.endpoint,
+            authorizationHeader: mcpSession.authorizationHeader,
+          };
+        });
+        yield* syncCoopMcpForThread(input.threadId);
 
         const now = yield* DateTime.now;
         let sessionEntity: OrchestrationV2ProviderSession = {
@@ -3737,6 +3765,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                   `OpenCode model '${turnInput.modelSelection.model}' must use provider/model format`,
                 );
               }
+              yield* syncCoopMcpForThread(turnInput.threadId);
               yield* applyPermissionRules(state, turnInput.runtimePolicy);
               // A continuation admits a wake OpenCode is already running, so it sends no prompt.
               const isCompaction =

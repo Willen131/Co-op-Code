@@ -1485,6 +1485,8 @@ it.effect("rejects leading option flags passed as editor targets", () =>
 it.effect.each([
   ["executable file-manager target", "C:\\Windows\\System32\\calc.exe", false],
   ["UNC file-manager target", "\\\\attacker.invalid\\share\\payload.exe", false],
+  ["UNC file-manager reveal target", "\\\\attacker.invalid\\share\\secret.txt", true],
+  ["URL file-manager reveal target", "file://attacker.invalid/share/secret.txt", true],
   ["double-quote reveal target", 'C:\\workspace\\a"b.txt', true],
 ] as const)("rejects unsafe file-manager target: $0", ([, cwd, reveal]) =>
   Effect.gen(function* () {
@@ -1511,6 +1513,39 @@ it.effect.each([
       assert.instanceOf(
         Cause.squash(exit.cause),
         ExternalLauncher.ExternalLauncherUnsupportedTargetError,
+      );
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  ["file URL", "file:///etc/passwd"],
+  ["javascript URL", "javascript:alert(1)"],
+  ["Windows UNC path", "\\\\attacker.invalid\\share\\page.html"],
+  ["custom protocol", "ms-msdt:/id PCWDiagnostic"],
+] as const)("rejects non-http(s) browser launch target: $0", ([, target]) =>
+  Effect.gen(function* () {
+    let spawned: ChildProcess.StandardCommand | undefined;
+    const exit = yield* Effect.gen(function* () {
+      const launcher = yield* ExternalLauncher.ExternalLauncher;
+      return yield* launcher.launchBrowser(target).pipe(Effect.exit);
+    }).pipe(
+      Effect.provide(
+        layerTest({
+          platform: "win32",
+          env: { PATH: "C:\\Windows", WINDIR: "C:\\Windows" },
+          onSpawn: (command) => {
+            spawned = command;
+          },
+        }),
+      ),
+    );
+    assert.equal(spawned, undefined);
+    assert.isTrue(Exit.isFailure(exit));
+    if (Exit.isFailure(exit)) {
+      assert.instanceOf(
+        Cause.squash(exit.cause),
+        ExternalLauncher.ExternalLauncherBrowserSpawnError,
       );
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),

@@ -28,6 +28,7 @@ import type {
 } from "@coop-code/contracts";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import { matchesKeybindingShortcut } from "@coop-code/shared/keybindings";
+import { isNetworkPath } from "@coop-code/shared/path";
 import { normalizePreviewUrl } from "@coop-code/shared/preview";
 import {
   BrowserWindow,
@@ -235,21 +236,6 @@ const artifactSiteSlug = (rawUrl: string): string => {
     return "site";
   }
 };
-
-export const PreviewAutomationSelectorKind = Schema.Literals([
-  "focused-element",
-  "selector",
-  "locator",
-]);
-export type PreviewAutomationSelectorKind = typeof PreviewAutomationSelectorKind.Type;
-
-export const PreviewAutomationEvaluationDetailKind = Schema.Literals([
-  "exception-description",
-  "exception-text",
-  "unknown",
-]);
-export type PreviewAutomationEvaluationDetailKind =
-  typeof PreviewAutomationEvaluationDetailKind.Type;
 
 interface PreviewOperationContext {
   readonly operation: string;
@@ -464,6 +450,44 @@ const decodePageShortcutKeys = Schema.decodeUnknownOption(
   }),
 );
 
+const DISALLOWED_PAGE_SHORTCUT_KEYS = new Set([
+  "Alt",
+  "AltGraph",
+  "Control",
+  "Dead",
+  "Meta",
+  "OS",
+  "Process",
+  "Shift",
+  "Super",
+  "Unidentified",
+]);
+const PAGE_SHORTCUT_FUNCTION_KEY = /^F(?:[1-9]|1[0-2])$/;
+const PAGE_SHORTCUT_CODE = /^[A-Za-z][A-Za-z0-9]{0,31}$/;
+const PAGE_SHORTCUT_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+const isAllowedPageUnhandledShortcut = (keys: {
+  readonly key: string;
+  readonly code: string;
+  readonly metaKey: boolean;
+  readonly ctrlKey: boolean;
+  readonly shiftKey: boolean;
+  readonly altKey: boolean;
+}): boolean => {
+  if (
+    keys.key.length === 0 ||
+    keys.key.length > 32 ||
+    PAGE_SHORTCUT_CONTROL_CHARS.test(keys.key) ||
+    DISALLOWED_PAGE_SHORTCUT_KEYS.has(keys.key)
+  ) {
+    return false;
+  }
+  if (keys.code.length > 0 && !PAGE_SHORTCUT_CODE.test(keys.code)) {
+    return false;
+  }
+  return keys.metaKey || keys.ctrlKey || keys.altKey || PAGE_SHORTCUT_FUNCTION_KEY.test(keys.key);
+};
+
 // about:blank inherits relaxed guest preferences; external editor schemes must reach the OS handler.
 const POPUP_PROTOCOLS = new Set(["http:", "https:"]);
 
@@ -471,11 +495,20 @@ const POPUP_PROTOCOLS = new Set(["http:", "https:"]);
 const IN_PLACE_DENIED_PROTOCOLS = new Set([
   "about:",
   "chrome:",
+  "cmd:",
   "data:",
   "devtools:",
   "file:",
   "filesystem:",
+  "ftp:",
+  "hcp:",
   "javascript:",
+  "ms-msdt:",
+  "ms-officecmd:",
+  "search-ms:",
+  "shell:",
+  "smb:",
+  "vbscript:",
   "view-source:",
 ]);
 
@@ -544,18 +577,26 @@ const isPreviewInputSignal = (value: unknown): value is PreviewInputSignal => {
     return (
       "x" in value &&
       typeof value.x === "number" &&
+      Number.isFinite(value.x) &&
       "y" in value &&
       typeof value.y === "number" &&
+      Number.isFinite(value.y) &&
       "button" in value &&
-      typeof value.button === "number"
+      typeof value.button === "number" &&
+      Number.isInteger(value.button) &&
+      value.button >= 0 &&
+      value.button <= 4
     );
   }
   return (
     value.kind === "key" &&
     "key" in value &&
     typeof value.key === "string" &&
+    value.key.length > 0 &&
+    value.key.length <= 32 &&
     "code" in value &&
-    typeof value.code === "string"
+    typeof value.code === "string" &&
+    value.code.length <= 32
   );
 };
 
@@ -1004,29 +1045,57 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     return wc;
   });
 
-  const resolveArtifactPath = (artifactPath: string) =>
-    attempt({ operation: "resolveArtifactPath", artifactPath }, () => {
-      const resolvedPath = path.resolve(artifactPath);
-      const relativePath = path.relative(resolvedArtifactDirectory, resolvedPath);
-      if (
-        relativePath.length === 0 ||
-        relativePath === ".." ||
-        relativePath.startsWith(`..${path.sep}`) ||
-        path.isAbsolute(relativePath)
-      ) {
-        return null;
-      }
-      return resolvedPath;
-    }).pipe(
-      Effect.filterOrFail(
-        (resolvedPath) => resolvedPath !== null,
-        () =>
-          new PreviewArtifactPathOutsideDirectoryError({
-            artifactPath,
-            artifactDirectory: resolvedArtifactDirectory,
-          }),
-      ),
+  const isStrictlyWithinDirectory = (root: string, candidate: string): boolean => {
+    const relativePath = path.relative(root, candidate);
+    return (
+      relativePath.length > 0 &&
+      relativePath !== ".." &&
+      !relativePath.startsWith(`..${path.sep}`) &&
+      !path.isAbsolute(relativePath)
     );
+  };
+
+  const outsideArtifactDirectory = (artifactPath: string) =>
+    new PreviewArtifactPathOutsideDirectoryError({
+      artifactPath,
+      artifactDirectory: resolvedArtifactDirectory,
+    });
+
+  const resolveArtifactPath = Effect.fn("PreviewManager.resolveArtifactPath")(function* (
+    artifactPath: string,
+  ) {
+    if (isNetworkPath(artifactPath)) {
+      return yield* outsideArtifactDirectory(artifactPath);
+    }
+    const resolvedPath = path.resolve(artifactPath);
+    if (!isStrictlyWithinDirectory(resolvedArtifactDirectory, resolvedPath)) {
+      return yield* outsideArtifactDirectory(artifactPath);
+    }
+    const [realRoot, realTarget] = yield* Effect.all([
+      fileSystem.realPath(resolvedArtifactDirectory),
+      fileSystem.realPath(resolvedPath),
+    ]).pipe(Effect.mapError(() => outsideArtifactDirectory(artifactPath)));
+    if (
+      isNetworkPath(realRoot) ||
+      isNetworkPath(realTarget) ||
+      !isStrictlyWithinDirectory(realRoot, realTarget)
+    ) {
+      return yield* outsideArtifactDirectory(artifactPath);
+    }
+    const [linkInfo, targetInfo] = yield* Effect.all([
+      Effect.tryPromise({
+        try: () => NodeFSP.lstat(resolvedPath),
+        catch: () => outsideArtifactDirectory(artifactPath),
+      }),
+      fileSystem
+        .stat(realTarget)
+        .pipe(Effect.mapError(() => outsideArtifactDirectory(artifactPath))),
+    ]);
+    if (linkInfo.isSymbolicLink() || !linkInfo.isFile() || targetInfo.type !== "File") {
+      return yield* outsideArtifactDirectory(artifactPath);
+    }
+    return realTarget;
+  });
 
   const tabIdForWebContents = Effect.fnUntraced(function* (webContentsId: number) {
     const tabs = yield* SynchronizedRef.get(tabsRef);
@@ -1510,8 +1579,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           : undefined,
       );
     });
-    const recordingInput = (_event: unknown, input: unknown) => {
-      if (!isRecordingInput(input)) return;
+    const isGuestMainFrameEvent = (event: unknown): boolean => {
+      if (typeof event !== "object" || event === null || !("senderFrame" in event)) return true;
+      const senderFrame = (event as { readonly senderFrame?: unknown }).senderFrame;
+      return senderFrame === undefined || senderFrame === wc.mainFrame;
+    };
+    const recordingInput = (event: unknown, input: unknown) => {
+      if (!isGuestMainFrameEvent(event) || !isRecordingInput(input)) return;
       return runFork(
         Effect.gen(function* () {
           const tab = (yield* SynchronizedRef.get(tabsRef)).get(tabId);
@@ -1539,7 +1613,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         }),
       );
     };
-    const humanInput = (_event: unknown, rawSignal?: unknown): void => {
+    const humanInput = (event: unknown, rawSignal?: unknown): void => {
+      if (!isGuestMainFrameEvent(event) || !isPreviewInputSignal(rawSignal)) return;
       runFork(handleHumanInput(rawSignal));
     };
     // Chromium navigates the outermost WebContents (the host app) on thumb buttons, even from guest iframes.
@@ -1646,11 +1721,12 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         return;
       }
     };
-    const pageUnhandledShortcut = (_event: unknown, rawKeys?: unknown): void => {
+    const pageUnhandledShortcut = (event: unknown, rawKeys?: unknown): void => {
+      if (!isGuestMainFrameEvent(event)) return;
       const host = wc.hostWebContents;
       if (!host || host.isDestroyed() || !holdsKeyboardFocus(wc)) return;
       const keys = decodePageShortcutKeys(rawKeys);
-      if (Option.isNone(keys)) return;
+      if (Option.isNone(keys) || !isAllowedPageUnhandledShortcut(keys.value)) return;
       const forwarded = findForwardedShortcut(keys.value);
       if (!forwarded || !PAGE_FIRST_FORWARDED_COMMANDS.has(forwarded.command)) return;
       host.send(MENU_ACTION_CHANNEL, forwarded.command);
@@ -4050,6 +4126,30 @@ export class PreviewManager extends Context.Service<
   }
 >()("@coop-code/desktop/preview/Manager/PreviewManager") {}
 
+const WINDOWS_RESERVED_DOWNLOAD_STEM = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+
+export function sanitizeDownloadFileName(
+  path: Pick<Path.Path, "basename" | "extname">,
+  fileName: string,
+): { readonly stem: string; readonly extension: string } {
+  const leaf = (fileName.split(/[\\/]/).pop() ?? "").replace(/[\u0000-\u001f\u007f]/g, "");
+  const trimmed = leaf.replace(/[. ]+$/g, "");
+  if (trimmed.length === 0 || trimmed === "." || trimmed === "..") {
+    return { stem: "download", extension: "" };
+  }
+  const rawExtension = path.extname(trimmed);
+  const extension = rawExtension.replace(/[. ]+$/g, "");
+  const rawStem = path.basename(trimmed, rawExtension).replace(/[. ]+$/g, "");
+  const stem =
+    rawStem.length === 0 ||
+    rawStem === "." ||
+    rawStem === ".." ||
+    WINDOWS_RESERVED_DOWNLOAD_STEM.test(rawStem)
+      ? "download"
+      : rawStem;
+  return { stem, extension: extension === "." ? "" : extension };
+}
+
 /** @public */
 export const make = Effect.gen(function* PreviewManagerMake() {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -4065,8 +4165,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     fileName: string,
   ) {
     const directory = app.getPath("downloads");
-    const extension = path.extname(fileName);
-    const stem = path.basename(fileName, extension) || "download";
+    const { stem, extension } = sanitizeDownloadFileName(path, fileName);
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const target = path.join(
         directory,

@@ -147,4 +147,29 @@ describe("summarizeCoopToolCalls", () => {
       failedCount: 0,
     });
   });
+
+  it("summarizes gateway tool-help and tool-call fallback actions", () => {
+    expect(summarizeCoopToolCalls("tool-help", [completed({ group: "browser" }, {})])).toEqual({
+      label: "Inspected available Co-op Code tools 1 time",
+      failedCount: 0,
+    });
+    expect(
+      summarizeCoopToolCalls("tool-help", [
+        { input: {}, output: { isError: true }, outcome: "failed" },
+      ]),
+    ).toEqual({
+      label: "Tried to inspect available Co-op Code tools 1 time",
+      failedCount: 1,
+    });
+    expect(summarizeCoopToolCalls("tool-call", [completed({}, {}), completed({}, {})])).toEqual({
+      label: "Ran 2 Co-op Code tools",
+      failedCount: 0,
+    });
+    expect(
+      summarizeCoopToolCalls("tool-call", [{ input: {}, output: undefined, outcome: "failed" }]),
+    ).toEqual({
+      label: "Tried to run 1 Co-op Code tool",
+      failedCount: 1,
+    });
+  });
 });

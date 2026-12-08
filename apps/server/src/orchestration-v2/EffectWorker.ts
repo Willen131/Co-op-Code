@@ -590,13 +590,12 @@ export const layerExecutor: Layer.Layer<
             const request = effect.request;
             return projectionStore.getThread(effect.threadId).pipe(
               Effect.flatMap((thread) =>
-                hasReadOnlyThreadTag(thread.tags)
-                  ? Effect.void
-                  : runFinalization.finalize({
-                      threadId: effect.threadId,
-                      runId: request.runId,
-                      scopeId: request.scopeId,
-                    }),
+                runFinalization.finalize({
+                  threadId: effect.threadId,
+                  runId: request.runId,
+                  scopeId: request.scopeId,
+                  ...(hasReadOnlyThreadTag(thread.tags) ? { skipCheckpoint: true } : {}),
+                }),
               ),
               // Completion bookkeeping must survive a missed live run update, including capture retries.
               Effect.andThen(
@@ -917,38 +916,36 @@ export const layerWithOptions = (
             return false;
           }
           const effect = claimed.value;
-          // Arm cancellation before rereading durable state to close the read-to-registration race.
-          const cancellation = outbox
-            .awaitCancellation(effect.id)
-            .pipe(Effect.as("cancelled" as const));
-          const cancelledBeforeExecution = yield* Effect.gen(function* () {
-            const claimedAt = DateTime.toEpochMillis(yield* DateTime.now);
-            const eligibleAt = Math.max(
-              DateTime.toEpochMillis(DateTime.makeUnsafe(effect.createdAt)),
-              DateTime.toEpochMillis(DateTime.makeUnsafe(effect.availableAt)),
-            );
-            yield* Metric.update(
-              Metric.withAttributes(
-                orchestrationEffectQueueWait,
-                metricAttributes({ effect_type: effect.request.type }),
-              ),
-              Duration.millis(Math.max(0, claimedAt - eligibleAt)),
-            );
-            // Recheck durable cancellation after registering the Deferred; cancellation may have committed after claim.
-            if (yield* wasCancelled(effect.id)) {
-              yield* outbox.clearCancellation(effect.id);
-              return true;
-            }
-            return false;
-          }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
-          if (cancelledBeforeExecution) return true;
+          const runPhase = yield* Effect.gen(function* () {
+            // Arm cancellation before rereading durable state to close the read-to-registration race.
+            const cancellation = outbox
+              .awaitCancellation(effect.id)
+              .pipe(Effect.as("cancelled" as const));
+            const cancelledBeforeExecution = yield* Effect.gen(function* () {
+              const claimedAt = DateTime.toEpochMillis(yield* DateTime.now);
+              const eligibleAt = Math.max(
+                DateTime.toEpochMillis(DateTime.makeUnsafe(effect.createdAt)),
+                DateTime.toEpochMillis(DateTime.makeUnsafe(effect.availableAt)),
+              );
+              yield* Metric.update(
+                Metric.withAttributes(
+                  orchestrationEffectQueueWait,
+                  metricAttributes({ effect_type: effect.request.type }),
+                ),
+                Duration.millis(Math.max(0, claimedAt - eligibleAt)),
+              );
+              // Recheck durable cancellation after registering the Deferred; cancellation may have committed after claim.
+              return yield* wasCancelled(effect.id);
+            }).pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
+            if (cancelledBeforeExecution) return Option.none();
 
-          const execution = executor
-            .execute(effect, { willRetry: effect.attemptCount < maxAttempts })
-            .pipe(boundExecution(effect), Effect.as("executed" as const));
-          const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
-            Effect.ensuring(outbox.clearCancellation(effect.id)),
-          );
+            const execution = executor
+              .execute(effect, { willRetry: effect.attemptCount < maxAttempts })
+              .pipe(boundExecution(effect), Effect.as("executed" as const));
+            return Option.some(yield* Effect.exit(Effect.raceFirst(execution, cancellation)));
+          }).pipe(Effect.ensuring(outbox.clearCancellation(effect.id)));
+          if (Option.isNone(runPhase)) return true;
+          const exit = runPhase.value;
           if (Exit.isSuccess(exit) && exit.value === "cancelled") {
             return true;
           }

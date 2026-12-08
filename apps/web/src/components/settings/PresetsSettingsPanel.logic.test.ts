@@ -10,6 +10,7 @@ import {
   presetToDraft,
   removeChainItem,
   slugifyPresetId,
+  togglePresetPreloadToolGroup,
   validatePresetDraft,
 } from "./PresetsSettingsPanel.logic";
 
@@ -103,5 +104,55 @@ describe("PresetsSettingsPanel.logic", () => {
     expect(parseQuotaCooldownMinutes("15")).toBe(15);
     expect(parseQuotaCooldownMinutes("0")).toBeNull();
     expect(parseQuotaCooldownMinutes("1500")).toBeNull();
+  });
+
+  it("toggles, restores, persists, and strips preloadToolGroups for read-only presets", () => {
+    const addedDevices = togglePresetPreloadToolGroup([], "devices");
+    expect(addedDevices).toEqual(["devices"]);
+    const addedBrowser = togglePresetPreloadToolGroup(addedDevices, "browser");
+    expect(addedBrowser).toEqual(["browser", "devices"]);
+    expect(togglePresetPreloadToolGroup(addedBrowser, "devices")).toEqual(["browser"]);
+
+    const saved: AgentPreset = {
+      id: "web-qa",
+      name: "Web QA",
+      modelSelection: modelA,
+      readOnly: false,
+      maxContextTokens: null,
+      maxTurnsFallback: 15,
+      instructions: "",
+      preloadToolGroups: ["browser", "preview"],
+    };
+    const restoredDraft = presetToDraft(saved);
+    expect(restoredDraft.preloadToolGroups).toEqual(["browser", "preview"]);
+
+    const writableResult = validatePresetDraft(
+      {
+        ...restoredDraft,
+        preloadToolGroups: ["devices", "browser", "devices"],
+      },
+      [saved],
+    );
+    expect(writableResult).toEqual({
+      ok: true,
+      preset: {
+        ...saved,
+        preloadToolGroups: ["browser", "devices"],
+      },
+    });
+
+    const readOnlyResult = validatePresetDraft(
+      {
+        ...restoredDraft,
+        readOnly: true,
+        preloadToolGroups: ["browser", "preview", "devices"],
+      },
+      [saved],
+    );
+    expect(readOnlyResult.ok).toBe(true);
+    if (readOnlyResult.ok) {
+      expect(readOnlyResult.preset.readOnly).toBe(true);
+      expect(readOnlyResult.preset.preloadToolGroups).toBeUndefined();
+    }
   });
 });

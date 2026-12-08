@@ -1,9 +1,20 @@
-import { ProviderDriverKind, ProviderInstanceId } from "@coop-code/contracts";
+import {
+  DEFAULT_UNIFIED_SETTINGS,
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  type ServerProvider,
+  type ServerProviderModel,
+} from "@coop-code/contracts";
+import { createModelCapabilities } from "@coop-code/shared/model";
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
+import { deriveProviderInstanceEntries } from "../../providerInstances";
+import { PresetEditorDialog } from "./PresetEditorDialog";
+import { createEmptyPresetDraft } from "./PresetsSettingsPanel.logic";
 import { ProviderModelsSection } from "./ProviderModelsSection";
 
 function section(props: Partial<ComponentProps<typeof ProviderModelsSection>>) {
@@ -97,4 +108,111 @@ it("keeps changes typed while an earlier save succeeds", async () => {
   await save.click();
   await act(() => saves[1]!(true));
   await expect.element(displayName).not.toBeInTheDocument();
+});
+
+const TRI_STATE_MODELS: ReadonlyArray<ServerProviderModel> = [
+  {
+    slug: "with-reasoning",
+    name: "With Reasoning",
+    isCustom: false,
+    capabilitiesProbed: true,
+    capabilities: createModelCapabilities({
+      optionDescriptors: [
+        {
+          id: "thought_level",
+          label: "Thinking",
+          type: "select",
+          role: "reasoning",
+          currentValue: "medium",
+          options: [
+            { id: "low", label: "Low" },
+            { id: "medium", label: "Medium", isDefault: true },
+          ],
+        },
+      ],
+    }),
+  },
+  {
+    slug: "probed-no-reasoning",
+    name: "Probed No Reasoning",
+    isCustom: false,
+    capabilitiesProbed: true,
+    capabilities: createModelCapabilities({ optionDescriptors: [] }),
+  },
+  {
+    slug: "native-no-reasoning",
+    name: "Native No Reasoning",
+    isCustom: false,
+    capabilities: createModelCapabilities({ optionDescriptors: [] }),
+  },
+  {
+    slug: "unprobed-acp",
+    name: "Unprobed ACP",
+    isCustom: false,
+    capabilitiesProbed: false,
+    capabilities: null,
+  },
+];
+
+it("renders three-state reasoning labels in ProviderModelsSection", async () => {
+  await using screen = await render(
+    section({
+      instanceId: ProviderInstanceId.make("acp-agent"),
+      driverKind: ProviderDriverKind.make("acpRegistry"),
+      models: TRI_STATE_MODELS,
+    }),
+  );
+
+  const rowText = (slug: string) =>
+    screen.container.querySelector(`[data-model-slug="${slug}"]`)?.textContent ?? "";
+
+  expect(rowText("with-reasoning")).not.toContain("No reasoning");
+  expect(rowText("with-reasoning")).not.toContain("Options load on switch");
+  expect(rowText("probed-no-reasoning")).toContain("No reasoning");
+  expect(rowText("probed-no-reasoning")).not.toContain("Options load on switch");
+  expect(rowText("native-no-reasoning")).toContain("No reasoning");
+  expect(rowText("native-no-reasoning")).not.toContain("Options load on switch");
+  expect(rowText("unprobed-acp")).toContain("Options load on switch");
+  expect(rowText("unprobed-acp")).not.toContain("No reasoning");
+});
+
+it("shows options-load-on-switch hint in PresetEditorDialog only for unprobed models", async () => {
+  const instanceId = ProviderInstanceId.make("acp-agent");
+  const provider: ServerProvider = {
+    instanceId,
+    driver: ProviderDriverKind.make("acpRegistry"),
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2026-01-01T00:00:00.000Z",
+    models: [...TRI_STATE_MODELS],
+    slashCommands: [],
+    skills: [],
+  };
+  const instanceEntries = deriveProviderInstanceEntries([provider]);
+  const renderDialog = (model: string) => (
+    <PresetEditorDialog
+      key={model}
+      environmentId={EnvironmentId.make("env-1")}
+      initialDraft={createEmptyPresetDraft({ instanceId, model }, [])}
+      existingPresets={[]}
+      instanceEntries={instanceEntries}
+      enabledInstanceIds={new Set([instanceId])}
+      settings={DEFAULT_UNIFIED_SETTINGS}
+      providers={[provider]}
+      defaultCandidate={{ instanceId, model }}
+      onSave={() => {}}
+      onClose={() => {}}
+    />
+  );
+
+  await using screen = await render(renderDialog("unprobed-acp"));
+  await expect.element(page.getByText("Options load on switch")).toBeVisible();
+  await expect.element(page.getByText("No reasoning")).not.toBeInTheDocument();
+
+  await screen.rerender(renderDialog("probed-no-reasoning"));
+  await expect.element(page.getByText("Options load on switch")).not.toBeInTheDocument();
+  await expect.element(page.getByText("No reasoning")).not.toBeInTheDocument();
 });

@@ -9,6 +9,7 @@ import {
   ExternalLinkIcon,
   LayersIcon,
   PlusIcon,
+  RefreshCwIcon,
   Trash2Icon,
   XIcon,
   LockIcon,
@@ -16,7 +17,7 @@ import {
 } from "lucide-react";
 import * as Arr from "effect/Array";
 import * as Result from "effect/Result";
-import { Fragment, useState, type ReactElement, type ReactNode } from "react";
+import { Fragment, useEffect, useState, type ReactElement, type ReactNode } from "react";
 import { T, useGT, useMessages, Var } from "gt-react";
 import {
   isProviderDriverKind,
@@ -30,6 +31,7 @@ import {
   type ProviderDriverKind,
   type SecretReference,
   type ServerProvider,
+  type ServerProviderInstallState,
   type ServerProviderModel,
 } from "@coop-code/contracts";
 
@@ -79,7 +81,9 @@ import {
   settleCustomModelSave,
 } from "./customModelSaves.logic";
 import { getProviderRestartNotice } from "../ProviderUpdateLaunchNotification.logic";
+import { PROVIDER_SETUP_MESSAGES } from "../../i18n/providerSetupMessages";
 import {
+  formatElapsedSeconds,
   getProviderVersionAdvisoryPresentation,
   PROVIDER_STATUS_STYLES,
   getProviderStatusKey,
@@ -103,6 +107,121 @@ function ProviderStatusDiagnostic({
       <TooltipTrigger render={children} />
       <TooltipPopup side="top">{detail}</TooltipPopup>
     </Tooltip>
+  );
+}
+
+function useInstallElapsed(active: boolean, startedAt: string | null | undefined): string | null {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Tick elapsed install time once per second while installation is active.
+  useEffect(() => {
+    if (!active || !startedAt) return;
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [active, startedAt]);
+  return active ? formatElapsedSeconds(startedAt, nowMs) : null;
+}
+
+function ProviderInstallStateCard({
+  installState,
+  fallbackMessage,
+  elapsedLabel,
+  onRetryInstall,
+  isRetryingInstall,
+}: {
+  readonly installState: ServerProviderInstallState;
+  readonly fallbackMessage: string | undefined;
+  readonly elapsedLabel: string | null;
+  readonly onRetryInstall: (() => void) | undefined;
+  readonly isRetryingInstall: boolean;
+}) {
+  const m = useMessages();
+  const phase = installState.phase;
+  if (phase === "ready") return null;
+
+  if (phase === "installing") {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="mt-2 grid max-w-xl gap-1 rounded-md border border-border/70 bg-muted/30 px-3 py-2.5 text-xs text-foreground"
+      >
+        <div className="flex flex-wrap items-center gap-1.5 font-medium">
+          <Spinner size="xs" tone="muted" />
+          <span>{m(PROVIDER_SETUP_MESSAGES.installingHeadline)}</span>
+          {elapsedLabel ? (
+            <span className="font-normal text-muted-foreground">
+              · {m(PROVIDER_SETUP_MESSAGES.installingElapsed(elapsedLabel))}
+            </span>
+          ) : null}
+        </div>
+        <p className="text-muted-foreground">{m(PROVIDER_SETUP_MESSAGES.installingHint)}</p>
+      </div>
+    );
+  }
+
+  const isInstallError = phase === "install_timeout" || phase === "install_failed";
+  const headline =
+    phase === "install_timeout"
+      ? m(PROVIDER_SETUP_MESSAGES.installTimeoutHeadline)
+      : phase === "install_failed"
+        ? m(PROVIDER_SETUP_MESSAGES.installFailedHeadline)
+        : phase === "auth_failed"
+          ? m(PROVIDER_SETUP_MESSAGES.authFailedHeadline)
+          : m(PROVIDER_SETUP_MESSAGES.probeFailedHeadline);
+  const message = installState.message ?? fallbackMessage ?? null;
+  const authHint = !isInstallError ? m(PROVIDER_SETUP_MESSAGES.authFailedHint) : null;
+  const diagnostic = installState.diagnostic?.trim() || null;
+
+  return (
+    <div
+      role="alert"
+      className={cn(
+        "mt-2 grid max-w-xl gap-2 rounded-md border px-3 py-2.5 text-xs text-foreground",
+        isInstallError
+          ? "border-destructive/40 bg-destructive/10"
+          : "border-warning/40 bg-warning/10",
+      )}
+    >
+      <div className="flex items-start gap-1.5 font-medium">
+        <AlertTriangleIcon
+          aria-hidden
+          className={cn(
+            "mt-0.5 size-3.5 shrink-0",
+            isInstallError ? "text-destructive" : "text-warning",
+          )}
+        />
+        <span>{headline}</span>
+      </div>
+      {message ? <p className="text-muted-foreground [overflow-wrap:anywhere]">{message}</p> : null}
+      {authHint && authHint !== message ? (
+        <p className="text-muted-foreground [overflow-wrap:anywhere]">{authHint}</p>
+      ) : null}
+      {diagnostic ? (
+        <details className="text-muted-foreground">
+          <summary className="cursor-pointer select-none font-medium text-foreground/80">
+            {m(PROVIDER_SETUP_MESSAGES.diagnosticDetails)}
+          </summary>
+          <pre className="mt-1.5 max-h-40 overflow-auto rounded border border-border/60 bg-background/60 p-2 font-mono text-2xs whitespace-pre-wrap break-words text-muted-foreground">
+            {diagnostic}
+          </pre>
+        </details>
+      ) : null}
+      {onRetryInstall ? (
+        <Button
+          type="button"
+          size="xs"
+          variant={isInstallError ? "destructive-outline" : "warning-outline"}
+          className="w-fit"
+          disabled={isRetryingInstall}
+          onClick={onRetryInstall}
+        >
+          {isRetryingInstall ? <Spinner /> : <RefreshCwIcon />}
+          {m(PROVIDER_SETUP_MESSAGES.retryInstall)}
+        </Button>
+      ) : null}
+    </div>
   );
 }
 
@@ -749,6 +868,8 @@ interface ProviderInstanceCardProps {
   readonly onRunUpdate?: (() => void) | undefined;
   readonly onInstallRecommended?: (() => void) | undefined;
   readonly isUpdating?: boolean | undefined;
+  readonly onRetryInstall?: (() => void) | undefined;
+  readonly isRetryingInstall?: boolean | undefined;
   readonly onAcceptUrlAuth?: ((action: AcpRegistryUrlAuthAction) => void) | undefined;
   readonly environmentId?: EnvironmentId | undefined;
   readonly secretSources?: ReadonlyArray<SecretSource>;
@@ -820,6 +941,8 @@ export function ProviderInstanceCard({
   onRunUpdate,
   onInstallRecommended,
   isUpdating = false,
+  onRetryInstall,
+  isRetryingInstall = false,
   onAcceptUrlAuth,
   environmentId,
   acpProjects = EMPTY_ACP_PROJECTS,
@@ -830,6 +953,12 @@ export function ProviderInstanceCard({
   const m = useMessages();
   const enabled = projectOverride?.effectiveEnabled ?? resolveProviderInstanceEnabled(instance);
   const effectiveProvider = liveProvider && { ...liveProvider, enabled };
+  const installState = enabled ? liveProvider?.installState : undefined;
+  const installPhase = installState?.phase;
+  const isInstalling = installPhase === "installing";
+  const isInstallError = installPhase === "install_timeout" || installPhase === "install_failed";
+  const hasInstallFeedback = installPhase !== undefined && installPhase !== "ready";
+  const installElapsedLabel = useInstallElapsed(isInstalling, installState?.startedAt);
   const compatibility = enabled ? liveProvider?.compatibilityAdvisory : undefined;
   const statusKey = enabled ? getProviderStatusKey(effectiveProvider) : "disabled";
   const statusStyle = PROVIDER_STATUS_STYLES[statusKey];
@@ -1049,7 +1178,7 @@ export function ProviderInstanceCard({
         : gt("Limited support")
     : summary.detail;
   const editorStatusNode =
-    isAuthenticated && authEmail ? (
+    isAuthenticated && authEmail && !hasInstallFeedback ? (
       <>
         {needsAttention ? statusDotNode : null}
         <span className="min-w-0 max-w-full">
@@ -1065,11 +1194,19 @@ export function ProviderInstanceCard({
           <span className="min-w-0 [overflow-wrap:anywhere]">· {inlineStatusDetail}</span>
         ) : null}
       </>
+    ) : isInstalling ? (
+      <>
+        <Spinner size="xs" tone="muted" className="self-center" />
+        <span>{summary.headline}</span>
+        {installElapsedLabel ? (
+          <span>· {m(PROVIDER_SETUP_MESSAGES.installingElapsed(installElapsedLabel))}</span>
+        ) : null}
+      </>
     ) : (
       <>
         {statusDotNode}
         <span>{summary.headline}</span>
-        {inlineStatusDetail ? (
+        {!hasInstallFeedback && inlineStatusDetail ? (
           <span className="min-w-0 [overflow-wrap:anywhere]">· {inlineStatusDetail}</span>
         ) : null}
       </>
@@ -1226,7 +1363,11 @@ export function ProviderInstanceCard({
               {versionAdvisoryNode}
             </span>
             <span className="mt-0.5 flex items-start gap-1.5 text-xs leading-normal text-muted-foreground/80">
-              {statusDotNode && !updateProgress ? (
+              {isInstalling && !updateProgress ? (
+                <span className="flex h-[1.45em] shrink-0 items-center">
+                  <Spinner size="xs" tone="muted" />
+                </span>
+              ) : statusDotNode && !updateProgress ? (
                 <span className="flex h-[1.45em] shrink-0 items-center">{statusDotNode}</span>
               ) : null}
               <ProviderStatusDiagnostic detail={statusDiagnostic}>
@@ -1237,6 +1378,15 @@ export function ProviderInstanceCard({
                 >
                   {updateProgress ? (
                     gt("Updating · {progress}", { progress: updateProgress })
+                  ) : isInstalling ? (
+                    <>
+                      {summary.headline}
+                      {installElapsedLabel
+                        ? ` · ${m(PROVIDER_SETUP_MESSAGES.installingElapsed(installElapsedLabel))}`
+                        : summary.detail
+                          ? ` · ${summary.detail}`
+                          : null}
+                    </>
                   ) : (
                     <>
                       {summary.headline}
@@ -1320,6 +1470,15 @@ export function ProviderInstanceCard({
           {editorStatusNode}
         </div>
       </ProviderStatusDiagnostic>
+      {installState && hasInstallFeedback ? (
+        <ProviderInstallStateCard
+          installState={installState}
+          fallbackMessage={liveProvider?.message}
+          elapsedLabel={installElapsedLabel}
+          onRetryInstall={readOnly ? undefined : onRetryInstall}
+          isRetryingInstall={isRetryingInstall}
+        />
+      ) : null}
       {restartNotice ? (
         <p aria-live="polite" className="text-xs leading-snug [overflow-wrap:anywhere]">
           {restartNotice}
@@ -1507,7 +1666,8 @@ export function ProviderInstanceCard({
         />
       ) : null}
 
-      {driverOption !== undefined ? (
+      {driverOption !== undefined &&
+      !(modelsForDisplay.length === 0 && (isInstalling || isInstallError)) ? (
         <SettingsSection title={gt("Models")}>
           <div className="px-3 py-3 sm:px-4">
             <p className="mb-3 text-xs text-muted-foreground">

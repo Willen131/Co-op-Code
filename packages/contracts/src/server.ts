@@ -89,6 +89,8 @@ export const ServerProviderModel = Schema.Struct({
   // application text generation. Absent means supported.
   supportsTextGeneration: Schema.optional(Schema.Boolean),
   capabilities: Schema.NullOr(ModelCapabilities),
+  // False when a non-default ACP model has not been probed for options yet; absent means probed.
+  capabilitiesProbed: Schema.optionalKey(Schema.Boolean),
 });
 export type ServerProviderModel = typeof ServerProviderModel.Type;
 
@@ -227,6 +229,26 @@ export const ServerProviderUpdateState = Schema.Struct({
 });
 export type ServerProviderUpdateState = typeof ServerProviderUpdateState.Type;
 
+export const ServerProviderInstallPhase = Schema.Literals([
+  "installing",
+  "install_timeout",
+  "install_failed",
+  "probe_failed",
+  "auth_failed",
+  "ready",
+]);
+export type ServerProviderInstallPhase = typeof ServerProviderInstallPhase.Type;
+
+export const ServerProviderInstallState = Schema.Struct({
+  phase: ServerProviderInstallPhase,
+  startedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  finishedAt: Schema.optionalKey(Schema.NullOr(IsoDateTime)),
+  packageId: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  message: Schema.optionalKey(Schema.NullOr(TrimmedNonEmptyString)),
+  diagnostic: Schema.optionalKey(Schema.NullOr(Schema.String.check(Schema.isMaxLength(4_000)))),
+});
+export type ServerProviderInstallState = typeof ServerProviderInstallState.Type;
+
 export const ServerProvider = Schema.Struct({
   // Only instanceId is stable enough for provider routing.
   instanceId: ProviderInstanceId,
@@ -297,6 +319,7 @@ export const ServerProvider = Schema.Struct({
   versionAdvisory: Schema.optionalKey(ServerProviderVersionAdvisory),
   compatibilityAdvisory: Schema.optionalKey(ServerProviderCompatibilityAdvisory),
   updateState: Schema.optionalKey(ServerProviderUpdateState),
+  installState: Schema.optionalKey(ServerProviderInstallState),
   /**
    * Stands for the machine slash commands and skills, which are then left out. Sent to clients
    * that ask for catalog digests; they load both lists with their next cwd snapshot.

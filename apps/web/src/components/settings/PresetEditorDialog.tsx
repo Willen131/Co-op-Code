@@ -3,18 +3,21 @@ import {
   ProviderInstanceId,
   type AgentPreset,
   type EnvironmentId,
+  type McpExtensionToolGroup,
   type ModelSelection,
   type ServerProvider,
   type UnifiedSettings,
 } from "@coop-code/contracts";
 import { createModelSelection, pickModelSelection } from "@coop-code/shared/model";
 import { useState } from "react";
-import { T, useGT } from "gt-react";
+import { T, useGT, useMessages } from "gt-react";
 
+import { PROVIDER_SETUP_MESSAGES } from "../../i18n/providerSetupMessages";
 import { getCustomModelOptionsByInstance } from "../../modelSelection";
 import type { ProviderInstanceEntry } from "../../providerInstances";
+import { isModelCapabilitiesUnprobed } from "../../providerModels";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
-import { TraitsPicker } from "../chat/TraitsPicker";
+import { getTraitsSectionVisibility, TraitsPicker } from "../chat/TraitsPicker";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import {
@@ -37,6 +40,7 @@ import {
   CONTEXT_TOKEN_TIERS,
   isModelSelectionInstanceDisabled,
   slugifyPresetId,
+  togglePresetPreloadToolGroup,
   validatePresetDraft,
   type PresetDraft,
   type PresetValidationFailureReason,
@@ -87,6 +91,7 @@ export function PresetEditorDialog({
   readonly onClose: () => void;
 }) {
   const gt = useGT();
+  const resolve = useMessages();
   const [draft, setDraft] = useState<PresetDraft>(initialDraft);
   const otherIds = new Set(
     existingPresets
@@ -105,6 +110,23 @@ export function PresetEditorDialog({
   const activeEntry = instanceEntries.find(
     (candidate) => candidate.instanceId === activeInstanceId,
   );
+  const traitsVisibility =
+    activeEntry && selection && !instanceDisabled
+      ? getTraitsSectionVisibility({
+          provider: activeEntry.driverKind,
+          models: activeEntry.models,
+          model: selection.model,
+          modelOptions: selection.options ?? [],
+          allowPromptInjectedEffort: false,
+          resolve,
+        })
+      : null;
+  const showUnprobedOptionsHint =
+    activeEntry !== undefined &&
+    selection !== null &&
+    !instanceDisabled &&
+    !traitsVisibility?.hasAnyControls &&
+    isModelCapabilitiesUnprobed(activeEntry.models, selection.model, activeEntry.driverKind);
   const modelOptions = getCustomModelOptionsByInstance(
     settings,
     providers,
@@ -128,6 +150,14 @@ export function PresetEditorDialog({
     256_000,
     Math.max(MIN_AGENT_PRESET_CONTEXT_TOKENS, Number(draft.maxContextTokensInput) || 64_000),
   );
+  const preloadToolGroupOptions: ReadonlyArray<{
+    readonly value: McpExtensionToolGroup;
+    readonly label: string;
+  }> = [
+    { value: "browser", label: gt("Browser") },
+    { value: "preview", label: gt("Preview") },
+    { value: "devices", label: gt("Devices") },
+  ];
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
@@ -240,6 +270,11 @@ export function PresetEditorDialog({
                     }
                   />
                 ) : null}
+                {showUnprobedOptionsHint ? (
+                  <span className="text-xs text-muted-foreground">
+                    {resolve(PROVIDER_SETUP_MESSAGES.optionsLoadOnSwitch)}
+                  </span>
+                ) : null}
               </div>
             </div>
 
@@ -258,8 +293,62 @@ export function PresetEditorDialog({
               <Switch
                 id="preset-read-only"
                 checked={draft.readOnly}
-                onCheckedChange={(readOnly) => setDraft((current) => ({ ...current, readOnly }))}
+                onCheckedChange={(readOnly) =>
+                  setDraft((current) => ({
+                    ...current,
+                    readOnly,
+                    ...(readOnly ? { preloadToolGroups: [] } : {}),
+                  }))
+                }
               />
+            </div>
+
+            <div className="min-w-0 space-y-2.5 rounded-md border px-3.5 py-3">
+              <div className="min-w-0 space-y-0.5">
+                <Label>
+                  <T>Preload extension tools on first turn</T>
+                </Label>
+                <p className="text-xs text-muted-foreground">
+                  {draft.readOnly ? (
+                    <T>
+                      Disabled while read-only lock is enabled. Read-only presets do not mount write
+                      extension tools.
+                    </T>
+                  ) : (
+                    <T>
+                      Preload selected built-in extension tool groups on the first turn instead of
+                      loading them on demand.
+                    </T>
+                  )}
+                </p>
+              </div>
+              <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                {preloadToolGroupOptions.map((option) => {
+                  const selected =
+                    !draft.readOnly && draft.preloadToolGroups.includes(option.value);
+                  return (
+                    <Button
+                      key={option.value}
+                      type="button"
+                      size="xs"
+                      variant={selected ? "default" : "outline"}
+                      disabled={draft.readOnly}
+                      aria-pressed={selected}
+                      onClick={() =>
+                        setDraft((current) => ({
+                          ...current,
+                          preloadToolGroups: togglePresetPreloadToolGroup(
+                            current.preloadToolGroups,
+                            option.value,
+                          ),
+                        }))
+                      }
+                    >
+                      {option.label}
+                    </Button>
+                  );
+                })}
+              </div>
             </div>
 
             <div className="space-y-3 rounded-md border px-3.5 py-3">

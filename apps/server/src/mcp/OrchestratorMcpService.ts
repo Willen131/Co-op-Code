@@ -62,26 +62,36 @@ import {
   type ServerProviderModel,
   ThreadId,
   type AgentPreset,
+  DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
+  formatDelegatedAttachmentIdThreadTag,
   formatMaxContextTokensThreadTag,
+  formatMaxToolCallsThreadTag,
   formatMaxTurnsFallbackThreadTag,
+  formatModelFallbackNoticeThreadTag,
   formatPresetThreadTag,
+  formatQuotaFallbackModelThreadTag,
   formatRelayIndexThreadTag,
+  formatRelayOriginBaseCommitThreadTag,
   formatRelayRootThreadTag,
   hasQuotaFallbackThreadTag,
   hasReadOnlyThreadTag,
   hasRelayNeededThreadTag,
   isOrchestrationV2WorkActive,
   latestProviderTurnForAttempt,
+  parseModelFallbackNoticeThreadTag,
   parsePresetThreadTag,
   parseQuotaFallbackModelThreadTag,
   parseRelayIndexThreadTag,
+  parseRelayOriginBaseCommitThreadTag,
   parseRelayRootThreadTag,
   resolveProjectProviderInstanceEnabled,
   SECRET_REQUEST_UNSAVED_NOTE,
+  THREAD_TAG_QUOTA_FALLBACK,
   THREAD_TAG_READ_ONLY,
   THREAD_TAG_RELAY_NEEDED,
 } from "@coop-code/contracts";
 import { getProviderOptionCurrentValue, withLegacyUltracodeEffort } from "@coop-code/shared/model";
+import { modelSupportsVisionInput } from "@coop-code/shared/visionOffload";
 import { backgroundWorkHoldsCompletion } from "@coop-code/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@coop-code/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@coop-code/shared/projectSettings";
@@ -91,6 +101,7 @@ import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -101,8 +112,15 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
+
+import * as ServerConfig from "../config.ts";
+import {
+  type AuthorizedDelegationAttachment,
+  resolveAuthorizedDelegationAttachments,
+} from "../orchestration-v2/DelegatedAttachmentAuth.ts";
 
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import {
@@ -257,9 +275,39 @@ export class OrchestratorMcpService extends Context.Service<
 
 export const isThreadManagementError = Schema.is(ThreadManagementService.ThreadManagementError);
 
+export function buildRelayDiffAnchorSection(input: {
+  readonly relayIndex: number;
+  readonly previousThreadId: ThreadId;
+  readonly relayOriginBaseCommit?: string | undefined;
+  readonly previousHopStatus?: string | undefined;
+  readonly cumulativeDiffSummary?: string | undefined;
+}): string {
+  const lines: Array<string> = [
+    "[Relay Diff Anchor]",
+    `Continuation hop ${input.relayIndex} from thread ${input.previousThreadId}.`,
+  ];
+  if (input.relayOriginBaseCommit) {
+    lines.push(
+      `Origin base commit (Hop 0 start): ${input.relayOriginBaseCommit} (cumulative diff: \`git diff ${input.relayOriginBaseCommit}\`).`,
+    );
+  }
+  if (input.previousHopStatus) {
+    lines.push(`Previous hop status: ${input.previousHopStatus}.`);
+  }
+  if (input.cumulativeDiffSummary) {
+    const trimmed = input.cumulativeDiffSummary.trim();
+    if (trimmed.length > 0) {
+      const bounded = trimmed.length > 600 ? `${trimmed.slice(0, 600).trimEnd()}\n...` : trimmed;
+      lines.push(`Cumulative diff summary:\n${bounded}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 export function mergePresetTaskPrompt(
   preset: AgentPreset | undefined,
   input: OrchestratorMcpDelegateTaskInput,
+  relayDiffAnchor?: string,
 ): string {
   const instructions = preset?.instructions.trim() ?? "";
   const mergedSkills = [...new Set([...(preset?.skills ?? []), ...(input.skills ?? [])])];
@@ -267,7 +315,8 @@ export function mergePresetTaskPrompt(
     mergedSkills.length > 0
       ? `Activate and follow these skills: ${mergedSkills.map((skill) => `\`${skill}\``).join(", ")}.`
       : "";
-  return [instructions, skillsLine, taskPrompt(input)]
+  const anchor = relayDiffAnchor?.trim() ?? "";
+  return [instructions, skillsLine, anchor, taskPrompt(input)]
     .filter((section) => section.length > 0)
     .join("\n\n");
 }
@@ -1117,13 +1166,14 @@ function threadRun(
   projection: Pick<OrchestrationV2ThreadProjection, "providerTurns">,
   run: OrchestrationV2Run,
 ): OrchestratorMcpThreadRun {
+  const executedModel = runExecutedModel(projection, run);
   return {
     runId: run.id,
     ordinal: run.ordinal,
     status: run.status,
     providerInstanceId: run.modelSelection.instanceId,
     model: run.modelSelection.model,
-    executedModel: runExecutedModel(projection, run),
+    ...(executedModel === null ? {} : { executedModel }),
     requestedAt: DateTime.formatIso(run.requestedAt),
     startedAt: run.startedAt === null ? null : DateTime.formatIso(run.startedAt),
     completedAt: run.completedAt === null ? null : DateTime.formatIso(run.completedAt),
@@ -1132,7 +1182,7 @@ function threadRun(
 
 function jsonText(value: unknown): string {
   try {
-    return JSON.stringify(value, null, 2);
+    return JSON.stringify(value);
   } catch {
     return String(value);
   }
@@ -1338,7 +1388,10 @@ const make = Effect.gen(function* () {
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
+  const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
   const continuedFromByTaskId = new Map<NodeId, ThreadId>();
+  const modelFallbackNoticeByTaskId = new Map<NodeId, string>();
+  const relayOriginBaseCommitByTaskId = new Map<NodeId, string>();
 
   const requireProject = (projectId: ProjectId) =>
     projects.getById(projectId).pipe(
@@ -1818,6 +1871,178 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const targetSupportsVision = (
+    resolved: ResolvedTarget,
+    currentProviders: ReadonlyArray<ServerProvider>,
+  ): boolean => {
+    const provider = currentProviders.find(
+      (candidate) => candidate.instanceId === resolved.modelSelection.instanceId,
+    );
+    return modelSupportsVisionInput({
+      model: resolved.modelSelection.model,
+      providerInstanceId: resolved.modelSelection.instanceId,
+      driverKind: provider?.driver,
+    });
+  };
+
+  const isInstanceEnabledSafe = (
+    projectId: ProjectId,
+    instanceId: ServerProvider["instanceId"],
+    skip: boolean,
+  ) =>
+    skip
+      ? Effect.succeed(true)
+      : threadManagement
+          .isProviderInstanceEnabledForProject({ projectId, instanceId })
+          .pipe(
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause as Cause.Cause<never>)
+                : Effect.succeed(true),
+            ),
+          );
+
+  const resolveDelegatedTargetWithFallback = Effect.fn(
+    "OrchestratorMcpService.resolveDelegatedTargetWithFallback",
+  )(function* (input: {
+    readonly parent: Pick<OrchestrationV2ThreadProjection, "thread">;
+    readonly effectiveTarget: OrchestratorMcpTarget | undefined;
+    readonly preset: AgentPreset | undefined;
+    readonly providers: ReadonlyArray<ServerProvider>;
+    readonly cwd: string | undefined;
+    readonly skipProjectEnablementFilter: boolean;
+    readonly hasImageAttachments: boolean;
+  }): Effect.fn.Return<
+    { readonly target: ResolvedTarget; readonly modelFallbackNotice: string | undefined },
+    OrchestratorMcpFailure
+  > {
+    const primaryResult = yield* resolveTargetRechecking({
+      parent: input.parent,
+      target: input.effectiveTarget,
+      providers: input.providers,
+      cwd: input.cwd,
+      skipProjectEnablementFilter: input.skipProjectEnablementFilter,
+    }).pipe(Effect.result);
+    const latestProviders = yield* loadProviders.pipe(
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.failCause(cause as Cause.Cause<never>)
+          : Effect.succeed(input.providers),
+      ),
+    );
+    const effectiveProviders = withWorkspaceModels(
+      latestProviders.length > 0 ? latestProviders : input.providers,
+      input.cwd,
+    );
+    if (Result.isSuccess(primaryResult)) {
+      const resolved = primaryResult.success;
+      const enabled =
+        input.preset === undefined
+          ? true
+          : yield* isInstanceEnabledSafe(
+              input.parent.thread.projectId,
+              resolved.modelSelection.instanceId,
+              input.skipProjectEnablementFilter,
+            );
+      const visionOk =
+        !input.hasImageAttachments || targetSupportsVision(resolved, effectiveProviders);
+      if (enabled && visionOk) return { target: resolved, modelFallbackNotice: undefined };
+    } else if (
+      input.preset === undefined ||
+      (primaryResult.failure.code !== "provider_unavailable" &&
+        primaryResult.failure.code !== "model_unavailable")
+    ) {
+      return yield* primaryResult.failure;
+    }
+
+    const reqInstance =
+      input.effectiveTarget?.providerInstanceId ??
+      input.preset?.modelSelection.instanceId ??
+      input.parent.thread.modelSelection.instanceId;
+    const reqModel =
+      input.effectiveTarget?.model ??
+      input.preset?.modelSelection.model ??
+      input.parent.thread.modelSelection.model;
+    const requestedLabel = `${reqInstance}/${reqModel}`;
+    const candidates: Array<ModelSelection> = [
+      ...(input.preset?.fallbackChain ?? []),
+      input.parent.thread.modelSelection,
+    ];
+    for (const provider of effectiveProviders) {
+      const picked = input.hasImageAttachments
+        ? provider.models.find((m) =>
+            modelSupportsVisionInput({
+              model: m.slug,
+              providerInstanceId: provider.instanceId,
+              driverKind: provider.driver,
+            }),
+          )
+        : provider.models[0];
+      if (picked !== undefined) {
+        candidates.push({ instanceId: provider.instanceId, model: picked.slug });
+      }
+    }
+
+    const seen = new Set<string>([requestedLabel]);
+    for (const candidate of candidates) {
+      const key = `${candidate.instanceId}/${candidate.model}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const prov = effectiveProviders.find((p) => p.instanceId === candidate.instanceId);
+      if (
+        input.hasImageAttachments &&
+        !modelSupportsVisionInput({
+          model: candidate.model,
+          providerInstanceId: candidate.instanceId,
+          driverKind: prov?.driver,
+        })
+      ) {
+        continue;
+      }
+      if (
+        !(yield* isInstanceEnabledSafe(
+          input.parent.thread.projectId,
+          candidate.instanceId,
+          input.skipProjectEnablementFilter,
+        ))
+      ) {
+        continue;
+      }
+      const res = yield* resolveTarget({
+        parent: input.parent,
+        target: {
+          providerInstanceId: candidate.instanceId,
+          model: candidate.model,
+          ...(candidate.options ? { options: candidate.options } : {}),
+        },
+        providers: effectiveProviders,
+        skipProjectEnablementFilter: input.skipProjectEnablementFilter,
+      }).pipe(Effect.result);
+      if (
+        Result.isSuccess(res) &&
+        (!input.hasImageAttachments || targetSupportsVision(res.success, effectiveProviders))
+      ) {
+        const fbLabel = `${res.success.modelSelection.instanceId}/${res.success.modelSelection.model}`;
+        return {
+          target: res.success,
+          modelFallbackNotice: `Requested model ${requestedLabel} unavailable; fell back to ${fbLabel}`,
+        };
+      }
+    }
+    if (input.hasImageAttachments) {
+      return yield* failure(
+        "invalid_request",
+        `Model capability mismatch: requested model ${requestedLabel} does not support image attachments and no ready vision-capable fallback model is available.`,
+      );
+    }
+    return yield* Result.isFailure(primaryResult)
+      ? primaryResult.failure
+      : failure(
+          "provider_unavailable",
+          `Requested model ${requestedLabel} is unavailable and no ready fallback model is available.`,
+        );
+  });
+
   const requestKey = (clientRequestId: string | undefined): Effect.Effect<string> =>
     clientRequestId === undefined ? random.uuidV4() : Effect.succeed(clientRequestId);
 
@@ -1984,6 +2209,11 @@ const make = Effect.gen(function* () {
     const continuedFromThreadId = continuedFromByTaskId.get(task.id);
     const quotaFallbackFlag = hasQuotaFallbackThreadTag(childTags);
     const quotaFallbackModel = parseQuotaFallbackModelThreadTag(childTags);
+    const modelFallbackNotice =
+      parseModelFallbackNoticeThreadTag(childTags) ?? modelFallbackNoticeByTaskId.get(task.id);
+    const relayOriginBaseCommit =
+      parseRelayOriginBaseCommitThreadTag(childTags) ?? relayOriginBaseCommitByTaskId.get(task.id);
+    const executedModel = runExecutedModel(childControls, executionRun);
     const result = {
       taskId: task.id,
       childThreadId: task.childThreadId,
@@ -1998,8 +2228,10 @@ const make = Effect.gen(function* () {
       hasPendingChildRuns: hasPendingChildRuns(childProjection, childRun),
       providerInstanceId: modelSelection.instanceId,
       model: modelSelection.model,
-      executedModel: runExecutedModel(childControls, executionRun),
-      options: modelSelection.options ?? [],
+      ...(executedModel === null ? {} : { executedModel }),
+      ...(modelSelection.options && modelSelection.options.length > 0
+        ? { options: modelSelection.options }
+        : {}),
       summary: derivedResult,
       resultContextTransferId,
       latestTerminalRunId: terminalRun?.id ?? null,
@@ -2034,6 +2266,8 @@ const make = Effect.gen(function* () {
         ? { quotaFallbackUsed: quotaFallbackFlag }
         : {}),
       ...(quotaFallbackModel === undefined ? {} : { quotaFallbackModel }),
+      ...(modelFallbackNotice === undefined ? {} : { modelFallbackNotice }),
+      ...(relayOriginBaseCommit === undefined ? {} : { relayOriginBaseCommit }),
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
@@ -2770,19 +3004,20 @@ const make = Effect.gen(function* () {
         Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
       );
       const inherited = parent?.thread.modelSelection;
+      const inheritedOptions =
+        knownOptions(
+          inherited?.options,
+          providers
+            .find((provider) => provider.instanceId === inherited?.instanceId)
+            ?.models.find((model) => model.slug === inherited?.model)?.capabilities
+            ?.optionDescriptors,
+        ) ?? [];
       const searchTerms = input.search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       return {
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
         inheritedModel: inherited?.model ?? null,
-        inheritedOptions:
-          knownOptions(
-            inherited?.options,
-            providers
-              .find((provider) => provider.instanceId === inherited?.instanceId)
-              ?.models.find((model) => model.slug === inherited?.model)?.capabilities
-              ?.optionDescriptors,
-          ) ?? [],
+        ...(inheritedOptions.length === 0 ? {} : { inheritedOptions }),
         runtimeMode: limits.runtimeMode,
         interactionMode: limits.interactionMode,
         providers: providers.map((provider) => {
@@ -2965,12 +3200,69 @@ const make = Effect.gen(function* () {
         !readOnly && relaySource != null && relaySource.worktreePath !== null
           ? { worktreePath: relaySource.worktreePath, branch: relaySource.branch }
           : undefined;
-      const target = yield* resolveTargetRechecking({
+      const requestedAttachmentIds = [
+        ...new Set(
+          (input.attachmentIds ?? []).map((id) => id.trim()).filter((id) => id.length > 0),
+        ),
+      ];
+      let authorizedAttachments: ReadonlyArray<AuthorizedDelegationAttachment> = [];
+      if (requestedAttachmentIds.length > 0) {
+        if (Option.isNone(serverConfigOption)) {
+          return yield* failure(
+            "orchestration_error",
+            "Attachment storage is unavailable for delegated attachment verification.",
+          );
+        }
+        const parentMsgRecords = yield* loadThreadRecords(parent.thread.id, ["messages"]);
+        const relayMsgRecords =
+          relaySource == null
+            ? undefined
+            : yield* loadThreadRecords(relaySource.id, ["messages"]).pipe(
+                Effect.catchCause((cause) =>
+                  Cause.hasInterruptsOnly(cause)
+                    ? Effect.failCause(cause as Cause.Cause<never>)
+                    : Effect.undefined,
+                ),
+              );
+        const allowedAncestorThreadIds = [
+          ...new Set(
+            [
+              parent.thread.lineage?.parentThreadId,
+              parent.thread.lineage?.rootThreadId,
+              parseRelayRootThreadTag(parent.thread.tags),
+              input.continueFromThreadId,
+              parseRelayRootThreadTag(relaySource?.tags),
+            ].filter((id): id is string => typeof id === "string" && id.length > 0),
+          ),
+        ];
+        const resolvedAttachments = resolveAuthorizedDelegationAttachments({
+          attachmentsDir: serverConfigOption.value.attachmentsDir,
+          parentThreadId: parent.thread.id,
+          allowedAncestorThreadIds,
+          parentMessages: [...parentMsgRecords.messages, ...(relayMsgRecords?.messages ?? [])],
+          attachmentIds: requestedAttachmentIds,
+        });
+        if (resolvedAttachments.rejectedIds.length > 0) {
+          return yield* failure(
+            "invalid_request",
+            `Unauthorized or unavailable attachment IDs for delegation: ${resolvedAttachments.rejectedIds.join(", ")}.`,
+          );
+        }
+        authorizedAttachments = resolvedAttachments.authorized;
+      }
+      const hasImageAttachments = authorizedAttachments.some(
+        ({ attachment }) =>
+          attachment.type === "image" || attachment.mimeType.toLowerCase().startsWith("image/"),
+      );
+      const parentCwd = yield* parentWorkspaceCwd(parent);
+      const { target, modelFallbackNotice } = yield* resolveDelegatedTargetWithFallback({
         parent,
-        target: effectiveTarget,
+        effectiveTarget,
+        preset,
         providers,
-        cwd: yield* parentWorkspaceCwd(parent),
+        cwd: parentCwd,
         skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+        hasImageAttachments,
       });
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
@@ -3015,9 +3307,62 @@ const make = Effect.gen(function* () {
         }
         workspaceStrategy = { type: "worktree", baseRef: base.commitSha, startFromOrigin: false };
       }
+      let relayOriginBaseCommit: string | undefined =
+        relaySource != null
+          ? parseRelayOriginBaseCommitThreadTag(relaySource.tags)
+          : workspaceStrategy?.type === "worktree"
+            ? workspaceStrategy.baseRef
+            : undefined;
+      if (relaySource == null && relayOriginBaseCommit === undefined && parentCwd !== undefined) {
+        relayOriginBaseCommit = yield* gitDriver
+          .resolveCommit({ cwd: parentCwd, revision: "HEAD" })
+          .pipe(
+            Effect.map(({ commitSha }) =>
+              commitSha.trim().length > 0 ? commitSha.trim() : undefined,
+            ),
+            Effect.catchCause((cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.failCause(cause as Cause.Cause<never>)
+                : Effect.undefined,
+            ),
+          );
+      }
+      let relayDiffAnchor: string | undefined;
+      if (relaySource != null) {
+        const relayCwd = relaySource.worktreePath ?? parentCwd;
+        const rangeContext =
+          relayOriginBaseCommit !== undefined && relayCwd !== undefined
+            ? yield* gitDriver
+                .readRangeContext(relayCwd, relayOriginBaseCommit)
+                .pipe(
+                  Effect.catchCause((cause) =>
+                    Cause.hasInterruptsOnly(cause)
+                      ? Effect.failCause(cause as Cause.Cause<never>)
+                      : Effect.undefined,
+                  ),
+                )
+            : undefined;
+        relayDiffAnchor = buildRelayDiffAnchorSection({
+          relayIndex,
+          previousThreadId: relaySource.id,
+          relayOriginBaseCommit,
+          previousHopStatus: hasRelayNeededThreadTag(relaySource.tags)
+            ? "relay-needed (budget handoff)"
+            : relaySource.settledAt !== null
+              ? "settled"
+              : "continued",
+          cumulativeDiffSummary: rangeContext?.diffSummary,
+        });
+      }
       const parentNodeId = parentRun.rootNodeId;
       const configured =
-        readOnly || preset !== undefined || relaySource != null || input.relayIndex !== undefined;
+        readOnly ||
+        preset !== undefined ||
+        relaySource != null ||
+        input.relayIndex !== undefined ||
+        authorizedAttachments.length > 0 ||
+        modelFallbackNotice !== undefined ||
+        relayOriginBaseCommit !== undefined;
       const sharedCheckout = inheritedWorktree ?? parent.thread;
       if (configured && workspaceStrategy === undefined) {
         const branch = sharedCheckout.branch == null ? {} : { branch: sharedCheckout.branch };
@@ -3042,7 +3387,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
-              task: mergePresetTaskPrompt(preset, input),
+              task: mergePresetTaskPrompt(preset, input, relayDiffAnchor),
               ...(input.title === undefined ? {} : { title: input.title }),
               modelSelection: target.modelSelection,
               runtimeMode,
@@ -3078,6 +3423,12 @@ const make = Effect.gen(function* () {
           const childThreadId = taskEvent.event.payload.childThreadId;
           if (input.continueFromThreadId !== undefined) {
             continuedFromByTaskId.set(taskId, input.continueFromThreadId);
+          }
+          if (modelFallbackNotice !== undefined) {
+            modelFallbackNoticeByTaskId.set(taskId, modelFallbackNotice);
+          }
+          if (relayOriginBaseCommit !== undefined) {
+            relayOriginBaseCommitByTaskId.set(taskId, relayOriginBaseCommit);
           }
           const childRunEvent = result.storedEvents.find(
             (stored) =>
@@ -3115,7 +3466,12 @@ const make = Effect.gen(function* () {
                 : []),
               ...(preset === undefined
                 ? []
-                : [formatMaxTurnsFallbackThreadTag(preset.maxTurnsFallback)]),
+                : [
+                    formatMaxTurnsFallbackThreadTag(preset.maxTurnsFallback),
+                    formatMaxToolCallsThreadTag(
+                      preset.maxToolCalls ?? DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
+                    ),
+                  ]),
               ...(preset !== undefined ||
               input.continueFromThreadId !== undefined ||
               input.relayIndex !== undefined
@@ -3124,6 +3480,21 @@ const make = Effect.gen(function* () {
                     formatRelayIndexThreadTag(relayIndex),
                   ]
                 : []),
+              ...(relayOriginBaseCommit === undefined
+                ? []
+                : [formatRelayOriginBaseCommitThreadTag(relayOriginBaseCommit)]),
+              ...(modelFallbackNotice === undefined
+                ? []
+                : [
+                    formatModelFallbackNoticeThreadTag(modelFallbackNotice),
+                    THREAD_TAG_QUOTA_FALLBACK,
+                    formatQuotaFallbackModelThreadTag(
+                      `${target.modelSelection.instanceId}/${target.modelSelection.model}`,
+                    ),
+                  ]),
+              ...authorizedAttachments.map(({ attachment }) =>
+                formatDelegatedAttachmentIdThreadTag(attachment.id),
+              ),
             ];
             for (const [tagIndex, tag] of tagsToApply.entries()) {
               yield* threadManagement

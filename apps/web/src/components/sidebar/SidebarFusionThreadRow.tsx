@@ -11,6 +11,7 @@ import {
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { Kbd } from "../ui/kbd";
 import "./sidebarFusion.css";
+import { isMeaningfulGitBranch } from "./threadSidebarFusion.logic";
 import type { SidebarLayoutMode, SidebarThreadViewModel } from "./threadSidebarFusion.types";
 
 export interface SidebarFusionThreadRowProps {
@@ -50,10 +51,7 @@ function buildThreadRowTooltip(thread: SidebarThreadViewModel): string {
 
 function resolveBranchPill(gitBranch: string | undefined): string | null {
   const trimmed = gitBranch?.trim();
-  if (!trimmed) return null;
-  const lower = trimmed.toLowerCase();
-  if (lower === "main" || lower === "master") return null;
-  return trimmed;
+  return trimmed && isMeaningfulGitBranch(trimmed) ? trimmed : null;
 }
 
 function FusionThreadRenameInput(props: {
@@ -120,10 +118,13 @@ export const SidebarFusionThreadRow = memo(function SidebarFusionThreadRow(
   } = props;
   const gt = useGT();
 
-  const rowRef = (row: HTMLDivElement | null) => {
-    if (row === null) return;
-    return revealRef?.(row, thread.id);
-  };
+  const rowRef =
+    revealRef !== undefined
+      ? (row: HTMLDivElement | null) => {
+          if (row === null) return;
+          return revealRef(row, thread.id);
+        }
+      : undefined;
 
   const handleContextMenu = (event: ReactMouseEvent<HTMLDivElement>) => {
     event.preventDefault();
