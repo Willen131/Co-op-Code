@@ -7,6 +7,16 @@ import * as PlatformError from "effect/PlatformError";
 
 import { expandHomePath } from "@coop-code/provider-core/server/pathExpansion";
 import * as HostProcess from "@coop-code/shared/HostProcess";
+import {
+  createShadowLink,
+  healShadowLocalEntries,
+  isShadowUnlinkableEntry,
+  readShadowManifest,
+  refreshShadowMirror,
+  resolveShadowLinkKind,
+  writeShadowManifest,
+  type ShadowFileStamp,
+} from "./shadowHomeSync.ts";
 
 export interface CodexHomeLayout {
   readonly mode: "direct" | "authOverlay";
@@ -28,6 +38,7 @@ const KNOWN_SHARED_DIRECTORIES = [
   "mcp-oauth-locks",
   "thread-writer-locks",
 ] as const;
+const KNOWN_SHARED_DIRECTORY_NAMES: ReadonlySet<string> = new Set(KNOWN_SHARED_DIRECTORIES);
 
 // auth.lock guards the shadow home's private auth.json.
 const PRIVATE_ENTRY_NAMES = new Set(["auth.json", "auth.lock", "models_cache.json"]);
@@ -96,7 +107,17 @@ export class CodexShadowHomeFileSystemError extends Schema.TaggedError<CodexShad
   "CodexShadowHomeFileSystemError",
   {
     ...CodexShadowHomeContext,
-    operation: Schema.Literals(["readLink", "makeDirectory", "readDirectory", "remove", "symlink"]),
+    operation: Schema.Literals([
+      "readLink",
+      "makeDirectory",
+      "readDirectory",
+      "remove",
+      "symlink",
+      "stat",
+      "copyFile",
+      "writeFile",
+      "rename",
+    ]),
     path: Schema.String,
     targetPath: Schema.optional(Schema.String),
     entryName: Schema.optional(Schema.String),
@@ -152,6 +173,11 @@ export const CodexShadowHomeError = Schema.Union([
   CodexShadowHomePrivateEntrySymlinkError,
 ]);
 export type CodexShadowHomeError = typeof CodexShadowHomeError.Type;
+
+interface ShadowManifestState {
+  readonly entries: Record<string, ShadowFileStamp>;
+  changed: boolean;
+}
 
 type LinkState =
   | {
@@ -240,6 +266,7 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
   readonly sharedHomePath: string;
   readonly effectiveHomePath: string;
   readonly entryName: string;
+  readonly manifest: ShadowManifestState;
 }): Effect.fn.Return<void, CodexShadowHomeError, Path.Path> {
   const path = yield* Path.Path;
   const target = path.join(input.sharedHomePath, input.entryName);
@@ -249,7 +276,16 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
     linkPath: link,
   });
 
-  const createLink = input.fileSystem.symlink(target, link).pipe(
+  const createLink = Effect.gen(function* () {
+    const fallbackKind = KNOWN_SHARED_DIRECTORY_NAMES.has(input.entryName) ? "directory" : "file";
+    const kind = yield* resolveShadowLinkKind(target, fallbackKind);
+    const result = yield* createShadowLink({ target, link, kind });
+    if (result._tag === "Mirrored") {
+      input.manifest.entries[input.entryName] = result.stamp;
+      input.manifest.changed = true;
+    }
+  }).pipe(
+    Effect.provideService(FileSystem.FileSystem, input.fileSystem),
     Effect.catchTags({
       PlatformError: (cause) =>
         new CodexShadowHomeFileSystemError({
@@ -265,6 +301,27 @@ const ensureSymlink = Effect.fn("CodexHomeLayout.ensureSymlink")(function* (inpu
   );
 
   if (state._tag === "NotSymlink") {
+    const recorded = input.manifest.entries[input.entryName];
+    if (recorded !== undefined) {
+      return yield* refreshShadowMirror({ source: target, link, recorded }).pipe(
+        Effect.provideService(FileSystem.FileSystem, input.fileSystem),
+        Effect.map((refreshed) => {
+          if (refreshed._tag === "Unchanged") return;
+          if (refreshed._tag === "Updated") {
+            input.manifest.entries[input.entryName] = refreshed.stamp;
+          } else {
+            delete input.manifest.entries[input.entryName];
+          }
+          input.manifest.changed = true;
+        }),
+        Effect.catch((error) =>
+          Effect.logWarning("Codex shadow home mirror could not be refreshed.", {
+            path: link,
+            error,
+          }),
+        ),
+      );
+    }
     if (!REPLACEABLE_SHARED_RUNTIME_ENTRIES.has(input.entryName)) {
       return yield* new CodexShadowHomeEntryConflictError({
         sharedHomePath: input.sharedHomePath,
@@ -418,9 +475,50 @@ export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome"
   );
   const entries = new Set<string>(KNOWN_SHARED_DIRECTORIES);
   for (const entryName of sharedEntryNames) {
-    if (!PRIVATE_ENTRY_NAMES.has(entryName) && !SHADOW_LOCAL_ENTRY_NAMES.has(entryName)) {
+    if (
+      !PRIVATE_ENTRY_NAMES.has(entryName) &&
+      !SHADOW_LOCAL_ENTRY_NAMES.has(entryName) &&
+      !isShadowUnlinkableEntry(entryName)
+    ) {
       entries.add(entryName);
     }
+  }
+
+  yield* healShadowLocalEntries({
+    sharedHomePath: layout.sharedHomePath,
+    shadowHomePath: effectiveHomePath,
+  });
+
+  const manifest: ShadowManifestState = {
+    entries: yield* readShadowManifest(effectiveHomePath),
+    changed: false,
+  };
+  for (const entryName of Object.keys(manifest.entries)) {
+    const linkPath = path.join(effectiveHomePath, entryName);
+    const state = yield* readLinkState({
+      fileSystem,
+      sharedHomePath: layout.sharedHomePath,
+      effectiveHomePath,
+      entryName,
+      linkPath,
+    });
+    const isPrivate = PRIVATE_ENTRY_NAMES.has(entryName);
+    if (state._tag === "NotSymlink" && !isPrivate) {
+      if (entries.has(entryName)) continue;
+      // The shared source is gone, so the mirror is stale.
+      const removed = yield* fileSystem.remove(linkPath).pipe(
+        Effect.as(true),
+        Effect.catch((error) =>
+          Effect.logWarning("Codex shadow home stale mirror could not be removed.", {
+            path: linkPath,
+            error,
+          }).pipe(Effect.as(false)),
+        ),
+      );
+      if (!removed) continue;
+    }
+    delete manifest.entries[entryName];
+    manifest.changed = true;
   }
 
   yield* Effect.forEach(
@@ -448,10 +546,19 @@ export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome"
         sharedHomePath: layout.sharedHomePath,
         effectiveHomePath,
         entryName,
+        manifest,
       });
     },
     { discard: true },
   );
+
+  if (manifest.changed) {
+    yield* writeShadowManifest(effectiveHomePath, manifest.entries).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Codex shadow home mirror record could not be written.", { error }),
+      ),
+    );
+  }
 
   yield* ensureShadowAuthIsPrivate({
     fileSystem,
