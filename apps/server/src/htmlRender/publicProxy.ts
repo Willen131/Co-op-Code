@@ -22,6 +22,7 @@ for (const [network, prefix] of [
 // Block IPv4-carrying IPv6 ranges that translators may route without checking.
 for (const [network, prefix] of [
   ["::", 96],
+  ["0:0:0:0:ffff::", 96],
   ["64:ff9b:1::", 48],
   ["2001::", 32],
   ["fc00::", 7],
@@ -102,6 +103,8 @@ const publicAddresses = async (host: string, fakeIpHosts: Map<string, string>) =
 const reply = (code: number) => Buffer.from([5, code, 0, 1, 0, 0, 0, 0, 0, 0]);
 
 const MAX_EARLY_BYTES = 64 * 1024;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
+const MAX_ACTIVE_SOCKETS = 64;
 
 const refuse = (client: NodeNet.Socket, code: number) => {
   client.end(reply(code), () => client.destroy());
@@ -144,15 +147,36 @@ export const publicProxy = Effect.acquireRelease(
       return socket;
     };
     const server = NodeNet.createServer((client) => {
+      if (sockets.size >= MAX_ACTIVE_SOCKETS) {
+        client.destroy();
+        return;
+      }
       track(client);
+      // @effect-diagnostics-next-line globalTimers:off - Raw TCP handshake timer outside Effect runtime.
+      let handshakeTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(
+        () => client.destroy(),
+        HANDSHAKE_TIMEOUT_MS,
+      );
+      handshakeTimer.unref();
+      const clearHandshakeTimer = () => {
+        if (handshakeTimer === undefined) return;
+        clearTimeout(handshakeTimer);
+        handshakeTimer = undefined;
+      };
+      client.once("close", clearHandshakeTimer);
       let data = Buffer.alloc(0);
       let greeted = false;
       const onData = (chunk: Buffer) => {
+        if (data.length + chunk.length > MAX_EARLY_BYTES) {
+          clearHandshakeTimer();
+          return void client.destroy();
+        }
         data = Buffer.concat([data, chunk]);
         if (!greeted) {
           if (data.length < 2 || data.length < 2 + data[1]!) return;
           if (data[0] !== 5 || !data.subarray(2, 2 + data[1]!).includes(0)) {
-            return void client.end(Buffer.from([5, 0xff]));
+            clearHandshakeTimer();
+            return void client.end(Buffer.from([5, 0xff]), () => client.destroy());
           }
           data = data.subarray(2 + data[1]!);
           greeted = true;
@@ -162,20 +186,31 @@ export const publicProxy = Effect.acquireRelease(
         if (request === "short") return;
         client.off("data", onData);
         if (request === undefined || request.command !== 1 || request.port === 0) {
+          clearHandshakeTimer();
           return refuse(client, 7);
         }
         const early: Array<Buffer> = [request.rest];
         let earlyBytes = request.rest.length;
+        if (earlyBytes > MAX_EARLY_BYTES) {
+          clearHandshakeTimer();
+          return void client.destroy();
+        }
         const holdEarly = (chunk: Buffer) => {
           earlyBytes += chunk.length;
-          if (earlyBytes > MAX_EARLY_BYTES) return void client.destroy();
+          if (earlyBytes > MAX_EARLY_BYTES) {
+            clearHandshakeTimer();
+            return void client.destroy();
+          }
           early.push(chunk);
         };
         client.on("data", holdEarly);
         void publicAddresses(request.host, fakeIpHosts).then((addresses) => {
           if (client.destroyed) return;
           client.off("data", holdEarly);
-          if (addresses === undefined) return refuse(client, 2);
+          if (addresses === undefined) {
+            clearHandshakeTimer();
+            return refuse(client, 2);
+          }
           client.pause();
           // Try all checked addresses so broken IPv6 routes do not block IPv4 access.
           const upstream = track(
@@ -190,6 +225,7 @@ export const publicProxy = Effect.acquireRelease(
             }),
           );
           upstream.once("connect", () => {
+            clearHandshakeTimer();
             client.write(reply(0));
             for (const chunk of early) upstream.write(chunk);
             upstream.pipe(client);

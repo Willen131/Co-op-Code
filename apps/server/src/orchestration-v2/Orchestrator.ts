@@ -101,6 +101,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as FiberMap from "effect/FiberMap";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
@@ -1263,6 +1264,15 @@ function queuedRunCancellationEvents(
   return events;
 }
 
+function latestStartedRun(runs: ReadonlyArray<OrchestrationV2Run>): OrchestrationV2Run | undefined {
+  return runs
+    .filter((run) => run.status !== "queued" && !cancelledBeforeStart(run))
+    .reduce<OrchestrationV2Run | undefined>(
+      (latest, run) => (latest === undefined || run.ordinal > latest.ordinal ? run : latest),
+      undefined,
+    );
+}
+
 function latestStableRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs">,
 ): OrchestrationV2Run | null {
@@ -1851,8 +1861,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           visibleTurnItems: [],
           updatedAt: records.thread.updatedAt,
         })),
+        Effect.flatMap(holdRunAwaitingCapture),
         Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
       );
+
+  // Commands decide as if the latest run were still `waiting` until its turn-end capture commits:
+  // the capture keeps the thread's effect lane, and steers and queued turns must line up behind it.
+  const holdRunsAwaitingCapture = Effect.fn("Orchestrator.holdRunsAwaitingCapture")(function* (
+    runs: ReadonlyArray<OrchestrationV2Run>,
+  ) {
+    const latest = latestStartedRun(runs);
+    if (latest === undefined || !(yield* awaitsCheckpointCapture(latest))) return runs;
+    return runs.map((run) =>
+      run.id === latest.id ? { ...run, status: "waiting" as const, completedAt: null } : run,
+    );
+  });
+
+  const holdRunAwaitingCapture = Effect.fn("Orchestrator.holdRunAwaitingCapture")(function* (
+    projection: OrchestrationV2ThreadProjection,
+  ) {
+    const runs = yield* holdRunsAwaitingCapture(projection.runs);
+    return runs === projection.runs ? projection : { ...projection, runs };
+  });
 
   // Command reads omit settled tasks, but a completion notice counts its whole cohort.
   const notificationTasks = (
@@ -3452,6 +3482,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  // A run can complete before its turn-end checkpoint capture commits. Steers, directory switches,
+  // and queued turns wait until the capture settles so they do not race the capture lane.
+  const awaitsCheckpointCapture = (run: OrchestrationV2Run) =>
+    run.status !== "completed" || run.checkpointId !== null
+      ? Effect.succeed(false)
+      : effectOutbox.get(`effect:checkpoint.capture:${run.id}`).pipe(
+          Effect.map(
+            Option.exists((effect) => effect.status === "pending" || effect.status === "running"),
+          ),
+          Effect.orElseSucceed(() => false),
+        );
+
+  const awaitLatestRunCapture = Effect.fn("Orchestrator.awaitLatestRunCapture")(
+    function* (threadId: ThreadId) {
+      const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+      const latest = latestStartedRun(runs);
+      if (latest === undefined || latest.checkpointId !== null) return;
+      const captureId = `effect:checkpoint.capture:${latest.id}`;
+      const unsettled = yield* effectOutbox.get(captureId).pipe(
+        Effect.map(
+          Option.exists((effect) => effect.status === "pending" || effect.status === "running"),
+        ),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!unsettled) return;
+      yield* effectOutbox.awaitSettled(captureId);
+    },
+    (effect) => Effect.ignore(effect),
+  );
+
   // A steer still pending after its run ended was never read: the provider marks one it read
   // completed, and one Stop dropped cancelled. It runs next, in its place among waiting messages.
   const requeueUnreadSteers = Effect.fn("Orchestrator.requeueUnreadSteers")(function* (
@@ -3481,7 +3541,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           candidate.id === item.messageId &&
           candidate.runId === item.runId,
       );
-      if (run === undefined || message === undefined || isActiveRun(run)) continue;
+      if (
+        run === undefined ||
+        message === undefined ||
+        isActiveRun(run) ||
+        (yield* awaitsCheckpointCapture(run))
+      ) {
+        continue;
+      }
       // Stop drops a steer it reached; say so, as the adapter does for steers it still held.
       if (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)) {
         const now = yield* DateTime.now;
@@ -12383,18 +12450,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .getSubagentCount(threadId)
       .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
 
+  const holdRecordRuns = <R extends object>(records: R) =>
+    "runs" in records
+      ? holdRunsAwaitingCapture(records.runs as ReadonlyArray<OrchestrationV2Run>).pipe(
+          Effect.map((runs) => (runs === records.runs ? records : { ...records, runs })),
+        )
+      : Effect.succeed(records);
+
   const loadProjectionForCommand = <K extends ProjectionRecordField>(
     command: OrchestrationV2Command,
     fields: ReadonlyArray<K>,
     filter?: ProjectionRecordFilter,
   ) =>
-    projectionStore
-      .getThreadRecords(commandThreadId(command), fields, filter)
-      .pipe(
-        Effect.mapError(
-          (cause) => new OrchestratorProjectionError({ threadId: commandThreadId(command), cause }),
-        ),
-      );
+    projectionStore.getThreadRecords(commandThreadId(command), fields, filter).pipe(
+      Effect.flatMap((records) => holdRecordRuns(records)),
+      Effect.mapError(
+        (cause) => new OrchestratorProjectionError({ threadId: commandThreadId(command), cause }),
+      ),
+    );
 
   const preparedRunState = (
     command: Extract<
@@ -16474,6 +16547,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchWithReceiptEffect owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: OrchestrationV2ServerCommand) {
+    // The latest stable run is the one with a checkpoint. Wait for a just-completed run's capture,
+    // outside the locks its commit takes, so a fork right after a turn starts from that turn.
+    if (
+      (command.type === "thread.fork" || command.type === "thread.merge_back") &&
+      command.sourcePoint.type === "latest_stable"
+    ) {
+      yield* awaitLatestRunCapture(command.sourceThreadId);
+    }
     const dispatch = threadDispatch.withLock(
       commandThreadId(command),
       dispatchWithReceiptEffect(command),
@@ -16555,7 +16636,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // Take parent and child locks sequentially, never nested: delegation holds the parent
       // while writing child events, so nesting parent inside child would invert the order.
       // The keyed semaphores are neither reentrant nor deadlock-aware.
-      if (delegatedTaskTerminalStatus(run.status) !== null) {
+      const terminal = delegatedTaskTerminalStatus(run.status) !== null;
+      const awaitingCapture = terminal && (yield* awaitsCheckpointCapture(run));
+      if (awaitingCapture) yield* reactAfterFailedCapture(stored);
+      if (terminal && !awaitingCapture) {
         // Before the parent hears of the failure: a pending continuation keeps the task open.
         if (run.status === "failed" && run.restartContinuationOfRunId !== undefined) {
           yield* threadDispatch.withLock(threadId, retryContinuationStart(threadId, run.id)).pipe(
@@ -16623,6 +16707,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // One thread's reactions run in event order; a reaction waiting on one thread's lock must
   // not hold up another thread's.
   const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
+
+  // A failed capture writes no run update, so react again once it gives up; a successful one
+  // repeats the update itself.
+  const failedCaptureWaits = yield* FiberMap.make<RunId>();
+  const reactAfterFailedCapture = (stored: OrchestrationV2StoredEvent): Effect.Effect<void> => {
+    if (stored.event.type !== "run.updated") return Effect.void;
+    const { threadId, payload: run } = stored.event;
+    const captureId = `effect:checkpoint.capture:${run.id}`;
+    return effectOutbox.awaitSettled(captureId).pipe(
+      Effect.andThen(effectOutbox.get(captureId)),
+      Effect.flatMap((capture) =>
+        Option.exists(capture, (effect) => effect.status === "failed")
+          ? threadReactions.run(threadId, handleRunUpdate(stored))
+          : Effect.void,
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to react to a failed checkpoint capture", {
+          threadId,
+          runId: run.id,
+          cause,
+        }),
+      ),
+      FiberMap.run(failedCaptureWaits, run.id, { onlyIfMissing: true }),
+      Effect.asVoid,
+    );
+  };
 
   // Projections already contain historical terminals; replaying them delays startup queue promotion with database size.
   const terminalEventsAfterSequence = yield* eventSink.latestSequence().pipe(Effect.orDie);

@@ -145,7 +145,7 @@ function ProviderInstallStateCard({
       <div
         role="status"
         aria-live="polite"
-        className="mt-2 grid max-w-xl gap-1 rounded-md border border-border/70 bg-muted/30 px-3 py-2.5 text-xs text-foreground"
+        className="mt-2 grid max-w-xl gap-1 rounded-xl bg-subcard px-3.5 py-2.5 text-xs text-text-primary"
       >
         <div className="flex flex-wrap items-center gap-1.5 font-medium">
           <Spinner size="xs" tone="muted" />
@@ -178,7 +178,7 @@ function ProviderInstallStateCard({
     <div
       role="alert"
       className={cn(
-        "mt-2 grid max-w-xl gap-2 rounded-md border px-3 py-2.5 text-xs text-foreground",
+        "mt-2 grid max-w-xl gap-2 rounded-xl border px-3.5 py-2.5 text-xs text-text-primary",
         isInstallError
           ? "border-destructive/40 bg-destructive/10"
           : "border-warning/40 bg-warning/10",
@@ -203,7 +203,7 @@ function ProviderInstallStateCard({
           <summary className="cursor-pointer select-none font-medium text-foreground/80">
             {m(PROVIDER_SETUP_MESSAGES.diagnosticDetails)}
           </summary>
-          <pre className="mt-1.5 max-h-40 overflow-auto rounded border border-border/60 bg-background/60 p-2 font-mono text-2xs whitespace-pre-wrap break-words text-muted-foreground">
+          <pre className="mt-1.5 max-h-40 overflow-auto rounded-lg border border-hairline bg-canvas p-2.5 font-mono text-2xs whitespace-pre-wrap break-words text-text-muted">
             {diagnostic}
           </pre>
         </details>
@@ -677,7 +677,7 @@ export function ProviderEnvironmentSection(props: {
                 </Tooltip>
               ) : null;
             const layout = (source: ReactNode, value: ReactNode) => (
-              <div className="flex min-w-0 flex-col gap-1.5 rounded-lg border p-2">
+              <div className="flex min-w-0 flex-col gap-1.5 rounded-xl bg-subcard p-2.5">
                 <div className="flex min-w-0 items-center gap-1.5">
                   {nameInput}
                   {source}
@@ -798,8 +798,8 @@ function ProjectOverrideInheritance({
             <li
               key={layer.key}
               className={cn(
-                "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-md px-2 py-1",
-                layer.effective && "bg-foreground/[0.06]",
+                "grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-3 rounded-lg px-2 py-1",
+                layer.effective && "bg-track",
               )}
             >
               <span
@@ -1164,9 +1164,10 @@ export function ProviderInstanceCard({
     <code className="text-xs text-muted-foreground">{versionLabel}</code>
   ) : null;
 
+  const statusDotClass = statusKey === "ready" ? "bg-emerald-accent" : statusStyle.dot;
   const statusDotNode =
-    statusKey === "warning" || statusKey === "error" ? (
-      <span className={cn("size-1.5 shrink-0 rounded-full", statusStyle.dot)} aria-hidden />
+    statusKey === "ready" || statusKey === "warning" || statusKey === "error" ? (
+      <span className={cn("size-1.5 shrink-0 rounded-full", statusDotClass)} aria-hidden />
     ) : null;
   const needsAttention = statusKey === "warning" || statusKey === "error";
   const statusDiagnostic = hasCompatibilityWarning && needsAttention ? summary.detail : null;
@@ -1180,7 +1181,7 @@ export function ProviderInstanceCard({
   const editorStatusNode =
     isAuthenticated && authEmail && !hasInstallFeedback ? (
       <>
-        {needsAttention ? statusDotNode : null}
+        {statusDotNode}
         <span className="min-w-0 max-w-full">
           <T>
             Authenticated as{" "}
@@ -1299,8 +1300,8 @@ export function ProviderInstanceCard({
             </div>
           ) : null}
           {updateCommand ? (
-            <div className="flex min-w-0 items-center gap-1 rounded-md border border-border/70 bg-muted/40 py-0.5 pr-0.5 pl-2">
-              <code className="min-w-0 flex-1 truncate font-mono text-2xs text-foreground">
+            <div className="flex min-w-0 items-center gap-1 rounded-xl bg-subcard py-1 pr-1 pl-3">
+              <code className="min-w-0 flex-1 truncate font-mono text-2xs text-text-primary">
                 {updateCommand}
               </code>
               <Tooltip>
@@ -1334,19 +1335,21 @@ export function ProviderInstanceCard({
       <div
         data-slot="settings-row"
         className={cn(
-          "group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors sm:px-4",
-          selected ? "bg-foreground/[0.06]" : "hover:bg-muted/25",
+          "group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors",
+          selected
+            ? "rounded-2xl border border-hairline bg-card shadow-float-pill"
+            : "rounded-xl border border-transparent bg-subcard hover:bg-track",
         )}
       >
         <div
           className={cn(
-            "pointer-events-none flex min-w-0 flex-1 items-start gap-3 rounded-md text-left transition-opacity",
+            "pointer-events-none flex min-w-0 flex-1 items-start gap-3 rounded-xl text-left transition-opacity",
             !enabled && !selected && "opacity-60 group-hover:opacity-100",
           )}
         >
           <button
             type="button"
-            className="pointer-events-auto absolute inset-0 cursor-pointer rounded-md outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className="pointer-events-auto absolute inset-0 cursor-pointer rounded-xl outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             onClick={onSelect}
             aria-label={gt("Select {provider}", { provider: displayName })}
             aria-pressed={selected}
@@ -1634,6 +1637,7 @@ export function ProviderInstanceCard({
 
       <SettingsSection
         title={gt("Environment")}
+        variant="subcard"
         inert={readOnly || instanceLocks?.wholeEnvironment}
         aria-disabled={readOnly || instanceLocks?.wholeEnvironment || undefined}
         className={readOnly ? "opacity-50 select-none" : undefined}

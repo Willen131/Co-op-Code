@@ -2620,4 +2620,73 @@ describe("EnvironmentThreads", () => {
       expect(yield* Ref.get(harness.lastSubscribeAfterSequence)).toBe(CACHED_SNAPSHOT_SEQUENCE + 4);
     }),
   );
+
+  it.effect("applies multi-event batches with in-batch partial-timeline watermark updates", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness({ completionMarker: true });
+      const occurredAt = DateTime.makeUnsafe("2026-06-20T01:05:00.000Z");
+      const makeCommandEvent = (
+        sequence: number,
+        id: string,
+        ordinal: number,
+        output: string,
+      ): OrchestrationV2ThreadStreamItem => ({
+        kind: "event",
+        sequence,
+        event: {
+          id: EventId.make(`ev-batch-${sequence}`),
+          type: "turn-item.updated",
+          threadId: THREAD_ID,
+          occurredAt,
+          payload: {
+            id: TurnItemId.make(id),
+            threadId: THREAD_ID,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal,
+            status: "completed",
+            title: null,
+            startedAt: occurredAt,
+            completedAt: occurredAt,
+            updatedAt: occurredAt,
+            type: "command_execution",
+            input: "pwd",
+            output,
+            exitCode: 0,
+          },
+        },
+      });
+      yield* Queue.offerAll(harness.inputs, [
+        {
+          ...snapshot(BASE_PROJECTION, 10),
+          hasMoreHistory: true,
+          historyCursor: "cursor-10",
+          latestLocalTurnOrdinal: 20,
+        },
+        makeCommandEvent(11, "batch-hi", 30, "first"),
+        makeCommandEvent(12, "batch-stale", 25, "dropped"),
+        makeCommandEvent(13, "batch-hi", 30, "second"),
+        synchronized(),
+      ]);
+      const live = yield* awaitThreadState(
+        harness.observed,
+        (value) => value.status === "live" && value.sequence === 13,
+      );
+      const projection = Option.getOrThrow(live.data);
+      expect(live.history.latestLocalTurnOrdinal).toBe(30);
+      expect(
+        projection.visibleTurnItems.some(
+          (row) => row.sourceItemId === TurnItemId.make("batch-stale"),
+        ),
+      ).toBe(false);
+      expect(
+        projection.visibleTurnItems.find((row) => row.sourceItemId === TurnItemId.make("batch-hi"))
+          ?.item,
+      ).toMatchObject({ output: "second" });
+    }),
+  );
 });

@@ -1,34 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  parseInlineTokens,
-  parseSkillMarkdownBlocks,
-  stripSkillFrontmatter,
-} from "./skillMarkdown.logic";
-
-describe("stripSkillFrontmatter", () => {
-  it("strips YAML frontmatter with LF and CRLF line endings", () => {
-    const lf = "---\nname: demo\ndescription: test\n---\n\n# Heading\nBody";
-    expect(stripSkillFrontmatter(lf)).toEqual({
-      frontmatter: "name: demo\ndescription: test",
-      body: "# Heading\nBody",
-    });
-
-    const crlf = "---\r\nname: demo\r\n---\r\n\r\nHello";
-    expect(stripSkillFrontmatter(crlf)).toEqual({
-      frontmatter: "name: demo",
-      body: "Hello",
-    });
-  });
-
-  it("returns original content when frontmatter is absent or unclosed", () => {
-    const plain = "# No frontmatter\nParagraph";
-    expect(stripSkillFrontmatter(plain)).toEqual({ frontmatter: null, body: plain });
-
-    const unclosed = "---\nname: broken\n# Still body";
-    expect(stripSkillFrontmatter(unclosed)).toEqual({ frontmatter: null, body: unclosed });
-  });
-});
+import { parseInlineTokens, parseSkillMarkdownBlocks } from "./skillMarkdown.logic";
 
 describe("parseSkillMarkdownBlocks", () => {
   it("parses headings, code blocks, lists, blockquotes, hr, and paragraphs", () => {

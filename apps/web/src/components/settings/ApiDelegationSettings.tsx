@@ -128,7 +128,7 @@ function DelegationModelControl({
           )}
         </div>
         <Button
-          size="sm"
+          size="sm-pill"
           variant="outline"
           disabled={disabled || refreshing}
           aria-busy={refreshing}
@@ -152,7 +152,12 @@ function DelegationModelControl({
         </p>
       ) : null}
       {manual || error || (!loading && models.length === 0) ? (
-        <Button size="sm" variant="ghost" disabled={disabled} onClick={() => setManual(!manual)}>
+        <Button
+          size="sm-pill"
+          variant="ghost"
+          disabled={disabled}
+          onClick={() => setManual(!manual)}
+        >
           {manual ? gt("Choose from the model list") : gt("Enter model ID manually")}
         </Button>
       ) : null}
@@ -226,7 +231,7 @@ function DelegationTargets({
         title={gt("Delegation targets")}
         control={
           <Button
-            size="sm"
+            size="sm-pill"
             variant="outline"
             render={<Link to="/settings/providers" hash="text-generators" />}
           >
@@ -242,7 +247,7 @@ function DelegationTargets({
           control={
             <div className="flex flex-wrap justify-end gap-2">
               <Button
-                size="sm"
+                size="sm-pill"
                 variant="outline"
                 aria-pressed={defaultName === profile.name}
                 disabled={
@@ -257,7 +262,7 @@ function DelegationTargets({
                 {defaultName === profile.name ? gt("Default target") : gt("Set as default")}
               </Button>
               <Button
-                size="sm"
+                size="sm-pill"
                 variant="outline"
                 disabled={disabled}
                 onClick={() => setDraft({ original: profile.name, profile })}
@@ -265,7 +270,7 @@ function DelegationTargets({
                 {gt("Edit")}
               </Button>
               <Button
-                size="sm"
+                size="sm-pill"
                 variant="destructive-outline"
                 disabled={disabled}
                 onClick={() =>
@@ -284,7 +289,7 @@ function DelegationTargets({
         />
       ))}
       {current && draft ? (
-        <>
+        <div className="mx-3 my-2 divide-y divide-hairline rounded-xl bg-subcard sm:mx-4">
           <SettingsRow
             title={gt("Expert profile name")}
             control={
@@ -387,18 +392,27 @@ function DelegationTargets({
             }
           />
           <div className="flex justify-end gap-2 px-4 py-3">
-            <Button size="sm" variant="outline" disabled={disabled} onClick={() => setDraft(null)}>
+            <Button
+              size="sm-pill"
+              variant="outline"
+              disabled={disabled}
+              onClick={() => setDraft(null)}
+            >
               {gt("Cancel")}
             </Button>
-            <Button size="sm" disabled={disabled || !valid} onClick={() => void persistProfile()}>
+            <Button
+              size="sm-pill"
+              disabled={disabled || !valid}
+              onClick={() => void persistProfile()}
+            >
               {gt("Save")}
             </Button>
           </div>
-        </>
+        </div>
       ) : (
         <div className="px-4 py-3">
           <Button
-            size="sm"
+            size="sm-pill"
             variant="outline"
             disabled={
               disabled || !generators.length || profiles.length >= MAX_API_DELEGATION_TARGETS
@@ -488,7 +502,7 @@ function DelegationForm({
             onChange={(event) => setDraft({ ...draft, rule: event.target.value })}
           />
           <Button
-            size="sm"
+            size="sm-pill"
             variant="outline"
             disabled={disabled || draft === null || (current.enabled && !hasTarget)}
             onClick={() => void persist()}
@@ -522,7 +536,10 @@ function DelegationForm({
         }
       >
         {apiDelegation.credentialGuardMode === "off" && (
-          <p role="alert" className="mt-2 text-sm text-destructive">
+          <p
+            role="alert"
+            className="mt-2 rounded-xl bg-error-surface px-3.5 py-2.5 text-sm text-destructive"
+          >
             {gt(
               "Approved attachments can send local .env files or real keys to the external model API. The model cannot request these files or keys on its own.",
             )}
@@ -557,7 +574,7 @@ export function ApiDelegationSettingsPage() {
           settings={settings}
         />
       ) : (
-        <p className="text-sm text-muted-foreground">
+        <p className="rounded-xl bg-subcard px-4 py-3 text-sm text-muted-foreground">
           {gt("Connect an environment to configure API delegation.")}
         </p>
       )}

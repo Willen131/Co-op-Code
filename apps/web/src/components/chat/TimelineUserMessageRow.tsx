@@ -102,7 +102,7 @@ import {
 
 // Drawn inside the media so dark screenshots keep an edge on the dark background.
 const MEDIA_EDGE_CLASS_NAME =
-  "relative after:pointer-events-none after:absolute after:inset-0 after:z-10 after:rounded-[inherit] after:ring-1 after:ring-inset after:ring-black/9 dark:after:ring-white/12";
+  "relative after:pointer-events-none after:absolute after:inset-0 after:z-10 after:rounded-[inherit] after:ring-1 after:ring-inset after:ring-border-strong";
 
 const BUBBLE_CHIP_CLASS_NAME =
   "[&_[data-slot=context-chip]]:[--context-chip-message-ink:var(--context-chip-message)]";
@@ -124,14 +124,14 @@ function UserFileCard({
     gt("File", { $context: "file type badge when the name has no extension" });
   const identity = (
     <>
-      <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-background/60">
+      <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-canvas">
         <PierreEntryIcon pathValue={file.name} kind="file" theme={ctx.resolvedTheme} />
       </span>
       <span className="min-w-0 flex-1">
         <span className="block truncate text-sm font-medium group-hover/file:underline">
           {label}
         </span>
-        <span className="block text-xs text-muted-foreground tabular-nums">
+        <span className="block text-xs text-text-muted tabular-nums">
           {file.downloadable === false ? (
             <T>Sending…</T>
           ) : (
@@ -147,7 +147,7 @@ function UserFileCard({
   return (
     <div
       data-markdown-copy={copyMarkdown}
-      className="flex w-64 max-w-full items-center gap-1 rounded-2xl bg-message py-2 ps-2 pe-1 text-message-foreground"
+      className="flex w-64 max-w-full items-center gap-1 rounded-2xl bg-user-bubble py-2 ps-2 pe-1 text-text-primary"
     >
       {file.downloadable === false ? (
         <>
@@ -328,7 +328,7 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
       ) : null}
       <div
         className={cn(
-          "min-w-0 max-w-[80%] rounded-2xl bg-message text-message-foreground",
+          "min-w-0 max-w-[80%] rounded-2xl bg-user-bubble text-text-primary",
           EDIT_FOCUS_RING_CLASS_NAME,
           BUBBLE_CHIP_CLASS_NAME,
           expanded && "w-full",
@@ -350,7 +350,7 @@ function AutomationMessageRow({ row }: { row: Extract<TimelineRow, { kind: "mess
             ref={revealRef}
             hidden={!expanded}
             className={cn(
-              "px-3 pb-3",
+              "px-4 pb-3",
               expanded ? "pt-1" : "overflow-hidden",
               !ctx.findActive && "max-h-96 overflow-auto",
             )}
@@ -425,14 +425,11 @@ export function FoldedMessageHeader(props: {
       aria-expanded={props.expanded}
       data-scroll-anchor-ignore
       onClick={props.onToggle}
-      className="flex w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-2xl px-3 py-2 text-left text-sm leading-normal focus-visible:outline-2 focus-visible:outline-ring"
+      className="flex w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-2xl px-4 py-2.5 text-left text-sm leading-normal focus-visible:outline-2 focus-visible:outline-ring"
     >
-      <Icon className="size-4 shrink-0 stroke-2 text-muted-foreground" />
+      <Icon className="size-4 shrink-0 stroke-2 text-text-muted" />
       <span
-        className={cn(
-          "shrink-0 text-muted-foreground",
-          props.fitLabel !== true && "max-w-1/2 truncate",
-        )}
+        className={cn("shrink-0 text-text-muted", props.fitLabel !== true && "max-w-1/2 truncate")}
       >
         {props.label}
       </span>
@@ -445,7 +442,7 @@ export function FoldedMessageHeader(props: {
       )}
       <ChevronDownIcon
         className={cn(
-          "size-3.5 shrink-0 text-muted-foreground transition-transform",
+          "size-3.5 shrink-0 text-text-muted transition-transform",
           props.expanded && "rotate-180",
         )}
       />
@@ -744,7 +741,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
               : collage
                 ? cn(
                     MEDIA_EDGE_CLASS_NAME,
-                    "w-80 max-w-full gap-px overflow-hidden rounded-2xl bg-black/9 dark:bg-white/12",
+                    "w-80 max-w-full gap-px overflow-hidden rounded-2xl bg-track",
                     mediaCornerClassName,
                     regularImages.length === 2
                       ? "auto-rows-[12rem] grid-cols-2"
@@ -945,15 +942,15 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
       ) : null}
       <div
         className={cn(
-          "relative min-w-0 max-w-[80%] rounded-2xl text-message-foreground",
+          "relative min-w-0 max-w-[80%] rounded-2xl text-text-primary",
           EDIT_FOCUS_RING_CLASS_NAME,
           (mediaAboveText || row.groupedWithPrevious) && "rounded-tr-md",
           row.groupedWithNext && "rounded-br-md",
           BUBBLE_CHIP_CLASS_NAME,
           userMessage.attribution === "guest"
             ? guestBubbleClassName(false)
-            : !mediaOnly && !fileCardsOnly && !audioOnly && "bg-message",
-          !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "p-3",
+            : !mediaOnly && !fileCardsOnly && !audioOnly && "bg-user-bubble",
+          !folded && !mediaOnly && !fileCardsOnly && !audioOnly && "px-4 py-3",
           folded && expanded && "w-full",
         )}
         data-user-message-bubble=""
@@ -985,7 +982,7 @@ function UserTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "message" 
             hidden={folded && !expanded}
             dir={markdownProseDirection(resolvedContext.text)}
             className={cn(
-              folded && "px-3 pb-3",
+              folded && "px-4 pb-3",
               folded && (expanded ? "pt-1" : "overflow-hidden"),
               folded && !ctx.findActive && "max-h-96 overflow-auto",
             )}

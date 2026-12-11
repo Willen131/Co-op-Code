@@ -3005,7 +3005,7 @@ function OpenCommandPaletteDialog(props: {
               startAddon: (
                 <button
                   type="button"
-                  className="flex cursor-pointer items-center"
+                  className="flex cursor-pointer items-center rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-track hover:text-foreground"
                   aria-label={gt("Back")}
                   onClick={popView}
                 >
@@ -3057,11 +3057,17 @@ function OpenCommandPaletteDialog(props: {
         />
       ) : null}
       {browseAccessError ? (
-        <div role="alert" className="px-4 py-3 text-sm text-muted-foreground">
+        <div
+          role="alert"
+          className="mx-2 my-1.5 rounded-xl bg-subcard px-3.5 py-2.5 text-sm text-muted-foreground"
+        >
           {browseAccessError}
         </div>
       ) : isBrowsePending && browseResult === null ? (
-        <div role="status" className="px-4 py-3 text-sm text-muted-foreground">
+        <div
+          role="status"
+          className="mx-2 my-1.5 rounded-xl bg-subcard px-3.5 py-2.5 text-sm text-muted-foreground"
+        >
           <T>Loading folders...</T>
         </div>
       ) : null}

@@ -9,6 +9,7 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RunId,
   ThreadId,
   TurnItemId,
 } from "@coop-code/contracts";
@@ -409,4 +410,99 @@ it.effect("keeps an anchor that a row appended during the pass borrows from", ()
       );
     }),
   ).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "purges deleted thread content in 50-row batches while keeping tombstone and run-fork sources",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = yield* DateTime.now;
+      const sourceId = ThreadId.make("thread:purge-source");
+      const forkId = ThreadId.make("thread:purge-fork");
+      const sourceThread = makeThread(sourceId, now);
+      const forkThread = {
+        ...makeThread(forkId, now),
+        lineage: {
+          parentThreadId: sourceId,
+          relationshipToParent: "fork" as const,
+          rootThreadId: sourceId,
+        },
+        forkedFrom: {
+          type: "run" as const,
+          threadId: sourceId,
+          runId: RunId.make("run:purge-src"),
+        },
+      };
+
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* sink.write({
+        events: [
+          { ...threadCreated(sourceThread, now), id: EventId.make("event:purge-source:created") },
+          ...Array.from({ length: 65 }, (_, index): OrchestrationV2DomainEvent => ({
+            id: EventId.make(`event:purge-source:item:${index}`),
+            type: "turn-item.updated",
+            threadId: sourceId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`turn-item:purge-source:${index}`),
+              type: "command_execution",
+              threadId: sourceId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: index + 1,
+              status: "completed",
+              title: `Command ${index}`,
+              input: `echo ${index}`,
+              output: `out ${index}`,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          })),
+          { ...threadCreated(forkThread, now), id: EventId.make("event:purge-fork:created") },
+        ],
+      });
+      // Mark source deleted in projection while its content rows remain unpurged.
+      yield* projections.apply({
+        id: EventId.make("event:purge-source:deleted"),
+        type: "thread.deleted",
+        threadId: sourceId,
+        occurredAt: now,
+        payload: { ...sourceThread, deletedAt: now, updatedAt: now },
+      });
+
+      // Live run-fork keeps its deleted source's content intact.
+      assert.equal(yield* maintenance.purgeDeletedThread(sourceId), 0);
+      const [beforeForkDelete] = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM orchestration_v2_projection_turn_items WHERE thread_id = ${sourceId}
+    `;
+      assert.equal(beforeForkDelete?.count, 65);
+
+      // Deleting the fork releases both the fork and the deleted source across multiple 50-row batches.
+      yield* projections.apply({
+        id: EventId.make("event:purge-fork:deleted"),
+        type: "thread.deleted",
+        threadId: forkId,
+        occurredAt: now,
+        payload: { ...forkThread, deletedAt: now, updatedAt: now },
+      });
+      const purged = yield* maintenance.purgeDeletedThread(forkId);
+      assert.isAbove(purged, 65);
+
+      const [afterPurge] = yield* sql<{ readonly count: number }>`
+      SELECT COUNT(*) AS count FROM orchestration_v2_projection_turn_items WHERE thread_id = ${sourceId}
+    `;
+      assert.equal(afterPurge?.count, 0);
+      const [tombstone] = yield* sql<{ readonly title: string }>`
+      SELECT title FROM orchestration_v2_projection_threads WHERE thread_id = ${sourceId}
+    `;
+      assert.equal(tombstone?.title, ProjectionMaintenance.DELETED_THREAD_TITLE);
+    }).pipe(Effect.provide(layerTest)),
 );

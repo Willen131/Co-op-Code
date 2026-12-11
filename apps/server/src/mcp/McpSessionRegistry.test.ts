@@ -237,6 +237,33 @@ it.effect("only a trusted touch restores an expired token with its original scop
   }),
 );
 
+it.effect("drops long-expired records when a new token is issued", () =>
+  Effect.gen(function* () {
+    let timestamp = 1_000;
+    const registry = yield* makeRegistry(() => timestamp);
+    const threadId = ThreadId.make("thread-abandoned");
+    const issued = yield* registry.issue({
+      threadId,
+      providerInstanceId: ProviderInstanceId.make("claude"),
+    });
+    const token = issued.config.authorizationHeader.replace(/^Bearer\s+/, "");
+    timestamp += 101;
+    expect(yield* registry.resolve(token)).toBeUndefined();
+    // Still refreshable inside seven windows.
+    yield* registry.touch(threadId);
+    expect(yield* registry.resolve(token)).toBeDefined();
+    timestamp += 101;
+    expect(yield* registry.resolve(token)).toBeUndefined();
+    timestamp += 800;
+    yield* registry.issue({
+      threadId: ThreadId.make("thread-next"),
+      providerInstanceId: ProviderInstanceId.make("claude"),
+    });
+    yield* registry.touch(threadId);
+    expect(yield* registry.resolve(token)).toBeUndefined();
+  }),
+);
+
 it.effect.each(["provider-session", "thread", "all"] as const)(
   "never restores an expired token after %s revocation",
   (revocation) =>

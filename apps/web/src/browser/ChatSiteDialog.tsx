@@ -53,12 +53,12 @@ export function ChatSiteDialog({
             <DialogTitle>{site.id ? gt("Edit AI site") : gt("Add AI site")}</DialogTitle>
           </DialogHeader>
           <DialogPanel>
-            <div className="grid gap-4">
-              <label className="grid gap-1.5 text-sm">
+            <div className="grid gap-4 py-1">
+              <label className="grid gap-1.5 text-xs font-medium text-text-secondary">
                 {gt("Name")}
                 <Input value={name} onChange={(event) => setName(event.currentTarget.value)} />
               </label>
-              <label className="grid gap-1.5 text-sm">
+              <label className="grid gap-1.5 text-xs font-medium text-text-secondary">
                 {gt("URL")}
                 <Input
                   value={address}
@@ -71,17 +71,19 @@ export function ChatSiteDialog({
                 />
               </label>
               {error && (
-                <p role="alert" className="text-sm text-destructive">
+                <p role="alert" className="text-xs text-destructive">
                   {gt("Invalid URL")}
                 </p>
               )}
             </div>
           </DialogPanel>
-          <DialogFooter>
+          <DialogFooter variant="bare">
             {site.id && (
               <Button
                 type="button"
-                variant="outline"
+                variant="ghost-destructive"
+                size="sm-pill"
+                className="sm:me-auto"
                 onClick={() => {
                   onDelete(site.id);
                   onClose();
@@ -90,10 +92,12 @@ export function ChatSiteDialog({
                 {gt("Delete")}
               </Button>
             )}
-            <Button type="button" variant="outline" onClick={onClose}>
+            <Button type="button" variant="outline" size="sm-pill" onClick={onClose}>
               {gt("Cancel")}
             </Button>
-            <Button type="submit">{gt("Save")}</Button>
+            <Button type="submit" size="sm-pill">
+              {gt("Save")}
+            </Button>
           </DialogFooter>
         </form>
       </DialogPopup>

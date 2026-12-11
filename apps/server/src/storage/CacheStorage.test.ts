@@ -91,4 +91,33 @@ describe("CacheStorage", () => {
       expect(yield* fs.readFileString(protectedFile)).toBe("protected");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect("measures scratchSessions recursively and refuses to clear it", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "cache-settings-" });
+      const scratchRoot = path.join(baseDir, "scratch");
+      const sessionDir = path.join(scratchRoot, "2026-06-10-notes-thread1");
+      const noteFile = path.join(sessionDir, "notes.md");
+      yield* fs.makeDirectory(sessionDir, { recursive: true });
+      yield* fs.writeFileString(noteFile, "hello world");
+
+      const service = yield* CacheStorage.CacheStorage.pipe(
+        Effect.provide(
+          CacheStorage.layer.pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), baseDir))),
+        ),
+      );
+      expect(yield* service.list).toContainEqual({
+        id: "scratchSessions",
+        directory: scratchRoot,
+        bytes: 11,
+        directoryAvailable: true,
+      });
+      expect(yield* service.clear("scratchSessions").pipe(Effect.flip)).toMatchObject({
+        _tag: "CacheStorageError",
+      });
+      expect(yield* fs.readFileString(noteFile)).toBe("hello world");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });

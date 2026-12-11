@@ -9,12 +9,12 @@ import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
 import { useEnvironments, type EnvironmentPresentation } from "../../state/environments";
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { ProjectFavicon } from "../ProjectFavicon";
+import { useVirtualizedCombobox, VirtualizedComboboxList } from "../VirtualizedComboboxList";
 import { Button } from "../ui/button";
 import {
   Combobox,
   ComboboxEmpty,
   ComboboxItem,
-  ComboboxList,
   ComboboxPopup,
   ComboboxSearchInput,
   ComboboxTrigger,
@@ -200,6 +200,8 @@ function ScopeMenu({
   onChange: (next: string) => void;
 }) {
   const [query, setQuery] = useState("");
+  const [open, setOpen] = useState(false);
+  const combobox = useVirtualizedCombobox();
   const Trigger = options.length > 6 ? ComboboxTrigger : MenuTrigger;
   const trigger = (
     <Trigger
@@ -222,20 +224,31 @@ function ScopeMenu({
     const filteredItems = choices.filter((option) =>
       `${option.label} ${option.secondary ?? ""} ${option.value}`.toLowerCase().includes(needle),
     );
+    const choiceByValue = new Map(choices.map((option) => [option.value, option] as const));
+    const filteredValues = filteredItems.map((option) => option.value);
+    const initialSelectedIndex = filteredValues.indexOf(value);
     return (
-      <Combobox
-        items={choices}
-        filteredItems={filteredItems}
+      <Combobox<string>
+        items={choices.map((option) => option.value)}
+        filteredItems={filteredValues}
         filter={null}
         autoHighlight
-        itemToStringLabel={(option) => option.label}
-        isItemEqualToValue={(a, b) => a.value === b.value}
-        value={choices.find((option) => option.value === value) ?? null}
-        onOpenChange={(open) => {
-          if (!open) setQuery("");
+        virtualized
+        itemToStringLabel={(optionValue) => choiceByValue.get(optionValue)?.label ?? optionValue}
+        value={choiceByValue.has(value) ? value : null}
+        open={open}
+        onOpenChange={(nextOpen) => {
+          setOpen(nextOpen);
+          if (!nextOpen) {
+            combobox.clearHighlight();
+            setQuery("");
+          }
         }}
-        onValueChange={(option) => {
-          if (option) onChange(option.value);
+        onItemHighlighted={(highlightedValue, eventDetails) =>
+          combobox.onItemHighlighted(open, highlightedValue, eventDetails)
+        }
+        onValueChange={(next) => {
+          if (next) onChange(next);
         }}
       >
         {trigger}
@@ -249,16 +262,25 @@ function ScopeMenu({
           <ComboboxEmpty>
             <T>No matches found.</T>
           </ComboboxEmpty>
-          <ComboboxList>
-            {(option: ScopeOption) => (
-              <ComboboxItem key={option.value} value={option}>
-                <ScopeOptionLabel option={option} />
-                {option.value === value ? (
-                  <CheckIcon aria-hidden className="size-3.5 shrink-0" />
-                ) : null}
-              </ComboboxItem>
-            )}
-          </ComboboxList>
+          <VirtualizedComboboxList
+            items={filteredValues}
+            controller={combobox}
+            initialSelectedIndex={initialSelectedIndex}
+            searchQuery={query}
+            estimatedItemSize={36}
+            renderItem={(optionValue, index) => {
+              const option = choiceByValue.get(optionValue);
+              if (!option) return null;
+              return (
+                <ComboboxItem key={option.value} index={index} value={option.value}>
+                  <ScopeOptionLabel option={option} />
+                  {option.value === value ? (
+                    <CheckIcon aria-hidden className="size-3.5 shrink-0" />
+                  ) : null}
+                </ComboboxItem>
+              );
+            }}
+          />
         </ComboboxPopup>
       </Combobox>
     );

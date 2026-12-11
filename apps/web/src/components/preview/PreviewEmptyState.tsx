@@ -4,7 +4,6 @@ import { parseUrl } from "@coop-code/shared/url";
 import { Globe, History, RadioTower } from "lucide-react";
 
 import type { BrowserHistoryEntry } from "~/browserHistoryStore";
-import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "~/components/ui/empty";
 import { DiscoveryList } from "../ui/discovery-list";
 
 import { PreviewLocalServerCard } from "./PreviewLocalServerCard";
@@ -36,31 +35,33 @@ export function PreviewEmptyState({
 
   if (servers.length === 0 && recents.length === 0) {
     return (
-      <Empty>
-        <EmptyMedia variant="icon">
-          <Globe className="size-4.5 text-muted-foreground" />
-        </EmptyMedia>
-        <EmptyTitle>
-          <T>No preview yet</T>
-        </EmptyTitle>
-        <EmptyDescription>
-          <T>
-            Type a URL above, or run a dev script. Local servers this thread starts will show up
-            here automatically.
-          </T>
-        </EmptyDescription>
-      </Empty>
+      <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-canvas px-6 py-10 text-center">
+        <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl bg-subcard px-8 py-7">
+          <span className="flex size-10 items-center justify-center rounded-full border border-hairline bg-canvas text-text-secondary">
+            <Globe className="size-4.5" strokeWidth={1.75} />
+          </span>
+          <h2 className="font-medium text-base text-text-primary">
+            <T>No preview yet</T>
+          </h2>
+          <p className="text-sm leading-relaxed text-text-muted">
+            <T>
+              Type a URL above, or run a dev script. Local servers this thread starts will show up
+              here automatically.
+            </T>
+          </p>
+        </div>
+      </div>
     );
   }
 
   return (
-    <div className="scrollbar-gutter-both flex h-full min-h-0 overflow-y-auto px-5 py-8">
-      <div className="mx-auto flex w-full max-w-xl flex-col gap-6">
+    <div className="scrollbar-gutter-both flex h-full min-h-0 overflow-y-auto bg-canvas px-5 py-8">
+      <div className="mx-auto flex w-full max-w-xl flex-col gap-5">
         {recents.length > 0 ? (
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 text-sm text-muted-foreground">
-              <History className="size-4 shrink-0" />
-              <h2 className="font-medium">
+          <div className="flex flex-col gap-3 rounded-2xl bg-subcard p-3.5">
+            <div className="flex items-center gap-2 px-1 text-xs font-medium tracking-wide text-text-muted">
+              <History className="size-3.5 shrink-0" />
+              <h2>
                 <T>Recently used</T>
               </h2>
             </div>
@@ -78,10 +79,10 @@ export function PreviewEmptyState({
           </div>
         ) : null}
         {servers.length > 0 ? (
-          <div className="flex flex-col gap-3">
-            <div className="flex items-center gap-2 text-sm text-muted-foreground">
-              <RadioTower className="size-4 shrink-0" />
-              <h2 className="font-medium">
+          <div className="flex flex-col gap-3 rounded-2xl bg-subcard p-3.5">
+            <div className="flex items-center gap-2 px-1 text-xs font-medium tracking-wide text-text-muted">
+              <RadioTower className="size-3.5 shrink-0" />
+              <h2>
                 <T>Local servers</T>
               </h2>
             </div>
@@ -95,7 +96,7 @@ export function PreviewEmptyState({
                 />
               ))}
             </DiscoveryList>
-            <p className="px-1 text-xs text-muted-foreground">
+            <p className="px-1 text-xs text-text-muted">
               <T>Select a live local server to open it in this browser tab.</T>
             </p>
           </div>

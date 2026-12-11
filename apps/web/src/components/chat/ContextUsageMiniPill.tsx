@@ -1,8 +1,8 @@
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
-export const CONTEXT_USAGE_COLOR_NORMAL = "#3b82f6";
-export const CONTEXT_USAGE_COLOR_WARNING = "#f59e0b";
-export const CONTEXT_USAGE_COLOR_CRITICAL = "#ef4444";
+export const CONTEXT_USAGE_COLOR_NORMAL = "var(--emerald-accent)";
+export const CONTEXT_USAGE_COLOR_WARNING = "var(--warning)";
+export const CONTEXT_USAGE_COLOR_CRITICAL = "var(--error)";
 
 export interface ContextUsagePillModel {
   readonly hasRatio: boolean;
@@ -86,11 +86,11 @@ export function ContextUsageMiniPill({
   return (
     <Tooltip>
       <TooltipTrigger render={<span className="inline-flex shrink-0 items-center gap-2" />}>
-        <span className="text-xs tabular-nums text-muted-foreground">{model.label}</span>
+        <span className="text-xs tabular-nums text-text-muted">{model.label}</span>
         {model.hasRatio ? (
           <span
             aria-hidden="true"
-            className="flex h-[11px] w-[30px] items-center overflow-hidden rounded-full bg-foreground/15 p-0.5"
+            className="flex h-[11px] w-[30px] items-center overflow-hidden rounded-full bg-track p-0.5"
           >
             {model.fillMinWidthPx > 0 ? (
               <span

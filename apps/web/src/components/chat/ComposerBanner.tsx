@@ -9,30 +9,12 @@ import { ScrollArea } from "../ui/scroll-area";
 
 export type ComposerBannerVariant = "default" | "error" | "info" | "success" | "warning";
 
-const surfaceColors = cn(
-  "[--chat-composer-attached-surface:var(--chat-composer-glass-surface,var(--card))]",
-  "dark:[--chat-composer-attached-surface:var(--chat-composer-glass-surface,var(--surface-raised))]",
-  "[html[data-theme-id]_&]:[--chat-composer-attached-surface:var(--app-theme-surface-raised)]",
-);
-
-const neutralOutline = cn(
-  "[--chat-composer-attached-outline:var(--chat-composer-outline,color-mix(in_srgb,var(--contrast-foreground)_8%,transparent))]",
-  "dark:[--chat-composer-attached-outline:var(--chat-composer-outline,color-mix(in_srgb,var(--color-white)_5%,transparent))]",
-  "[html[data-theme-id]_&]:[--chat-composer-attached-outline:var(--chat-composer-outline,var(--app-theme-toolbar-border))]",
-  "dark:[html[data-theme-id]:not([data-theme-id=coop-chat])_&]:[--chat-composer-attached-outline:var(--chat-composer-outline,color-mix(in_srgb,var(--app-theme-input)_30%,var(--background)))]",
-  "dark:[html[data-theme-id=coop-chat]_&]:[--chat-composer-attached-outline:#241e28]",
-);
-
-const errorColors =
-  "[--chat-composer-attached-outline:color-mix(in_srgb,var(--error)_32%,transparent)] [--chat-composer-attached-tint:color-mix(in_srgb,var(--error)_8%,transparent)]";
-
-const variantColors: Record<ComposerBannerVariant, string> = {
-  default: neutralOutline,
-  error: errorColors,
-  info: neutralOutline,
-  success: neutralOutline,
-  warning:
-    "[--chat-composer-attached-outline:color-mix(in_srgb,var(--warning)_28%,transparent)] [--chat-composer-attached-tint:color-mix(in_srgb,var(--warning)_8%,transparent)]",
+const variantSurfaceClasses: Record<ComposerBannerVariant, string> = {
+  default: "before:border-hairline before:bg-subcard",
+  info: "before:border-hairline before:bg-subcard",
+  success: "before:border-accent-border before:bg-accent-soft",
+  warning: "before:border-warning/30 before:bg-warning-surface",
+  error: "before:border-error/30 before:bg-error-surface",
 };
 
 /**
@@ -53,19 +35,13 @@ function Surface({
       data-composer-banner-surface={detached ? "detached" : "attached"}
       data-variant={variant}
       className={cn(
-        surfaceColors,
-        "relative isolate border-0 bg-transparent shadow-none [--chat-composer-attached-tint:transparent]",
-        variantColors[variant],
+        "relative isolate border-0 bg-transparent shadow-none",
         detached
-          ? "[--chat-composer-attachment-overlap:0px] before:rounded-2xl"
-          : // Bleed the mask 1px past the seam to cover Chromium's fractional-pixel backdrop loss.
-            "[--chat-composer-attachment-overlap:calc(1rem+1px)] before:rounded-t-2xl before:mask-t-from-transparent before:mask-t-from-4 before:mask-t-to-black before:mask-t-to-4",
-        "before:pointer-events-none before:absolute before:inset-0 before:-z-1 before:border before:border-(--chat-composer-attached-outline)",
-        "before:bg-(--chat-composer-attached-surface)/(--glass-opacity) before:bg-linear-to-b before:from-(--chat-composer-attached-tint) before:to-(--chat-composer-attached-tint) before:backdrop-blur-(--glass-blur) before:backdrop-saturate-(--glass-saturation)",
-        "before:shadow-composer dark:before:shadow-composer-dark",
-        !detached &&
-          "dark:supports-[(backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px))]:before:bg-composer-seam-above",
-        "not-supports-[((backdrop-filter:blur(1px))_or_(-webkit-backdrop-filter:blur(1px)))]:before:bg-(--chat-composer-attached-surface)",
+          ? "[--chat-composer-attachment-overlap:0px] before:rounded-2xl before:border-border-strong before:bg-card"
+          : "[--chat-composer-attachment-overlap:calc(1rem+1px)] before:rounded-t-2xl",
+        "before:pointer-events-none before:absolute before:inset-0 before:-z-1 before:border",
+        !detached && variantSurfaceClasses[variant],
+        detached && variant !== "default" && variant !== "info" && variantSurfaceClasses[variant],
         className,
       )}
       {...props}

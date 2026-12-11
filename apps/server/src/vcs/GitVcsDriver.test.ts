@@ -579,24 +579,24 @@ it.effect.each([
   },
   {
     name: "it was rewritten at the same size",
-    reuses: false,
+    reuses: true,
     change: ({ write }: UntrackedBlobChange) =>
       write("nested/large.txt", "LINE\r\n".repeat(3 * 1024 * 1024)),
   },
   {
     name: "it became ignored",
-    reuses: false,
+    reuses: true,
     change: ({ write }: UntrackedBlobChange) => write(".gitignore", "nested/\n"),
   },
   {
     name: "HEAD now tracks it",
-    reuses: false,
+    reuses: true,
     change: ({ git }: UntrackedBlobChange) =>
       git(["add", "nested/large.txt"]).pipe(Effect.andThen(git(["commit", "-m", "track"]))),
   },
   {
     name: "its directory became a repository",
-    reuses: false,
+    reuses: true,
     change: ({ git }: UntrackedBlobChange) =>
       git(["init", "nested"]).pipe(
         Effect.andThen(
@@ -624,12 +624,16 @@ it.effect.each([
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const liveProcess = yield* VcsProcess.VcsProcess;
-      let reused = 0;
+      let rebuilt = 0;
       let afterPublish: Effect.Effect<void> = Effect.void;
       const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
         Effect.provideService(VcsProcess.VcsProcess, {
           run: (input) => {
-            if (input.args.includes("core.ignorestat=true")) reused++;
+            if (
+              input.operation === VcsProcess.CHECKPOINT_CAPTURE_OPERATION &&
+              input.args.includes("read-tree")
+            )
+              rebuilt++;
             // Only a capture whose staging took real time looks for files to remember.
             if (input.args.includes("add"))
               return liveProcess.run(input).pipe(Effect.tap(() => TestClock.adjust("1 second")));
@@ -655,13 +659,14 @@ it.effect.each([
       if (during !== undefined) afterPublish = during({ git, write, checkpointRef });
       yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
       afterPublish = Effect.void;
+      rebuilt = 0;
 
       yield* change({ git, write, checkpointRef });
       yield* driver.checkpoints.captureCheckpoint({ cwd, checkpointRef });
       const freshRef = CheckpointRef.make("refs/coop/checkpoints/fresh");
       yield* fresh.checkpoints.captureCheckpoint({ cwd, checkpointRef: freshRef });
 
-      assert.strictEqual(reused, reuses ? 1 : 0);
+      assert.strictEqual(rebuilt === 0, reuses);
       assert.strictEqual(
         (yield* git(["rev-parse", `${checkpointRef}^{tree}`])).stdout,
         (yield* git(["rev-parse", `${freshRef}^{tree}`])).stdout,
@@ -2546,4 +2551,38 @@ it.effect("git metrics count fsync fallback and transient retry subprocesses sep
     Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     Effect.provideService(Metric.MetricRegistry, new Map()),
   ),
+);
+
+it.effect(
+  "GitVcsDriver hardens gitCommand with core.fsmonitor=false and protocol.ext.allow=never",
+  () =>
+    Effect.gen(function* () {
+      const captured: Array<ReadonlyArray<string>> = [];
+      const process = yield* VcsProcess.make.pipe(
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: (input) => {
+            captured.push(input.args);
+            return Effect.succeed({
+              code: ChildProcessSpawner.ExitCode(0),
+              stdout: "ok\n",
+              stderr: "",
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            });
+          },
+        }),
+      );
+      const driver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+        Effect.provideService(VcsProcess.VcsProcess, process),
+      );
+
+      yield* driver.execute({ operation: "test.hardened", cwd: "/repo", args: ["status"] });
+
+      assert.deepStrictEqual(captured, [
+        ["-C", "/repo", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "status"],
+      ]);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

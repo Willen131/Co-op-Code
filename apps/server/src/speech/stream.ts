@@ -93,35 +93,56 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
   );
 });
 
-export const speechStreamRouteLayer = Layer.unwrap(
-  Effect.gen(function* () {
-    const auth = yield* EnvironmentAuth.EnvironmentAuth;
-    const speech = yield* SpeechService.SpeechService;
-    const sessions = yield* SessionStore.SessionStore;
-    const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
-    return HttpRouter.add(
-      "GET",
-      SPEECH_STREAM_PATH,
-      Effect.gen(function* () {
-        const request = yield* HttpServerRequest.HttpServerRequest;
-        const session = yield* auth
-          .authenticateWebSocketUpgrade(request, "media")
-          .pipe(Effect.result);
-        if (session._tag === "Failure") return HttpServerResponse.empty({ status: 401 });
-        if (!session.success.scopes.includes(AuthOrchestrationOperateScope))
-          return HttpServerResponse.empty({ status: 403 });
-        const socket = yield* request.upgrade;
-        const closed =
-          isMobileTransport(request.headers) && Option.isSome(mobile)
-            ? mobile.value.awaitDisabled
-            : Effect.never;
-        const invalidated = Effect.raceFirst(
-          sessions.awaitInvalidation(session.success.sessionId).pipe(Effect.ignore),
-          closed,
-        );
-        yield* Effect.raceFirst(runSpeechSocket(socket, speech).pipe(Effect.scoped), invalidated);
-        return HttpServerResponse.empty();
-      }),
-    );
-  }),
-);
+export const MAX_CONCURRENT_SPEECH_STREAMS = 16;
+
+export const makeSpeechStreamRouteLayer = (maxConcurrentStreams = MAX_CONCURRENT_SPEECH_STREAMS) =>
+  Layer.unwrap(
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const speech = yield* SpeechService.SpeechService;
+      const sessions = yield* SessionStore.SessionStore;
+      const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
+      let activeStreams = 0;
+      return HttpRouter.add(
+        "GET",
+        SPEECH_STREAM_PATH,
+        Effect.gen(function* () {
+          const request = yield* HttpServerRequest.HttpServerRequest;
+          const session = yield* auth
+            .authenticateWebSocketUpgrade(request, "media")
+            .pipe(Effect.result);
+          if (session._tag === "Failure") return HttpServerResponse.empty({ status: 401 });
+          if (!session.success.scopes.includes(AuthOrchestrationOperateScope))
+            return HttpServerResponse.empty({ status: 403 });
+          if (activeStreams >= maxConcurrentStreams) {
+            return HttpServerResponse.empty({ status: 429 });
+          }
+          activeStreams += 1;
+          return yield* Effect.gen(function* () {
+            const socket = yield* request.upgrade;
+            const closed =
+              isMobileTransport(request.headers) && Option.isSome(mobile)
+                ? mobile.value.awaitDisabled
+                : Effect.never;
+            const invalidated = Effect.raceFirst(
+              sessions.awaitInvalidation(session.success.sessionId).pipe(Effect.ignore),
+              closed,
+            );
+            yield* Effect.raceFirst(
+              runSpeechSocket(socket, speech).pipe(Effect.scoped),
+              invalidated,
+            );
+            return HttpServerResponse.empty();
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                activeStreams = Math.max(0, activeStreams - 1);
+              }),
+            ),
+          );
+        }),
+      );
+    }),
+  );
+
+export const speechStreamRouteLayer = makeSpeechStreamRouteLayer();

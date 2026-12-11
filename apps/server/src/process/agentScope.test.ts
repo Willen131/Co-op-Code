@@ -18,7 +18,13 @@ import * as ServerConfig from "../config.ts";
 import { makeCodexAppServerSpawnCommand } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProviderProcesses from "./providerProcesses.ts";
-import { classifyScope, make, ownedAgentSlice, type ScopeState } from "./agentScope.ts";
+import {
+  classifyScope,
+  make,
+  makeWindows,
+  ownedAgentSlice,
+  type ScopeState,
+} from "./agentScope.ts";
 
 const GiB = 1024 ** 3;
 const memory = vi.hoisted(() => ({ total: 16 * 1024 ** 3, swapKb: 2 * 1024 ** 2 }));
@@ -486,5 +492,30 @@ describe("AgentScope service", () => {
         expect(calls.filter(([, verb]) => verb === "stop")).toEqual([]);
       }),
     ),
+  );
+});
+
+describe("AgentScope Windows", () => {
+  it.effect("wraps, holds, and terminates Windows job objects via makeWindows", () =>
+    Effect.gen(function* () {
+      const heldPids: Array<number> = [];
+      let terminated = 0;
+      const scope = makeWindows((pid) => {
+        heldPids.push(pid);
+        return () => {
+          terminated += 1;
+        };
+      });
+      const wrapped = yield* scope.wrap({ command: "codex.cmd", args: ["--help"], name: "codex" });
+      expect(wrapped.command).toBe("codex.cmd");
+      expect(wrapped.args).toEqual(["--help"]);
+      expect(wrapped.unit).toMatch(/^coop-codex-[0-9a-f]{8}\.job$/);
+      yield* scope.hold(wrapped.unit!, 1234);
+      yield* scope.hold(wrapped.unit!, 5678);
+      expect(heldPids).toEqual([1234]);
+      yield* scope.stop(wrapped.unit!);
+      yield* scope.stop(wrapped.unit!);
+      expect(terminated).toBe(1);
+    }),
   );
 });

@@ -566,4 +566,101 @@ describe("threadHistoryMerge", () => {
     );
     expect(hidden?.visibleTurnItems.map((entry) => String(entry.sourceItemId))).toEqual(["item-5"]);
   });
+
+  it("hoists visibility checks across hidden, rolled-back, active request, and forked older rows", () => {
+    const activeRunId = "run-active" as never;
+    const rolledBackRunId = "run-rolled-back" as never;
+    let runStatusReads = 0;
+    const runs = [
+      ...Array.from({ length: 20 }, (_, index) => ({
+        ...v2Projection.runs[0]!,
+        id: `run-filler-${index}` as never,
+        get status() {
+          runStatusReads += 1;
+          return "completed" as const;
+        },
+      })),
+      {
+        ...v2Projection.runs[0]!,
+        id: activeRunId,
+        get status() {
+          runStatusReads += 1;
+          return "completed" as const;
+        },
+      },
+      {
+        ...v2Projection.runs[0]!,
+        id: rolledBackRunId,
+        get status() {
+          runStatusReads += 1;
+          return "rolled_back" as const;
+        },
+      },
+    ];
+    const hiddenMessage = { ...row(1).item, id: "item-hidden-msg" as never, runId: activeRunId };
+    const visibleRequests = Array.from({ length: 6 }, (_, index) => ({
+      ...row(index + 2).item,
+      id: `item-req-ok-${index}` as never,
+      runId: activeRunId,
+      type: "run_interrupt_request" as const,
+      reason: "stop" as const,
+    }));
+    const rolledBackRequests = Array.from({ length: 4 }, (_, index) => ({
+      ...row(index + 8).item,
+      id: `item-req-rb-${index}` as never,
+      runId: rolledBackRunId,
+      type: "approval_request" as const,
+      requestId: `req-rb-${index}` as never,
+      kind: "command" as const,
+      title: "Approve",
+      summary: null,
+      decision: null,
+    }));
+    const inheritedRow: OrchestrationV2ProjectedTurnItem = {
+      ...row(0),
+      visibility: "inherited",
+      sourceThreadId: "fork-parent-thread" as never,
+      sourceItemId: "item-fork-inherited" as never,
+      item: {
+        ...row(0).item,
+        id: "item-fork-inherited" as never,
+        threadId: "fork-parent-thread" as never,
+      },
+    };
+    const visibleTail = row(20);
+    const initial = {
+      ...v2Projection,
+      runs: runs as never,
+      turnItems: [
+        hiddenMessage,
+        ...visibleRequests,
+        ...rolledBackRequests,
+        visibleTail.item,
+      ] as never,
+      visibleTurnItems: [visibleTail],
+    };
+    const olderPage: OrchestrationV2ProjectedTurnItem[] = [
+      inheritedRow,
+      { ...row(1), sourceItemId: hiddenMessage.id, item: hiddenMessage },
+      ...visibleRequests.map((item, idx) => ({
+        ...row(idx + 2),
+        sourceItemId: item.id,
+        item: item as never,
+      })),
+      ...rolledBackRequests.map((item, idx) => ({
+        ...row(idx + 8),
+        sourceItemId: item.id,
+        item: item as never,
+      })),
+    ];
+
+    const merged = mergeOlderHistoryIntoProjection(initial, olderPage);
+    expect(merged.visibleTurnItems.map((entry) => String(entry.sourceItemId))).toEqual([
+      "item-fork-inherited",
+      ...visibleRequests.map((item) => String(item.id)),
+      "item-20",
+    ]);
+    // Visibility index scans runs once rather than once per older request row (10 rows * 22 runs = 220).
+    expect(runStatusReads).toBeLessThanOrEqual(runs.length * 3);
+  });
 });

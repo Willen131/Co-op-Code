@@ -68,6 +68,7 @@ import {
   useState,
 } from "react";
 import { BackgroundThreadContext } from "./backgroundThread";
+import { useOwnerWindow } from "../../lib/ownerWindow";
 import { isInSideChatPane } from "../../lib/sideChatPane";
 import { useStableCallback } from "../../hooks/useStableCallback";
 
@@ -152,6 +153,7 @@ export function useComposerStash(input: {
   const setComposerDraftEnvironmentContexts = useComposerDraftStore(
     (store) => store.setEnvironmentContexts,
   );
+  const ownerWindow = useOwnerWindow();
   const [isStashMenuOpen, setIsStashMenuOpen] = useState(false);
   // Each stash bumps the key; the badge replays its one-shot pulse animation per key.
   const [stashPulseKey, setStashPulseKey] = useState(0);
@@ -470,7 +472,7 @@ export function useComposerStash(input: {
     }
 
     if (promptChanged) {
-      window.requestAnimationFrame(() => {
+      ownerWindow.requestAnimationFrame(() => {
         composerEditorRef.current?.focusAtEnd();
       });
     }

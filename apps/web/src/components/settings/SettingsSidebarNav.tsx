@@ -195,7 +195,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
       {...navArea}
       role="navigation"
       className={cn(
-        "flex w-60 shrink-0 flex-col border-e bg-sidebar text-sidebar-foreground max-md:w-14",
+        "flex w-60 shrink-0 flex-col border-e border-hairline bg-chassis text-text-primary max-md:w-14",
         compactSearchOpen &&
           "max-md:absolute max-md:inset-y-0 max-md:start-0 max-md:z-10 max-md:w-full",
       )}
@@ -205,11 +205,11 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
           <div className="flex flex-col gap-2">
             <div
               className={cn(
-                "flex h-8 items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground",
+                "flex h-9 items-center gap-2 rounded-xl bg-track px-2.5 py-1.5 text-sm font-medium text-text-muted transition-colors hover:bg-track-hover hover:text-text-primary focus-within:bg-float-pill focus-within:text-text-primary focus-within:shadow-float-pill",
                 !compactSearchOpen && "max-md:hidden",
               )}
             >
-              <SearchIcon className="size-4 shrink-0 text-sidebar-muted-foreground/80" />
+              <SearchIcon className="size-4 shrink-0 text-text-muted" />
               {/* Native search inputs clear on Escape even during IME composition. */}
               <SidebarInput
                 ref={searchInputRef}
@@ -276,29 +276,36 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                     role="presentation"
                     ref={index === activeResultIndex ? scrollResultIntoView : undefined}
                   >
-                    <SidebarMenuButton
+                    <button
+                      type="button"
                       id={`settings-search-result-${item.id}`}
                       role="option"
                       aria-selected={index === activeResultIndex}
                       tabIndex={-1}
-                      size="sm"
-                      isActive={index === activeResultIndex}
-                      className="h-auto min-h-10 items-start"
+                      data-active={index === activeResultIndex}
+                      data-sidebar="menu-button"
+                      data-slot="sidebar-menu-button"
+                      className={cn(
+                        "flex min-h-10 w-full cursor-pointer items-start rounded-xl px-2.5 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                        index === activeResultIndex
+                          ? "bg-float-pill text-text-primary shadow-float-pill"
+                          : "text-text-secondary hover:bg-track hover:text-text-primary",
+                      )}
                       onMouseMove={() => setActiveResultIndex(index)}
                       onClick={() => handleSearchResultClick(item)}
                     >
                       <span className="min-w-0 flex-1">
-                        <span className="block break-words whitespace-normal text-sm font-medium text-sidebar-foreground">
+                        <span className="block break-words whitespace-normal text-sm font-medium text-text-primary">
                           {m(item.title)}
                         </span>
-                        <span className="block whitespace-normal text-2xs text-sidebar-muted-foreground/75">
+                        <span className="block whitespace-normal text-2xs text-text-muted">
                           {m(
                             settingsCategoryForPath(item.to)?.label ??
                               SETTINGS_SECTION_LABELS[item.to],
                           )}
                         </span>
                       </span>
-                    </SidebarMenuButton>
+                    </button>
                   </SidebarMenuItem>
                 ))}
               </SidebarMenu>
@@ -323,18 +330,28 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                     const isActive = activeCategory === category;
                     return (
                       <SidebarMenuItem key={to}>
-                        <SidebarMenuButton
+                        <button
+                          type="button"
                           data-settings-section={to}
+                          data-active={isActive}
+                          data-sidebar="menu-button"
+                          data-slot="sidebar-menu-button"
                           aria-current={isActive ? "page" : undefined}
                           aria-label={m(category.label)}
-                          isActive={isActive}
+                          className={cn(
+                            "flex h-9 w-full cursor-pointer items-center gap-2.5 overflow-hidden rounded-xl px-2.5 py-1.5 text-left text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&>svg]:size-4 [&>svg]:shrink-0",
+                            !compactSearchOpen && "max-md:justify-center max-md:px-0",
+                            isActive
+                              ? "bg-float-pill font-medium text-text-primary shadow-float-pill [&>svg]:text-text-primary"
+                              : "font-medium text-text-muted hover:bg-track hover:text-text-primary [&>svg]:text-text-muted hover:[&>svg]:text-text-primary",
+                          )}
                           onClick={() => handleSectionClick(to)}
                         >
                           <Icon aria-hidden />
-                          <span className={cn(!compactSearchOpen && "max-md:sr-only")}>
+                          <span className={cn("truncate", !compactSearchOpen && "max-md:sr-only")}>
                             {m(category.label)}
                           </span>
-                        </SidebarMenuButton>
+                        </button>
                       </SidebarMenuItem>
                     );
                   })}
@@ -357,23 +374,30 @@ export function SettingsSubpageNav({ pathname }: { pathname: string }) {
   return (
     <nav
       aria-label={gt("Settings pages")}
-      className="flex shrink-0 flex-wrap gap-1 border-b px-3 py-2 sm:px-5"
+      className="shrink-0 border-b border-hairline px-3 py-2.5 sm:px-5"
     >
-      {category.paths.map((to) => (
-        <Link
-          key={to}
-          to={to}
-          hash=""
-          replace
-          aria-current={to === pathname ? "page" : undefined}
-          className={cn(
-            "rounded-md px-2 py-1.5 text-sm text-muted-foreground hover:bg-sidebar-row-hover hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
-            to === pathname && "bg-sidebar-row-hover font-medium text-foreground",
-          )}
-        >
-          {m(SETTINGS_SECTION_LABELS[to])}
-        </Link>
-      ))}
+      <div className="flex w-full flex-wrap items-center gap-1 rounded-full bg-track p-1">
+        {category.paths.map((to) => {
+          const isCurrent = to === pathname;
+          return (
+            <Link
+              key={to}
+              to={to}
+              hash=""
+              replace
+              aria-current={isCurrent ? "page" : undefined}
+              className={cn(
+                "flex-1 rounded-full px-3 py-1.5 text-center text-sm whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                isCurrent
+                  ? "bg-float-pill font-medium text-text-primary shadow-float-pill"
+                  : "text-text-muted hover:text-text-primary",
+              )}
+            >
+              {m(SETTINGS_SECTION_LABELS[to])}
+            </Link>
+          );
+        })}
+      </div>
     </nav>
   );
 }

@@ -26,22 +26,34 @@ import {
   useSettingsSearchTarget,
 } from "./settingsLayout";
 
-const cacheLabels: Record<CacheStorageId, { title: string; description: string }> = {
+const cacheLabels: Record<
+  CacheStorageId,
+  { title: string; description: string; clearable: boolean }
+> = {
   modelPrices: {
     title: msg("Model price cache"),
     description: msg("Downloaded LiteLLM prices used by Usage, including offline estimates."),
+    clearable: true,
   },
   pullRequests: {
     title: msg("Pull request cache"),
     description: msg("Saved pull request summaries and details."),
+    clearable: true,
   },
   registryIndex: {
     title: msg("ACP Registry cache"),
     description: msg("Downloaded catalog of available ACP agents."),
+    clearable: true,
   },
   appIcons: {
     title: msg("App icon cache"),
     description: msg("Generated icons for installed apps."),
+    clearable: true,
+  },
+  scratchSessions: {
+    title: msg("No-project session cache"),
+    description: msg("Generated folders for conversations without a project."),
+    clearable: false,
   },
 };
 
@@ -116,35 +128,67 @@ function CacheRow({
       description={
         <>
           {messages(label.description)}
-          <bdi className="block break-all font-mono" dir="ltr">
+          <bdi className="mt-1 block break-all font-mono text-xs text-muted-foreground" dir="ltr">
             {item.directory}
           </bdi>
         </>
       }
       control={
         <div className="flex flex-wrap items-center gap-2">
-          <span className="text-xs tabular-nums text-muted-foreground">
-            {item.bytes === null ? gt("Size unavailable") : formatBytes(item.bytes)}
-          </span>
-          <Button
-            size="sm"
-            variant="outline"
-            aria-description={item.directory}
-            onClick={() =>
-              offerOpen ? void openFolder() : copyToClipboard(item.directory, undefined)
+          <span
+            className={
+              item.bytes === null
+                ? "text-xs tabular-nums text-muted-foreground"
+                : item.bytes === 0
+                  ? "rounded-full border border-accent-border bg-accent-soft px-2.5 py-0.5 text-xs font-medium tabular-nums text-accent-soft-fg"
+                  : "rounded-full bg-track px-2.5 py-0.5 text-xs font-medium tabular-nums text-text-secondary"
             }
           >
-            {offerOpen ? gt("Open folder") : isCopied ? gt("Copied") : gt("Copy path")}
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={!canClear || !item.bytes || pending}
-            aria-label={gt("Clear {cache}", { cache: title })}
-            onClick={() => void clear()}
-          >
-            {pending ? gt("Clearing…") : gt("Clear cache")}
-          </Button>
+            {item.bytes === null ? gt("Size unavailable") : formatBytes(item.bytes)}
+          </span>
+          {label.clearable ? (
+            <>
+              <Button
+                size="sm-pill"
+                variant="outline"
+                aria-description={item.directory}
+                onClick={() =>
+                  offerOpen ? void openFolder() : copyToClipboard(item.directory, undefined)
+                }
+              >
+                {offerOpen ? gt("Open folder") : isCopied ? gt("Copied") : gt("Copy path")}
+              </Button>
+              <Button
+                size="sm-pill"
+                variant="outline"
+                disabled={!canClear || !item.bytes || pending}
+                aria-label={gt("Clear {cache}", { cache: title })}
+                onClick={() => void clear()}
+              >
+                {pending ? gt("Clearing…") : gt("Clear cache")}
+              </Button>
+            </>
+          ) : (
+            <>
+              <Button
+                size="sm-pill"
+                variant="outline"
+                aria-description={item.directory}
+                onClick={() => copyToClipboard(item.directory, undefined)}
+              >
+                {isCopied ? gt("Copied") : gt("Copy path")}
+              </Button>
+              <Button
+                size="sm-pill"
+                variant="outline"
+                disabled={!offerOpen}
+                aria-description={item.directory}
+                onClick={() => void openFolder()}
+              >
+                {gt("Open folder")}
+              </Button>
+            </>
+          )}
         </div>
       }
     />
@@ -188,7 +232,7 @@ function EnvironmentCache({
           }
           control={
             caches._tag === "Failure" && (
-              <Button size="sm" variant="outline" onClick={refresh}>
+              <Button size="sm-pill" variant="outline" onClick={refresh}>
                 {gt("Retry")}
               </Button>
             )
@@ -225,7 +269,7 @@ function CacheEnvironments() {
           />
         ))
       ) : (
-        <p className="text-sm text-muted-foreground">
+        <p className="rounded-xl bg-subcard px-4 py-3 text-sm text-muted-foreground">
           {gt("Connect an environment to view its caches.")}
         </p>
       )}

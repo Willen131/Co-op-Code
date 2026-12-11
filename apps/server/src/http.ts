@@ -1,5 +1,11 @@
 import * as Mime from "effect/http/Mime";
 import { EnvironmentHttpApi } from "@coop-code/contracts";
+import {
+  DESKTOP_READINESS_CHALLENGE_MAX_LENGTH,
+  DESKTOP_READINESS_CHALLENGE_PARAM,
+  DESKTOP_READINESS_PROOF_PATH,
+  desktopReadinessProof,
+} from "@coop-code/shared/desktopReadinessProof";
 import { isDevProxiedPath } from "@coop-code/shared/devProxy";
 import {
   isLocalLoopbackHost,
@@ -44,6 +50,8 @@ import {
   MCP_HTTP_PATH,
 } from "./httpCors.ts";
 import { requestUrl } from "./requestUrl.ts";
+import { isMobileTransport } from "./mobileAccess/request.ts";
+import { isAllowedMobileSharedTarget } from "./mobileAccess/sharedFiles.ts";
 
 const SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 // Opaque origin blocks cookies, storage and API access while allowing scripts.
@@ -389,6 +397,29 @@ export const layerServerEnvironmentHttpApi = HttpApiBuilder.group(
   }),
 );
 
+// Answers only for a launch that was handed a readiness secret, so the desktop app can tell the
+// backend it started from any other listener at the same address.
+export const layerDesktopReadinessProofRoute = HttpRouter.add(
+  "GET",
+  DESKTOP_READINESS_PROOF_PATH,
+  Effect.gen(function* () {
+    const config = yield* ServerConfig.ServerConfig;
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    const secret = config.desktopReadinessSecret;
+    const challenge = Option.getOrUndefined(requestUrl(request))?.searchParams.get(
+      DESKTOP_READINESS_CHALLENGE_PARAM,
+    );
+    if (
+      secret === undefined ||
+      !challenge ||
+      challenge.length > DESKTOP_READINESS_CHALLENGE_MAX_LENGTH
+    ) {
+      return HttpServerResponse.empty({ status: 404 });
+    }
+    return HttpServerResponse.text(yield* desktopReadinessProof(secret, challenge));
+  }),
+);
+
 const requestPath = (request: HttpServerRequest.HttpServerRequest) => {
   const queryIndex = request.url.indexOf("?");
   return queryIndex === -1 ? request.url : request.url.slice(0, queryIndex);
@@ -477,6 +508,11 @@ export const layerAssetRoute = HttpRouter.add(
           }),
         ),
       );
+    }
+    if (asset.kind === "file" && (asset.mobileRestricted || isMobileTransport(request.headers))) {
+      if (!(yield* isAllowedMobileSharedTarget(asset.path, "file"))) {
+        return HttpServerResponse.text("Not Found", { status: 404 });
+      }
     }
     return yield* assetFileResponse(
       asset,

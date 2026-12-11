@@ -94,14 +94,19 @@ function UsageKeyRow({
             onChange={(event) => setKey(event.currentTarget.value)}
           />
           <Button
-            size="sm"
+            size="sm-pill"
             variant="outline"
             disabled={disabled || !/^[\x21-\x7e]+$/u.test(candidate)}
             onClick={() => void writeKey(candidate)}
           >
             {gt("Save")}
           </Button>
-          <Button size="sm" variant="ghost" disabled={disabled} onClick={() => void writeKey(null)}>
+          <Button
+            size="sm-pill"
+            variant="ghost"
+            disabled={disabled}
+            onClick={() => void writeKey(null)}
+          >
             {gt("Remove key")}
           </Button>
         </div>
@@ -141,7 +146,7 @@ function XaiTeamRow({
             onChange={(event) => setTeamId(event.currentTarget.value)}
           />
           <Button
-            size="sm"
+            size="sm-pill"
             variant="outline"
             disabled={
               disabled ||
@@ -296,7 +301,7 @@ function MonitorSettings({
     });
   };
   const addButton = (tier: UsageMonitorTier) => (
-    <Button size="sm" variant="outline" disabled={disabled} onClick={() => setAdding(tier)}>
+    <Button size="sm-pill" variant="outline" disabled={disabled} onClick={() => setAdding(tier)}>
       {gt("Add usage provider")}
     </Button>
   );
@@ -316,7 +321,7 @@ function MonitorSettings({
           <div className="flex flex-wrap justify-end gap-2">
             <UsageDashboardButton url={dashboard.url} />
             <Button
-              size="sm"
+              size="sm-pill"
               variant="ghost"
               disabled={disabled}
               onClick={() => void apply(() => ({ dashboards: { [id]: null } }))}
@@ -352,7 +357,7 @@ function MonitorSettings({
                     }
                   />
                   <Button
-                    size="sm"
+                    size="sm-pill"
                     variant="ghost"
                     disabled={disabled}
                     onClick={() =>
@@ -372,15 +377,17 @@ function MonitorSettings({
                 </div>
               }
             />
-            <UsageKeyRow provider={provider} disabled={disabled} onSave={updateKey} />
-            {provider === "xai" && (
-              <XaiTeamRow
-                key={config.xaiTeamId}
-                savedId={config.xaiTeamId}
-                disabled={disabled}
-                onSave={(xaiTeamId) => void apply(() => ({ xaiTeamId }))}
-              />
-            )}
+            <div className="mx-3 mb-3 divide-y divide-hairline rounded-xl bg-subcard sm:mx-4">
+              <UsageKeyRow provider={provider} disabled={disabled} onSave={updateKey} />
+              {provider === "xai" && (
+                <XaiTeamRow
+                  key={config.xaiTeamId}
+                  savedId={config.xaiTeamId}
+                  disabled={disabled}
+                  onSave={(xaiTeamId) => void apply(() => ({ xaiTeamId }))}
+                />
+              )}
+            </div>
           </div>
         ))}
         {renderDashboards(apiDashboards)}
@@ -446,7 +453,7 @@ function MonitorSettings({
                           </SelectContent>
                         </Select>
                       ) : (
-                        <span className="text-xs text-muted-foreground">
+                        <span className="rounded-full border border-accent-border bg-accent-soft px-2.5 py-0.5 text-xs font-medium text-accent-soft-fg">
                           {isUsagePlanProvider(provider)
                             ? gt("Official API")
                             : gt("Local data · low risk")}
@@ -461,7 +468,7 @@ function MonitorSettings({
                         onCheckedChange={(enabled) => void setProviderEnabled(provider, enabled)}
                       />
                       <Button
-                        size="sm"
+                        size="sm-pill"
                         variant="ghost"
                         disabled={disabled}
                         onClick={() =>
@@ -482,7 +489,9 @@ function MonitorSettings({
                   }
                 />
                 {isUsagePlanProvider(provider) && (
-                  <UsageKeyRow provider={provider} disabled={disabled} onSave={updateKey} />
+                  <div className="mx-3 mb-3 rounded-xl bg-subcard sm:mx-4">
+                    <UsageKeyRow provider={provider} disabled={disabled} onSave={updateKey} />
+                  </div>
                 )}
               </div>
             ))}
@@ -520,7 +529,7 @@ function MonitorSettings({
           description={gt("Clears keys saved on this page and cached balances and limits.")}
           control={
             <Button
-              size="sm"
+              size="sm-pill"
               variant="outline"
               disabled={disabled}
               onClick={() => void clearData()}
@@ -557,7 +566,7 @@ export function UsageMonitorSettingsPage() {
           config={config}
         />
       ) : (
-        <p className="text-sm text-muted-foreground">
+        <p className="rounded-xl bg-subcard px-4 py-3 text-sm text-muted-foreground">
           {gt("Connect an environment to configure usage monitoring.")}
         </p>
       )}

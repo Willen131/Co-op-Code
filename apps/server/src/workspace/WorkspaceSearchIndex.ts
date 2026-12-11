@@ -67,6 +67,7 @@ const UNWATCHED_SYMLINK_SCAN_TTL_MS = 2_000;
 const SYMLINK_RESCAN_WAIT = "5 millis";
 // Each page is a synchronous native call; small pages let searches run between them.
 const SYMLINK_DIRECTORY_PAGE_SIZE = 1_000;
+const pathCollator = new Intl.Collator();
 
 export class WorkspaceSearchIndexCreateFailed extends Schema.TaggedError<WorkspaceSearchIndexCreateFailed>()(
   "WorkspaceSearchIndexCreateFailed",
@@ -1301,7 +1302,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       // fff's watcher can index a link the scan rejected; only accepted links are listed.
       const indexed = mapped.entries.filter((entry) => !symlinks.linkPaths.has(entry.path));
       const sortedEntries = withDirectoryAncestors([...indexed, ...symlinks.entries]).toSorted(
-        (left, right) => left.path.localeCompare(right.path),
+        (left, right) => pathCollator.compare(left.path, right.path),
       );
       const entries = sortedEntries.slice(0, WORKSPACE_INDEX_MAX_ENTRIES);
       return {

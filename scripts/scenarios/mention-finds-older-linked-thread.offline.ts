@@ -44,11 +44,15 @@ const linkEnvironments = Effect.fn("scenario.linkEnvironments")(function* (
   }
   const pairing = yield* makeState(SECOND_HOME).cli(["auth", "pairing", "create", "--json"]);
   const { credential } = yield* decodePairing(pairing.stdout);
-  yield* primary["peerLinks.link"]({
-    url: secondOrigin,
-    pairingCode: credential,
-    access: "approval-required",
-  });
+  yield* makeState(COOP_CODE_HOME).cli([
+    "environment",
+    "link",
+    secondOrigin,
+    "--pairing-code",
+    credential,
+    "--access",
+    "approval-required",
+  ]);
 }, Effect.scoped);
 
 test(

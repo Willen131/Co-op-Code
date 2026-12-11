@@ -223,7 +223,7 @@ export function PresetEditorDialog({
                 <T>Model & reasoning effort</T>
               </Label>
               {instanceDisabled && draft.modelSelection ? (
-                <div className="flex flex-wrap items-center gap-2 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-foreground">
+                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-warning/30 bg-warning-surface px-3.5 py-2.5 text-xs text-text-primary">
                   <Badge variant="warning">{gt("Instance disabled")}</Badge>
                   <span>
                     {gt(
@@ -278,12 +278,12 @@ export function PresetEditorDialog({
               </div>
             </div>
 
-            <div className="flex items-center justify-between gap-4 rounded-md border px-3.5 py-3">
+            <div className="flex items-center justify-between gap-4 rounded-xl bg-subcard px-4 py-3.5">
               <div className="min-w-0 space-y-0.5">
                 <Label htmlFor="preset-read-only">
                   <T>Read-only lock</T>
                 </Label>
-                <p className="text-xs text-muted-foreground">
+                <p className="text-xs text-text-muted">
                   <T>
                     Prevents file writes and skips creating extra worktree branches. Required for
                     silent checks and local Git commit triggers.
@@ -303,12 +303,12 @@ export function PresetEditorDialog({
               />
             </div>
 
-            <div className="min-w-0 space-y-2.5 rounded-md border px-3.5 py-3">
+            <div className="min-w-0 space-y-2.5 rounded-xl bg-subcard px-4 py-3.5">
               <div className="min-w-0 space-y-0.5">
                 <Label>
                   <T>Preload extension tools on first turn</T>
                 </Label>
-                <p className="text-xs text-muted-foreground">
+                <p className="text-xs text-text-muted">
                   {draft.readOnly ? (
                     <T>
                       Disabled while read-only lock is enabled. Read-only presets do not mount write
@@ -330,7 +330,7 @@ export function PresetEditorDialog({
                     <Button
                       key={option.value}
                       type="button"
-                      size="xs"
+                      size="sm-pill"
                       variant={selected ? "default" : "outline"}
                       disabled={draft.readOnly}
                       aria-pressed={selected}
@@ -351,13 +351,13 @@ export function PresetEditorDialog({
               </div>
             </div>
 
-            <div className="space-y-3 rounded-md border px-3.5 py-3">
+            <div className="space-y-3 rounded-xl bg-subcard px-4 py-3.5">
               <div className="flex items-center justify-between gap-4">
                 <div className="min-w-0 space-y-0.5">
                   <Label htmlFor="preset-limit-tokens">
                     <T>Custom context token cap</T>
                   </Label>
-                  <p className="text-xs text-muted-foreground">
+                  <p className="text-xs text-text-muted">
                     {draft.limitContextTokens ? (
                       <T>Trigger handoff summary once cumulative context reaches this budget.</T>
                     ) : (
@@ -396,7 +396,7 @@ export function PresetEditorDialog({
                       <Button
                         key={tier}
                         type="button"
-                        size="xs"
+                        size="sm-pill"
                         variant={
                           Number(draft.maxContextTokensInput) === tier ? "default" : "outline"
                         }
@@ -500,10 +500,10 @@ export function PresetEditorDialog({
           </div>
         </DialogPanel>
         <DialogFooter>
-          <DialogClose render={<Button type="button" variant="outline" size="sm" />}>
+          <DialogClose render={<Button type="button" variant="outline" size="sm-pill" />}>
             <T>Cancel</T>
           </DialogClose>
-          <Button type="button" size="sm" disabled={!validation.ok} onClick={handleSave}>
+          <Button type="button" size="sm-pill" disabled={!validation.ok} onClick={handleSave}>
             {draft.editingOriginalId ? gt("Save preset") : gt("Create preset")}
           </Button>
         </DialogFooter>

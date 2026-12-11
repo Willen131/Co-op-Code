@@ -241,7 +241,7 @@ function UsageChartTooltip({
   return (
     <div
       ref={tooltipRef}
-      className="surface-glass pointer-events-none absolute z-10 w-max max-w-full min-w-[min(9rem,100%)] rounded-xl border border-border/70 px-3 py-2 text-xs wrap-anywhere shadow-lg"
+      className="pointer-events-none absolute z-10 w-max max-w-full min-w-[min(9rem,100%)] rounded-xl border border-border-strong bg-card px-3 py-2 text-xs wrap-anywhere shadow-modal"
       style={{
         left: "var(--usage-tooltip-left, 0px)",
         top: "var(--usage-tooltip-top, 0px)",

@@ -199,7 +199,6 @@ export function installRecordingCursor(
   return {
     move,
     press,
-    keyPress,
     setController,
     setTheme,
     dispose: () => {

@@ -7,6 +7,10 @@
       "types": "./src/activityPrivacy.ts",
       "import": "./src/activityPrivacy.ts"
     },
+    "./annotationStroke": {
+      "types": "./src/annotationStroke.ts",
+      "import": "./src/annotationStroke.ts"
+    },
     "./png": {
       "types": "./src/png.ts",
       "import": "./src/png.ts"
@@ -622,6 +626,66 @@
     "./visionOffload": {
       "types": "./src/visionOffload.ts",
       "import": "./src/visionOffload.ts"
+    },
+    "./markdownScriptPunctuationAutolinks": {
+      "types": "./src/markdownScriptPunctuationAutolinks.ts",
+      "import": "./src/markdownScriptPunctuationAutolinks.ts"
+    },
+    "./legacyTextEncoding": {
+      "types": "./src/legacyTextEncoding.ts",
+      "import": "./src/legacyTextEncoding.ts"
+    },
+    "./windowsSystem": {
+      "types": "./src/windowsSystem.ts",
+      "import": "./src/windowsSystem.ts"
+    },
+    "./appImageRuntimeEnv": {
+      "types": "./src/appImageRuntimeEnv.ts",
+      "import": "./src/appImageRuntimeEnv.ts"
+    },
+    "./desktopReadinessProof": {
+      "types": "./src/desktopReadinessProof.ts",
+      "import": "./src/desktopReadinessProof.ts"
+    },
+    "./projectMonogram": {
+      "types": "./src/projectMonogram.ts",
+      "import": "./src/projectMonogram.ts"
+    },
+    "./diffExcerpt": {
+      "types": "./src/diffExcerpt.ts",
+      "import": "./src/diffExcerpt.ts"
+    },
+    "./reviewCommentFormat": {
+      "types": "./src/reviewCommentFormat.ts",
+      "import": "./src/reviewCommentFormat.ts"
+    },
+    "./markdownTaskEdits": {
+      "types": "./src/markdownTaskEdits.ts",
+      "import": "./src/markdownTaskEdits.ts"
+    },
+    "./messageTimestamp": {
+      "types": "./src/messageTimestamp.ts",
+      "import": "./src/messageTimestamp.ts"
+    },
+    "./assistantInsights": {
+      "types": "./src/assistantInsights.ts",
+      "import": "./src/assistantInsights.ts"
+    },
+    "./threadFindBlockTags": {
+      "types": "./src/threadFindBlockTags.ts",
+      "import": "./src/threadFindBlockTags.ts"
+    },
+    "./grepOutput": {
+      "types": "./src/grepOutput.ts",
+      "import": "./src/grepOutput.ts"
+    },
+    "./notebookOutput": {
+      "types": "./src/notebookOutput.ts",
+      "import": "./src/notebookOutput.ts"
+    },
+    "./projectFaviconColorScheme": {
+      "types": "./src/projectFaviconColorScheme.ts",
+      "import": "./src/projectFaviconColorScheme.ts"
     }
   },
   "scripts": {

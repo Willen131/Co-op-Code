@@ -19,7 +19,7 @@ vi.mock("electron", () => ({
   },
 }));
 
-vi.mock("react-grab/primitives", () => ({ getElementContext: async () => null }));
+vi.mock("./PageWorldBridge.ts", () => ({ pageWorld: { elementContext: async () => null } }));
 
 const startAnnotation = (): ShadowRoot => {
   vi.stubGlobal(

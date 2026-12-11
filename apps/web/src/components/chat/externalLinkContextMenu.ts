@@ -84,10 +84,6 @@ function resolveExternalWebLink(href: string | null | undefined): URL | null {
   }
 }
 
-export function resolveExternalWebLinkHref(href: string | null | undefined): string | null {
-  return resolveExternalWebLink(href)?.href ?? null;
-}
-
 export function resolveExternalWebLinkHost(href: string | undefined): string | null {
   return resolveExternalWebLink(href)?.hostname || null;
 }

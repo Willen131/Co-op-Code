@@ -25,23 +25,25 @@ export function NoProjectsHero() {
       role="main"
       className="h-dvh min-h-0 overflow-hidden overscroll-y-none"
     >
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-canvas">
         {/* The desktop window only moves where CSS opts in, so keep a titlebar strip. */}
         {isElectron ? <WorkspacePageHeader electron /> : null}
         <Empty size="hero" className="flex-1">
-          <div className="w-full max-w-lg px-8 py-12">
+          <div className="mx-auto w-full max-w-(--chat-content-max-width) px-6 pt-8 pb-20">
             <EmptyHeader className="max-w-none">
               <EmptyTitle>
-                <T>What should we work on?</T>
+                <h1 className="font-editorial text-3xl text-text-primary sm:text-4xl">
+                  <T>What should we work on?</T>
+                </h1>
               </EmptyTitle>
               <EmptyDescription>
-                <span className="text-xs">
+                <span className="text-sm text-text-muted">
                   {scratchTargetEnvironmentId === null
                     ? gt("Add a project to start your first thread.")
                     : gt("Add a project, or start without one.")}
                 </span>
               </EmptyDescription>
-              <div className="mt-6 flex flex-wrap justify-center gap-2">
+              <div className="mt-6 flex flex-wrap justify-center gap-2.5">
                 <Button
                   size="touch-multiline"
                   className="sm:min-h-11"

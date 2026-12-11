@@ -49,6 +49,7 @@ function makeProjection(options: {
   readonly usedTokens?: number;
   readonly completedTools: number;
   readonly turnItems?: ReadonlyArray<Record<string, unknown>>;
+  readonly threadUsedTokens?: number;
 }): OrchestrationV2ThreadProjection {
   return {
     thread: {
@@ -72,7 +73,15 @@ function makeProjection(options: {
         providerInstanceId: INSTANCE_ID,
       },
     ],
-    providerThreads: [{ id: PROVIDER_THREAD_ID, providerSessionId: PROVIDER_SESSION_ID }],
+    providerThreads: [
+      {
+        id: PROVIDER_THREAD_ID,
+        providerSessionId: PROVIDER_SESSION_ID,
+        ...(options.threadUsedTokens === undefined
+          ? {}
+          : { contextUsage: { usedTokens: options.threadUsedTokens } }),
+      },
+    ],
     providerTurns: [
       {
         id: PROVIDER_TURN_ID,
@@ -351,6 +360,141 @@ describe("PresetBudgetGuardService", () => {
         }).pipe(Effect.provide(testLayer));
       }),
   );
+
+  const runGuard = (
+    projection: () => OrchestrationV2ThreadProjection,
+    body: (
+      guard: PresetBudgetGuard.PresetBudgetGuardServiceShape,
+      dispatched: ReadonlyArray<OrchestrationV2ServerCommand>,
+    ) => Effect.Effect<void>,
+  ) => {
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const testLayer = PresetBudgetGuard.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(Orchestrator.OrchestratorV2)({
+            streamDomainEvents: Stream.empty,
+            dispatch: (cmd) => {
+              dispatched.push(cmd);
+              return Effect.succeed({ sequence: 1, storedEvents: [] });
+            },
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThread: () => Effect.succeed(projection().thread as never),
+            getThreadRecords: () => Effect.succeed(projection() as never),
+          }),
+          Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
+            prepareProviderHandoff: () =>
+              Effect.succeed({ summaryText: "handoff" } as OrchestrationV2ContextHandoff),
+          }),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const guard = yield* PresetBudgetGuard.PresetBudgetGuardService;
+      yield* body(guard, dispatched);
+    }).pipe(Effect.provide(testLayer));
+  };
+
+  it.effect("ignores the provider thread's leftover usage until the new turn reports", () => {
+    const projection = makeProjection({
+      tags: [formatMaxContextTokensThreadTag(100_000), formatMaxTurnsFallbackThreadTag(15)],
+      threadUsedTokens: 120_000,
+      completedTools: 1,
+    });
+    return runGuard(
+      () => projection,
+      (guard, dispatched) =>
+        Effect.gen(function* () {
+          yield* guard.handle(sampleEvent);
+          assert.deepEqual(dispatched, []);
+        }),
+    );
+  });
+
+  it.effect("sends the tool-step wrap-up even after the context wrap-up fired", () => {
+    const tags = [formatMaxContextTokensThreadTag(100_000), formatMaxToolCallsThreadTag(10)];
+    let projection = makeProjection({ tags, usedTokens: 86_000, completedTools: 2 });
+    return runGuard(
+      () => projection,
+      (guard, dispatched) =>
+        Effect.gen(function* () {
+          yield* guard.handle(sampleEvent);
+          projection = makeProjection({ tags, usedTokens: 87_000, completedTools: 9 });
+          yield* guard.handle(sampleEvent);
+          yield* guard.handle(sampleEvent);
+          const steers = dispatched.flatMap((cmd) =>
+            cmd.type === "message.dispatch" ? [cmd.text] : [],
+          );
+          assert.equal(steers.length, 2);
+          assert.include(steers[0], "Context budget");
+          assert.include(steers[1], "Tool step budget");
+          const relayTags = dispatched.filter(
+            (cmd) => cmd.type === "thread.tag.set" && cmd.tag === THREAD_TAG_RELAY_NEEDED,
+          );
+          assert.equal(relayTags.length, 1);
+        }),
+    );
+  });
+
+  it.effect(
+    "counts parallel tool calls as one turn and skips a soft cap equal to the hard cap",
+    () => {
+      const parallel = Array.from({ length: 6 }, (_, idx) => ({
+        id: TurnItemId.make(`item:parallel-${idx}`),
+        nodeId: NodeId.make(`node:parallel-${idx}`),
+        runId: RUN_ID,
+        ordinal: idx + 1,
+        type: "command_execution",
+        status: "completed",
+        input: `rg parallel-${idx}`,
+        startedAt: "2026-12-06T08:00:00.000Z",
+        completedAt: `2026-12-06T08:00:0${idx + 1}.000Z`,
+      }));
+      assert.equal(
+        PresetBudgetGuard.countToolRounds(
+          RUN_ID,
+          parallel as unknown as ReadonlyArray<OrchestrationV2TurnItem>,
+        ),
+        1,
+      );
+      let projection = makeProjection({
+        tags: [formatMaxTurnsFallbackThreadTag(2)],
+        completedTools: 6,
+        turnItems: parallel,
+      });
+      return runGuard(
+        () => projection,
+        (guard, dispatched) =>
+          Effect.gen(function* () {
+            yield* guard.handle(sampleEvent);
+            assert.isFalse(dispatched.some((cmd) => cmd.type === "run.interrupt"));
+            projection = makeProjection({
+              tags: [formatMaxTurnsFallbackThreadTag(2)],
+              completedTools: 2,
+            });
+            yield* guard.handle(sampleEvent);
+            assert.isTrue(dispatched.some((cmd) => cmd.type === "run.interrupt"));
+          }),
+      );
+    },
+  );
+
+  it.effect("a one-turn budget interrupts without a soft wrap-up first", () => {
+    const projection = makeProjection({
+      tags: [formatMaxTurnsFallbackThreadTag(1)],
+      completedTools: 1,
+    });
+    return runGuard(
+      () => projection,
+      (guard, dispatched) =>
+        Effect.gen(function* () {
+          yield* guard.handle(sampleEvent);
+          assert.isFalse(dispatched.some((cmd) => cmd.type === "message.dispatch"));
+          assert.isTrue(dispatched.some((cmd) => cmd.type === "run.interrupt"));
+        }),
+    );
+  });
 
   it.effect("interrupts immediately on 3 consecutive identical tool calls", () =>
     Effect.gen(function* () {

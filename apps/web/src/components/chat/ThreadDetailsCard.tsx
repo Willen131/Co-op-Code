@@ -168,10 +168,10 @@ export function ThreadDetailsCard({
   const card = (
     <div
       className={cn(
-        "isolate contain-paint grid max-h-full grid-rows-[minmax(0,1fr)] overflow-hidden",
-        "h-full border-l bg-background p-2",
-        mode === "popover" &&
-          "max-h-[min(calc(100dvh-6.5rem),calc(var(--available-height,100dvh)-1rem))]",
+        "isolate contain-paint grid max-h-full grid-rows-[minmax(0,1fr)] overflow-hidden h-full",
+        mode === "popover"
+          ? "max-h-[min(calc(100dvh-6.5rem),calc(var(--available-height,100dvh)-1rem))] rounded-2xl border border-border-strong bg-card p-2.5 shadow-modal"
+          : "bg-canvas px-2.5 pt-3 pb-2.5",
       )}
       style={placement ? { maxHeight: height } : undefined}
       onContextMenu={onContextMenu}
@@ -218,6 +218,10 @@ export function ThreadDetailsCard({
           data-density={density}
           data-thread-details-panel="inline"
         >
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-3 left-0 z-10 w-px bg-hairline"
+          />
           {handleResize}
           {card}
         </aside>

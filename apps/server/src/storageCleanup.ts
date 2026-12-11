@@ -33,6 +33,7 @@ import * as Deferred from "effect/Deferred";
 import * as Layer from "effect/Layer";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
@@ -126,10 +127,25 @@ const sentence = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 const REPORT_ENTRY_LIMIT = 200;
 const isGitCommandError = Schema.is(GitCommandError);
 const isScratchFolderCleanupError = Schema.is(ScratchFolderCleanupError);
-const isBusyFolderRemoval = (error: unknown) =>
-  isPlatformError(error) && error.reason._tag === "Busy" && error.reason.method === "remove";
+const RETRYABLE_REMOVAL_CODES = new Set(["EBUSY", "EPERM", "EACCES", "ENOTEMPTY"]);
+const PERMISSION_REMOVAL_CODES = new Set(["EPERM", "EACCES"]);
 const errorCode = (error: PlatformError) =>
-  error.cause instanceof Error && "code" in error.cause ? error.cause.code : undefined;
+  error.cause instanceof Error && "code" in error.cause && typeof error.cause.code === "string"
+    ? error.cause.code
+    : undefined;
+const isPermissionFolderRemoval = (error: unknown) => {
+  if (!isPlatformError(error) || error.reason.method !== "remove") return false;
+  if (error.reason._tag === "PermissionDenied") return true;
+  const code = errorCode(error);
+  return code !== undefined && PERMISSION_REMOVAL_CODES.has(code);
+};
+const isRetryableFolderRemoval = (error: unknown, isWindows: boolean) => {
+  if (!isPlatformError(error) || error.reason.method !== "remove") return false;
+  if (error.reason._tag === "Busy") return true;
+  if (isWindows && error.reason._tag === "PermissionDenied") return true;
+  const code = errorCode(error);
+  return code !== undefined && RETRYABLE_REMOVAL_CODES.has(code);
+};
 
 function cleanupFailureReason(error: { readonly message: string }) {
   return isGitCommandError(error)
@@ -453,12 +469,19 @@ const make = Effect.gen(function* () {
   );
 
   const measureWorktree = Effect.fn("storageCleanup.measureWorktree")(
-    function* (worktreePath: string, inspectRepositories: boolean | "plain-folder" = false) {
+    function* (
+      worktreePath: string,
+      inspectRepositories: boolean | "plain-folder" | "scratch-folder" = false,
+    ) {
       const root = yield* fs.realPath(worktreePath);
       const skipped = yield* sharedPnpmVirtualStore(root);
       const incomplete = { bytes: null, reason: "worktree could not be fully inspected" };
       // A plain folder is not a checkout, so a repository at its root counts like one below it.
-      const repositories = new Set(inspectRepositories === "plain-folder" ? [] : [pathKey(root)]);
+      const repositories = new Set(
+        inspectRepositories === "plain-folder" || inspectRepositories === "scratch-folder"
+          ? []
+          : [pathKey(root)],
+      );
       const moduleStores: string[] = [];
       if (inspectRepositories === true && (yield* fs.exists(path.join(root, ".gitmodules")))) {
         const submodules = yield* git.execute({
@@ -504,11 +527,17 @@ const make = Effect.gen(function* () {
           // Untraced: this runs once per entry, and a worktree can hold millions.
           Effect.fnUntraced(function* (target) {
             const empty = { target, bytes: 0, names: [], children: [] };
-            const inStore = skipped !== null && (target === skipped || inside(skipped, target));
+            const inStore =
+              skipped !== null && (pathKey(target) === pathKey(skipped) || inside(skipped, target));
             if (inStore && !inspectRepositories) return empty;
             const stat = yield* fs.lstat(target);
             if (stat.type === "SymbolicLink") return empty;
-            if ((yield* fs.realPath(target)) !== target) return null;
+            const realTarget = yield* fs.realPath(target);
+            if (pathKey(realTarget) !== pathKey(target)) {
+              return inspectRepositories === "scratch-folder" && pathKey(target) !== pathKey(root)
+                ? empty
+                : null;
+            }
             if (stat.type === "Directory") {
               if (!inStore) {
                 const names = yield* fs.readDirectory(target);
@@ -538,7 +567,11 @@ const make = Effect.gen(function* () {
         );
         for (const result of inspected) {
           if (result === null) return incomplete;
-          if (inspectRepositories && isNestedRepository(result.target, result.names))
+          if (
+            inspectRepositories &&
+            inspectRepositories !== "scratch-folder" &&
+            isNestedRepository(result.target, result.names)
+          )
             return { bytes: null, reason: "contains a nested Git repository" };
           bytes += result.bytes;
           entries += result.names.length;
@@ -583,11 +616,68 @@ const make = Effect.gen(function* () {
     return false;
   });
 
+  const stripReadOnlyAttributes = Effect.fn("storageCleanup.stripReadOnlyAttributes")(function* (
+    rootDir: string,
+  ) {
+    const pending = [rootDir];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      const stat = yield* fs.lstat(current).pipe(Effect.orElseSucceed(() => null));
+      if (stat === null || stat.type === "SymbolicLink") continue;
+      if (stat.type === "Directory") {
+        yield* fs.chmod(current, 0o777).pipe(Effect.ignore);
+        const names = yield* fs.readDirectory(current).pipe(Effect.orElseSucceed(() => []));
+        for (const name of names) {
+          const child = path.join(current, name);
+          if (inside(rootDir, child)) pending.push(child);
+        }
+      } else if (stat.type === "File") {
+        yield* fs.chmod(current, 0o666).pipe(Effect.ignore);
+      }
+    }
+  });
+
+  const unlinkInternalLinks = Effect.fn("storageCleanup.unlinkInternalLinks")(function* (
+    rootDir: string,
+  ) {
+    const pending = [rootDir];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      const stat = yield* fs.lstat(current).pipe(Effect.orElseSucceed(() => null));
+      if (stat === null) continue;
+      const isNonRoot = pathKey(current) !== pathKey(rootDir);
+      const realCurrent = yield* fs.realPath(current).pipe(Effect.orElseSucceed(() => current));
+      const isReparseLink =
+        isNonRoot && (stat.type === "SymbolicLink" || pathKey(realCurrent) !== pathKey(current));
+      if (isReparseLink) {
+        yield* Effect.tryPromise({
+          try: async () => {
+            try {
+              await NodeFSP.unlink(current);
+            } catch {
+              await NodeFSP.rmdir(current);
+            }
+          },
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+        continue;
+      }
+      if (stat.type === "Directory") {
+        const names = yield* fs.readDirectory(current).pipe(Effect.orElseSucceed(() => []));
+        for (const name of names) {
+          const child = path.join(current, name);
+          if (inside(rootDir, child)) pending.push(child);
+        }
+      }
+    }
+  });
+
   const removeThreadScratchFolder = Effect.fn("StorageCleanup.removeThreadScratchFolder")(
     function* (input: {
       readonly commandId: CommandId;
       readonly worktreePath: string;
       readonly thread: OrchestrationV2AppThreadJson | undefined;
+      readonly deletedThreadIds?: ReadonlyArray<ThreadId> | undefined;
     }) {
       const notOwned = new ScratchFolderCleanupError({
         detail: "This folder is not the generated workspace of the deleted thread.",
@@ -598,7 +688,8 @@ const make = Effect.gen(function* () {
         !thread ||
         thread.deletedAt === null ||
         thread.branch !== null ||
-        thread.worktreePath !== input.worktreePath ||
+        thread.worktreePath === null ||
+        pathKey(thread.worktreePath) !== pathKey(input.worktreePath) ||
         thread.lineage.parentThreadId !== null ||
         !path.isAbsolute(thread.worktreePath) ||
         isNetworkPath(thread.worktreePath)
@@ -632,6 +723,13 @@ const make = Effect.gen(function* () {
       )
         return yield* notOwned;
 
+      const deletedIdsForCleanup = input.deletedThreadIds ?? [thread.id];
+      for (const deletedId of deletedIdsForCleanup) {
+        if (liveTerminals.has(deletedId)) {
+          yield* terminals.close({ threadId: deletedId, deleteHistory: true }).pipe(Effect.ignore);
+        }
+      }
+
       const cleanupEffects = (yield* outbox.listByCommandId(input.commandId)).filter(
         ({ request }) =>
           request.type === "terminal.cleanup" ||
@@ -661,6 +759,7 @@ const make = Effect.gen(function* () {
         fs
           .realPath(folder)
           .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)));
+      let stripReadOnlyBeforeNextRemove = false;
       return yield* withWorkspaceLease(
         expected,
         Effect.gen(function* () {
@@ -676,7 +775,7 @@ const make = Effect.gen(function* () {
           const realFolder = yield* readFolder();
           if (realFolder === null) return;
           if (pathKey(realFolder) !== pathKey(expected)) return yield* notOwned;
-          const inspection = yield* measureWorktree(realFolder, "plain-folder");
+          const inspection = yield* measureWorktree(realFolder, "scratch-folder");
           if (inspection.reason !== null) {
             return yield* new ScratchFolderCleanupError({ detail: sentence(inspection.reason) });
           }
@@ -729,15 +828,35 @@ const make = Effect.gen(function* () {
           const latestFolder = yield* readFolder();
           if (latestFolder === null) return;
           if (pathKey(latestFolder) !== pathKey(expected)) return yield* notOwned;
-          yield* fs.remove(latestFolder, { recursive: true, force: true });
+          yield* unlinkInternalLinks(latestFolder);
+          if (stripReadOnlyBeforeNextRemove) {
+            stripReadOnlyBeforeNextRemove = false;
+            yield* stripReadOnlyAttributes(latestFolder);
+          }
+          yield* fs.remove(latestFolder, { recursive: true, force: true }).pipe(
+            Effect.tapError((error) =>
+              Effect.sync(() => {
+                if (isPermissionFolderRemoval(error)) {
+                  stripReadOnlyBeforeNextRemove = true;
+                }
+              }),
+            ),
+          );
         }).pipe(
-          // Windows can hold the directory briefly after the provider exits.
+          // Windows can hold the directory briefly after the provider exits or fail on read-only git packfiles.
           Effect.retry({
-            while: isBusyFolderRemoval,
-            times: 12,
-            schedule: Schedule.spaced("250 millis"),
+            while: (error) => isRetryableFolderRemoval(error, isWindows),
+            times: 14,
+            schedule: Schedule.exponential("100 millis").pipe(
+              Schedule.modifyDelay(({ duration }) =>
+                Effect.succeed(Duration.min(duration, Duration.millis(500))),
+              ),
+            ),
           }),
-          Effect.catchIf(isBusyFolderRemoval, () => Effect.fail(inUse)),
+          Effect.catchIf(
+            (error) => isRetryableFolderRemoval(error, isWindows),
+            () => Effect.fail(inUse),
+          ),
         ),
       );
     },
@@ -764,12 +883,56 @@ const make = Effect.gen(function* () {
       const random = yield* SecureRandom.SecureRandom;
       const commandId = CommandId.make(yield* random.uuidV4());
       const threads = yield* ThreadManagement.ThreadManagementService;
+      const descendantRows = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_threads
+        WHERE json_extract(payload_json, '$.deletedAt') IS NULL
+          AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.flatMap((rows) =>
+          Effect.forEach(rows, (row) => decodeCleanupThread(row.payload_json)),
+        ),
+        Effect.orElseSucceed(
+          () => [] as ReadonlyArray<Effect.Success<ReturnType<typeof decodeCleanupThread>>>,
+        ),
+      );
+      const targetWorktreeKey = pathKey(input.worktreePath);
+      const childrenByParent = new Map<ThreadId, Array<(typeof descendantRows)[number]>>();
+      for (const candidate of descendantRows) {
+        const parentId = candidate.lineage.parentThreadId;
+        if (parentId === null) continue;
+        const list = childrenByParent.get(parentId) ?? [];
+        list.push(candidate);
+        childrenByParent.set(parentId, list);
+      }
+      const cascadedDelegatedIds = new Set<ThreadId>(input.delegatedThreadIds ?? []);
+      const queue: Array<ThreadId> = [input.threadId];
+      const visited = new Set<ThreadId>([input.threadId]);
+      while (queue.length > 0) {
+        const parentId = queue.shift()!;
+        for (const child of childrenByParent.get(parentId) ?? []) {
+          if (visited.has(child.id)) continue;
+          visited.add(child.id);
+          if (
+            child.lineage.relationshipToParent !== "subagent" &&
+            child.lineage.sideChat !== true
+          ) {
+            continue;
+          }
+          queue.push(child.id);
+          if (child.worktreePath !== null && pathKey(child.worktreePath) === targetWorktreeKey) {
+            cascadedDelegatedIds.add(child.id);
+          }
+        }
+      }
+      const delegatedThreadIds =
+        cascadedDelegatedIds.size > 0 ? Array.from(cascadedDelegatedIds) : undefined;
       const result = yield* threads
         .dispatch({
           type: "thread.delete",
           threadId: input.threadId,
           commandId,
-          ...(input.delegatedThreadIds && { delegatedThreadIds: input.delegatedThreadIds }),
+          ...(delegatedThreadIds && { delegatedThreadIds }),
         })
         .pipe(
           Effect.mapError(
@@ -783,10 +946,14 @@ const make = Effect.gen(function* () {
       const deletion = result.storedEvents.find(
         ({ event }) => event.type === "thread.deleted" && event.threadId === input.threadId,
       )?.event;
+      const deletedThreadIds = result.storedEvents
+        .filter(({ event }) => event.type === "thread.deleted")
+        .map(({ event }) => event.threadId);
       return yield* removeThreadScratchFolder({
         commandId,
         worktreePath: input.worktreePath,
         thread: deletion?.type === "thread.deleted" ? deletion.payload : undefined,
+        deletedThreadIds,
       }).pipe(
         Effect.as({ folderCleanupError: null }),
         Effect.catch((error) => Effect.succeed({ folderCleanupError: error.detail })),

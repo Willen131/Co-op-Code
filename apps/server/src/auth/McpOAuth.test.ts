@@ -90,7 +90,7 @@ const verifier = "a".repeat(43) + "-verifier-for-tests";
 const challenge = "DeB41nTVkPwpbbYecrnqtVq7VXLezustdHAK4SWt13c";
 
 const at = (path: string, init?: RequestInit) =>
-  new Request(`http://127.0.0.1${path}`, {
+  new Request(`https://127.0.0.1${path}`, {
     ...init,
     headers: { host: "box.example.ts.net", "x-forwarded-proto": "https", ...init?.headers },
   });

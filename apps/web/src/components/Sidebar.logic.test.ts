@@ -36,6 +36,8 @@ import {
   groupSidebarThreadsByProject,
   resolveSidebarFolderDot,
   sidebarFolderExpansionKeys,
+  TITLE_SHIMMER_STALE_MS,
+  titleRegenerationShimmerDeadlineMs,
 } from "./Sidebar.logic";
 import { scopeThreadRef, scopedThreadKey } from "@coop-code/client-runtime/environment";
 import {
@@ -1717,5 +1719,17 @@ describe("resolveSidebarFolderDot", () => {
     expect(isSilentOnPassLiveFocusSuppressed(silentWithRequest, "working")).toBe(false);
     expect(resolveSidebarFolderDot([idle, silentWorking, silentUnread])).toBeNull();
     expect(resolveSidebarFolderDot([idle, silentFailed])).toBe("failed");
+  });
+});
+
+describe("titleRegenerationShimmerDeadlineMs", () => {
+  it("computes the 60s stale shimmer cutoff and ignores null or invalid timestamps", () => {
+    const startedAt = "2026-06-10T10:00:00.000Z";
+    const expected = Date.parse(startedAt) + TITLE_SHIMMER_STALE_MS;
+    expect(TITLE_SHIMMER_STALE_MS).toBe(60_000);
+    expect(titleRegenerationShimmerDeadlineMs({ startedAt })).toBe(expected);
+    expect(titleRegenerationShimmerDeadlineMs(null)).toBeNull();
+    expect(titleRegenerationShimmerDeadlineMs(undefined)).toBeNull();
+    expect(titleRegenerationShimmerDeadlineMs({ startedAt: "not-a-timestamp" })).toBeNull();
   });
 });

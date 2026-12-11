@@ -682,6 +682,109 @@ describe("v2 thread shell lists", () => {
       harness.registry.dispose();
     }
   });
+
+  it("handles cyclic and cross-environment delegatedFrom chains in childThreadInputsAtom with shared index stability", () => {
+    const thirdEnvironmentId = EnvironmentId.make("third-environment-cycle");
+    const { registry, threads, snapshotAtom } = makeHarness([
+      environmentId,
+      remoteEnvironmentId,
+      thirdEnvironmentId,
+    ]);
+    const approval = {
+      id: RuntimeRequestId.make("cycle-approval"),
+      kind: "command" as const,
+      createdAt: v2Now,
+    };
+    const running = {
+      creationSource: "mcp" as const,
+      status: "running" as const,
+      activityRunStatus: "running" as const,
+    };
+    const rootA: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      ...running,
+      id: ThreadId.make("cycle-a"),
+      title: "Cycle A",
+      delegatedFrom: {
+        environmentId: remoteEnvironmentId,
+        threadId: ThreadId.make("cycle-b"),
+        title: "Cycle B",
+      },
+    };
+    const taskB: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      ...running,
+      id: ThreadId.make("cycle-b"),
+      title: "Cycle B",
+      delegatedFrom: { environmentId, threadId: rootA.id, title: rootA.title },
+    };
+    const leafC: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      ...running,
+      id: ThreadId.make("leaf-c"),
+      title: "Leaf C",
+      delegatedFrom: {
+        environmentId: remoteEnvironmentId,
+        threadId: taskB.id,
+        title: taskB.title,
+      },
+      pendingRuntimeRequest: approval,
+    };
+    const unrelated: OrchestrationV2ThreadShell = {
+      ...v2ThreadShell,
+      id: ThreadId.make("unrelated-thread"),
+      title: "Unrelated",
+    };
+    registry.set(snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      snapshotSequence: 1,
+      threads: [rootA, unrelated],
+    });
+    registry.set(snapshotAtom(remoteEnvironmentId), {
+      ...v2ShellSnapshot,
+      snapshotSequence: 1,
+      threads: [taskB],
+    });
+    registry.set(snapshotAtom(thirdEnvironmentId), {
+      ...v2ShellSnapshot,
+      snapshotSequence: 1,
+      threads: [leafC],
+    });
+
+    const refA = { environmentId, threadId: rootA.id };
+    const refUnrelated = { environmentId, threadId: unrelated.id };
+    const disposeA = registry.mount(threads.childThreadInputsAtom(refA));
+    const disposeUnrelated = registry.mount(threads.childThreadInputsAtom(refUnrelated));
+    try {
+      const initialA = registry.get(threads.childThreadInputsAtom(refA));
+      const initialUnrelated = registry.get(threads.childThreadInputsAtom(refUnrelated));
+      expect(initialA.map((entry) => [entry.environmentId, entry.id])).toEqual([
+        [thirdEnvironmentId, leafC.id],
+      ]);
+      expect(initialUnrelated).toEqual([]);
+
+      // Unrelated streaming tick preserves array references for both parents.
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        snapshotSequence: 2,
+        threads: [rootA, { ...unrelated, itemCount: 99 }],
+      });
+      expect(registry.get(threads.childThreadInputsAtom(refA))).toBe(initialA);
+      expect(registry.get(threads.childThreadInputsAtom(refUnrelated))).toBe(initialUnrelated);
+
+      // Clearing the approval removes leafC from cycle-a's child inputs.
+      registry.set(snapshotAtom(thirdEnvironmentId), {
+        ...v2ShellSnapshot,
+        snapshotSequence: 2,
+        threads: [{ ...leafC, pendingRuntimeRequest: null }],
+      });
+      expect(registry.get(threads.childThreadInputsAtom(refA))).toEqual([]);
+    } finally {
+      disposeUnrelated();
+      disposeA();
+      registry.dispose();
+    }
+  });
 });
 
 describe("resolveListedAncestorThreadRef", () => {

@@ -15,8 +15,13 @@ import {
   type ComposerImageAttachment,
   type DraftId,
   composerFileNeedsReattach,
+  useComposerDraftStore,
 } from "../../composerDraftStore";
-import { retryAttachmentUpload, useAttachmentUploadStore } from "../../lib/attachmentUploadQueue";
+import {
+  releaseAttachmentUpload,
+  retryAttachmentUpload,
+  useAttachmentUploadStore,
+} from "../../lib/attachmentUploadQueue";
 import {
   attachmentUploadFailureText,
   type AttachmentUploadState,
@@ -184,6 +189,15 @@ export function ComposerAttachmentMediaRow({
   const uploadsByImageId = useAttachmentUploadStore((state) => state.uploadsByImageId);
   const pendingSnapShotIdSet = new Set(pendingSnapShotIds);
   const nonPersistedImageIdSet = new Set(nonPersistedImageIds);
+  const saveImageEdit = async (imageId: string, file: File) => {
+    releaseAttachmentUpload(imageId);
+    const store = useComposerDraftStore.getState();
+    if (!store.replaceImageFile(attachmentDraftTarget, imageId, file)) return null;
+    const stored = store
+      .getComposerDraft(attachmentDraftTarget)
+      ?.images.find((candidate) => candidate.id === imageId);
+    return stored ? { src: stored.previewUrl, file: stored.file } : null;
+  };
   return (
     <div
       className={cn(
@@ -233,7 +247,12 @@ export function ComposerAttachmentMediaRow({
                   aria-label={gt("Preview {name}", { name: image.name })}
                   disabled={!ready}
                   onClick={() => {
-                    const preview = buildExpandedImagePreview(images, image.id, onCopySnapshot);
+                    const preview = buildExpandedImagePreview(
+                      images,
+                      image.id,
+                      onCopySnapshot,
+                      saveImageEdit,
+                    );
                     if (!preview) return;
                     onExpandImage(preview);
                   }}

@@ -97,6 +97,16 @@ import { runRanAfter } from "@coop-code/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@coop-code/shared/projectSettings";
 import { formatThreadLink } from "@coop-code/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@coop-code/shared/threadPullRequests";
+import { buildBriefingContext } from "../orchestration-v2/BriefingPackService.ts";
+import {
+  getSubagentVerifiedReceipt,
+  registerSubagentGateConfig,
+} from "../orchestration-v2/SubagentReceiptGate.ts";
+import {
+  captureWorkspaceBaselineSnapshot,
+  recordWorkspaceBaseline,
+  registerPendingDirtySync,
+} from "../orchestration-v2/WorktreeDirtySync.ts";
 import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
@@ -175,6 +185,9 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 // Return recoverable handles before common MCP client timeouts expire.
 const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
 const MAX_WAIT_TIMEOUT_MS = 45_000;
+/** Each level holds a live provider session; deeper trees mostly re-delegate the same work. */
+export const MAX_DELEGATION_DEPTH = 4;
+const MAX_LINEAGE_WALK = 32;
 const DEFAULT_SECRET_REQUEST_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SECRET_REQUEST_TIMEOUT_MS = 60 * 60 * 1_000;
 const TASK_WAKE_EVENTS = [
@@ -308,6 +321,7 @@ export function mergePresetTaskPrompt(
   preset: AgentPreset | undefined,
   input: OrchestratorMcpDelegateTaskInput,
   relayDiffAnchor?: string,
+  briefingSection?: string,
 ): string {
   const instructions = preset?.instructions.trim() ?? "";
   const mergedSkills = [...new Set([...(preset?.skills ?? []), ...(input.skills ?? [])])];
@@ -316,7 +330,8 @@ export function mergePresetTaskPrompt(
       ? `Activate and follow these skills: ${mergedSkills.map((skill) => `\`${skill}\``).join(", ")}.`
       : "";
   const anchor = relayDiffAnchor?.trim() ?? "";
-  return [instructions, skillsLine, anchor, taskPrompt(input)]
+  const briefing = briefingSection?.trim() ?? "";
+  return [instructions, skillsLine, briefing, anchor, taskPrompt(input)]
     .filter((section) => section.length > 0)
     .join("\n\n");
 }
@@ -1486,6 +1501,37 @@ const make = Effect.gen(function* () {
     } as const;
   });
 
+  /**
+   * Ancestors nearest first, and how many of those links are delegations. Stops at a repeated
+   * or missing thread so a corrupt lineage cannot loop.
+   */
+  const threadLineage = Effect.fn("OrchestratorMcpService.threadLineage")(function* (thread: {
+    readonly id: ThreadId;
+    readonly lineage?: OrchestrationV2ThreadProjection["thread"]["lineage"];
+  }) {
+    const ancestors: Array<ThreadId> = [];
+    const seen = new Set<ThreadId>([thread.id]);
+    let subagentDepth = thread.lineage?.relationshipToParent === "subagent" ? 1 : 0;
+    let next = thread.lineage?.parentThreadId ?? null;
+    while (next !== null && !seen.has(next) && ancestors.length < MAX_LINEAGE_WALK) {
+      seen.add(next);
+      ancestors.push(next);
+      const shell = yield* threadManagement
+        .getThreadShell(next)
+        .pipe(Effect.mapError(threadManagementFailure));
+      if (shell == null) break;
+      const shellLineage = shell.lineage as typeof shell.lineage | undefined;
+      if (
+        shellLineage?.parentThreadId != null &&
+        shellLineage.relationshipToParent === "subagent"
+      ) {
+        subagentDepth += 1;
+      }
+      next = shellLineage?.parentThreadId ?? null;
+    }
+    return { ancestors, subagentDepth } as const;
+  });
+
   const loadThreadCaller = Effect.fn("OrchestratorMcpService.loadThreadCaller")(function* (
     scope: McpInvocationScope,
     operation: string,
@@ -2213,6 +2259,17 @@ const make = Effect.gen(function* () {
       parseModelFallbackNoticeThreadTag(childTags) ?? modelFallbackNoticeByTaskId.get(task.id);
     const relayOriginBaseCommit =
       parseRelayOriginBaseCommitThreadTag(childTags) ?? relayOriginBaseCommitByTaskId.get(task.id);
+    const verifiedReceipt = isTerminalTaskStatus(status)
+      ? getSubagentVerifiedReceipt(task.childThreadId)
+      : undefined;
+    const summaryWithReceipt =
+      verifiedReceipt === undefined
+        ? derivedResult
+        : derivedResult === null
+          ? verifiedReceipt.receiptText
+          : derivedResult.startsWith("[Verified Receipt]")
+            ? derivedResult
+            : `${verifiedReceipt.receiptText}\n${derivedResult}`;
     const executedModel = runExecutedModel(childControls, executionRun);
     const result = {
       taskId: task.id,
@@ -2232,7 +2289,7 @@ const make = Effect.gen(function* () {
       ...(modelSelection.options && modelSelection.options.length > 0
         ? { options: modelSelection.options }
         : {}),
-      summary: derivedResult,
+      summary: summaryWithReceipt,
       resultContextTransferId,
       latestTerminalRunId: terminalRun?.id ?? null,
       latestTerminalStatus:
@@ -2268,6 +2325,7 @@ const make = Effect.gen(function* () {
       ...(quotaFallbackModel === undefined ? {} : { quotaFallbackModel }),
       ...(modelFallbackNotice === undefined ? {} : { modelFallbackNotice }),
       ...(relayOriginBaseCommit === undefined ? {} : { relayOriginBaseCommit }),
+      ...(verifiedReceipt === undefined ? {} : { verifiedReceipt }),
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
       endsTaskWait(result) || task.completionDelivery?.state === "disposed"
@@ -3129,6 +3187,15 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+      if (!isRetryOfAcceptedDelegation) {
+        const lineage = yield* threadLineage(parent.thread);
+        if (lineage.subagentDepth + 1 > MAX_DELEGATION_DEPTH) {
+          return yield* failure(
+            "invalid_request",
+            `Delegated tasks nest at most ${MAX_DELEGATION_DEPTH} levels deep. Do this work here, or return it to the thread that delegated to you.`,
+          );
+        }
+      }
       const preset =
         input.presetId === undefined
           ? undefined
@@ -3272,6 +3339,37 @@ const make = Effect.gen(function* () {
       const interactionMode = readOnly
         ? "plan"
         : yield* resolveInteractionMode(parent.thread.interactionMode, input.interactionMode);
+      if (
+        input.verifyCommand !== undefined &&
+        (readOnly ||
+          interactionMode === "plan" ||
+          runtimeMode === "approval-required" ||
+          runtimeMode === "auto-accept-edits")
+      ) {
+        return yield* failure(
+          "runtime_mode_escalation_denied",
+          `verifyCommand is not permitted in ${runtimeMode}/${interactionMode} or read-only mode.`,
+        );
+      }
+      const briefingParts: Array<string> = [];
+      if (
+        parentCwd !== undefined &&
+        ((input.focusFiles !== undefined && input.focusFiles.length > 0) ||
+          (input.allowedPaths !== undefined && input.allowedPaths.length > 0))
+      ) {
+        const pack = yield* buildBriefingContext({
+          workspaceRoot: parentCwd,
+          focusFiles: input.focusFiles,
+          allowedPaths: input.allowedPaths,
+        });
+        if (pack.text.length > 0) briefingParts.push(pack.text);
+      }
+      if (!readOnly && preset !== undefined) {
+        briefingParts.push(
+          "Prefer `coop_smart_exec` for build/test/lint commands and `coop_expand_ref` to inspect folded `#ref_` outputs.",
+        );
+      }
+      const briefingSection = briefingParts.length > 0 ? briefingParts.join("\n\n") : undefined;
       let workspaceStrategy: OrchestrationV2ThreadLaunchWorkspaceStrategy | undefined;
       if (
         !readOnly &&
@@ -3387,7 +3485,7 @@ const make = Effect.gen(function* () {
               parentThreadId: scope.thread.threadId,
               parentRunId: parentRun.id,
               parentNodeId,
-              task: mergePresetTaskPrompt(preset, input, relayDiffAnchor),
+              task: mergePresetTaskPrompt(preset, input, relayDiffAnchor, briefingSection),
               ...(input.title === undefined ? {} : { title: input.title }),
               modelSelection: target.modelSelection,
               runtimeMode,
@@ -3538,12 +3636,44 @@ const make = Effect.gen(function* () {
                 })
                 .pipe(Effect.mapError(threadManagementFailure));
             } else {
+              if (
+                preparation.type === "worktree" &&
+                input.syncDirtyWorktree !== false &&
+                parentCwd !== undefined
+              ) {
+                registerPendingDirtySync(childThreadId, parentCwd);
+              }
               yield* threadLaunch.prepareRun({
                 commandId,
                 threadId: childThreadId,
                 runId: childRun.id,
               });
             }
+          }
+          if (
+            childThreadId !== null &&
+            (input.allowedPaths !== undefined ||
+              input.verifyCommand !== undefined ||
+              parentCwd !== undefined)
+          ) {
+            registerSubagentGateConfig(childThreadId, {
+              allowedPaths: input.allowedPaths,
+              verifyCommand: input.verifyCommand,
+              workspaceRoot: parentCwd,
+            });
+          }
+          if (
+            childThreadId !== null &&
+            workspaceStrategy?.type !== "worktree" &&
+            parentCwd !== undefined
+          ) {
+            yield* Effect.sync(() => {
+              try {
+                recordWorkspaceBaseline(childThreadId, captureWorkspaceBaselineSnapshot(parentCwd));
+              } catch {
+                // Non-git or unreadable workspace skips baseline capture.
+              }
+            });
           }
           return yield* input.mode === "wait"
             ? awaitTask(scope, taskId, key, input.timeoutMs, restore)
@@ -3581,9 +3711,13 @@ const make = Effect.gen(function* () {
       // Cancelling stops the child and every task under it, each a write to a
       // thread its user may have raised above the parent's modes since it was
       // delegated. All of them are checked before anything is stopped.
+      // A corrupt lineage that loops back must not recurse forever.
+      const visitedStoppable = new Set<ThreadId>();
       const assertStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
         threadId: ThreadId,
       ): Effect.fn.Return<void, OrchestratorMcpFailure> {
+        if (visitedStoppable.has(threadId)) return;
+        visitedStoppable.add(threadId);
         const shell = yield* threadManagement
           .getThreadShell(threadId)
           .pipe(Effect.mapError(threadManagementFailure));
@@ -4259,6 +4393,17 @@ const make = Effect.gen(function* () {
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
       const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
+      // An ancestor usually waits on this thread, so that wait could only end at its timeout.
+      if (
+        parent !== undefined &&
+        input.threadId !== parent.thread.id &&
+        (yield* threadLineage(parent.thread)).ancestors.includes(input.threadId)
+      ) {
+        return yield* failure(
+          "invalid_request",
+          "A thread cannot wait on a thread that delegated to it; that wait only ends at its timeout. Finish your turn instead, and the result reaches the delegating thread.",
+        );
+      }
       const result = yield* threadManagement
         .waitForThread({
           projectId: target.thread.projectId,

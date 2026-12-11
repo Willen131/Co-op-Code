@@ -251,3 +251,67 @@ it.effect(
     }).pipe(Effect.provide(layer));
   },
 );
+
+it.effect(
+  "keeps the last good reading when a subsequent refresh transiently returns unavailable",
+  () => {
+    let attempt = 0;
+    const keys = new Map<string, Uint8Array>([
+      ["usage-monitor-deepseek", new TextEncoder().encode("test-deepseek-key")],
+    ]);
+    const layer = Layer.provideMerge(
+      Layer.effect(UsageMonitor, makeMonitor),
+      Layer.mergeAll(
+        ServerSettingsService.layerTest(),
+        Layer.mock(ServerSecretStore)({
+          get: (name) => Effect.sync(() => Option.fromNullishOr(keys.get(name))),
+          set: (name, value) => Effect.sync(() => void keys.set(name, value)),
+          remove: (name) => Effect.sync(() => void keys.delete(name)),
+        }),
+        Layer.succeed(UsageMonitorProviders, {
+          api: {
+            read: () =>
+              Effect.sync(() => {
+                attempt += 1;
+                return attempt === 1
+                  ? {
+                      ...emptyUsageSnapshotData("ok"),
+                      amounts: [{ currency: "USD", amount: 42.5, kind: "balance" }],
+                    }
+                  : emptyUsageSnapshotData("unavailable");
+              }),
+          },
+          subscription: {
+            read: () => Effect.succeed(emptyUsageSnapshotData("unavailable")),
+          },
+          clearLocal: Effect.void,
+        }),
+      ),
+    );
+    return Effect.gen(function* () {
+      const monitor = yield* UsageMonitor;
+      const settings = yield* ServerSettingsService;
+      yield* settings.updateSettings({
+        usageMonitoring: {
+          apiAdded: { deepseek: true },
+          api: { deepseek: true },
+        },
+      });
+      yield* monitor.refresh("api");
+      const first = (yield* readSnapshots(monitor)).find((s) => s.provider === "deepseek");
+      assert.strictEqual(first?.status, "ok");
+      assert.strictEqual(first?.amounts[0]?.amount, 42.5);
+
+      yield* monitor.refresh("api");
+      const afterFailure = (yield* readSnapshots(monitor)).find((s) => s.provider === "deepseek");
+      assert.strictEqual(afterFailure?.status, "ok");
+      assert.strictEqual(afterFailure?.amounts[0]?.amount, 42.5);
+
+      // Clearing the credential invalidates the kept reading so missingKey surfaces immediately.
+      yield* monitor.setCredential({ provider: "deepseek", key: null });
+      yield* monitor.refresh("api");
+      const afterRemove = (yield* readSnapshots(monitor)).find((s) => s.provider === "deepseek");
+      assert.strictEqual(afterRemove?.status, "missingKey");
+    }).pipe(Effect.provide(layer));
+  },
+);

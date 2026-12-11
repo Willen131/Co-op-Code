@@ -30,7 +30,6 @@ import {
   AcpRegistryOperationError,
   CommandId,
   MOBILE_ACCESS_SUBJECT,
-  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthProvidersManageScope,
@@ -218,6 +217,7 @@ import { refreshPushedPullRequests } from "./git/refreshPushedPullRequests.ts";
 import { linkCreatedPullRequest } from "./git/linkCreatedPullRequest.ts";
 import * as ReviewService from "./review/ReviewService.ts";
 import * as ProjectEnrichmentService from "./project/ProjectEnrichmentService.ts";
+import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ProjectService from "./project/ProjectService.ts";
 import { threadWorkspaceRoot } from "./project/threadWorkspaceRoot.ts";
 import * as ManagedProjectFolders from "./project/ManagedProjectFolders.ts";
@@ -233,11 +233,7 @@ import * as DefectReporter from "./observability/DefectReporter.ts";
 import * as EventLoopMonitor from "./observability/EventLoopMonitor.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
-import {
-  isDevOrTestMode,
-  requiredScopeForDeviceList,
-  rpcAuthorizationError,
-} from "./auth/RpcAuthorization.ts";
+import { requiredScopeForDeviceList, rpcAuthorizationError } from "./auth/RpcAuthorization.ts";
 import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import { RpcInstrumentation, rpcInstrumentationLayer } from "./observability/RpcInstrumentation.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
@@ -1890,11 +1886,36 @@ export const layerWsRpc = (
         return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
       });
 
+      const knownWorkspaces = yield* Effect.serviceOption(KnownWorkspaces.KnownWorkspaces);
+      const assertVcsWorkspaceAccess = Effect.fnUntraced(function* (cwd: string) {
+        const path = yield* Path.Path;
+        const home = yield* HostProcess.HomeDirectory;
+        const resolvedCwd = path.resolve(expandHomePath(cwd, home));
+        if (Option.isSome(knownWorkspaces)) {
+          const allowed = yield* knownWorkspaces.value
+            .contains(resolvedCwd)
+            .pipe(Effect.orElseSucceed(() => false));
+          if (!allowed) {
+            return yield* new EnvironmentAuthorizationError({
+              message: "Workspace is not registered on this environment.",
+              requiredScope: AuthOrchestrationReadScope,
+            });
+          }
+        }
+        if (currentSession.subject === MOBILE_ACCESS_SUBJECT) {
+          if (!(yield* isAllowedMobileSharedTarget(resolvedCwd, "directory"))) {
+            return yield* new EnvironmentAuthorizationError({
+              message: "Workspace is outside mobile shared folders.",
+              requiredScope: AuthOrchestrationReadScope,
+            });
+          }
+        }
+      });
+
       const handlers = ServerWsRpcGroup.of({
         [WS_METHODS.issuesList]: (input) => issues.list(input),
         [WS_METHODS.issuesDetail]: (input) => issues.detail(input),
         [WS_METHODS.issuesComments]: (input) => issues.comments(input),
-        [WS_METHODS.issuesTemplates]: (input) => issues.templates(input),
         [WS_METHODS.issuesCandidates]: (input) => issues.candidates(input),
         [WS_METHODS.issuesLinkedThreads]: (input) => threadIssues.linkedThreads(input),
         [WS_METHODS.issuesComment]: (input) => issues.comment(input),
@@ -2267,19 +2288,6 @@ export const layerWsRpc = (
         [WS_METHODS.projectMemoriesExtractFromThread]: (input) =>
           projectMemories.extractFromThread(input),
         [WS_METHODS.serverProbe]: (_input) => Effect.succeed({}),
-        [WS_METHODS.serverGetConfig]: (_input) =>
-          isDevOrTestMode(config)
-            ? loadServerConfig({
-                usageLimitsCommand: false,
-                workspaceSnapshotsOnDemand: false,
-                deferNetworkDiscovery: false,
-              })
-            : Effect.fail(
-                new EnvironmentAuthorizationError({
-                  message: "server.getConfig is only available in development or test mode.",
-                  requiredScope: AuthOrchestrationReadScope,
-                }),
-              ),
         [WS_METHODS.serverSearchAcpRegistry]: (input) =>
           acpRegistryCatalog
             .search(input)
@@ -2622,15 +2630,6 @@ export const layerWsRpc = (
         [WS_METHODS.serverReclaimDatabaseSpace]: () => databaseStorage.requestReclaim,
         [WS_METHODS.peerLinksList]: (_input) =>
           peerLinks.list.pipe(Effect.map((links) => ({ links }))),
-        [WS_METHODS.peerLinksLink]: (input) =>
-          isDevOrTestMode(config)
-            ? peerLinks.link(input)
-            : Effect.fail(
-                new EnvironmentAuthorizationError({
-                  message: "peerLinks.link is only available in development or test mode.",
-                  requiredScope: AuthAccessWriteScope,
-                }),
-              ),
         [WS_METHODS.peerLinksAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
             Effect.andThen(peerLinkRequests.answer(input)),
@@ -2678,7 +2677,6 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.pullRequestsList]: (input) => pullRequests.list(input),
-        [WS_METHODS.pullRequestsListStats]: (input) => pullRequests.listStats(input),
         [WS_METHODS.pullRequestsFilterOptions]: (input) => pullRequests.filterOptions(input),
         [WS_METHODS.pullRequestsRoutingIdentity]: (input) => pullRequests.routingIdentity(input),
         [WS_METHODS.pullRequestsRouting]: (input) => pullRequests.routing(input),
@@ -2774,7 +2772,6 @@ export const layerWsRpc = (
         [WS_METHODS.sourceControlSignInWait]: (input) => sourceControlSignIn.wait(input),
         [WS_METHODS.sourceControlSignInCancel]: (input) => sourceControlSignIn.cancel(input),
         [WS_METHODS.sourceControlAppAccess]: (input) => sourceControlSignIn.access(input),
-        [WS_METHODS.sourceControlStarred]: (input) => sourceControlSignIn.starred(input),
         [WS_METHODS.projectCloneStart]: (input) =>
           projectCloneTracker.start(input, {
             createProject: (project) =>
@@ -2993,15 +2990,7 @@ export const layerWsRpc = (
                 : resolvedTarget;
             browseInput = { ...input, partialPath: normalizedPartialPath };
           }
-          return yield* workspaceEntries.browse(browseInput).pipe(
-            Effect.map((result) =>
-              currentSession.subject === MOBILE_ACCESS_SUBJECT
-                ? {
-                    ...result,
-                    entries: result.entries.filter((entry) => isSafeMobileEntryName(entry.name)),
-                  }
-                : result,
-            ),
+          const result = yield* workspaceEntries.browse(browseInput).pipe(
             Effect.mapError(
               (cause) =>
                 new FilesystemBrowseError({
@@ -3011,6 +3000,22 @@ export const layerWsRpc = (
                 }),
             ),
           );
+          if (currentSession.subject !== MOBILE_ACCESS_SUBJECT) {
+            return result;
+          }
+          const path = yield* Path.Path;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const internalStateDir = yield* fileSystem
+            .realPath(config.stateDir)
+            .pipe(Effect.orElseSucceed(() => path.resolve(config.stateDir)));
+          return {
+            ...result,
+            entries: result.entries.filter(
+              (entry) =>
+                isSafeMobileEntryName(entry.name) &&
+                !KnownWorkspaces.isWithinRoot(path, path.resolve(entry.fullPath), internalStateDir),
+            ),
+          };
         }),
         [WS_METHODS.attachmentsCreateUploadUrl]: (input) => issueAttachmentUploadUrl(input),
         [WS_METHODS.attachmentsDelete]: (input) => deletePendingAttachment(input.attachmentId),
@@ -3021,6 +3026,8 @@ export const layerWsRpc = (
         [WS_METHODS.assetsCreateUrl]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
+            const mobileRestricted = currentSession.subject === MOBILE_ACCESS_SUBJECT;
+            const mobileAssetFlag = mobileRestricted ? { mobileRestricted: true as const } : {};
             const path = yield* Path.Path;
             const assertMobileSharedFile = Effect.fnUntraced(function* (targetPath: string) {
               if (currentSession.subject !== MOBILE_ACCESS_SUBJECT) return;
@@ -3052,17 +3059,20 @@ export const layerWsRpc = (
                 path.isAbsolute(input.resource.path) &&
                 !isNetworkPath(input.resource.path))
             ) {
-              if (
-                input.resource._tag === "media-file" &&
-                currentSession.subject === MOBILE_ACCESS_SUBJECT
-              ) {
+              if (input.resource._tag === "media-file" && mobileRestricted) {
                 yield* assertMobileSharedFile(yield* resolveMobileHostFile(input.resource.path));
               }
-              return yield* issueAssetUrl({ resource: input.resource });
+              return yield* issueAssetUrl({ resource: input.resource, ...mobileAssetFlag });
             }
             if (input.resource._tag === "draft-workspace-file") {
-              if (currentSession.subject === MOBILE_ACCESS_SUBJECT) {
+              if (mobileRestricted) {
                 const home = yield* HostProcess.HomeDirectory;
+                const resolvedCwd = path.resolve(expandHomePath(input.resource.cwd, home));
+                if (!(yield* isAllowedMobileSharedTarget(resolvedCwd, "directory"))) {
+                  return yield* new AssetWorkspaceContextNotFoundError({
+                    resource: input.resource,
+                  });
+                }
                 const rawPath = input.resource.path;
                 const hostPath =
                   rawPath.startsWith("~/") || rawPath.startsWith("~\\")
@@ -3070,12 +3080,13 @@ export const layerWsRpc = (
                     : yield* toHostDrivePath(rawPath);
                 const targetPath = path.isAbsolute(hostPath)
                   ? path.resolve(hostPath)
-                  : path.resolve(expandHomePath(input.resource.cwd, home), hostPath);
+                  : path.resolve(resolvedCwd, hostPath);
                 yield* assertMobileSharedFile(targetPath);
               }
               return yield* issueAssetUrl({
                 resource: input.resource,
                 workspaceRoot: input.resource.cwd,
+                ...mobileAssetFlag,
               });
             }
             if (input.resource._tag === "project-favicon") {
@@ -3121,6 +3132,7 @@ export const layerWsRpc = (
               const clone = yield* projectCloneTracker.get(project.value.projectId);
               return yield* issueAssetUrl({
                 resource: input.resource,
+                ...mobileAssetFlag,
                 ...(project.value.faviconPath
                   ? { projectFaviconPath: project.value.faviconPath }
                   : {}),
@@ -3169,24 +3181,42 @@ export const layerWsRpc = (
             return yield* issueAssetUrl({
               resource: input.resource,
               workspaceRoot,
+              ...mobileAssetFlag,
             });
           }),
         [WS_METHODS.assetsPersistChatAttachments]: (input) =>
           persistChatAttachments(input).pipe(Effect.map((attachments) => ({ attachments }))),
-        [WS_METHODS.subscribeVcsBranch]: (input) => vcsStatusBroadcaster.streamBranchStatus(input),
+        [WS_METHODS.subscribeVcsBranch]: (input) =>
+          Stream.unwrap(
+            assertVcsWorkspaceAccess(input.cwd).pipe(
+              Effect.as(vcsStatusBroadcaster.streamBranchStatus(input)),
+            ),
+          ),
         [WS_METHODS.vcsRefreshBranch]: (input) =>
-          vcsStatusBroadcaster.refreshBranchStatus(input).pipe(Effect.asVoid),
-        [WS_METHODS.subscribeVcsStatus]: (input) => vcsStatusBroadcaster.streamStatus(input),
+          assertVcsWorkspaceAccess(input.cwd).pipe(
+            Effect.andThen(vcsStatusBroadcaster.refreshBranchStatus(input)),
+            Effect.asVoid,
+          ),
+        [WS_METHODS.subscribeVcsStatus]: (input) =>
+          Stream.unwrap(
+            assertVcsWorkspaceAccess(input.cwd).pipe(
+              Effect.as(vcsStatusBroadcaster.streamStatus(input)),
+            ),
+          ),
         [WS_METHODS.subscribeWorktreeSetup]: (input) => worktreeSetupTracker.stream(input.threadId),
         [WS_METHODS.worktreeSetupCancel]: (input) =>
           worktreeSetupTracker
             .cancel(input.threadId)
             .pipe(Effect.map((cancelled) => ({ cancelled }))),
         [WS_METHODS.vcsRefreshStatus]: (input) =>
-          vcsStatusBroadcaster.refreshStatus(input.cwd, {
-            localOnly: input.localOnly ?? false,
-            fetch: input.fetch === true,
-          }),
+          assertVcsWorkspaceAccess(input.cwd).pipe(
+            Effect.andThen(
+              vcsStatusBroadcaster.refreshStatus(input.cwd, {
+                localOnly: input.localOnly ?? false,
+                fetch: input.fetch === true,
+              }),
+            ),
+          ),
         [WS_METHODS.vcsPull]: (input) =>
           gitWorkflow.pullCurrentBranch(input.cwd).pipe(
             Effect.matchCauseEffect({
@@ -3237,12 +3267,16 @@ export const layerWsRpc = (
                 }),
               ),
           ),
-        [WS_METHODS.gitResolvePullRequest]: (input) => gitWorkflow.resolvePullRequest(input),
+        [WS_METHODS.gitResolvePullRequest]: (input) =>
+          assertVcsWorkspaceAccess(input.cwd).pipe(
+            Effect.andThen(gitWorkflow.resolvePullRequest(input)),
+          ),
         [WS_METHODS.gitPreparePullRequestThread]: (input) =>
           gitWorkflow
             .preparePullRequestThread(input)
             .pipe(Effect.tap(() => refreshGitStatus(input.cwd))),
-        [WS_METHODS.vcsListRefs]: (input) => gitWorkflow.listRefs(input),
+        [WS_METHODS.vcsListRefs]: (input) =>
+          assertVcsWorkspaceAccess(input.cwd).pipe(Effect.andThen(gitWorkflow.listRefs(input))),
         [WS_METHODS.vcsRemoveWorktree]: (input) =>
           gitWorkflow.removeWorktree(input).pipe(
             Effect.tap(() => refreshGitStatus(input.cwd)),
@@ -3294,7 +3328,6 @@ export const layerWsRpc = (
           terminalManager.write(input, terminalViewerId(metadata)),
         [WS_METHODS.terminalResize]: (input, metadata) =>
           terminalManager.resize(input, terminalViewerId(metadata)),
-        [WS_METHODS.terminalClear]: (input) => terminalManager.clear(input),
         [WS_METHODS.terminalClose]: (input) => terminalManager.close(input),
         [WS_METHODS.terminalObserve]: (input) =>
           terminalOutputStream(
@@ -3338,7 +3371,6 @@ export const layerWsRpc = (
             Effect.flatMap((workspaceRoot) => deviceService.open(input, { workspaceRoot })),
           ),
         [WS_METHODS.deviceClose]: (input) => deviceService.close(input),
-        [WS_METHODS.deviceShutdown]: (input) => deviceService.shutdown(input),
         [WS_METHODS.deviceDetail]: (input) => deviceService.detail(input),
         [WS_METHODS.deviceAction]: (input) => deviceService.action(input),
         [WS_METHODS.subscribeDeviceState]: (_input) => DeviceService.stateStream(deviceService),
@@ -3575,6 +3607,7 @@ export const layer = Layer.unwrap(
     const reviewGuides = yield* PullRequestReviewGuideService.PullRequestReviewGuideService;
     const peerLinks = yield* PeerLinks.PeerLinks;
     const peerLinkRequests = yield* PeerLinkRequests.PeerLinkRequests;
+    const knownWorkspaces = yield* Effect.serviceOption(KnownWorkspaces.KnownWorkspaces);
     const sql = yield* SqlClient.SqlClient;
     const activeWsConnections = yield* Ref.make(0);
     const MAX_CONCURRENT_WS_CONNECTIONS = 64;
@@ -3677,6 +3710,11 @@ export const layer = Layer.unwrap(
                       Layer.succeed(PeerLinkRequests.PeerLinkRequests, peerLinkRequests),
                     ),
                     Layer.provide(
+                      Option.isSome(knownWorkspaces)
+                        ? Layer.succeed(KnownWorkspaces.KnownWorkspaces, knownWorkspaces.value)
+                        : Layer.empty,
+                    ),
+                    Layer.provide(
                       SourceControlDiscovery.layer.pipe(
                         Layer.provide(
                           SourceControlProviderRegistry.layer.pipe(
@@ -3692,20 +3730,21 @@ export const layer = Layer.unwrap(
                   ),
                 ),
               );
-              const framedRpcWebSocketHttpEffect = url.value.searchParams.has(
-                SOCKET_FRAME_PARTS_QUERY_PARAM,
-              )
-                ? rpcWebSocketHttpEffect.pipe(
-                    Effect.provideService(
-                      HttpServerRequest.HttpServerRequest,
-                      // The RPC server upgrades the request itself, so its socket is
-                      // wrapped through the request it reads.
-                      Object.create(request, {
-                        upgrade: { value: Effect.map(request.upgrade, splitLargeSocketFrames) },
-                      }),
-                    ),
-                  )
-                : rpcWebSocketHttpEffect;
+              const splitFrames = url.value.searchParams.has(SOCKET_FRAME_PARTS_QUERY_PARAM);
+              const framedRpcWebSocketHttpEffect = rpcWebSocketHttpEffect.pipe(
+                Effect.provideService(
+                  HttpServerRequest.HttpServerRequest,
+                  // The RPC server upgrades the request itself, so its socket is
+                  // wrapped through the request it reads.
+                  Object.create(request, {
+                    upgrade: {
+                      value: Effect.map(request.upgrade, (socket) =>
+                        withSocketHeartbeat(splitFrames ? splitLargeSocketFrames(socket) : socket),
+                      ),
+                    },
+                  }),
+                ),
+              );
               const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
               const closed =
                 isMobileTransport(request.headers) && Option.isSome(mobile)

@@ -69,7 +69,6 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.terminalOpen,
       WS_METHODS.terminalWrite,
       WS_METHODS.terminalResize,
-      WS_METHODS.terminalClear,
       WS_METHODS.terminalClose,
       WS_METHODS.previewStopLocalServer,
     ]) {
@@ -1022,4 +1021,73 @@ it.effect("requires provider management to send /logout through chat", () =>
       "manager",
     ]);
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "requires source-control:write for vcs.refreshStatus fetch:true and blocks mobile project creation",
+  () =>
+    Effect.gen(function* () {
+      type KeptMethod =
+        | typeof WS_METHODS.vcsRefreshStatus
+        | typeof WS_METHODS.projectsCreateNew
+        | typeof WS_METHODS.projectsEnsureScratch;
+      const kept = new Set<string>([
+        WS_METHODS.vcsRefreshStatus,
+        WS_METHODS.projectsCreateNew,
+        WS_METHODS.projectsEnsureScratch,
+      ]);
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, KeptMethod> => !kept.has(tag),
+        ),
+      );
+      const handler = group.toLayer({
+        [WS_METHODS.vcsRefreshStatus]: () =>
+          Effect.succeed({
+            isRepo: true,
+            vcsKind: "git" as const,
+            hasPrimaryRemote: false,
+            isDefaultRef: true,
+            refName: "main",
+            hasWorkingTreeChanges: false,
+            workingTree: { files: [], insertions: 0, deletions: 0 },
+            hasUpstream: false,
+            aheadCount: 0,
+            behindCount: 0,
+            pr: null,
+          }),
+        [WS_METHODS.projectsCreateNew]: () => Effect.die("must not run for mobile"),
+        [WS_METHODS.projectsEnsureScratch]: () => Effect.die("must not run for mobile"),
+      });
+      const reader = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthOrchestrationReadScope]))),
+      );
+      yield* reader[WS_METHODS.vcsRefreshStatus]({ cwd: "/repo", fetch: false });
+      expect(
+        yield* reader[WS_METHODS.vcsRefreshStatus]({ cwd: "/repo", fetch: true }).pipe(Effect.flip),
+      ).toMatchObject({ requiredPermission: AuthSourceControlWriteScope });
+
+      const writer = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthSourceControlWriteScope]))),
+      );
+      yield* writer[WS_METHODS.vcsRefreshStatus]({ cwd: "/repo", fetch: true });
+
+      const phone = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            handler,
+            RpcAuthorization.layer(
+              [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              MOBILE_ACCESS_SUBJECT,
+            ),
+          ),
+        ),
+      );
+      expect(
+        yield* phone[WS_METHODS.projectsCreateNew]({ name: "x" }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "EnvironmentAuthorizationError" });
+      expect(yield* phone[WS_METHODS.projectsEnsureScratch]({}).pipe(Effect.flip)).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+      });
+    }).pipe(Effect.scoped),
 );

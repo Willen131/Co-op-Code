@@ -389,6 +389,17 @@ function RetainedGuestTab({
   return retained ? <GuestTab {...props} /> : null;
 }
 
+function isSiteActive(site: ChatSite, activeTab: ChatTab | undefined): boolean {
+  if (!activeTab) return false;
+  if (activeTab.url === site.url) return true;
+  if (activeTab.name !== site.name) return false;
+  try {
+    return new URL(activeTab.url).origin === new URL(site.url).origin;
+  } catch {
+    return false;
+  }
+}
+
 function ChatBrowser({ chat }: { chat: boolean }) {
   const gt = useGT();
   const desktop = Boolean(window.desktopBridge);
@@ -399,6 +410,7 @@ function ChatBrowser({ chat }: { chat: boolean }) {
   const [tabs, setTabs] = useLocalStorage(TAB_STORAGE_KEY, EMPTY_CHAT_TABS, chatTabList);
   const [selectedTabId, setSelectedTabId] = useState<string | null>(tabs[0]?.id ?? null);
   const active = tabs.some((tab) => tab.id === selectedTabId) ? selectedTabId : null;
+  const activeTab = active === null ? undefined : tabs.find((tab) => tab.id === active);
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Release native tab controls on the Chat start page.
   useLayoutEffect(() => {
     if (chat && active === null) selectChatGuest(null);
@@ -546,7 +558,7 @@ function ChatBrowser({ chat }: { chat: boolean }) {
           </button>
         </div>
         {sites.map((s) => (
-          <div className="coop-site" key={s.id}>
+          <div className="coop-site" key={s.id} data-active={isSiteActive(s, activeTab)}>
             <button aria-label={s.name} onClick={() => open(s)}>
               <span>{s.name.slice(0, 1)}</span>
               {s.name}

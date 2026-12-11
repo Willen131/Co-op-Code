@@ -14,8 +14,6 @@ import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import type { SidebarLayoutMode } from "./threadSidebarFusion.types";
 import "./sidebarTopControls.css";
 
-const TOP_NAV_TYPOGRAPHY_STYLE = { fontSize: "14.5px", lineHeight: 1.4 } as const;
-
 export interface SidebarTopControlsProps {
   layoutMode: SidebarLayoutMode;
   onLayoutModeChange: (mode: SidebarLayoutMode) => void;
@@ -63,7 +61,7 @@ export function SidebarTopControls({
     : gt("New thread");
 
   return (
-    <div className="mb-2.5 flex flex-col gap-1">
+    <div className="mb-3 flex flex-col gap-1.5">
       <div className="flex min-h-8 items-center justify-between gap-1.5">
         <Tooltip>
           <TooltipTrigger
@@ -73,23 +71,20 @@ export function SidebarTopControls({
                 data-sidebar-new-thread=""
                 aria-label={gt("New thread")}
                 onClick={onNewThread}
-                style={TOP_NAV_TYPOGRAPHY_STYLE}
                 className={cn(
-                  "inline-flex h-8 shrink-0 items-center gap-2.25 rounded-md px-2 py-1.5 font-medium text-(--sidebar-fusion-text-active) transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
-                  newThreadActive
-                    ? "bg-(--sidebar-fusion-input-bg)"
-                    : "hover:bg-(--sidebar-fusion-input-bg)",
+                  "inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-sm font-medium text-text-primary transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
+                  newThreadActive ? "bg-float-pill shadow-float-pill" : "hover:bg-track",
                 )}
               />
             }
           >
-            <PlusIcon className="size-[16.5px] shrink-0" strokeWidth={1.75} aria-hidden />
+            <PlusIcon className="size-4 shrink-0" strokeWidth={1.75} aria-hidden />
             <span>{gt("New")}</span>
           </TooltipTrigger>
           <TooltipPopup side="top">{newThreadLabel}</TooltipPopup>
         </Tooltip>
 
-        <div className="flex h-8 min-w-0 items-center gap-1">
+        <div className="flex h-8 min-w-0 items-center gap-1.5">
           <div role="group" aria-label={gt("Sidebar view")} data-sidebar-view-switch="">
             <button
               type="button"
@@ -117,7 +112,7 @@ export function SidebarTopControls({
                   type="button"
                   aria-label={gt("Add project")}
                   onClick={onNewProject}
-                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-(--sidebar-fusion-muted) transition-colors hover:bg-(--sidebar-fusion-input-bg) hover:text-(--sidebar-fusion-text-active) focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                  className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-text-muted transition-colors hover:bg-track hover:text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
                 />
               }
             >
@@ -128,17 +123,12 @@ export function SidebarTopControls({
         </div>
       </div>
 
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-1.5">
         <div
           data-sidebar-search-row=""
-          style={TOP_NAV_TYPOGRAPHY_STYLE}
-          className="flex h-8 min-w-0 flex-1 items-center gap-2.25 rounded-md border border-transparent bg-transparent px-2 py-1.5 font-medium text-(--sidebar-fusion-text-active) transition-colors hover:border-(--sidebar-fusion-border) hover:bg-(--sidebar-fusion-input-bg) focus-within:border-(--sidebar-fusion-border) focus-within:bg-(--sidebar-fusion-input-bg)"
+          className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-xl px-2.5 text-sm text-text-primary"
         >
-          <SearchIcon
-            className="size-[16.5px] shrink-0 text-(--sidebar-fusion-muted)"
-            strokeWidth={1.75}
-            aria-hidden
-          />
+          <SearchIcon className="size-4 shrink-0 text-text-muted" strokeWidth={1.75} aria-hidden />
           <input
             ref={searchInputRef}
             type="search"
@@ -156,8 +146,7 @@ export function SidebarTopControls({
                 ? `sidebar-thread-search-result-${activeSearchResultIndex}`
                 : undefined
             }
-            style={TOP_NAV_TYPOGRAPHY_STYLE}
-            className="min-w-0 flex-1 bg-transparent font-normal text-(--sidebar-fusion-text-active) placeholder:text-(--sidebar-fusion-muted) focus:outline-none [&::-webkit-search-cancel-button]:hidden"
+            className="min-w-0 flex-1 bg-transparent text-sm font-normal text-text-primary placeholder:text-text-muted focus:outline-none"
           />
           {isSearching ? (
             <button
@@ -167,7 +156,7 @@ export function SidebarTopControls({
                 onClearSearch();
                 searchInputRef.current?.focus();
               }}
-              className="inline-flex size-5 shrink-0 items-center justify-center rounded-sm text-(--sidebar-fusion-muted) transition-colors hover:text-(--sidebar-fusion-text-active) focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-text-muted transition-colors hover:bg-track-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
             >
               <XIcon className="size-3.5" strokeWidth={1.75} aria-hidden />
             </button>
@@ -181,11 +170,10 @@ export function SidebarTopControls({
         onClick={() => {
           if (isMobile) setOpenMobile(false);
         }}
-        style={TOP_NAV_TYPOGRAPHY_STYLE}
-        className="group/customize inline-flex h-8 w-full items-center gap-2.25 rounded-md px-2 py-1.5 font-medium text-(--sidebar-fusion-text) transition-colors hover:bg-(--sidebar-fusion-input-bg) hover:text-(--sidebar-fusion-text-active) focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+        className="group/customize inline-flex h-8 w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-sm font-medium text-text-secondary transition-colors hover:bg-track hover:text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
       >
         <Settings2Icon
-          className="size-[16.5px] shrink-0 text-(--sidebar-fusion-muted) transition-colors group-hover/customize:text-current"
+          className="size-4 shrink-0 text-text-muted transition-colors group-hover/customize:text-current"
           strokeWidth={1.75}
           aria-hidden
         />

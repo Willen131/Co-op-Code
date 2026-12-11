@@ -43,6 +43,7 @@ import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpTieredGateway from "./McpTieredGateway.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import * as McpToolExposure from "./McpToolExposure.ts";
+import * as OutputDietService from "./OutputDietService.ts";
 import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
 import { MCP_TOOL_EXPOSURE_HEADER } from "@coop-code/provider-core/server/mcpSession";
 import * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
@@ -80,6 +81,8 @@ import * as ToolSearchHandlers from "./toolkits/toolSearch/handlers.ts";
 import { ToolSearchToolkit } from "./toolkits/toolSearch/tools.ts";
 import * as TaskPlanHandlers from "./toolkits/taskPlan/handlers.ts";
 import { TaskPlanToolkit } from "./toolkits/taskPlan/tools.ts";
+import * as TokenDietHandlers from "./toolkits/tokenDiet/handlers.ts";
+import { TokenDietExecToolkit, TokenDietReadOnlyToolkit } from "./toolkits/tokenDiet/tools.ts";
 import { PullRequestsToolkit } from "./toolkits/pullRequests/tools.ts";
 import * as IssuesHandlers from "./toolkits/issues/handlers.ts";
 import { IssuesToolkit } from "./toolkits/issues/tools.ts";
@@ -1005,6 +1008,52 @@ const registerHtmlPreview = Effect.fn("McpHttpServer.registerHtmlPreview")(funct
  * Tools that hand work to another thread's agent: they create it, message it,
  * steer it, or move context into it. Their events name the receiving agent too.
  */
+const AUTO_FOLD_OUTBOUND_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "coop_web_fetch",
+  "coop_thread_read",
+  "ci_logs",
+  "pull_request_read",
+  "pull_request_list",
+  "coop_issue_read",
+  "coop_issue_list",
+]);
+
+const foldCallToolResult = Effect.fnUntraced(function* <
+  R extends McpSchema.CallToolResult | McpSchema.InputRequired,
+>(toolName: string, result: R): Effect.fn.Return<R> {
+  if (!AUTO_FOLD_OUTBOUND_TOOL_NAMES.has(toolName) || !("content" in result) || result.isError) {
+    return result;
+  }
+  const dietOpt = yield* Effect.serviceOption(OutputDietService.OutputDietService);
+  const scopeOpt = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
+  if (Option.isNone(dietOpt) || Option.isNone(scopeOpt) || scopeOpt.value.thread === undefined) {
+    return result;
+  }
+  const threadId = scopeOpt.value.thread.threadId;
+  let changed = false;
+  const nextContent = [];
+  for (const block of result.content) {
+    if (block.type === "text" && block.text.length > 0) {
+      const folded = yield* dietOpt.value.storeAndFold({
+        threadId,
+        text: block.text,
+        toolName,
+      });
+      if (folded.folded) {
+        changed = true;
+        nextContent.push({ ...block, text: folded.text });
+        continue;
+      }
+    }
+    nextContent.push(block);
+  }
+  if (!changed) return result;
+  return new McpSchema.CallToolResult({
+    isError: result.isError,
+    content: nextContent,
+  }) as R;
+});
+
 /** Each tool call gets a span named for its tool; arguments stay out, as they carry prompts and IDs. */
 const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, R>(
   registration: Effect.Effect<A, E, R>,
@@ -1027,7 +1076,10 @@ const withToolSpans = Effect.fn("McpHttpServer.withToolSpans")(function* <A, E, 
                 "mcp.tool.name": name,
               },
             },
-            () => options.handle(payload),
+            () =>
+              options
+                .handle(payload)
+                .pipe(Effect.flatMap((result) => foldCallToolResult(name, result))),
           ),
       });
     }),
@@ -1172,6 +1224,11 @@ export const layerReadonlyWebFetchToolkit = toolkitRegistration(
 );
 
 export const layerTaskPlanToolkit = toolkitRegistration(TaskPlanToolkit, TaskPlanHandlers.layer);
+
+const layerTokenDietToolkit = Layer.mergeAll(
+  toolkitRegistration(TokenDietReadOnlyToolkit, TokenDietHandlers.layerReadOnly),
+  toolkitRegistration(TokenDietExecToolkit, TokenDietHandlers.layerExec),
+);
 
 const layerWorktreeToolkitRegistration = toolkitRegistration(
   WorktreeToolkit,
@@ -1417,6 +1474,7 @@ export const layerTools = Layer.mergeAll(
   layerHtmlToolkit,
   layerMessageToolkit,
   layerReadonlyWebFetchToolkit,
+  layerTokenDietToolkit,
 );
 
 const layerToolExposure = Layer.effect(

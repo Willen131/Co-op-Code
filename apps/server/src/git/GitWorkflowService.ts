@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 
 import {
@@ -30,6 +31,9 @@ import {
 } from "@coop-code/contracts";
 
 import * as GitManager from "./GitManager.ts";
+import { assertCheckoutIdleWith } from "./sharedCheckoutGuard.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
@@ -287,21 +291,42 @@ export const make = Effect.gen(function* () {
     (input: Input) =>
       ensureGit(operation, input.cwd).pipe(Effect.andThen(run(input)));
 
+  const repositoryRoot = Effect.fn("GitWorkflowService.repositoryRoot")(function (cwd: string) {
+    return registry.detect({ cwd }).pipe(
+      Effect.map((handle) => (handle?.kind === "git" ? handle.repository.rootPath : null)),
+      Effect.mapError(
+        (cause) =>
+          new GitManagerError({
+            operation: "GitWorkflowService.repositoryRoot",
+            cwd,
+            detail: "Failed to detect a VCS repository for this Git workflow.",
+            cause,
+          }),
+      ),
+    );
+  });
+
+  // Fail open when project/thread services are absent (e.g., standalone CLI or minimal unit tests).
+  const guardCheckoutIdle = Effect.fn("GitWorkflowService.guardCheckoutIdle")(function* (
+    operation: string,
+    cwd: string,
+  ) {
+    const [projectService, threadManagement] = yield* Effect.all([
+      Effect.serviceOption(ProjectService.ProjectService),
+      Effect.serviceOption(ThreadManagementService.ThreadManagementService),
+    ]);
+    if (Option.isNone(projectService) || Option.isNone(threadManagement)) return;
+    yield* assertCheckoutIdleWith({
+      operation,
+      cwd,
+      repositoryRoot,
+      projectService: projectService.value,
+      threadManagement: threadManagement.value,
+    });
+  });
+
   return GitWorkflowService.of({
-    repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(function (cwd) {
-      return registry.detect({ cwd }).pipe(
-        Effect.map((handle) => (handle?.kind === "git" ? handle.repository.rootPath : null)),
-        Effect.mapError(
-          (cause) =>
-            new GitManagerError({
-              operation: "GitWorkflowService.repositoryRoot",
-              cwd,
-              detail: "Failed to detect a VCS repository for this Git workflow.",
-              cause,
-            }),
-        ),
-      );
-    }),
+    repositoryRoot,
     hasCommit: Effect.fn("GitWorkflowService.hasCommit")(function (input) {
       return ensureGitCommand("GitWorkflowService.hasCommit", input.cwd).pipe(
         Effect.andThen(
@@ -439,7 +464,9 @@ export const make = Effect.gen(function* () {
             input.mode === "local"
               ? withCheckoutLease(
                   handle.repository.rootPath,
-                  gitManager.preparePullRequestThread(input),
+                  guardCheckoutIdle("GitWorkflowService.preparePullRequestThread", input.cwd).pipe(
+                    Effect.andThen(gitManager.preparePullRequestThread(input)),
+                  ),
                 )
               : gitManager.preparePullRequestThread(input),
           ),
@@ -532,7 +559,12 @@ export const make = Effect.gen(function* () {
       return ensureGitCommand("GitWorkflowService.createRef", input.cwd).pipe(
         Effect.flatMap((handle) =>
           input.switchRef
-            ? withCheckoutLease(handle.repository.rootPath, git.createRef(input))
+            ? withCheckoutLease(
+                handle.repository.rootPath,
+                guardCheckoutIdle("GitWorkflowService.createRef", input.cwd).pipe(
+                  Effect.andThen(git.createRef(input)),
+                ),
+              )
             : git.createRef(input),
         ),
       );
@@ -540,7 +572,12 @@ export const make = Effect.gen(function* () {
     switchRef: Effect.fn("GitWorkflowService.switchRef")(function (input) {
       return ensureGitCommand("GitWorkflowService.switchRef", input.cwd).pipe(
         Effect.flatMap((handle) =>
-          withCheckoutLease(handle.repository.rootPath, Effect.scoped(git.switchRef(input))),
+          withCheckoutLease(
+            handle.repository.rootPath,
+            guardCheckoutIdle("GitWorkflowService.switchRef", input.cwd).pipe(
+              Effect.andThen(Effect.scoped(git.switchRef(input))),
+            ),
+          ),
         ),
       );
     }),

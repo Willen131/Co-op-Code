@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { AuthMcpClientAccess } from "./auth.ts";
+import { SubagentVerifiedReceipt } from "./subagentReceipt.ts";
 import {
   ContextTransferId,
   EnvironmentId,
@@ -211,6 +212,18 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ).annotate({
     description: "Relay index (0..3).",
   }),
+  syncDirtyWorktree: Schema.optional(Schema.Boolean).annotate({
+    description: "Sync parent uncommitted changes into worktree (default true).",
+  }),
+  focusFiles: Schema.optional(Schema.Array(TrimmedNonEmptyString)).annotate({
+    description: "Workspace-relative entry files to prewarm.",
+  }),
+  allowedPaths: Schema.optional(Schema.Array(TrimmedNonEmptyString)).annotate({
+    description: "Allowed relative file paths/globs for edits.",
+  }),
+  verifyCommand: Schema.optional(TrimmedNonEmptyString).annotate({
+    description: "Optional verification command before completion.",
+  }),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 
@@ -274,6 +287,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   quotaFallbackModel: Schema.optional(Schema.String),
   modelFallbackNotice: Schema.optional(Schema.String),
   relayOriginBaseCommit: Schema.optional(Schema.String),
+  verifiedReceipt: Schema.optional(SubagentVerifiedReceipt),
   next: Schema.optional(OrchestratorMcpRunningTaskNext),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;

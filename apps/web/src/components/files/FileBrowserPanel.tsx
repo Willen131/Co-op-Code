@@ -60,6 +60,29 @@ interface FileBrowserPanelProps {
   answersPanelFind?: boolean;
 }
 
+const FILE_BROWSER_TREE_CSS = `${PIERRE_TREE_UNSAFE_CSS}
+  :host {
+    --trees-selected-bg-override: var(--bg-float-pill);
+    --trees-selected-fg-override: var(--text-primary);
+    --trees-bg-muted-override: var(--bg-track);
+    --trees-indent-guide-bg-override: var(--border-hairline);
+    --trees-border-color-override: var(--border-hairline);
+  }
+  button[data-type='item'], button[data-type='item']::before {
+    border-radius: var(--radius-lg);
+  }
+  button[data-item-selected='true'] {
+    background-color: var(--bg-float-pill);
+    box-shadow: var(--od-shadow-float-pill), inset 0 0 0 1px var(--border-hairline);
+  }
+  button[data-type='item']:enabled:hover:not([data-item-selected='true']) {
+    background-color: var(--bg-track);
+  }
+  button[data-type='item']:enabled:active {
+    background-color: var(--bg-track-hover);
+  }
+`;
+
 function treePath(entry: ProjectEntry): string {
   return entry.kind === "directory" ? `${entry.path}/` : entry.path;
 }
@@ -73,7 +96,7 @@ function RefreshFilesButton(props: { isPending: boolean; onRefresh: () => void }
           <Button
             type="button"
             variant="ghost"
-            size="icon-xs"
+            size="icon-sm-pill"
             aria-label={gt("Refresh workspace files")}
             onClick={props.onRefresh}
           />
@@ -99,25 +122,27 @@ function FileSearchField({
 }) {
   const gt = useGT();
   return (
-    <InputGroup variant="ghost" className="h-7 min-w-0 flex-1">
-      <InputGroupInput
-        ref={ref}
-        type="search"
-        name={props.name}
-        size="sm"
-        value={props.value}
-        aria-label={props.ariaLabel}
-        placeholder={gt("Search files")}
-        data-workspace-focus-default
-        spellCheck={false}
-        onChange={(event) => props.onValueChange(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key !== "Escape") return;
-          props.onClose();
-          event.currentTarget.blur();
-        }}
-      />
-    </InputGroup>
+    <div className="flex h-7 min-w-0 flex-1 items-center overflow-hidden rounded-full border border-hairline bg-track px-1 transition-colors focus-within:border-border-strong focus-within:bg-canvas">
+      <InputGroup variant="ghost" className="h-7 min-w-0 flex-1">
+        <InputGroupInput
+          ref={ref}
+          type="search"
+          name={props.name}
+          size="sm"
+          value={props.value}
+          aria-label={props.ariaLabel}
+          placeholder={gt("Search files")}
+          data-workspace-focus-default
+          spellCheck={false}
+          onChange={(event) => props.onValueChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape") return;
+            props.onClose();
+            event.currentTarget.blur();
+          }}
+        />
+      </InputGroup>
+    </div>
   );
 }
 
@@ -315,7 +340,7 @@ export default function FileBrowserPanel({
         : null,
     search: false,
     onSearchChange: (value) => setQuery(value ?? ""),
-    unsafeCSS: PIERRE_TREE_UNSAFE_CSS,
+    unsafeCSS: FILE_BROWSER_TREE_CSS,
   });
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- makes the Pierre tree model re-render row decorations when loading directories change
   useEffect(() => {
@@ -543,7 +568,7 @@ export default function FileBrowserPanel({
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col bg-background"
+      className="flex min-h-0 flex-1 flex-col bg-canvas"
       data-file-browser-panel={`${environmentId}:${cwd}`}
       // Capture runs before the tree's shadow-internal row handler opens the menu.
       onContextMenuCapture={(event) => {
@@ -565,7 +590,7 @@ export default function FileBrowserPanel({
       }}
     >
       <div
-        className="file-panel-toolbar flex h-10 min-h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 in-data-[preview-panel-mode=inline]:mb-1 in-data-[preview-panel-mode=inline]:h-9 in-data-[preview-panel-mode=inline]:min-h-9 in-data-[preview-panel-mode=inline]:border-b-transparent"
+        className="file-panel-toolbar flex h-10 min-h-10 shrink-0 items-center gap-1.5 border-b border-hairline bg-canvas px-2.5 in-data-[preview-panel-mode=inline]:mb-1 in-data-[preview-panel-mode=inline]:h-9 in-data-[preview-panel-mode=inline]:min-h-9"
         data-surface-subheader
       >
         <RefreshFilesButton isPending={isPending} onRefresh={handleRefresh} />
@@ -583,7 +608,7 @@ export default function FileBrowserPanel({
               render={
                 <Button
                   type="button"
-                  size="icon-xs"
+                  size="icon-sm-pill"
                   variant="ghost"
                   aria-label={
                     expandAll || allDirectoriesExpanded
@@ -612,13 +637,13 @@ export default function FileBrowserPanel({
         <button
           type="button"
           onClick={handleRefresh}
-          className="p-4 text-left text-xs leading-relaxed text-destructive"
+          className="p-4 text-left text-xs leading-relaxed text-destructive-foreground"
         >
           {gt("{error} Click to retry.", { error: error ?? pathSearch.error })}
         </button>
       ) : null}
       {query.trim() && pathSearch.truncated && !pathSearch.isPending ? (
-        <div className="px-3 py-1 text-xs text-muted-foreground">
+        <div className="px-3 py-1 text-xs text-text-muted">
           <T>More matches available. Refine your search.</T>
         </div>
       ) : null}
@@ -628,7 +653,7 @@ export default function FileBrowserPanel({
           className={
             entries.length > 0 && !hasNoSearchMatches
               ? "sr-only"
-              : "px-3 py-1 text-xs text-muted-foreground"
+              : "px-3 py-1 text-xs text-text-muted"
           }
         >
           <T>Loading files…</T>
@@ -636,7 +661,7 @@ export default function FileBrowserPanel({
       )}
       {hasNoSearchMatches ? (
         ready && !isPending && !pathSearch.isPending && !error && !pathSearch.error ? (
-          <div role="status" className="px-3 py-4 text-xs text-muted-foreground">
+          <div role="status" className="px-3 py-4 text-xs text-text-muted">
             <T>No matching files.</T>
           </div>
         ) : null

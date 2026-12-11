@@ -179,6 +179,12 @@ function makeDelegateHarness(input: {
   readonly relayShells?: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>;
   readonly headCommit?: string;
   readonly diffSummary?: string;
+  readonly parentLineage?: {
+    readonly parentThreadId: ThreadId | null;
+    readonly rootThreadId: ThreadId;
+    readonly parentNodeId: null;
+    readonly relationshipToParent: "subagent" | null;
+  };
 }) {
   const parentThreadId = ThreadId.make("thread-preset-parent");
   const projectId = ProjectId.make("project-preset");
@@ -224,7 +230,7 @@ function makeDelegateHarness(input: {
         worktreePath: "/repo/preset",
         branch: "main",
         tags: [],
-        lineage: {
+        lineage: input.parentLineage ?? {
           parentThreadId: null,
           rootThreadId: parentThreadId,
           parentNodeId: null,
@@ -376,6 +382,51 @@ function makeDelegateHarness(input: {
   );
   return { scope, layer, commands, childTagsByThread, parentThreadId, projectId };
 }
+
+it.effect("refuses a delegation nested deeper than the limit", () =>
+  Effect.gen(function* () {
+    const codexId = ProviderInstanceId.make("codex");
+    // The parent is itself the fourth delegated level: root <- a1 <- a2 <- a3 <- parent.
+    const ancestors = ["a3", "a2", "a1", "root"].map((id) => ThreadId.make(`thread-${id}`));
+    const shells = new Map(
+      ancestors.map((id, index) => {
+        const parentOf = ancestors[index + 1] ?? null;
+        return [
+          id,
+          {
+            id,
+            lineage: {
+              parentThreadId: parentOf,
+              rootThreadId: ancestors[3]!,
+              parentNodeId: null,
+              relationshipToParent: parentOf === null ? null : ("subagent" as const),
+            },
+          } as unknown as OrchestrationV2ThreadShell,
+        ] as const;
+      }),
+    );
+    const harness = makeDelegateHarness({
+      presets: [],
+      providers: [makeProvider({ instanceId: codexId, models: ["gpt-5"] })],
+      relayShells: shells,
+      parentLineage: {
+        parentThreadId: ancestors[0]!,
+        rootThreadId: ancestors[3]!,
+        parentNodeId: null,
+        relationshipToParent: "subagent",
+      },
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+      const error = yield* service
+        .delegateTask(harness.scope, { task: "Go deeper", mode: "async" })
+        .pipe(Effect.flip);
+      assert.equal(error.code, "invalid_request");
+      assert.include(error.message, `${OrchestratorMcpService.MAX_DELEGATION_DEPTH} levels`);
+      assert.isFalse(harness.commands.some((c) => c.type === "delegated_task.request"));
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
 
 it("formats [Relay Diff Anchor] section and embeds it in mergePresetTaskPrompt", () => {
   const anchor = buildRelayDiffAnchorSection({

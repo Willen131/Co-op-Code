@@ -46,8 +46,6 @@ import {
   appendHandoff,
   readableFailure,
 } from "./pullRequestDetail.logic";
-import { pullRequestEntryKey, type EnvironmentPullRequestEntry } from "./pullRequestList.logic";
-
 import { changeRequestTermKind, type ChangeRequestTermKind } from "./changeRequestTerm";
 
 export function usePullRequestDefaultMergeMethodResolver(
@@ -251,64 +249,6 @@ export function usePullRequestActionRunner({
   };
 
   return { actionPending, pendingAction, perform };
-}
-
-export function usePullRequestCloseBatch(
-  onClosed: (entry: EnvironmentPullRequestEntry, reply: PullRequestSummary | undefined) => void,
-) {
-  const runAction = useAtomCommand(pullRequestEnvironment.runAction, { reportFailure: false });
-  const pending = useRef(new Set<string>());
-  const [closingKeys, setClosingKeys] = useState<ReadonlySet<string>>(() => new Set());
-  const close = async (entries: readonly EnvironmentPullRequestEntry[]) => {
-    const batch = entries.filter((entry) => {
-      const key = pullRequestEntryKey(entry);
-      if (entry.state !== "open" || pending.current.has(key)) return false;
-      pending.current.add(key);
-      return true;
-    });
-    if (batch.length === 0) return;
-    setClosingKeys(new Set(pending.current));
-    const failures: string[] = [];
-    const outcomes = await Promise.all(
-      batch.map(async (entry) => {
-        const result = await runAction({
-          environmentId: entry.environmentId,
-          input: {
-            projectId: entry.projectId,
-            host: entry.host,
-            repository: entry.repository,
-            number: entry.number,
-            action: "close",
-          },
-        });
-        pending.current.delete(pullRequestEntryKey(entry));
-        setClosingKeys(new Set(pending.current));
-        if (result._tag === "Failure") {
-          failures.push(
-            `#${entry.number}: ${readableFailure(squashAtomCommandFailure(result), actionFailureHints(changeRequestTermKind(sourceControlClients.get(entry.provider).changeRequest)).close)}`,
-          );
-          return;
-        }
-        onClosed(entry, result.value);
-        return true;
-      }),
-    );
-    const closed = outcomes.filter(Boolean).length;
-    toastManager.add({
-      type: failures.length > 0 ? "error" : "success",
-      title:
-        failures.length > 0
-          ? m(msg("Closed {closed} of {total} pull requests", { closed, total: batch.length }))
-          : m(
-              msg(
-                "{closed, plural, one {Closed {closed} pull request} other {Closed {closed} pull requests}}",
-                { closed },
-              ),
-            ),
-      ...(failures.length > 0 ? { description: failures.slice(0, 3).join("\n") } : {}),
-    });
-  };
-  return { close, closingKeys };
 }
 
 export interface PullRequestThreadTask {

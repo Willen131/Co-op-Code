@@ -1,17 +1,14 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveExternalWebLinkHref } from "./externalLinkContextMenu";
+import { resolveExternalWebLinkHost } from "./externalLinkContextMenu";
 
 describe("external chat link context menu", () => {
   it.each([
-    [
-      "https://example.com/docs?topic=security#links",
-      "https://example.com/docs?topic=security#links",
-    ],
-    ["HTTP://EXAMPLE.COM", "http://example.com/"],
-    ["//example.com/path", "https://example.com/path"],
-  ])("resolves the safe external web-link href for %s as %s", (href, expected) => {
-    expect(resolveExternalWebLinkHref(href)).toBe(expected);
+    ["https://example.com/docs?topic=security#links", "example.com"],
+    ["HTTP://EXAMPLE.COM", "example.com"],
+    ["//example.com/path", "example.com"],
+  ])("resolves the safe external web-link host for %s as %s", (href, expected) => {
+    expect(resolveExternalWebLinkHost(href)).toBe(expected);
   });
 
   it.each([
@@ -24,6 +21,6 @@ describe("external chat link context menu", () => {
     "not a URL",
     "",
   ])("rejects unsafe external web-link href %s", (href) => {
-    expect(resolveExternalWebLinkHref(href)).toBeNull();
+    expect(resolveExternalWebLinkHost(href)).toBeNull();
   });
 });

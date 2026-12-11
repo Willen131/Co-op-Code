@@ -1532,6 +1532,14 @@ type ShellThreadRow = {
   readonly has_actionable_proposed_plan: number;
 };
 
+type ShellForkAncestorRow = {
+  readonly thread_id: string;
+  readonly created_at: string;
+  readonly history_origin: string | null;
+  readonly forked_from_run_source_thread_id: string | null;
+  readonly forked_from_run_id: string | null;
+};
+
 type ShellRunRow = {
   readonly thread_id: string;
   readonly run_id: string;
@@ -2393,6 +2401,57 @@ type ShellThreadState = {
   readonly itemCountByRunId: ReadonlyMap<RunId, number>;
 };
 
+type ShellVisibleItemCountState = {
+  readonly thread: Pick<
+    OrchestrationV2AppThread,
+    "id" | "createdAt" | "forkedFrom" | "lineage" | "historyOrigin"
+  >;
+  readonly itemCount: number;
+  readonly runlessItemCount: number;
+  readonly runsById: ReadonlyMap<RunId, ShellRun>;
+  readonly itemCountByRunId: ReadonlyMap<RunId, number>;
+};
+
+function shellForkAncestorStateFromRow(input: {
+  readonly row: ShellForkAncestorRow;
+  readonly runsByThreadId: ReadonlyMap<ThreadId, ReadonlyMap<RunId, ShellRun>>;
+  readonly itemCountsByThreadId: ReadonlyMap<ThreadId, ReadonlyMap<RunId, number>>;
+  readonly shellItemCountsByThreadId: ReadonlyMap<
+    ThreadId,
+    { readonly itemCount: number; readonly runlessItemCount: number }
+  >;
+}): ShellVisibleItemCountState {
+  const threadId = ThreadId.make(input.row.thread_id);
+  const forkedFrom =
+    input.row.forked_from_run_source_thread_id !== null &&
+    input.row.forked_from_run_source_thread_id.length > 0 &&
+    input.row.forked_from_run_id !== null &&
+    input.row.forked_from_run_id.length > 0
+      ? {
+          type: "run" as const,
+          threadId: ThreadId.make(input.row.forked_from_run_source_thread_id),
+          runId: RunId.make(input.row.forked_from_run_id),
+        }
+      : null;
+  return {
+    thread: {
+      id: threadId,
+      createdAt: DateTime.makeUnsafe(input.row.created_at),
+      forkedFrom,
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: threadId,
+      },
+      ...(input.row.history_origin === "v1_import" ? { historyOrigin: "v1_import" as const } : {}),
+    },
+    itemCount: 0,
+    runlessItemCount: input.shellItemCountsByThreadId.get(threadId)?.runlessItemCount ?? 0,
+    runsById: input.runsByThreadId.get(threadId) ?? new Map(),
+    itemCountByRunId: input.itemCountsByThreadId.get(threadId) ?? new Map(),
+  };
+}
+
 function shellStatusFromStoredRunStatus(status: string | null): OrchestrationV2ShellThreadStatus {
   switch (status) {
     case null:
@@ -2414,7 +2473,7 @@ function shellStatusFromStoredRunStatus(status: string | null): OrchestrationV2S
 }
 
 function itemCountThroughRun(input: {
-  readonly state: ShellThreadState;
+  readonly state: ShellVisibleItemCountState;
   readonly runId: RunId;
   readonly forkCreatedAt: DateTime.Utc;
 }): number {
@@ -2443,7 +2502,8 @@ function shellForkSourceIds(
   return [
     ...new Set(
       rows.flatMap((row) =>
-        row.forked_from_run_source_thread_id === null
+        row.forked_from_run_source_thread_id === null ||
+        row.forked_from_run_source_thread_id.length === 0
           ? []
           : [ThreadId.make(row.forked_from_run_source_thread_id)],
       ),
@@ -2453,7 +2513,7 @@ function shellForkSourceIds(
 
 function visibleItemCountForShell(input: {
   readonly threadId: ThreadId;
-  readonly statesByThreadId: ReadonlyMap<ThreadId, ShellThreadState>;
+  readonly statesByThreadId: ReadonlyMap<ThreadId, ShellVisibleItemCountState>;
   readonly seenThreadIds?: ReadonlySet<ThreadId>;
 }): number {
   const state = input.statesByThreadId.get(input.threadId);
@@ -8700,8 +8760,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               t.thread_id,
               t.payload_json,
               CASE
-                WHEN json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+                WHEN json_valid(t.payload_json)
+                  AND json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
                   AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+                  AND json_type(t.payload_json, '$.forkedFrom.threadId') = 'text'
                   THEN json_extract(t.payload_json, '$.forkedFrom.threadId')
                 ELSE NULL
               END AS forked_from_run_source_thread_id,
@@ -8718,32 +8780,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ${isBackgroundWakeShellRun("presented")} AS latest_run_background_wake,
               active.run_id AS active_run_id,
               active.status AS active_run_status,
-              (
-                SELECT r.status
-                -- Read active runs by status. Walking the ordinal index to skip this sort
-                -- reads every run of a thread with none active.
-                FROM orchestration_v2_projection_runs r
-                  INDEXED BY orchestration_v2_projection_runs_thread_status_idx
-                WHERE r.thread_id = t.thread_id
-                  AND r.status IN ('preparing', 'starting', 'running', 'waiting')
-                  AND NOT ${isSilentShellRun("r")}
-                ORDER BY r.ordinal DESC, r.run_id DESC
-                LIMIT 1
-              ) AS activity_run_status,
-              (
-                -- Mirrors orchestrationV2RunWorkStartedAt.
-                SELECT COALESCE(
-                  json_extract(r.payload_json, '$.workStartedAt'),
-                  json_extract(r.payload_json, '$.startedAt'),
-                  r.requested_at
-                )
-                FROM orchestration_v2_projection_runs r
-                  INDEXED BY orchestration_v2_projection_runs_thread_status_idx
-                WHERE r.thread_id = t.thread_id
-                  AND r.status IN ('preparing', 'starting', 'running', 'waiting')
-                  AND NOT ${isSilentShellRun("r")}
-                ORDER BY r.ordinal DESC, r.run_id DESC
-                LIMIT 1
+              activity.status AS activity_run_status,
+              -- Mirrors orchestrationV2RunWorkStartedAt.
+              COALESCE(
+                json_extract(activity.payload_json, '$.workStartedAt'),
+                json_extract(activity.payload_json, '$.startedAt'),
+                activity.requested_at
               ) AS activity_run_started_at,
               (
                 SELECT json_extract(session.payload_json, '$.lastError')
@@ -8864,6 +8906,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ORDER BY r.ordinal DESC, r.run_id DESC
               LIMIT 1
             )
+            LEFT JOIN orchestration_v2_projection_runs activity ON activity.run_id = (
+              SELECT r.run_id
+              -- Read active runs by status. Walking the ordinal index to skip this sort
+              -- reads every run of a thread with none active.
+              FROM orchestration_v2_projection_runs r
+                INDEXED BY orchestration_v2_projection_runs_thread_status_idx
+              WHERE r.thread_id = t.thread_id
+                AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+                AND NOT ${isSilentShellRun("r")}
+              ORDER BY r.ordinal DESC, r.run_id DESC
+              LIMIT 1
+            )
             LEFT JOIN orchestration_v2_projection_runs presented
               ON presented.run_id = ${presentedShellRunId(sql.literal("t.thread_id"))}
             LEFT JOIN orchestration_v2_projection_runs blocked ON blocked.run_id = (
@@ -8914,6 +8968,60 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             }${threadIds === undefined ? sql`` : sql` AND t.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))`}
             ORDER BY t.updated_at ASC, t.thread_id ASC
           `;
+
+    const selectShellForkAncestorRows = (threadIds: ReadonlyArray<ThreadId>) =>
+      sql<ShellForkAncestorRow>`
+        SELECT
+          t.thread_id,
+          t.created_at,
+          CASE
+            WHEN json_valid(t.payload_json)
+              THEN json_extract(t.payload_json, '$.historyOrigin')
+            ELSE NULL
+          END AS history_origin,
+          CASE
+            WHEN json_valid(t.payload_json)
+              AND json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+              AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+              AND json_type(t.payload_json, '$.forkedFrom.threadId') = 'text'
+              AND json_type(t.payload_json, '$.forkedFrom.runId') = 'text'
+              THEN json_extract(t.payload_json, '$.forkedFrom.threadId')
+            ELSE NULL
+          END AS forked_from_run_source_thread_id,
+          CASE
+            WHEN json_valid(t.payload_json)
+              AND json_extract(t.payload_json, '$.forkedFrom.type') = 'run'
+              AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
+              AND json_type(t.payload_json, '$.forkedFrom.threadId') = 'text'
+              AND json_type(t.payload_json, '$.forkedFrom.runId') = 'text'
+              THEN json_extract(t.payload_json, '$.forkedFrom.runId')
+            ELSE NULL
+          END AS forked_from_run_id
+        FROM orchestration_v2_projection_threads t
+        WHERE t.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))
+      `;
+
+    const loadMissingForkAncestors = Effect.fn("ProjectionStore.loadMissingForkAncestors")(
+      function* (
+        initialRows: ReadonlyArray<{
+          readonly thread_id: string;
+          readonly forked_from_run_source_thread_id: string | null;
+        }>,
+      ) {
+        const visited = new Set<ThreadId>(initialRows.map((row) => ThreadId.make(row.thread_id)));
+        const ancestorRows: Array<ShellForkAncestorRow> = [];
+        let frontier = shellForkSourceIds(initialRows).filter((id) => !visited.has(id));
+        while (frontier.length > 0) {
+          for (const id of frontier) {
+            visited.add(id);
+          }
+          const batch = yield* selectShellForkAncestorRows(frontier);
+          ancestorRows.push(...batch);
+          frontier = shellForkSourceIds(batch).filter((id) => !visited.has(id));
+        }
+        return ancestorRows;
+      },
+    );
 
     const selectShellRunRows = (threadIds?: ReadonlyArray<ThreadId>) =>
       threadIds === undefined
@@ -9532,31 +9640,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       options: ShellSnapshotOptions | undefined,
     ) {
       const targetThreadRows = yield* selectShellThreadRows(undefined, options);
-      const targetThreadIds = new Set(targetThreadRows.map((row) => ThreadId.make(row.thread_id)));
-      const rowsByThreadId = new Map(
-        targetThreadRows.map((row) => [ThreadId.make(row.thread_id), row] as const),
-      );
-      const pendingSourceIds = targetThreadRows.flatMap((row) =>
-        row.forked_from_run_source_thread_id === null
-          ? []
-          : [ThreadId.make(row.forked_from_run_source_thread_id)],
-      );
-      while (pendingSourceIds.length > 0) {
-        const sourceId = pendingSourceIds.pop();
-        if (sourceId === undefined || rowsByThreadId.has(sourceId)) continue;
-        const source = (yield* selectShellThreadRows(sourceId, { includeDeleted: true }))[0];
-        if (source === undefined) continue;
-        rowsByThreadId.set(sourceId, source);
-        if (source.forked_from_run_source_thread_id !== null) {
-          pendingSourceIds.push(ThreadId.make(source.forked_from_run_source_thread_id));
-        }
-      }
-      const threadRows = [...rowsByThreadId.values()];
-      const threadIds = [...rowsByThreadId.keys()];
-      const forkSourceIds = shellForkSourceIds(threadRows);
+      const ancestorRows = yield* loadMissingForkAncestors(targetThreadRows);
+      const targetThreadIds = targetThreadRows.map((row) => ThreadId.make(row.thread_id));
+      const forkSourceIds = shellForkSourceIds([...targetThreadRows, ...ancestorRows]);
+      const itemCountThreadIds = [
+        ...targetThreadIds,
+        ...ancestorRows.flatMap((row) =>
+          row.history_origin === "v1_import" ? [ThreadId.make(row.thread_id)] : [],
+        ),
+      ];
       const readForThreadIds = <A>(
         read: (ids: ReadonlyArray<ThreadId>) => Effect.Effect<ReadonlyArray<A>, unknown>,
-        ids: ReadonlyArray<ThreadId> = threadIds,
+        ids: ReadonlyArray<ThreadId> = targetThreadIds,
       ) => (ids.length === 0 ? Effect.succeed([] as ReadonlyArray<A>) : read(ids));
       const [
         runRows,
@@ -9568,7 +9663,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       ] = yield* Effect.all([
         readForThreadIds(selectShellRunRows, forkSourceIds),
         readForThreadIds(selectShellRunItemCounts, forkSourceIds),
-        readForThreadIds(selectShellItemCounts),
+        readForThreadIds(selectShellItemCounts, itemCountThreadIds),
         sql<{ readonly snapshot_sequence: number | null }>`
         SELECT MAX(COALESCE((SELECT MAX(sequence) FROM orchestration_events
             WHERE application_event_version = 2 AND aggregate_kind = 'thread'), 0),
@@ -9579,7 +9674,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readForThreadIds((ids) =>
           selectShellPendingTurnItemRows(
             ids,
-            threadRows.flatMap((row) =>
+            targetThreadRows.flatMap((row) =>
               row.active_run_id !== null && row.active_run_status === "running"
                 ? [row.active_run_id]
                 : [],
@@ -9588,8 +9683,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         ),
       ]);
       return {
-        targetThreadIds,
-        threadRows,
+        targetThreadRows,
+        ancestorRows,
         runRows,
         itemCountRows,
         shellItemCountRows,
@@ -9600,8 +9695,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     });
 
     const decodeShellSnapshot = Effect.fn("ProjectionStore.decodeShellSnapshot")(function* ({
-      targetThreadIds,
-      threadRows,
+      targetThreadRows,
+      ancestorRows,
       runRows,
       itemCountRows,
       shellItemCountRows,
@@ -9616,7 +9711,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       const shellItemCountsByThreadId = shellItemCountMap(shellItemCountRows);
       const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
         yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
-      const states = yield* Effect.forEach(threadRows, (row) =>
+      const targetStates = yield* Effect.forEach(targetThreadRows, (row) =>
         shellThreadStateFromRow({
           row,
           runsByThreadId,
@@ -9626,19 +9721,28 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           pendingTurnItemsByThreadId,
         }),
       );
-      const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
+      const statesByThreadId = new Map<ThreadId, ShellVisibleItemCountState>(
+        targetStates.map((state) => [state.thread.id, state]),
+      );
+      for (const row of ancestorRows) {
+        const state = shellForkAncestorStateFromRow({
+          row,
+          runsByThreadId,
+          itemCountsByThreadId,
+          shellItemCountsByThreadId,
+        });
+        statesByThreadId.set(state.thread.id, state);
+      }
 
-      const shells = states
-        .filter((state) => targetThreadIds.has(state.thread.id))
-        .map((state) =>
-          shellFromState({
-            state,
-            visibleItemCount: visibleItemCountForShell({
-              threadId: state.thread.id,
-              statesByThreadId,
-            }),
+      const shells = targetStates.map((state) =>
+        shellFromState({
+          state,
+          visibleItemCount: visibleItemCountForShell({
+            threadId: state.thread.id,
+            statesByThreadId,
           }),
-        );
+        }),
+      );
 
       return {
         schemaVersion: ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION,
@@ -10057,31 +10161,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       sql
         .withTransaction(
           Effect.gen(function* () {
-            const rowsByThreadId = new Map<ThreadId, ShellThreadRow>();
-            const pending: Array<ThreadId> = [threadId];
-            while (pending.length > 0) {
-              const nextId = pending.pop();
-              if (nextId === undefined || rowsByThreadId.has(nextId)) {
-                continue;
-              }
-              const rows = yield* selectShellThreadRows(nextId, {
-                includeDeleted: nextId !== threadId,
-              });
-              const row = rows[0];
-              if (row === undefined) {
-                continue;
-              }
-              rowsByThreadId.set(nextId, row);
-              if (row.forked_from_run_source_thread_id !== null) {
-                pending.push(ThreadId.make(row.forked_from_run_source_thread_id));
-              }
-            }
-            if (!rowsByThreadId.has(threadId)) {
+            const targetRow = (yield* selectShellThreadRows(threadId))[0];
+            if (targetRow === undefined) {
               return null;
             }
-
-            const threadIds = [...rowsByThreadId.keys()];
-            const forkSourceIds = shellForkSourceIds([...rowsByThreadId.values()]);
+            const ancestorRows = yield* loadMissingForkAncestors([targetRow]);
+            const forkSourceIds = shellForkSourceIds([targetRow, ...ancestorRows]);
+            const itemCountThreadIds = [
+              threadId,
+              ...ancestorRows.flatMap((row) =>
+                row.history_origin === "v1_import" ? [ThreadId.make(row.thread_id)] : [],
+              ),
+            ];
             const [
               runRows,
               itemCountRows,
@@ -10095,15 +10186,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               forkSourceIds.length === 0
                 ? Effect.succeed([] as ReadonlyArray<ShellRunItemCountRow>)
                 : selectShellRunItemCounts(forkSourceIds),
-              selectShellItemCounts(threadIds),
-              selectShellProviderThreadRows(threadIds),
+              selectShellItemCounts(itemCountThreadIds),
+              selectShellProviderThreadRows([threadId]),
               selectShellPendingTurnItemRows(
-                threadIds,
-                [...rowsByThreadId.values()].flatMap((row) =>
-                  row.active_run_id !== null && row.active_run_status === "running"
-                    ? [row.active_run_id]
-                    : [],
-                ),
+                [threadId],
+                targetRow.active_run_id !== null && targetRow.active_run_status === "running"
+                  ? [targetRow.active_run_id]
+                  : [],
               ),
             ]);
             const { runsByThreadId, itemCountsByThreadId } = runMapsByThreadId({
@@ -10114,20 +10203,25 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
               yield* pendingBackgroundDataByThreadId({ providerThreadRows, pendingTurnItemRows });
 
-            const states = yield* Effect.forEach([...rowsByThreadId.values()], (row) =>
-              shellThreadStateFromRow({
+            const state = yield* shellThreadStateFromRow({
+              row: targetRow,
+              runsByThreadId,
+              itemCountsByThreadId,
+              shellItemCountsByThreadId,
+              providerThreadsByThreadId,
+              pendingTurnItemsByThreadId,
+            });
+            const statesByThreadId = new Map<ThreadId, ShellVisibleItemCountState>([
+              [state.thread.id, state],
+            ]);
+            for (const row of ancestorRows) {
+              const ancestorState = shellForkAncestorStateFromRow({
                 row,
                 runsByThreadId,
                 itemCountsByThreadId,
                 shellItemCountsByThreadId,
-                providerThreadsByThreadId,
-                pendingTurnItemsByThreadId,
-              }),
-            );
-            const statesByThreadId = new Map(states.map((state) => [state.thread.id, state]));
-            const state = statesByThreadId.get(threadId);
-            if (state === undefined) {
-              return null;
+              });
+              statesByThreadId.set(ancestorState.thread.id, ancestorState);
             }
             return shellFromState({
               state,

@@ -1,5 +1,6 @@
 import { OrchestrationMessageContext } from "./composerContext.ts";
 import { withRecordIdTable } from "./orchestrationV2IdTable.ts";
+import { SubagentVerifiedReceipt } from "./subagentReceipt.ts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -4471,6 +4472,8 @@ export const OrchestrationV2NativeChildWork = Schema.Struct({
   truncated: Schema.Boolean,
   /** Best-known child execution status for trailing unpaired tool calls. */
   status: Schema.optional(OrchestrationV2NativeChildStatus),
+  /** Objective post-run gate receipt when available. */
+  verifiedReceipt: Schema.optional(SubagentVerifiedReceipt),
 });
 export type OrchestrationV2NativeChildWork = typeof OrchestrationV2NativeChildWork.Type;
 

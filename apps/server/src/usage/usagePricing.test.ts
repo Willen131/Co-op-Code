@@ -8,6 +8,7 @@ import {
   lookupRate,
   parseRateTable,
   priceUsage,
+  priceUsageWithCacheSavings,
 } from "./usagePricing.ts";
 
 const rate = (input: number, cacheRead?: number) => ({
@@ -426,5 +427,31 @@ describe("usage pricing", () => {
     });
 
     expect(lookupRate(table, "example-model")).toBeNull();
+  });
+
+  it("computes price and cache savings in one pass identically to separate calls", () => {
+    const table = parseRateTable({
+      "claude-fable-5": {
+        input_cost_per_token: 1e-5,
+        output_cost_per_token: 5e-5,
+        cache_read_input_token_cost: 1e-6,
+        cache_creation_input_token_cost: 1.25e-5,
+      },
+    });
+    const sample = {
+      model: "claude-fable-5",
+      speed: "standard" as const,
+      reportedCostUsd: null,
+      totals,
+    };
+    const combined = priceUsageWithCacheSavings(table, sample);
+    const separate = priceUsage(table, sample);
+    const savings = cacheSavingsUsd(table, sample);
+
+    expect(combined.costUsd).toBeCloseTo(separate.costUsd, 12);
+    expect(combined.costSource).toBe(separate.costSource);
+    expect(combined.categoryCostUsd).toEqual(separate.categoryCostUsd);
+    expect(combined.speedPremiumUsd).toBeCloseTo(separate.speedPremiumUsd, 12);
+    expect(combined.cacheSavingsUsd).toBeCloseTo(savings, 12);
   });
 });

@@ -93,6 +93,7 @@ function layerExecutorFor(input: {
   readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2["Service"]["respond"];
+  readonly titleRegeneration?: ThreadTitleRegenerationService.ThreadTitleRegenerationService["Service"];
 }) {
   const record = (event: string) => Ref.update(input.events, (events) => [...events, event]);
   const layerDependencies = Layer.mergeAll(
@@ -165,9 +166,11 @@ function layerExecutorFor(input: {
     ),
     Layer.succeed(
       ThreadTitleRegenerationService.ThreadTitleRegenerationService,
-      ThreadTitleRegenerationService.ThreadTitleRegenerationService.of({
-        execute: () => Effect.void,
-      }),
+      ThreadTitleRegenerationService.ThreadTitleRegenerationService.of(
+        input.titleRegeneration ?? {
+          execute: () => Effect.void,
+        },
+      ),
     ),
   );
   return EffectWorker.layerExecutor.pipe(
@@ -837,5 +840,68 @@ it.effect.each([3, 4])(
         yield* Ref.get(events),
         processLossCount > 3 ? ["recover-child"] : ["dispatch", "recover-child"],
       );
+    }),
+);
+
+it.effect("configures finite timeouts for every outbox effect type", () =>
+  Effect.sync(() => {
+    const allTypes = [
+      ...EffectOutbox.REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS,
+      ...EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+    ];
+    for (const effectType of allTypes) {
+      const duration = EffectWorker.OUTBOX_EFFECT_TIMEOUTS[effectType];
+      assert.isTrue(Duration.isFinite(duration), `Expected finite timeout for ${effectType}`);
+      assert.isAbove(Duration.toMillis(duration), 0);
+    }
+    assert.equal(
+      Duration.toMillis(EffectWorker.OUTBOX_EFFECT_TIMEOUTS["thread-title.generate"]),
+      45_000,
+    );
+    assert.equal(
+      Duration.toMillis(EffectWorker.OUTBOX_EFFECT_TIMEOUTS["delegated-tasks.stop"]),
+      30_000,
+    );
+  }),
+);
+
+it.effect(
+  "clears titleRegeneration when thread-title.generate hits the 45s worker hard timeout",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const dispatched = yield* Ref.make<ReadonlyArray<unknown>>([]);
+      const events = yield* Ref.make<ReadonlyArray<string>>([]);
+      const layer = layerExecutorFor({
+        events,
+        threads: {
+          dispatch: (command) =>
+            Ref.update(dispatched, (entries) => [...entries, command]).pipe(Effect.as({} as never)),
+        },
+        titleRegeneration: {
+          execute: () => Effect.never,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+        const running = yield* executor
+          .execute({
+            ...restartEffect(now, { type: "detach" }),
+            id: "effect:title-hard-timeout",
+            commandId: CommandId.make("command:title-hard-timeout"),
+            request: { type: "thread-title.generate", kind: { type: "regenerate" } },
+          })
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust("45 seconds");
+        yield* Fiber.join(running);
+      }).pipe(Effect.provide(layer));
+      const commands = yield* Ref.get(dispatched);
+      assert.equal(commands.length, 1);
+      assert.deepInclude(commands[0] as Record<string, unknown>, {
+        type: "thread.title.regeneration.complete",
+        threadId,
+        requestId: CommandId.make("command:title-hard-timeout"),
+        outcome: { status: "failed", message: "Title generation timed out." },
+      });
     }),
 );

@@ -4,10 +4,29 @@ import { expect } from "vite-plus/test";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { SpeechStreamEvent, DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS } from "@coop-code/contracts";
-import type { SpeechService, SpeechStream } from "./SpeechService.ts";
-import { runSpeechSocket } from "./stream.ts";
+import {
+  HttpClient,
+  HttpRouter,
+  HttpServer,
+  HttpServerRequest,
+  HttpServerResponse,
+} from "effect/http";
+import {
+  AuthOrchestrationOperateScope,
+  AuthSessionId,
+  SPEECH_STREAM_PATH,
+  SpeechStreamEvent,
+  DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+} from "@coop-code/contracts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
+import * as SpeechService from "./SpeechService.ts";
+import type { SpeechStream } from "./SpeechService.ts";
+import {
+  MAX_CONCURRENT_SPEECH_STREAMS,
+  makeSpeechStreamRouteLayer,
+  runSpeechSocket,
+} from "./stream.ts";
 import type * as NetAddress from "effect/net/NetAddress";
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
@@ -40,7 +59,7 @@ function client(url: string) {
 }
 
 const withServer = Effect.fn("test.speech.withServer")(function* (
-  startStream: SpeechService["Service"]["startStream"],
+  startStream: SpeechService.SpeechService["Service"]["startStream"],
   run: (url: string) => Promise<void>,
 ) {
   const routes = HttpRouter.add(
@@ -167,3 +186,75 @@ it.live("processes pipelined audio before the finish command", () => {
     },
   ).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest));
 });
+
+it.live("caps concurrent speech WebSocket streams and releases slots on close", () =>
+  Effect.gen(function* () {
+    expect(MAX_CONCURRENT_SPEECH_STREAMS).toBe(16);
+    const closedFirst = Promise.withResolvers<void>();
+    let started = 0;
+    const stream: SpeechStream = {
+      feed: () => Effect.succeed({ revision: 1, text: null }),
+      finish: Effect.succeed("ok"),
+    };
+    const routes = makeSpeechStreamRouteLayer(2).pipe(
+      Layer.provide(
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          authenticateWebSocketUpgrade: () =>
+            Effect.succeed({
+              sessionId: AuthSessionId.make("speech-test"),
+              subject: "test",
+              method: "bearer-access-token",
+              scopes: [AuthOrchestrationOperateScope],
+            }),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(SpeechService.SpeechService)({
+          startStream: () => {
+            const index = ++started;
+            return Effect.acquireRelease(Effect.succeed(stream), () =>
+              Effect.sync(() => {
+                if (index === 1) closedFirst.resolve();
+              }),
+            );
+          },
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(SessionStore.SessionStore, {
+          cookieName: "test",
+          legacyCookieName: undefined,
+          awaitInvalidation: () => Effect.never,
+        }),
+      ),
+    );
+    yield* Layer.build(HttpRouter.serve(routes, { disableLogger: true, disableListenLog: true }));
+    const server = yield* HttpServer.HttpServer;
+    const address = server.address as NetAddress.InetAddress;
+    const host = address._tag === "InetAddressV6" ? "[::1]" : "127.0.0.1";
+    const wsUrl = `ws://${host}:${address.port}${SPEECH_STREAM_PATH}`;
+    const first = client(wsUrl);
+    const second = client(wsUrl);
+    let third: ReturnType<typeof client> | undefined;
+    yield* Effect.gen(function* () {
+      expect(yield* Effect.promise(() => first.next())).toEqual({ type: "ready" });
+      expect(yield* Effect.promise(() => second.next())).toEqual({ type: "ready" });
+      const rejected = yield* HttpClient.get(SPEECH_STREAM_PATH);
+      expect(rejected.status).toBe(429);
+
+      first.socket.close();
+      yield* Effect.promise(() => closedFirst.promise);
+      const thirdClient = client(wsUrl);
+      third = thirdClient;
+      expect(yield* Effect.promise(() => thirdClient.next())).toEqual({ type: "ready" });
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          first.socket.close();
+          second.socket.close();
+          third?.socket.close();
+        }),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest)),
+);

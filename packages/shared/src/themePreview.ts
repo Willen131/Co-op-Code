@@ -9,14 +9,14 @@ export type ThemePreviewColors = Readonly<{
 export const STANDARD_THEME_PREVIEW_COLORS: Readonly<Record<ThemeAppearance, ThemePreviewColors>> =
   {
     light: {
-      canvas: "#fcfcfc",
-      accent: "#f4f4f5",
-      messageAction: "#4f46e5",
+      canvas: "#ffffff",
+      accent: "#16a34a",
+      messageAction: "#16a34a",
     },
     dark: {
-      canvas: "#0a0a0a",
-      accent: "#1c1c1f",
-      messageAction: "#8b9cff",
+      canvas: "#1c1c1a",
+      accent: "#22c55e",
+      messageAction: "#22c55e",
     },
   };
 
@@ -41,37 +41,37 @@ export type ThemePreviewRenderSpec = Readonly<{
 export const THEME_PREVIEW_RENDER_SPECS: Readonly<Record<ThemeAppearance, ThemePreviewRenderSpec>> =
   {
     light: {
-      baseTarget: "#ffffff",
-      baseWeight: 0.8,
+      baseTarget: "#f4f3f0",
+      baseWeight: 0.55,
       accent: {
-        center: [0.72, 0.22],
-        middleOffset: 0.28,
-        middleOpacity: 0.72,
-        endOffset: 0.58,
+        center: [0.76, 0.24],
+        middleOffset: 0.16,
+        middleOpacity: 0.3,
+        endOffset: 0.42,
       },
       action: {
-        center: [0.18, 0.82],
-        startOpacity: 0.45,
-        endOffset: 0.55,
+        center: [0.22, 0.8],
+        startOpacity: 0.14,
+        endOffset: 0.34,
       },
-      scale: 1.1,
-      blurAt56Px: 3,
+      scale: 1.04,
+      blurAt56Px: 2,
     },
     dark: {
-      baseTarget: "#09090b",
-      baseWeight: 0.8,
+      baseTarget: "#141413",
+      baseWeight: 0.55,
       accent: {
-        center: [0.28, 0.78],
-        middleOffset: 0.28,
-        middleOpacity: 0.62,
-        endOffset: 0.58,
+        center: [0.76, 0.24],
+        middleOffset: 0.16,
+        middleOpacity: 0.32,
+        endOffset: 0.44,
       },
       action: {
-        center: [0.82, 0.18],
-        startOpacity: 0.45,
-        endOffset: 0.55,
+        center: [0.22, 0.8],
+        startOpacity: 0.16,
+        endOffset: 0.34,
       },
-      scale: 1.1,
-      blurAt56Px: 3,
+      scale: 1.04,
+      blurAt56Px: 2,
     },
   };

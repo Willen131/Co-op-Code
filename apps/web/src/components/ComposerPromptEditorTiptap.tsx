@@ -819,6 +819,65 @@ function chipSelectionDecorations({ doc, selection }: EditorState): DecorationSe
 
 type TiptapEditor = NonNullable<ReturnType<typeof useEditor>>;
 
+// Pausing native caret blink after 15s of rest keeps Chromium's compositor idle when nothing changes.
+function installSteadyIdleCaret(editor: TiptapEditor) {
+  if (typeof CSS === "undefined" || !CSS.supports?.("caret-animation", "manual")) return;
+  const { view } = editor;
+  const controller = new AbortController();
+  const idleDelayMs = 15_000;
+  let timer: number | undefined;
+  let activeUntil = 0;
+
+  const clearIdle = () => {
+    window.clearTimeout(timer);
+    timer = undefined;
+    view.dom.removeAttribute("data-idle-caret");
+  };
+
+  const settle = () => {
+    const remaining = activeUntil - performance.now();
+    if (remaining > 0) {
+      timer = window.setTimeout(settle, remaining);
+      return;
+    }
+    timer = undefined;
+    if (view.hasFocus() && !view.composing) {
+      view.dom.setAttribute("data-idle-caret", "");
+    }
+  };
+
+  const wake = () => {
+    activeUntil = performance.now() + idleDelayMs;
+    if (timer !== undefined) return;
+    view.dom.removeAttribute("data-idle-caret");
+    timer = window.setTimeout(settle, idleDelayMs);
+  };
+
+  const onSelectionUpdate = () => {
+    if (view.hasFocus()) wake();
+  };
+
+  for (const eventType of [
+    "focus",
+    "keydown",
+    "pointerdown",
+    "beforeinput",
+    "compositionstart",
+    "compositionend",
+  ]) {
+    view.dom.addEventListener(eventType, wake, { signal: controller.signal });
+  }
+  view.dom.addEventListener("blur", clearIdle, { signal: controller.signal });
+  editor.on("selectionUpdate", onSelectionUpdate);
+  if (view.hasFocus()) wake();
+
+  return () => {
+    controller.abort();
+    editor.off("selectionUpdate", onSelectionUpdate);
+    clearIdle();
+  };
+}
+
 const SILENT_SELECTION_META = "composerSilentSelection";
 
 function replaceSkillChips(
@@ -1599,6 +1658,11 @@ function ComposerPromptEditorTiptapInner(
     [],
   );
 
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- pauses native caret blinking after 15s idle in the focused editor DOM
+  useEffect(() => {
+    if (editor) return installSteadyIdleCaret(editor);
+  }, [editor]);
+
   const resumeEditingFocusRef = useRef(false);
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- preserves native selection focus across temporarily making the editor read-only for dictation
   useEffect(() => {
@@ -2014,7 +2078,7 @@ function ComposerPromptEditorTiptapInner(
               {isEmpty && contextRecords.size === 0 && placeholder ? (
                 <div
                   className={cn(
-                    "pointer-events-none absolute inset-0 leading-relaxed text-placeholder",
+                    "pointer-events-none absolute inset-0 overflow-hidden line-clamp-2 leading-relaxed text-placeholder",
                     placeholderClassName,
                   )}
                 >

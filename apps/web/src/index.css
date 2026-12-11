@@ -129,7 +129,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --workspace-titlebar-control-size: 1.75rem;
   --workspace-titlebar-control-gap: 0.75rem;
   --workspace-titlebar-scroll-fade-height: 1.5rem;
-  --chat-content-max-width: 46rem;
+  --chat-content-max-width: 46.25rem;
   --thread-details-panel-width: 20rem;
   /* The prompt on phones: iOS zooms into any input under 16px on focus. */
   --font-size-prompt-touch: max(var(--font-size-prompt, 1rem), 16px);
@@ -174,6 +174,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --font-sans:
     -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", "PingFang SC",
     "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+  --font-serif: Georgia, "Songti SC", "STSong", "PingFang SC", "Microsoft YaHei UI", serif;
   --font-mono:
     ui-monospace, "SF Mono", "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace;
 }
@@ -199,10 +200,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --inset-shadow-control-highlight: 0 1px rgb(255 255 255 / 16%);
   --inset-shadow-control-pressed: 0 1px rgb(0 0 0 / 8%);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
-  /* The composer's elevation: a soft drop pulled in under the surface, shared
-     by the composer, its context strip and attached banners. */
-  --shadow-composer: 0 1px 2px rgb(0 0 0 / 5%);
-  --shadow-composer-dark: 0 14px 32px -18px rgb(0 0 0 / 75%);
+  /* The composer's elevation: crisp hairline shadow on light & warm charcoal dark. */
+  --shadow-composer: var(--od-shadow-composer-card);
+  --shadow-composer-dark: var(--od-shadow-composer-card);
+  --shadow-float-pill: var(--od-shadow-float-pill);
+  --shadow-composer-card: var(--od-shadow-composer-card);
+  --shadow-modal: var(--od-shadow-modal);
   /* Overlap the lower toolbar backdrop by one pixel to cover the composer seam. */
   --spacing-composer-seam: calc(var(--spacing) * 4 - 1px);
   /* Dark-mode shade where an attached surface meets the composer: 10px of
@@ -292,6 +295,29 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --color-sidebar-row-active: var(--sidebar-row-active);
   --color-sidebar-row-selected: var(--sidebar-row-selected);
   --color-sidebar-border: var(--contrast-sidebar-border);
+  /* OpenDesign Warm Editorial Minimalism semantic tokens */
+  --color-chassis: var(--bg-chassis);
+  --color-canvas: var(--bg-canvas);
+  --color-tray: var(--bg-tray);
+  --color-composer: var(--bg-composer);
+  --color-subcard: var(--bg-subcard);
+  --color-track: var(--bg-track);
+  --color-track-hover: var(--bg-track-hover);
+  --color-float-pill: var(--bg-float-pill);
+  --color-user-bubble: var(--bg-user-bubble);
+  --color-hairline: var(--border-hairline);
+  --color-border-strong: var(--border-strong);
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-text-faint: var(--text-faint);
+  --color-emerald-accent: var(--emerald-accent);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-soft-fg: var(--accent-soft-fg);
+  --color-accent-border: var(--accent-border);
+  --color-cta: var(--cta-bg);
+  --color-cta-fg: var(--cta-fg);
+  --color-switch-on: var(--switch-on);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
@@ -368,44 +394,32 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
 }
 
 @utility surface-glass {
-  background: color-mix(in srgb, var(--background) var(--glass-opacity), transparent);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-
-  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-    background: var(--background) !important;
-  }
+  background: var(--bg-canvas);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 }
 
 @utility alert-glass {
   --alert-glass-tint: transparent;
-  background:
-    linear-gradient(
-      color-mix(in srgb, var(--alert-glass-tint) 4%, transparent),
-      color-mix(in srgb, var(--alert-glass-tint) 4%, transparent)
-    ),
-    color-mix(in srgb, var(--background) var(--glass-opacity), transparent) !important;
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
+  background: var(--bg-card) !important;
+  border: 1px solid var(--border-strong);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 
   &[data-variant="error"] {
     --alert-glass-tint: var(--destructive);
   }
 
   &[data-variant="info"] {
-    --alert-glass-tint: var(--info);
+    --alert-glass-tint: var(--emerald-accent);
   }
 
   &[data-variant="success"] {
-    --alert-glass-tint: var(--success);
+    --alert-glass-tint: var(--emerald-accent);
   }
 
   &[data-variant="warning"] {
     --alert-glass-tint: var(--warning);
-  }
-
-  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-    background: var(--background) !important;
   }
 }
 
@@ -429,56 +443,48 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
 }
 
 @utility dialog-glass {
-  background: color-mix(in srgb, var(--background) var(--glass-opacity), transparent);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  border-color: color-mix(in srgb, var(--contrast-foreground) 10%, transparent);
-  box-shadow:
-    0 24px 48px -16px rgb(0 0 0 / 18%),
-    0 2px 6px rgb(0 0 0 / 6%);
+  background: var(--bg-canvas);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border-color: var(--border-strong);
+  box-shadow: var(--od-shadow-modal);
 
   @variant dark {
-    border-color: color-mix(in srgb, var(--color-white) 8%, transparent);
-    box-shadow:
-      inset 0 1px rgb(255 255 255 / 4%),
-      0 24px 64px -24px rgb(0 0 0 / 60%);
+    border-color: var(--border-strong);
+    box-shadow: var(--od-shadow-modal);
     &[data-slot="alert-dialog-popup"] {
-      background: var(--popover);
-      border-color: color-mix(in srgb, var(--popover-foreground) 14%, transparent);
+      background: var(--bg-card);
+      border-color: var(--border-strong);
     }
-  }
-
-  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-    background: var(--popover) !important;
   }
 }
 
 @utility dialog-backdrop {
-  background: color-mix(in srgb, var(--foreground) 16%, transparent);
-  -webkit-backdrop-filter: blur(2px);
-  backdrop-filter: blur(2px);
+  background: rgb(24 24 27 / 22%);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
 
   @variant dark {
-    background: color-mix(in srgb, var(--background) 70%, transparent);
+    background: rgb(0 0 0 / 56%);
     &[data-slot="alert-dialog-backdrop"] {
-      background: color-mix(in srgb, var(--color-black) 60%, transparent);
+      background: rgb(0 0 0 / 60%);
     }
   }
 }
 
 @utility dropdown-glass {
-  background: color-mix(
-    in srgb,
-    var(--popover) 18%,
-    color-mix(in srgb, var(--popover) var(--glass-opacity), transparent)
-  );
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturation));
-  border: 1px solid color-mix(in srgb, var(--contrast-foreground) 10%, transparent);
+  background: var(--bg-card);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--od-shadow-modal);
+}
 
-  @supports not ((-webkit-backdrop-filter: blur(1px)) or (backdrop-filter: blur(1px))) {
-    background: var(--popover) !important;
-  }
+@utility font-editorial {
+  font-family: var(--font-serif);
+  font-weight: 500;
+  font-synthesis-weight: none;
+  letter-spacing: -0.015em;
 }
 
 @utility topbar-scroll-fade {
@@ -1082,9 +1088,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
    --surface-grain note). Layered over the element's background-color, so it
    composes with bg-* utilities. */
 @utility surface-grain {
-  background-image: var(--surface-grain);
-  background-repeat: repeat;
-  background-size: var(--surface-grain-size);
+  background-image: none;
 }
 
 /* Suppress all transitions during theme changes */
@@ -1099,135 +1103,198 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
 :root {
   color-scheme: light;
   --radius: 0.5rem;
-  /* Warm ivory / charcoal hierarchy. The literal surfaces are mirrored in
-     STANDARD_WEB_PAINTED_COLORS (themePalette.ts) for the chip contrast solver. */
-  --background: #faf9f5;
-  --app-chrome-background: var(--background);
-  --toolbar-background: var(--app-chrome-background);
-  --toolbar-foreground: var(--foreground);
-  --toolbar-border: var(--border);
-  --toolbar-control: var(--popover);
-  --toolbar-control-foreground: var(--foreground);
-  --toolbar-control-hover: var(--accent);
-  --surface-raised: #ffffff;
-  --foreground: #1f1e1d;
-  --card: #ffffff;
-  --card-foreground: var(--foreground);
-  --popover: #ffffff;
-  --popover-foreground: var(--foreground);
-  --primary: #c96442;
+  /* OpenDesign Warm Editorial Minimalism (Light) */
+  --bg-chassis: #f4f3f0;
+  --bg-canvas: #ffffff;
+  --bg-tray: #f2f1ee;
+  --bg-composer: #ffffff;
+  --bg-card: #ffffff;
+  --bg-subcard: #f7f6f3;
+  --bg-track: #eae9e5;
+  --bg-track-hover: #e2e1dc;
+  --bg-float-pill: #ffffff;
+  --bg-user-bubble: #f3f2ef;
+  --border-hairline: rgba(0, 0, 0, 0.065);
+  --border-strong: rgba(0, 0, 0, 0.105);
+  --text-primary: #18181b;
+  --text-secondary: #3f3f46;
+  --text-muted: #71717a;
+  --text-faint: #a1a1aa;
+  --emerald-accent: #16a34a;
+  --accent-soft: #ecfdf5;
+  --accent-soft-fg: #15803d;
+  --accent-border: rgba(22, 163, 74, 0.22);
+  --cta-bg: #18181b;
+  --cta-fg: #4ade80;
+  --switch-on: #18181b;
+  --od-shadow-float-pill: 0 1px 2px rgba(0, 0, 0, 0.06);
+  --od-shadow-composer-card: 0 1px 2px rgba(0, 0, 0, 0.05);
+  --od-shadow-modal: 0 12px 32px -8px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.05);
+
+  /* Semantic aliases mirrored in STANDARD_WEB_PAINTED_COLORS (themePalette.ts). */
+  --background: var(--bg-canvas);
+  --app-chrome-background: var(--bg-chassis);
+  --toolbar-background: var(--bg-chassis);
+  --toolbar-foreground: var(--text-primary);
+  --toolbar-border: var(--border-hairline);
+  --toolbar-control: var(--bg-float-pill);
+  --toolbar-control-foreground: var(--text-primary);
+  --toolbar-control-hover: var(--bg-track);
+  --surface-raised: var(--bg-card);
+  --foreground: var(--text-primary);
+  --card: var(--bg-card);
+  --card-foreground: var(--text-primary);
+  --popover: var(--bg-card);
+  --popover-foreground: var(--text-primary);
+  --primary: var(--emerald-accent);
   --primary-foreground: #ffffff;
-  --secondary: #f3f1eb;
-  --secondary-foreground: #2b2a27;
-  --muted: #f3f1eb;
-  --muted-foreground: #6b6963;
-  --placeholder: #8d8a82;
-  --secondary-label: var(--muted-foreground);
-  --icon-muted: var(--muted-foreground);
-  --message-surface: #efede5;
-  --message-foreground: var(--foreground);
-  --message-action: var(--primary);
-  --message-action-foreground: var(--primary-foreground);
-  --message-action-hover: color-mix(in srgb, var(--primary) 88%, black);
-  --accent: #efede6;
-  --accent-foreground: var(--foreground);
+  --secondary: var(--bg-subcard);
+  --secondary-foreground: var(--text-secondary);
+  --muted: var(--bg-subcard);
+  --muted-foreground: var(--text-muted);
+  --placeholder: var(--text-faint);
+  --secondary-label: var(--text-muted);
+  --icon-muted: var(--text-muted);
+  --message-surface: var(--bg-user-bubble);
+  --message-foreground: var(--text-primary);
+  --message-action: var(--cta-bg);
+  --message-action-foreground: var(--cta-fg);
+  --message-action-hover: #27272a;
+  --accent: var(--bg-track);
+  --accent-foreground: var(--text-primary);
   --error: var(--color-red-500);
   --error-foreground: var(--color-red-700);
   --tool-error-icon: var(--error);
   --error-surface: color-mix(in srgb, var(--error) 8%, transparent);
   --destructive: var(--error);
-  --border: color-mix(in srgb, var(--foreground) 11%, var(--background));
-  --input: #d9d5ca;
-  --ring: var(--primary);
+  --border: var(--border-hairline);
+  --input: var(--border-strong);
+  --ring: var(--emerald-accent);
   --destructive-foreground: var(--error-foreground);
-  --info: var(--color-blue-500);
-  --info-foreground: var(--color-blue-700);
+  --info: var(--emerald-accent);
+  --info-foreground: var(--accent-soft-fg);
+  --read-aloud-block: color-mix(in srgb, var(--emerald-accent) 9%, transparent);
+  --read-aloud-word: color-mix(in srgb, var(--emerald-accent) 28%, transparent);
   /* Messages from a guest link, and the sidebar Request status. */
   --guest: var(--color-fuchsia-500);
   --guest-foreground: var(--color-fuchsia-600);
   --guest-surface: color-mix(in srgb, var(--guest) 14%, var(--message-surface));
-  --success: var(--color-emerald-500);
-  --success-foreground: var(--color-emerald-700);
+  --success: var(--emerald-accent);
+  --success-foreground: var(--accent-soft-fg);
   --warning: var(--color-amber-500);
   --warning-foreground: var(--color-amber-700);
   --warning-surface: color-mix(in srgb, var(--warning) 8%, transparent);
-  --update: var(--primary);
-  --update-foreground: var(--primary);
-  --sidebar: #f4f2ec;
-  --sidebar-foreground: var(--foreground);
-  --sidebar-muted-foreground: var(--muted-foreground);
-  --sidebar-control-surface: #ebe8e0;
-  --sidebar-row-hover: #ebe9e1;
-  --sidebar-row-active: #e5e2d8;
-  --sidebar-row-selected: #e8e5dc;
-  --sidebar-border: var(--border);
-  --sidebar-stage-fade: var(--sidebar);
-  --code-background: #f6f4ee;
-  --code-foreground: var(--foreground);
-  --terminal-background: var(--background);
-  --terminal-foreground: var(--foreground);
-  --terminal-cursor: rgb(38 56 78);
-  --terminal-selection-background: rgb(37 63 99 / 20%);
+  --update: var(--emerald-accent);
+  --update-foreground: var(--accent-soft-fg);
+  --sidebar: var(--bg-chassis);
+  --sidebar-foreground: var(--text-primary);
+  --sidebar-muted-foreground: var(--text-muted);
+  --sidebar-control-surface: var(--bg-track);
+  --sidebar-row-hover: var(--bg-track);
+  --sidebar-row-active: var(--bg-float-pill);
+  --sidebar-row-selected: var(--bg-float-pill);
+  --sidebar-border: var(--border-hairline);
+  --sidebar-stage-fade: var(--bg-chassis);
+  --code-background: var(--bg-subcard);
+  --code-foreground: var(--text-primary);
+  --terminal-background: var(--bg-subcard);
+  --terminal-foreground: var(--text-primary);
+  --terminal-cursor: var(--text-primary);
+  --terminal-selection-background: rgba(22, 163, 74, 0.18);
 
   @variant dark {
     color-scheme: dark;
-    /* Warm charcoal layers: canvas, a lighter rail, then raised cards and popovers. */
-    --background: #262624;
-    --surface-raised: #30302e;
-    --foreground: #ecebe6;
-    --card: #30302e;
-    --card-foreground: var(--foreground);
-    --popover: color-mix(in srgb, var(--surface-raised) 97%, var(--foreground));
-    --popover-foreground: var(--foreground);
-    --primary: #d97757;
-    --primary-foreground: #ffffff;
-    --secondary: rgb(255 255 255 / 5%);
-    --secondary-foreground: var(--foreground);
-    --muted: rgb(255 255 255 / 4%);
-    --muted-foreground: #a6a39b;
-    --placeholder: #8a877f;
-    --accent: rgb(255 255 255 / 6%);
-    --accent-foreground: var(--foreground);
-    --message-surface: #333337;
+    /* Co-op Warm Charcoal (Dark) */
+    --bg-chassis: #141413;
+    --bg-canvas: #1c1c1a;
+    --bg-tray: #161614;
+    --bg-composer: #232320;
+    --bg-card: #22221f;
+    --bg-subcard: #171715;
+    --bg-track: rgba(255, 255, 255, 0.055);
+    --bg-track-hover: rgba(255, 255, 255, 0.09);
+    --bg-float-pill: #2c2c28;
+    --bg-user-bubble: #292925;
+    --border-hairline: rgba(255, 255, 255, 0.065);
+    --border-strong: rgba(255, 255, 255, 0.11);
+    --text-primary: #ecece8;
+    --text-secondary: #b8b7b0;
+    --text-muted: #85847d;
+    --text-faint: #5e5d58;
+    --emerald-accent: #22c55e;
+    --accent-soft: rgba(34, 197, 94, 0.13);
+    --accent-soft-fg: #4ade80;
+    --accent-border: rgba(34, 197, 94, 0.28);
+    --cta-bg: #ecece8;
+    --cta-fg: #141413;
+    --switch-on: #22c55e;
+    --od-shadow-float-pill: 0 1px 2px rgba(0, 0, 0, 0.32);
+    --od-shadow-composer-card: 0 1px 2px rgba(0, 0, 0, 0.3);
+    --od-shadow-modal: 0 18px 44px -12px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.32);
+
+    --background: var(--bg-canvas);
+    --surface-raised: var(--bg-card);
+    --foreground: var(--text-primary);
+    --card: var(--bg-card);
+    --card-foreground: var(--text-primary);
+    --popover: var(--bg-card);
+    --popover-foreground: var(--text-primary);
+    --primary: var(--emerald-accent);
+    --primary-foreground: #141413;
+    --secondary: var(--bg-subcard);
+    --secondary-foreground: var(--text-secondary);
+    --muted: var(--bg-subcard);
+    --muted-foreground: var(--text-muted);
+    --placeholder: var(--text-faint);
+    --accent: var(--bg-track);
+    --accent-foreground: var(--text-primary);
+    --message-surface: var(--bg-user-bubble);
+    --message-action: var(--cta-bg);
+    --message-action-foreground: var(--cta-fg);
+    --message-action-hover: #dcdcd6;
     --error: color-mix(in srgb, var(--color-red-500) 90%, var(--color-white));
     --error-foreground: var(--color-red-300);
     --tool-error-icon: #fca5a5;
     --error-surface: color-mix(in srgb, var(--error) 16%, transparent);
-    --border: rgb(255 255 255 / 10%);
-    --input: rgb(255 255 255 / 13%);
-    --info-foreground: var(--color-blue-400);
+    --border: var(--border-hairline);
+    --input: var(--border-strong);
+    --info: var(--emerald-accent);
+    --info-foreground: var(--accent-soft-fg);
+    --read-aloud-block: color-mix(in srgb, var(--emerald-accent) 18%, transparent);
+    --read-aloud-word: color-mix(in srgb, var(--emerald-accent) 42%, transparent);
     --guest-foreground: var(--color-fuchsia-300);
-    --success-foreground: var(--color-emerald-400);
+    --success: var(--emerald-accent);
+    --success-foreground: var(--accent-soft-fg);
     --warning-foreground: var(--color-amber-400);
     --warning-surface: color-mix(in srgb, var(--warning) 16%, transparent);
-    --update-foreground: #e8a084;
-    --sidebar: #1f1e1d;
-    --sidebar-control-surface: rgb(255 255 255 / 5%);
-    --sidebar-row-hover: rgb(255 255 255 / 5%);
-    --sidebar-row-active: rgb(255 255 255 / 9%);
-    --sidebar-row-selected: rgb(255 255 255 / 7%);
-    --sidebar-stage-fade: var(--sidebar);
-    --code-background: #1f1e1d;
-    --terminal-cursor: rgb(180 203 255);
-    --terminal-selection-background: rgb(180 203 255 / 25%);
+    --update-foreground: var(--accent-soft-fg);
+    --sidebar: var(--bg-chassis);
+    --sidebar-control-surface: var(--bg-track);
+    --sidebar-row-hover: var(--bg-track);
+    --sidebar-row-active: var(--bg-float-pill);
+    --sidebar-row-selected: var(--bg-float-pill);
+    --sidebar-stage-fade: var(--bg-chassis);
+    --code-background: var(--bg-subcard);
+    --terminal-background: var(--bg-subcard);
+    --terminal-foreground: var(--text-primary);
+    --terminal-cursor: var(--text-primary);
+    --terminal-selection-background: rgba(34, 197, 94, 0.22);
   }
 }
 
-/* Keep both sidebar implementations (default and legacy) on the same warm
-   rail hierarchy as the root tokens. */
+/* Keep both sidebar implementations on the chassis surface hierarchy. */
 [data-app-sidebar] {
-  --background: var(--sidebar);
-  --card: var(--surface-raised);
-  --accent: var(--sidebar-row-hover);
-  --muted: color-mix(in srgb, var(--sidebar) 50%, var(--sidebar-control-surface));
-  --sidebar-border: var(--border);
-  --sidebar-stage-fade: var(--sidebar);
+  --background: var(--bg-chassis);
+  --card: var(--bg-card);
+  --accent: var(--bg-track);
+  --muted: var(--bg-track);
+  --sidebar-border: var(--border-hairline);
+  --sidebar-stage-fade: var(--bg-chassis);
 
   @variant dark {
-    --background: var(--sidebar);
-    --muted: var(--sidebar-control-surface);
-    /* Row metadata sits a step below read titles. */
-    --secondary-label: #8f8c84;
+    --background: var(--bg-chassis);
+    --muted: var(--bg-track);
+    --secondary-label: var(--text-muted);
   }
 }
 
@@ -1669,6 +1736,8 @@ body {
   /* Reference the theme token (not a literal stack) so the Settings ->
      Appearance runtime override of --font-sans reaches all interface text. */
   font-family: var(--font-sans);
+  background-color: var(--bg-chassis);
+  color: var(--text-primary);
   margin: 0;
   padding: 0;
 }
@@ -1681,7 +1750,7 @@ body {
    CSS beats lucide's stroke-width="2" attribute. */
 @layer base {
   :where(svg.lucide[stroke-width="2"]) {
-    stroke-width: 1.75;
+    stroke-width: 1.65;
   }
 }
 
@@ -1720,22 +1789,12 @@ body {
    card) must opt in via the surface-grain utility, or they lose the
    grain's subtle brightening and stand out against the body. */
 :root {
-  --surface-grain: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.035'/%3E%3C/svg%3E");
+  --surface-grain: none;
   --surface-grain-size: 256px 256px;
 }
 
-/* The live Chat texture is a 128px grayscale tile with a constant 7/255
-   alpha. Keep our procedural texture cheap while matching that scale and
-   strength for the branded preset. */
-html[data-theme-id="coop-chat"] {
-  --surface-grain: url("data:image/svg+xml,%3Csvg viewBox='0 0 128 128' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.02745'/%3E%3C/svg%3E");
-  --surface-grain-size: 128px 128px;
-}
-
 body {
-  background-image: var(--surface-grain);
-  background-repeat: repeat;
-  background-size: var(--surface-grain-size);
+  background-image: none;
 }
 
 pre,
@@ -2681,10 +2740,10 @@ code {
   height: 22px;
 }
 [data-settings-page-scroll] [data-slot="switch"][data-checked] {
-  background: #247de1;
+  background: var(--switch-on);
 }
 [data-settings-page-scroll] [data-slot="switch-thumb"] {
-  background: white;
+  background: #ffffff;
   width: 18px;
   height: 18px;
 }
@@ -2705,10 +2764,10 @@ code {
 }
 
 html:not([data-theme-id]) [data-app-modal]:has([data-workspace-area="settings"]) {
-  --border: #e6e3da;
+  --border: var(--border-hairline);
   @variant dark {
-    --border: rgb(255 255 255 / 9%);
-    --popover: #30302e;
+    --border: var(--border-hairline);
+    --popover: var(--bg-card);
     --error-foreground: var(--color-red-400);
   }
 }
@@ -2733,9 +2792,36 @@ html:not([data-theme-id]) [data-app-modal]:has([data-workspace-area="settings"])
 }
 
 [data-slot="dialog-backdrop"]:has(+ * [data-app-modal] [data-workspace-area="settings"]) {
-  background: color-mix(in srgb, var(--background) 60%, transparent);
-  backdrop-filter: blur(4px);
+  background: rgb(24 24 27 / 22%);
+  backdrop-filter: none;
   @variant dark {
-    background: color-mix(in srgb, var(--background) 64%, transparent);
+    background: rgb(0 0 0 / 56%);
   }
+}
+
+/* Pinch zoom pans the visual viewport only when scrolling chains out of every container. */
+:root[data-pinch-zoomed] :is(#root, #root *) {
+  overscroll-behavior: auto;
+}
+
+:root[data-read-aloud-highlights] ::highlight(coop-read-aloud-block) {
+  background-color: var(--read-aloud-block);
+}
+
+:root[data-read-aloud-highlights] ::highlight(coop-read-aloud-word) {
+  background-color: var(--read-aloud-word);
+}
+
+[data-read-aloud="block"] {
+  background-color: var(--read-aloud-block);
+}
+
+[data-read-aloud="word"] {
+  background-color: var(--read-aloud-word);
+}
+
+:root[data-read-aloud-highlights] ::highlight(coop-read-aloud-hover) {
+  text-decoration-line: underline;
+  text-decoration-thickness: 2px;
+  text-decoration-color: var(--read-aloud-word);
 }

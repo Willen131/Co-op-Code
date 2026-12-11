@@ -161,51 +161,6 @@ export function moveCard(
   return copy;
 }
 
-export function markdownToCardTexts(markdown: string): string[] {
-  return parseProjectMemoryEntries(markdown).map((entry) => entry.text);
-}
-
-export function cardTextsToMarkdown(cards: ReadonlyArray<string>): string {
-  return serializeProjectMemoryEntries(cards.map((text) => ({ text })));
-}
-
-export function appendCardText(cards: ReadonlyArray<string>, rawText: string): string[] {
-  const cleaned = rawText.replace(/\s+/g, " ").trim();
-  if (!cleaned) return [...cards];
-  return [...cards, cleaned];
-}
-
-export function updateCardText(
-  cards: ReadonlyArray<string>,
-  index: number,
-  text: string,
-): string[] {
-  if (index < 0 || index >= cards.length) return [...cards];
-  const copy = [...cards];
-  copy[index] = text;
-  return copy;
-}
-
-export function removeCardText(cards: ReadonlyArray<string>, index: number): string[] {
-  if (index < 0 || index >= cards.length) return [...cards];
-  return cards.filter((_, itemIndex) => itemIndex !== index);
-}
-
-export function moveCardText(
-  cards: ReadonlyArray<string>,
-  index: number,
-  direction: -1 | 1,
-): string[] {
-  const nextIndex = index + direction;
-  if (index < 0 || index >= cards.length || nextIndex < 0 || nextIndex >= cards.length) {
-    return [...cards];
-  }
-  const copy = [...cards];
-  const [item] = copy.splice(index, 1);
-  copy.splice(nextIndex, 0, item!);
-  return copy;
-}
-
 export function trimMemoryToMaxBytes(
   markdown: string,
   maxBytes = DEFAULT_MEMORY_MAX_BYTES,

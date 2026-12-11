@@ -13,26 +13,6 @@ export type SkillMarkdownBlock =
   | { readonly type: "hr" }
   | { readonly type: "paragraph"; readonly text: string };
 
-export function stripSkillFrontmatter(raw: string): {
-  readonly frontmatter: string | null;
-  readonly body: string;
-} {
-  const normalized = raw.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  if (!normalized.startsWith("---\n") && normalized !== "---") {
-    return { frontmatter: null, body: raw };
-  }
-  const rest = normalized.slice(4);
-  const closeIndex = rest.search(/^---[ \t]*(?:\n|$)/m);
-  if (closeIndex === -1) {
-    return { frontmatter: null, body: raw };
-  }
-  const frontmatter = rest.slice(0, closeIndex).replace(/\n$/, "");
-  const afterClose = rest.slice(closeIndex);
-  const nextLineBreak = afterClose.indexOf("\n");
-  const body = nextLineBreak === -1 ? "" : afterClose.slice(nextLineBreak + 1).replace(/^\n+/, "");
-  return { frontmatter, body };
-}
-
 function isSafeSkillUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl.trim());

@@ -41,7 +41,7 @@ import {
   subscriptionRetryDelay,
 } from "../rpc/client.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
-import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import { applyOrchestrationV2ProjectionEvents } from "./orchestrationV2Projection.ts";
 import { THREAD_SNAPSHOT_IDLE_TTL_MS } from "./threadRetention.ts";
 import { followStreamInEnvironment } from "./runtime.ts";
 import * as ThreadHistoryController from "./threadHistoryController.ts";
@@ -589,68 +589,54 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
           readonly history: ThreadHistoryMeta;
         };
 
-    const applyEvent = (
-      current: EnvironmentThreadState,
-      item: EventItem,
-    ): readonly [EventApplyResult, EnvironmentThreadState] => {
-      if (current.status === "deleted") {
-        return [{ _tag: "noop" }, current];
-      }
-      if (Option.isNone(current.data)) {
-        return [
-          item.event.type === "thread.deleted" ? { _tag: "delete" } : { _tag: "noop" },
-          current,
-        ];
-      }
-      if (item.event.type === "thread.deleted") {
-        return [{ _tag: "delete" }, current];
-      }
-
-      // Incomplete progressive windows only (hasMore or open cursor). Do not
-      // use expanded: it remains true after the last page as a cache marker.
-      const partial =
-        current.history.hasMoreHistory || current.history.historyCursor !== null
-          ? {
-              partialTimeline: true as const,
-              latestLocalTurnOrdinal: current.history.latestLocalTurnOrdinal,
-            }
-          : undefined;
-      const next = applyOrchestrationV2ProjectionEvent(current.data.value, item.event, partial);
-      if (next === null || next === current.data.value) {
-        return [{ _tag: "noop" }, current];
-      }
-
-      let history = current.history;
-      if (partial !== undefined && item.event.type === "turn-item.updated") {
-        const ordinal = item.event.payload.ordinal;
-        const watermark = history.latestLocalTurnOrdinal;
-        if (watermark === null || ordinal > watermark) {
-          history = { ...history, latestLocalTurnOrdinal: ordinal };
-        }
-      }
-
-      const updated: EnvironmentThreadState = {
-        ...current,
-        data: Option.some(next),
-        status: waiting ? "synchronizing" : "live",
-        error: Option.none(),
-        history,
-      };
-      return [{ _tag: "applied", projection: next, history: updated.history }, updated];
-    };
-
+    const events = fresh.map((item) => item.event);
+    const hasDelete = events.some((event) => event.type === "thread.deleted");
     const result = yield* SubscriptionRef.modify(
       state,
       (current): readonly [EventApplyResult, EnvironmentThreadState] => {
-        let result: EventApplyResult = { _tag: "noop" };
-        for (const item of fresh) {
-          const [applied, next] = applyEvent(current, item);
-          current = next;
-          if (applied._tag !== "noop") result = applied;
-          if (applied._tag === "delete") break;
+        if (current.status === "deleted") {
+          return [{ _tag: "noop" }, current];
         }
+        if (hasDelete) {
+          return [{ _tag: "delete" }, { ...current, sequence }];
+        }
+        if (Option.isNone(current.data)) {
+          return [{ _tag: "noop" }, current];
+        }
+        // Incomplete progressive windows only (hasMore or open cursor). Do not
+        // use expanded: it remains true after the last page as a cache marker.
+        const isPartial = current.history.hasMoreHistory || current.history.historyCursor !== null;
+        let latestLocalTurnOrdinal = current.history.latestLocalTurnOrdinal;
+        const next = applyOrchestrationV2ProjectionEvents(
+          current.data.value,
+          events,
+          isPartial
+            ? {
+                partialTimeline: true,
+                latestLocalTurnOrdinal,
+                onLatestLocalTurnOrdinal: (ordinal) => {
+                  latestLocalTurnOrdinal = ordinal;
+                },
+              }
+            : undefined,
+        );
         // A batch that changed nothing keeps its state object, so readers do not re-render.
-        return [result, result._tag === "noop" ? current : { ...current, sequence }];
+        if (next === null || next === current.data.value) {
+          return [{ _tag: "noop" }, current];
+        }
+        const history =
+          isPartial && latestLocalTurnOrdinal !== current.history.latestLocalTurnOrdinal
+            ? { ...current.history, latestLocalTurnOrdinal }
+            : current.history;
+        const updated: EnvironmentThreadState = {
+          ...current,
+          data: Option.some(next),
+          status: waiting ? "synchronizing" : "live",
+          error: Option.none(),
+          history,
+          sequence,
+        };
+        return [{ _tag: "applied", projection: next, history }, updated];
       },
     );
 
@@ -1294,3 +1280,4 @@ export * from "./olderSettledThreads.ts";
 export * from "./threadShell.ts";
 export * from "./threadState.ts";
 export * from "./threadTagFilter.ts";
+export * from "./threadHistoryAutoLoad.ts";

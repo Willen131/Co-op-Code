@@ -29,40 +29,40 @@ function hexToGhosttyColor(hex: string): GhosttyColor {
 
 const TERMINAL_PALETTES = {
   light: [
-    "#000000",
-    "#cd3131",
-    "#107c10",
-    "#949800",
-    "#0451a5",
-    "#bc05bc",
-    "#0598bc",
-    "#555555",
-    "#666666",
-    "#cd3131",
-    "#14ce14",
-    "#b5ba00",
-    "#0451a5",
-    "#bc05bc",
-    "#0598bc",
-    "#a5a5a5",
+    "#18181b",
+    "#c92a2a",
+    "#15803d",
+    "#8f6d00",
+    "#1d5fa7",
+    "#a61e8c",
+    "#0b7a8c",
+    "#52525b",
+    "#71717a",
+    "#dc2626",
+    "#16a34a",
+    "#a16207",
+    "#2563eb",
+    "#c026d3",
+    "#0891b2",
+    "#787770",
   ].map(hexToGhosttyColor),
   dark: [
-    "#000000",
-    "#cd3131",
-    "#0dbc79",
-    "#e5e510",
-    "#2472c8",
-    "#bc3fbc",
-    "#11a8cd",
-    "#e5e5e5",
-    "#666666",
-    "#f14c4c",
-    "#23d18b",
-    "#f5f543",
-    "#3b8eea",
+    "#232320",
+    "#e05252",
+    "#22c55e",
+    "#eab308",
+    "#5b9cf6",
     "#d670d6",
-    "#29b8db",
-    "#e5e5e5",
+    "#22b8cf",
+    "#e5e5e0",
+    "#787770",
+    "#f87171",
+    "#4ade80",
+    "#facc15",
+    "#7cb3ff",
+    "#e599f7",
+    "#4dd4e8",
+    "#f4f3f0",
   ].map(hexToGhosttyColor),
 };
 
@@ -97,8 +97,8 @@ export function terminalThemeFromApp(mountElement?: HTMLElement | null): Ghostty
       : colorScheme === "light"
         ? false
         : document.documentElement.classList.contains("dark");
-  const fallbackBackground = isDark ? "rgb(14, 18, 24)" : "rgb(255, 255, 255)";
-  const fallbackForeground = isDark ? "rgb(237, 241, 247)" : "rgb(28, 33, 41)";
+  const fallbackBackground = isDark ? "#171715" : "#f7f6f3";
+  const fallbackForeground = isDark ? "#ecece8" : "#18181b";
   const bodyStyles = getComputedStyle(document.body);
   const rootThemeStyles = getComputedStyle(document.documentElement);
   const background = normalizeComputedColor(
@@ -122,25 +122,25 @@ export function terminalThemeFromApp(mountElement?: HTMLElement | null): Ghostty
   const terminalCursor = readThemeColor(
     themeStyles,
     "--terminal-cursor",
-    isDark ? "rgb(180, 203, 255)" : "rgb(38, 56, 78)",
+    isDark ? "#ecece8" : "#18181b",
   );
   const terminalSelection = readThemeColor(
     themeStyles,
     "--terminal-selection-background",
-    isDark ? "rgba(180, 203, 255, 0.25)" : "rgba(37, 63, 99, 0.2)",
+    isDark ? "rgba(34, 197, 94, 0.22)" : "rgba(22, 163, 74, 0.18)",
   );
   return {
     background: parseTerminalColor(
       terminalBackground,
-      isDark ? { r: 14, g: 18, b: 24 } : { r: 255, g: 255, b: 255 },
+      isDark ? { r: 23, g: 23, b: 21 } : { r: 247, g: 246, b: 243 },
     ),
     foreground: parseTerminalColor(
       terminalForeground,
-      isDark ? { r: 237, g: 241, b: 247 } : { r: 28, g: 33, b: 41 },
+      isDark ? { r: 236, g: 236, b: 232 } : { r: 24, g: 24, b: 27 },
     ),
     cursor: parseTerminalColor(
       terminalCursor,
-      isDark ? { r: 180, g: 203, b: 255 } : { r: 38, g: 56, b: 78 },
+      isDark ? { r: 236, g: 236, b: 232 } : { r: 24, g: 24, b: 27 },
     ),
     palette: TERMINAL_PALETTES[isDark ? "dark" : "light"],
     selectionBackground: terminalSelection,

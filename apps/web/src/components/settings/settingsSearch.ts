@@ -362,7 +362,7 @@ export const SETTINGS_SEARCH_ITEMS = [
     title: msg("Cache"),
     to: "/settings/cache",
     environmentOnly: true,
-    searchTerms: [msg("Clear cache"), msg("Model price cache")],
+    searchTerms: [msg("Clear cache"), msg("Model price cache"), msg("No-project session cache")],
   },
   {
     id: "storage-worktrees",

@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { supportsEnvChdir } from "@coop-code/shared/envTrampoline";
 import * as HostProcess from "@coop-code/shared/HostProcess";
+import { windowsSystem32Path } from "@coop-code/shared/windowsSystem";
 
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
 // hold it for seconds; Linux's spawn waits for chdir and the PATH search, which a hung mount
@@ -573,12 +574,13 @@ class SpawnWorkerPool {
     }, TASKKILL_TIMEOUT_MS);
     timer.unref();
     try {
+      const taskkill = windowsSystem32Path(process.env, "taskkill.exe");
       const spawned = this.#closing
-        ? NodeChildProcess.spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        ? NodeChildProcess.spawn(taskkill, ["/pid", String(pid), "/T", "/F"], {
             stdio: "ignore",
             windowsHide: true,
           })
-        : this.spawn("taskkill", ["/pid", String(pid), "/T", "/F"], {
+        : this.spawn(taskkill, ["/pid", String(pid), "/T", "/F"], {
             stdio: "ignore",
             windowsHide: true,
           });

@@ -61,6 +61,11 @@ import { makeProviderFailure } from "@coop-code/provider-core/server/failure";
 import { randomUuidV4 } from "@coop-code/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import {
+  consumePendingDirtySync,
+  recordWorkspaceBaseline,
+  syncParentDirtyWorktreeToChild,
+} from "./WorktreeDirtySync.ts";
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -808,6 +813,41 @@ const make = Effect.gen(function* () {
         worktreePath = worktree.worktree.path;
         branch = worktree.worktree.refName;
         createdWorktreePath = worktreePath;
+        const pendingDirtySync = consumePendingDirtySync(threadId);
+        if (pendingDirtySync !== undefined) {
+          const outcome = yield* Effect.sync(() => {
+            try {
+              return {
+                ok: true as const,
+                result: syncParentDirtyWorktreeToChild({
+                  parentCwd: pendingDirtySync.parentCwd,
+                  childWorktreePath: worktreePath!,
+                }),
+              };
+            } catch (cause) {
+              return { ok: false as const, cause };
+            }
+          });
+          if (outcome.ok) {
+            recordWorkspaceBaseline(threadId, outcome.result.baseline);
+            if (
+              outcome.result.skippedLargeFiles.length > 0 ||
+              outcome.result.skippedUnsafeFiles.length > 0
+            ) {
+              yield* Effect.logWarning("thread-launch.dirty-sync.skipped-files", {
+                threadId,
+                skippedLargeFiles: outcome.result.skippedLargeFiles,
+                skippedUnsafeFiles: outcome.result.skippedUnsafeFiles,
+              });
+            }
+          } else {
+            yield* Effect.logWarning("thread-launch.dirty-sync.failed", {
+              threadId,
+              worktreePath,
+              cause: outcome.cause,
+            });
+          }
+        }
         createdBranch = branch;
         yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,

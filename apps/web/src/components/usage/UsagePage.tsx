@@ -115,8 +115,7 @@ function isUsageWindowDays(value: number): value is UsagePagePreferences["window
 
 const providerLabel = (provider: UsageProviderKind) => PROVIDER_PRESENTATION[provider].label;
 
-const totalsGridClass =
-  "grid grid-cols-2 gap-x-4 gap-y-4 rounded-xl border border-border/70 bg-muted/30 p-4 md:grid-cols-5";
+const totalsGridClass = "grid grid-cols-2 gap-3 md:grid-cols-5";
 
 function usageLoading(
   showingKept: boolean,
@@ -466,7 +465,7 @@ export function UsagePage() {
   return (
     <AppRouteModal label={gt("Usage")}>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-        <header className="@container/usage-header flex min-h-12 shrink-0 items-center gap-1 border-b ps-5 pe-2">
+        <header className="@container/usage-header flex min-h-12 shrink-0 items-center gap-1 border-b border-hairline ps-5 pe-2">
           {topbarContent}
           <AppRouteModalClose />
         </header>
@@ -474,7 +473,7 @@ export function UsagePage() {
         <ScrollArea className="min-h-0 flex-1">
           <WorkspacePageContainer width="wide">
             {selectedEnvironments.length === 0 ? (
-              <p className="rounded-xl border border-dashed border-border bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground">
+              <p className="rounded-2xl border border-dashed border-hairline bg-subcard px-4 py-8 text-center text-sm text-muted-foreground">
                 {environments.length === 0
                   ? gt("Connect an environment to see usage.")
                   : gt("Select an environment to see usage.")}
@@ -649,8 +648,8 @@ function UsageOverview({
           {message}
         </p>
       ))}
-      <section className="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
-        <div className="flex min-w-0 flex-col gap-5">
+      <section className="grid gap-6 lg:grid-cols-[minmax(0,19rem)_minmax(0,1fr)]">
+        <div className="flex min-w-0 flex-col gap-4 rounded-2xl border border-hairline bg-card p-5">
           <div className="flex flex-col gap-1">
             <p
               className={cn(
@@ -662,7 +661,7 @@ function UsageOverview({
                 ? formatUsd(merged.costUsd, locale)
                 : formatTokens(merged.totalTokens)}
             </p>
-            <p className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+            <p className="inline-flex items-center gap-1 text-xs text-muted-foreground tabular-nums">
               <span>
                 <span className={figureClass(loadingPartial)}>
                   {gt("{count, plural, one {{formatted} sessions} other {{formatted} sessions}}", {
@@ -712,7 +711,10 @@ function UsageOverview({
             const providerLoading = loadingProviders.has(provider);
             const awaitingData = providerLoading && !providersWithData.has(provider);
             return (
-              <div key={provider} className="flex flex-col gap-1">
+              <div
+                key={provider}
+                className="flex flex-col gap-1 rounded-xl bg-subcard px-3.5 py-2.5"
+              >
                 <dl className="flex items-baseline justify-between gap-4">
                   <dt className="flex min-w-0 items-center gap-2 text-sm text-foreground">
                     <span
@@ -751,7 +753,7 @@ function UsageOverview({
                 </dl>
                 <p
                   className={cn(
-                    "text-xs text-muted-foreground",
+                    "text-xs text-muted-foreground tabular-nums",
                     figureClass(providerLoading),
                     awaitingData && "invisible",
                   )}
@@ -771,7 +773,7 @@ function UsageOverview({
           })}
         </div>
 
-        <div className="flex min-w-0 flex-col gap-3">
+        <div className="flex min-w-0 flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
           <h2 className="text-sm font-medium text-foreground">
             {shownHourly
               ? metric === "tokens"
@@ -797,7 +799,7 @@ function UsageOverview({
         </div>
       </section>
 
-      <section className="flex flex-col gap-2">
+      <section className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
         <h2 className="text-sm font-medium text-foreground">
           <T>Totals</T>
         </h2>
@@ -832,7 +834,10 @@ function UsageOverview({
 
       {merged.totalTokens > 0 ? (
         <section
-          className={cn("grid gap-x-12 gap-y-8 lg:grid-cols-2", figureClass(loadingPartial))}
+          className={cn(
+            "grid gap-x-12 gap-y-8 rounded-2xl border border-hairline bg-card p-5 lg:grid-cols-2",
+            figureClass(loadingPartial),
+          )}
         >
           {metric === "tokens" ? (
             <UsageShareBar
@@ -860,7 +865,7 @@ function UsageOverview({
         </section>
       ) : null}
 
-      <section className="flex flex-col gap-3">
+      <section className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-sm font-medium text-foreground">
             <T>Breakdown</T>
@@ -890,7 +895,7 @@ function UsageOverview({
         {breakdown === "model" ? (
           <table className="w-full text-sm">
             <thead>
-              <tr className="border-b border-border text-right text-xs text-muted-foreground">
+              <tr className="border-b border-hairline text-right text-xs text-muted-foreground">
                 <th className="py-2 pr-3 pl-2 text-left font-normal">#</th>
                 <th className="w-full py-2 text-left font-normal">
                   <T>Model</T>
@@ -923,7 +928,7 @@ function UsageOverview({
                   return (
                     <tr
                       key={key}
-                      className="relative border-b border-border/50 text-right whitespace-nowrap text-muted-foreground tabular-nums transition-colors hover:bg-muted/50 has-focus-visible:bg-muted/50"
+                      className="relative border-b border-hairline text-right whitespace-nowrap text-muted-foreground tabular-nums transition-colors hover:bg-subcard has-focus-visible:bg-subcard"
                     >
                       <td className="py-2.5 pr-3 pl-2 text-left text-xs">{index + 1}</td>
                       <td className="py-2.5 text-left whitespace-normal">
@@ -939,12 +944,17 @@ function UsageOverview({
                           {model.model}
                         </button>
                         {hasBar ? (
-                          <div aria-hidden className={cn("mt-1.5 h-0.5 max-w-48", rowFigures)}>
+                          <div
+                            aria-hidden
+                            className={cn(
+                              "mt-1.5 h-1.5 max-w-48 overflow-hidden rounded-full bg-track",
+                              rowFigures,
+                            )}
+                          >
                             <div
-                              className="h-full rounded-full"
+                              className="h-full rounded-full bg-emerald-accent"
                               style={{
                                 width: `max(0.5rem, ${(value / breakdownPeak) * 100}%)`,
-                                backgroundColor: PROVIDER_PRESENTATION[model.provider].color,
                               }}
                             />
                           </div>
@@ -983,7 +993,7 @@ function UsageOverview({
                 <col className="w-2/5" />
               </colgroup>
               <thead>
-                <tr className="border-b border-border text-left text-xs text-muted-foreground">
+                <tr className="border-b border-hairline text-left text-xs text-muted-foreground">
                   <th className="py-2 pl-2 font-normal">{shownHourly ? gt("Hour") : gt("Day")}</th>
                   {activeProviders.map((provider) => (
                     <th key={provider} className="py-2 pl-4 text-right font-normal">
@@ -1012,9 +1022,9 @@ function UsageOverview({
                   breakdownPeriods.map((period) => (
                     <tr
                       key={"hourStart" in period ? period.hourStart : period.day}
-                      className="border-b border-border/50 transition-colors hover:bg-muted/50"
+                      className="border-b border-hairline transition-colors hover:bg-subcard"
                     >
-                      <td className="py-2 pl-2 text-foreground">
+                      <td className="py-2 pl-2 text-foreground tabular-nums">
                         {"hourStart" in period
                           ? formatHourShort(period.hourStart, shownWindow.timeZone, hour12, locale)
                           : formatDayShort(period.day, locale)}
@@ -1089,7 +1099,7 @@ function Metric({
   readonly loading: boolean;
 }) {
   return (
-    <div className="flex min-w-0 flex-col gap-0.5">
+    <div className="flex min-w-0 flex-col gap-1 rounded-xl bg-subcard px-3.5 py-3">
       <dt className="text-xs text-muted-foreground">{label}</dt>
       <dd
         className={cn("text-base font-medium text-foreground tabular-nums", figureClass(loading))}
@@ -1124,7 +1134,7 @@ function UsageCoverageNotice({
   }
 
   return (
-    <div className="flex flex-col gap-1 border-t border-border px-2 py-2 text-xs leading-relaxed wrap-anywhere text-muted-foreground">
+    <div className="flex flex-col gap-1 border-t border-hairline px-2 py-2 text-xs leading-relaxed wrap-anywhere text-muted-foreground">
       {failed.map((environment) => (
         <span key={environment.label} className="text-error-foreground">
           {gt("{environment}: {error}", {
@@ -1361,14 +1371,14 @@ function UsageSkeleton() {
   const gt = useGT();
   return (
     <>
-      <section className="grid gap-6 lg:grid-cols-[minmax(0,18rem)_minmax(0,1fr)]">
-        <div className="flex flex-col gap-5">
+      <section className="grid gap-6 lg:grid-cols-[minmax(0,19rem)_minmax(0,1fr)]">
+        <div className="flex flex-col gap-4 rounded-2xl border border-hairline bg-card p-5">
           <div className="flex flex-col gap-1">
             <Skeleton className="h-10 w-36" />
             <Skeleton className="h-4 w-32" />
           </div>
           {PROVIDER_ORDER.map((provider) => (
-            <div key={provider} className="flex flex-col gap-1">
+            <div key={provider} className="flex flex-col gap-1 rounded-xl bg-subcard px-3.5 py-2.5">
               <div className="flex min-h-5 items-center justify-between gap-4">
                 <span className="flex items-center gap-2">
                   <Skeleton shape="pill" className="size-2 shrink-0" />
@@ -1382,16 +1392,16 @@ function UsageSkeleton() {
           ))}
         </div>
 
-        <div className="flex flex-col gap-3">
+        <div className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
           <Skeleton className="h-5 w-24" />
-          <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-muted/20 p-3">
+          <div className="flex flex-col gap-2 rounded-xl bg-subcard p-3">
             <Skeleton className="ml-16 h-56" />
             <Skeleton className="ml-16 h-4" />
           </div>
         </div>
       </section>
 
-      <section className="flex flex-col gap-2">
+      <section className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
         <h2 className="text-sm font-medium text-foreground">
           <T>Totals</T>
         </h2>
@@ -1406,7 +1416,7 @@ function UsageSkeleton() {
         />
       </section>
 
-      <section className="grid gap-x-12 gap-y-8 lg:grid-cols-2">
+      <section className="grid gap-x-12 gap-y-8 rounded-2xl border border-hairline bg-card p-5 lg:grid-cols-2">
         <div className="flex flex-col gap-2.5">
           <Skeleton className="h-5 w-28" />
           <Skeleton className="h-2" />
@@ -1414,7 +1424,7 @@ function UsageSkeleton() {
         </div>
       </section>
 
-      <section className="flex flex-col gap-3">
+      <section className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-sm font-medium text-foreground">
             <T>Breakdown</T>
@@ -1431,7 +1441,7 @@ function MetricSkeletons({ labels }: { readonly labels: readonly string[] }) {
   return (
     <div className={totalsGridClass}>
       {labels.map((label) => (
-        <div key={label} className="flex flex-col gap-0.5">
+        <div key={label} className="flex flex-col gap-1 rounded-xl bg-subcard px-3.5 py-3">
           <span className="text-xs text-muted-foreground">{label}</span>
           <Skeleton className="h-6 w-16" />
         </div>

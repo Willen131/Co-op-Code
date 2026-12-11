@@ -64,19 +64,19 @@ export function MarkdownCodeBlockFrame({
   return (
     <Wrapper
       dir="ltr"
-      className="chat-markdown-codeblock my-[0.65rem] text-start overflow-hidden rounded-lg border border-border/70 bg-secondary leading-snug dark:border-transparent dark:bg-input/32"
+      className="chat-markdown-codeblock my-2.5 text-start overflow-hidden rounded-xl border border-hairline bg-subcard leading-snug"
       data-language={language}
       data-wrap={wrapped ? "true" : "false"}
     >
       <div
         {...headerProps}
         className={cn(
-          "chat-markdown-codeblock-header flex items-center justify-between gap-2 pt-1.5 pr-1.5 pb-0 pl-3 select-none",
+          "chat-markdown-codeblock-header flex items-center justify-between gap-2 border-b border-hairline px-3 py-1.5 text-text-muted select-none",
           headerProps?.className,
         )}
       >
         {title ?? (
-          <span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-2xs">
+          <span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-2xs text-text-muted">
             <MarkdownCodeBlockTitleContent
               fenceTitle={fenceTitle}
               language={language}
@@ -193,13 +193,17 @@ export function MarkdownCodeBlock({
           <Button
             type="button"
             variant="ghost-muted"
-            size="icon-xs"
+            size="icon-sm-pill"
             onClick={handleCopy}
             aria-label={copyLabel}
           />
         }
       >
-        {copied ? <CheckIcon className="size-3" /> : <CopyIcon className="size-3" />}
+        {copied ? (
+          <CheckIcon className="size-3 text-emerald-accent" />
+        ) : (
+          <CopyIcon className="size-3" />
+        )}
       </TooltipTrigger>
       <TooltipPopup side="top">{copyLabel}</TooltipPopup>
     </Tooltip>
@@ -207,7 +211,7 @@ export function MarkdownCodeBlock({
 
   if (diagram) {
     return (
-      <div className="my-[0.65rem] border border-transparent" data-language={language}>
+      <div className="my-2.5 border border-transparent" data-language={language}>
         <div className="flex items-center justify-end gap-0.5 pt-1.5 pr-1.5 select-none">
           {viewToggle}
           {copyButton}
@@ -237,7 +241,7 @@ export function MarkdownCodeBlock({
                   <Button
                     type="button"
                     variant={wrapped ? "secondary" : "ghost-muted"}
-                    size="icon-xs"
+                    size="icon-sm-pill"
                     aria-pressed={wrapped}
                     onClick={() => setWrapOverride(!wrapped)}
                     aria-label={wrapLabel}
@@ -256,7 +260,7 @@ export function MarkdownCodeBlock({
                   <Button
                     type="button"
                     variant="ghost-muted"
-                    size="icon-xs"
+                    size="icon-sm-pill"
                     onClick={() => onRunShellCommand(command)}
                     aria-label={gt("Run in terminal")}
                   />

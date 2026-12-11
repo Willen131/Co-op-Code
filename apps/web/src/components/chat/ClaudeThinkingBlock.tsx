@@ -43,7 +43,7 @@ export interface ClaudeThinkingBlockProps {
 const LIVE_EDGE_PX = 4;
 
 const THINKING_BODY_CLASS_NAME =
-  "my-1.5 max-h-96 cursor-auto space-y-2 overflow-y-auto ps-3 select-text [&_strong]:font-normal [&_strong]:text-inherit [&_b]:font-normal [&_b]:text-inherit [&_h1]:text-xs [&_h1]:font-normal [&_h1]:text-inherit [&_h2]:text-xs [&_h2]:font-normal [&_h2]:text-inherit [&_h3]:text-xs [&_h3]:font-normal [&_h3]:text-inherit [&_h4]:text-xs [&_h4]:font-normal [&_h4]:text-inherit [&_h5]:font-normal [&_h5]:text-inherit [&_h6]:font-normal [&_h6]:text-inherit [&_p]:text-inherit [&_li]:text-inherit [&_blockquote]:text-inherit [&_code]:text-inherit";
+  "my-1.5 max-h-96 cursor-auto space-y-2 overflow-y-auto rounded-xl border border-hairline bg-subcard px-3.5 py-2.5 select-text [&_strong]:font-normal [&_strong]:text-inherit [&_b]:font-normal [&_b]:text-inherit [&_h1]:text-xs [&_h1]:font-normal [&_h1]:text-inherit [&_h2]:text-xs [&_h2]:font-normal [&_h2]:text-inherit [&_h3]:text-xs [&_h3]:font-normal [&_h3]:text-inherit [&_h4]:text-xs [&_h4]:font-normal [&_h4]:text-inherit [&_h5]:font-normal [&_h5]:text-inherit [&_h6]:font-normal [&_h6]:text-inherit [&_p]:text-inherit [&_li]:text-inherit [&_blockquote]:text-inherit [&_code]:text-inherit";
 
 function resolveSegments(
   entries: ReadonlyArray<TimelineWorkEntry> | undefined,

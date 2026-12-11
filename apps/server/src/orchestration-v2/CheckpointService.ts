@@ -24,6 +24,7 @@ import * as Schema from "effect/Schema";
 import { isGitImport, parseTurnDiffFilesFromNumstat } from "../checkpointing/Diffs.ts";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
+import { normalizePathForGuard } from "./ReadOnlyGuard.ts";
 
 const CHECKPOINT_REFS_PREFIX = "refs/coop/orchestration-v2/checkpoints";
 const ROOT_CHECKPOINT_SCOPE_NAME = "root";
@@ -249,8 +250,9 @@ export const layer: Layer.Layer<
       checkpointRefForScopeOrdinal(input).pipe(Effect.provideService(Digest.Digest, crypto));
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const workspaceLocks = yield* KeyedLock.make<string>();
+    // One checkout reached as `F:\repo`, `f:/repo/` or through a link must share one lock.
     const withWorkspaceLock = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
-      workspaceLocks.withLock(cwd, effect);
+      workspaceLocks.withLock(normalizePathForGuard(cwd) || cwd, effect);
 
     const captureTimeouts = yield* Cache.make<string, number>({
       capacity: 128,

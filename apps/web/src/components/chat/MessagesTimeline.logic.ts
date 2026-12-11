@@ -81,7 +81,6 @@ import {
   formatReadToolLabel,
   formatSearchToolLabel,
 } from "@coop-code/shared/toolActivityCopy";
-import { isHostPath } from "@coop-code/shared/path";
 import { unwrapCoopGatewayWorkEntry, unwrapDynamicToolFields } from "./coopGatewayTool.logic";
 
 export function timelineEntryRunId(entry: TimelineEntry): RunId | null {
@@ -234,34 +233,6 @@ export function threadReadTargetTitle(
 ) {
   if (!shell || shell.archivedAt !== null || shell.deletedAt !== null) return null;
   return shell.title.trim() || null;
-}
-
-export function workEntryReadOutput(
-  entry: Pick<
-    WorkLogEntry,
-    "changedFiles" | "detail" | "viewedImagePath" | "structuredPayload" | "toolData"
-  >,
-  workspaceRoot: string | undefined,
-): string | null {
-  const paths = [
-    ...new Set(
-      workEntryReadRawPaths(entry as WorkLogEntry)
-        .map((path) => {
-          const trimmed = path.trim().replaceAll("\\", "/");
-          if (!workspaceRoot || isHostPath(trimmed)) {
-            return trimmed;
-          }
-          const root = workspaceRoot.replaceAll("\\", "/").replace(/\/+$/, "");
-          const relative = trimmed.replace(/^\.\//, "").replace(/^\/+/, "");
-          return `${root}/${relative}`;
-        })
-        .filter((path) => path.length > 0),
-    ),
-  ];
-  if (paths.length > 0) {
-    return paths.join("\n");
-  }
-  return null;
 }
 
 /** Components pass `useMessages()` so the label follows a language switch. */

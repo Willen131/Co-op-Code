@@ -5,7 +5,11 @@ import type {
 import { describe, expect, it } from "vite-plus/test";
 
 import { m } from "../../i18n/messages";
-import { buildNativeChildTimeline, computeLongOutputSlice } from "./nativeChildWork.logic";
+import {
+  buildNativeChildTimeline,
+  buildSubagentReceiptBadges,
+  computeLongOutputSlice,
+} from "./nativeChildWork.logic";
 import { formatNativeChildToolGroupSummary } from "./nativeChildWorkMessages";
 import {
   classifyNativeChildToolFamily,
@@ -38,6 +42,47 @@ const makeChild = (
 });
 
 describe("nativeChildWork.logic", () => {
+  it("builds compact receipt status badges for clean, violating, and absent receipts", () => {
+    expect(buildSubagentReceiptBadges(undefined)).toEqual([]);
+    expect(
+      buildSubagentReceiptBadges({
+        changedFileCount: 2,
+        insertions: 14,
+        deletions: 3,
+        scopeStatus: "clean",
+        outOfScopeFiles: [],
+        verifyStatus: "passed",
+        verifyExitCode: 0,
+        foldedSavedChars: 2_400,
+        foldedEstimatedTokensSaved: 600,
+        receiptText: "[Verified Receipt] files=2 (+14/-3) | scope=clean | verify=pass(0)",
+      }),
+    ).toEqual([
+      { key: "files", tone: "neutral", count: 2, insertions: 14, deletions: 3 },
+      { key: "scope", tone: "success", status: "clean", violationCount: 0 },
+      { key: "verify", tone: "success", status: "passed", exitCode: 0 },
+      { key: "diet", tone: "neutral", tokensSaved: 600 },
+    ]);
+    expect(
+      buildSubagentReceiptBadges({
+        changedFileCount: 3,
+        insertions: 5,
+        deletions: 1,
+        scopeStatus: "violation",
+        outOfScopeFiles: ["a.ts", "b.ts"],
+        verifyStatus: "failed",
+        verifyExitCode: 2,
+        foldedSavedChars: 0,
+        foldedEstimatedTokensSaved: 0,
+        receiptText: "[Verified Receipt] [SCOPE_VIOLATION]",
+      }),
+    ).toEqual([
+      { key: "files", tone: "neutral", count: 3, insertions: 5, deletions: 1 },
+      { key: "scope", tone: "danger", status: "violation", violationCount: 2 },
+      { key: "verify", tone: "danger", status: "failed", exitCode: 2 },
+    ]);
+  });
+
   it("pairs consecutive GENERIC results strictly in FIFO order within a turn", () => {
     const timeline = buildNativeChildTimeline(
       makeChild([

@@ -22,6 +22,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
@@ -117,6 +118,8 @@ interface HarnessOptions {
   readonly deleteLocalBranchFails?: boolean;
   readonly createWorktreeGate?: Effect.Effect<void>;
   readonly existsFails?: boolean;
+  /** After the binding dispatch, reads see the thread on this worktree path. */
+  readonly threadBoundAfterDispatch?: string;
 }
 
 const makeHarness = (options: HarnessOptions = {}) => {
@@ -175,6 +178,11 @@ const makeHarness = (options: HarnessOptions = {}) => {
     ) {
       return Effect.succeed(makeProjection({ ...thread, archivedAt: "2026-01-02T00:00:00.000Z" }));
     }
+    if (options.threadBoundAfterDispatch !== undefined && dispatch.mock.calls.length > 0) {
+      return Effect.succeed(
+        makeProjection({ ...thread, worktreePath: options.threadBoundAfterDispatch }),
+      );
+    }
     return id === threadId && thread !== null
       ? Effect.succeed(makeProjection(thread))
       : Effect.fail(new OrchestratorProjectionError({ threadId: id }));
@@ -198,6 +206,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
       ? (Effect.fail("simulated local branch deletion failure") as never)
       : Effect.void,
   );
+  const pruneWorktrees = vi.fn((_: unknown) => Effect.void);
   const fetchWorktreeBaseCommit = vi.fn((_: unknown) =>
     options.fetchWorktreeBaseFails
       ? (Effect.fail("simulated fetch failure") as never)
@@ -306,6 +315,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
           createWorktree,
           removeWorktree,
           deleteLocalBranch,
+          pruneWorktrees,
           ...options.git,
         } satisfies Partial<GitWorkflowService.GitWorkflowService["Service"]>),
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
@@ -342,6 +352,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
     createWorktree,
     removeWorktree,
     deleteLocalBranch,
+    pruneWorktrees,
     localStatus,
     runForThread,
   };
@@ -497,8 +508,11 @@ describe("coop_worktree_handoff", () => {
     });
   });
 
-  it.effect("propagates an interrupted dispatch without rolling back the worktree", () => {
-    const harness = makeHarness({ dispatchInterrupts: true });
+  it.effect("keeps the worktree when an interrupted dispatch had already bound the thread", () => {
+    const harness = makeHarness({
+      dispatchInterrupts: true,
+      threadBoundAfterDispatch: "/worktrees/project/feature/dispatch-int",
+    });
     return Effect.gen(function* () {
       const exit = yield* Effect.exit(runHandoff(harness, { branch: "feature/dispatch-int" }));
       if (!Exit.isFailure(exit)) {
@@ -508,6 +522,38 @@ describe("coop_worktree_handoff", () => {
       expect(harness.removeWorktree).not.toHaveBeenCalled();
     });
   });
+
+  it.effect("rolls back an orphan worktree and branch when interrupted before binding", () => {
+    const harness = makeHarness({ dispatchInterrupts: true });
+    return Effect.gen(function* () {
+      const exit = yield* Effect.exit(runHandoff(harness, { branch: "feature/dispatch-int" }));
+      if (!Exit.isFailure(exit)) {
+        return expect.fail("expected a failure exit");
+      }
+      expect(Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+      expect(harness.removeWorktree).toHaveBeenCalled();
+      expect(harness.pruneWorktrees).toHaveBeenCalled();
+      expect(harness.deleteLocalBranch).toHaveBeenCalledWith(
+        expect.objectContaining({ refName: "feature/dispatch-int", force: true }),
+      );
+    });
+  });
+
+  it.effect("still deletes the branch when the worktree directory stays locked", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness({ dispatchDies: true, removeWorktreeFails: true });
+      const fiber = yield* Effect.forkChild(
+        Effect.exit(runHandoff(harness, { branch: "feature/locked" })),
+      );
+      yield* TestClock.adjust("10 seconds");
+      const exit = yield* Fiber.join(fiber);
+      expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
+      expect(harness.removeWorktree).toHaveBeenCalledTimes(4);
+      expect(harness.deleteLocalBranch).toHaveBeenCalledWith(
+        expect.objectContaining({ refName: "feature/locked" }),
+      );
+    }),
+  );
 
   it.effect("falls back to the local base when no remote holds it", () => {
     const harness = makeHarness({ worktreeBaseMissing: true });

@@ -17,8 +17,6 @@ import {
   type PullRequestActor,
   type PullRequestActionInput,
   type PullRequestListInput,
-  type PullRequestListStatsInput,
-  type PullRequestListStatsResult,
   type PullRequestUpdateInput,
   type PullRequestDetail,
   type PullRequestDiffInput,
@@ -34,7 +32,6 @@ import {
 } from "@coop-code/contracts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { persistPullRequestStats } from "./pullRequestStatsPersistence.ts";
 import { persistQuery, type QueryPersistence } from "./queryPersistence.ts";
 import * as Option from "effect/Option";
 import * as SubscriptionRef from "effect/SubscriptionRef";
@@ -767,7 +764,6 @@ export function createLinkedPullRequestSummaryAtomFamily<R, E>(
 /** Lets a client record what each answer says where it lands, rather than watching the data. */
 export interface PullRequestAnswerHandlers {
   readonly list?: QueryAnswerHandler<PullRequestListInput, PullRequestListResult>;
-  readonly listStats?: QueryAnswerHandler<PullRequestListStatsInput, PullRequestListStatsResult>;
   readonly detail?: QueryAnswerHandler<PullRequestRef, PullRequestDetail>;
   readonly filesViewed?: QueryAnswerHandler<PullRequestRef, PullRequestFilesViewedResult>;
   readonly checks?: QueryAnswerHandler<PullRequestRef, PullRequestChecks | null>;
@@ -1258,19 +1254,6 @@ export function createPullRequestEnvironmentAtoms<R, E>(
         },
       },
     ),
-    /**
-     * Its own query because the listing is quicker without them — measured over twelve
-     * repositories, ~4.0s against ~7.1s — so the rows arrive first and their stats a moment
-     * later.
-     */
-    listStats: createEnvironmentRpcQueryAtomFamily(runtime, {
-      label: "environment-data:pull-requests:list-stats",
-      persistence: persistPullRequestStats(),
-      tag: WS_METHODS.pullRequestsListStats,
-      staleTimeMs: 60_000,
-      refreshTrigger: ({ environmentId }) => refreshes({ environmentId, input: {} }),
-      ...(onAnswer.listStats === undefined ? {} : { onAnswer: onAnswer.listStats }),
-    }),
     filterOptions: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:pull-requests:filter-options",
       tag: WS_METHODS.pullRequestsFilterOptions,

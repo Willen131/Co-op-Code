@@ -113,6 +113,7 @@ describe("publicProxy", () => {
         ipv6Target("2002:7f00:1::1", 80),
         ipv6Target("2001::1", 80),
         ipv6Target("::7f00:1", 80),
+        ipv6Target("0:0:0:0:ffff:0:7f00:1", 80),
       ]) {
         const { code, socket } = yield* connectThrough(port, target);
         socket.destroy();
@@ -178,6 +179,54 @@ describe("publicProxy", () => {
         socket.once("close", () => resume(Effect.void));
       });
       expect(socket.closed).toBe(true);
+    }),
+  );
+
+  it.effect("destroys connections exceeding the pre-handshake buffer cap", () =>
+    Effect.gen(function* () {
+      const { port } = yield* publicProxy;
+      const closed = yield* Effect.callback<boolean>((resume) => {
+        const socket = NodeNet.connect(port, "127.0.0.1", () => {
+          const prefix = Buffer.concat([
+            Buffer.from([5, 1, 0]),
+            Buffer.from([5, 1, 0]),
+            domainTarget("cdn.fake-ip.test", 443),
+          ]);
+          socket.write(Buffer.concat([prefix, Buffer.alloc(65 * 1024, 0x41)]));
+        });
+        socket.resume();
+        socket.on("error", () => {});
+        socket.once("close", () => resume(Effect.succeed(true)));
+      });
+      expect(closed).toBe(true);
+    }),
+  );
+
+  it.effect("rejects connections beyond the active socket cap", () =>
+    Effect.gen(function* () {
+      const { port } = yield* publicProxy;
+      const openSockets: Array<NodeNet.Socket> = [];
+      try {
+        for (let i = 0; i < 64; i += 1) {
+          const client = yield* Effect.callback<NodeNet.Socket>((resume) => {
+            const socket = NodeNet.connect(port, "127.0.0.1", () => {
+              socket.write(Buffer.from([5, 1, 0]));
+            });
+            socket.on("error", () => {});
+            socket.once("data", () => resume(Effect.succeed(socket)));
+          });
+          openSockets.push(client);
+        }
+        const overflowClosed = yield* Effect.callback<boolean>((resume) => {
+          const extra = NodeNet.connect(port, "127.0.0.1");
+          extra.resume();
+          extra.on("error", () => {});
+          extra.once("close", () => resume(Effect.succeed(true)));
+        });
+        expect(overflowClosed).toBe(true);
+      } finally {
+        for (const socket of openSockets) socket.destroy();
+      }
     }),
   );
 });

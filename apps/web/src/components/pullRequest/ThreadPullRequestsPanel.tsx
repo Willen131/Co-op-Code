@@ -145,7 +145,10 @@ function LinkRowImpl({
     actionEntry !== null && pullRequestQuickActions(actionEntry, linkHostActions).length > 0;
   return (
     <div
-      className={cn(PULL_REQUEST_ROW_CLASS, "relative hover:bg-accent/60")}
+      className={cn(
+        PULL_REQUEST_ROW_CLASS,
+        "relative mb-1.5 rounded-xl bg-subcard px-2.5 py-2 transition-colors hover:bg-track",
+      )}
       onPointerEnter={() => onIntent(link)}
       onPointerLeave={(event) => {
         if (!event.currentTarget.contains(document.activeElement)) onIntent(null);
@@ -160,9 +163,9 @@ function LinkRowImpl({
         setMenuPosition({ x: event.clientX, y: event.clientY });
         setMenuOpen(true);
       }}
-      style={{ paddingLeft: `${0.5 + Math.min(depth, 3) * 1.25}rem` }}
+      style={{ paddingLeft: `${0.625 + Math.min(depth, 3) * 1.25}rem` }}
     >
-      {depth > 0 ? <span aria-hidden className="-ml-2 h-6 w-px shrink-0 bg-border/70" /> : null}
+      {depth > 0 ? <span aria-hidden className="-ml-2 h-6 w-px shrink-0 bg-hairline" /> : null}
       {snapshot === null ? (
         <PullRequestGlyph.pullRequest
           aria-label={gt("Waiting for host state")}
@@ -320,8 +323,7 @@ function LinkRowImpl({
       ) : null}
       <span
         className={cn(
-          "absolute right-0 bottom-0.5 flex items-center rounded-r-md bg-background pr-1 pl-5",
-          "[mask-image:linear-gradient(to_right,transparent,black_1rem)]",
+          "absolute right-1.5 bottom-1.5 flex items-center rounded-full border border-hairline bg-float-pill p-0.5 shadow-float-pill",
           // Hidden controls would intercept link taps on touch screens.
           "pointer-events-none opacity-0 group-hover/pr-row:pointer-events-auto group-hover/pr-row:opacity-100",
           "has-[[data-popup-open]]:pointer-events-auto has-[[data-popup-open]]:opacity-100",
@@ -330,7 +332,6 @@ function LinkRowImpl({
           speedMode && hasQuickActions && "hidden",
         )}
       >
-        <span aria-hidden className="absolute inset-0 bg-accent/60" />
         <Menu
           open={menuOpen}
           onOpenChange={(open) => {
@@ -512,28 +513,32 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
 
   if (linkCount === 0 && issues.length === 0) {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-2 p-6 text-center">
-        <PullRequestGlyph.link aria-hidden className="size-6 text-muted-foreground/60" />
-        <p className="text-sm font-medium">
-          <T>No linked pull requests</T>
-        </p>
-        <p className="max-w-60 text-xs text-muted-foreground">
-          <T>
-            Pull requests the agent opens from this thread land here. Link one yourself from a URL
-            or a number.
-          </T>
-        </p>
-        <Button size="sm" variant="outline" onClick={openLinkDialog}>
-          <PlusIcon className="size-3.5" />
-          <T>Link pull request</T>
-        </Button>
+      <div className="flex h-full flex-col items-center justify-center bg-canvas p-6 text-center">
+        <div className="flex max-w-xs flex-col items-center gap-3 rounded-2xl bg-subcard px-6 py-6">
+          <span className="flex size-10 items-center justify-center rounded-full border border-hairline bg-canvas text-text-secondary">
+            <PullRequestGlyph.link aria-hidden className="size-4.5" />
+          </span>
+          <p className="text-sm font-medium text-text-primary">
+            <T>No linked pull requests</T>
+          </p>
+          <p className="max-w-60 text-xs leading-relaxed text-text-muted">
+            <T>
+              Pull requests the agent opens from this thread land here. Link one yourself from a URL
+              or a number.
+            </T>
+          </p>
+          <Button size="sm-pill" variant="outline" onClick={openLinkDialog}>
+            <PlusIcon className="size-3.5" />
+            <T>Link pull request</T>
+          </Button>
+        </div>
       </div>
     );
   }
 
   return (
     <PullRequestSpeedModeContext value={speedMode}>
-      <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-full min-h-0 flex-col bg-canvas">
         {/* Threads that run a stack or a sweep link hundreds of pull requests; only the rows in
           view are mounted. */}
         <LegendList<PullRequestListLine>
@@ -543,8 +548,11 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
           ListHeaderComponent={
             issues.length > 0 ? (
               <>
-                <section aria-label={gt("Linked issues")} className="flex flex-col">
-                  <h2 className="px-2 py-1 text-xs font-medium text-muted-foreground">
+                <section
+                  aria-label={gt("Linked issues")}
+                  className="mb-2 flex flex-col rounded-xl bg-subcard p-2"
+                >
+                  <h2 className="px-2 py-1 text-xs font-medium text-text-muted">
                     <T>Issues</T>
                   </h2>
                   <ThreadDetailsIssueRows
@@ -555,7 +563,7 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
                   />
                 </section>
                 {linkCount > 0 ? (
-                  <h2 className="mt-2 border-t border-border/60 px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">
+                  <h2 className="mt-2 border-t border-hairline px-2 pt-2.5 pb-1.5 text-xs font-medium text-text-muted">
                     <T>Pull requests</T>
                   </h2>
                 ) : null}
@@ -580,11 +588,11 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
               canStartWatch={canStartWatch}
             />
           )}
-          estimatedItemSize={44}
+          estimatedItemSize={54}
           drawDistance={440}
-          className="min-h-0 flex-1 overscroll-contain p-1.5"
+          className="min-h-0 flex-1 overscroll-contain p-2.5"
         />
-        <footer className="flex items-center justify-between border-t border-border/60 px-2 py-1.5 text-2xs text-muted-foreground">
+        <footer className="flex items-center justify-between border-t border-hairline bg-canvas px-3 py-2 text-2xs text-text-muted">
           <span>
             {linkCount > 0
               ? gt(
@@ -604,7 +612,7 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
               </>
             ) : null}
           </span>
-          <Button size="xs" variant="ghost" onClick={openLinkDialog}>
+          <Button size="sm-pill" variant="ghost" onClick={openLinkDialog}>
             <PlusIcon className="size-3.5" />
             <T context="verb, button">Link pull request</T>
           </Button>

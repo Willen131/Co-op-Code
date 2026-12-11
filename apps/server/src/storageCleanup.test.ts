@@ -1,3 +1,7 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off
+import * as NodeFSP from "node:fs/promises";
+// @effect-diagnostics-next-line nodeBuiltinImport:off
+import * as NodePath from "node:path";
 import { purgeThreadRecords } from "./orchestration-v2/ThreadDeletion.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -519,9 +523,11 @@ const cleanupFixture = (
                             ...threads.flatMap((thread) => thread.worktreePath ?? []),
                             ...storedWorktreePaths,
                           ].map((worktreePath) => ({ worktreePath }))
-                        : strings.join("").includes("scheduled_tasks")
-                          ? scheduledThreadIds.map((threadId) => ({ threadId }))
-                          : [],
+                        : strings.join("").includes("$.deletedAt")
+                          ? threads.map((thread) => ({ payload_json: JSON.stringify(thread) }))
+                          : strings.join("").includes("scheduled_tasks")
+                            ? scheduledThreadIds.map((threadId) => ({ threadId }))
+                            : [],
             )) as unknown as SqlClient.SqlClient),
       ),
       Effect.provideService(GitManager.GitManager, {
@@ -2890,6 +2896,229 @@ describe("storage cleanup reports and local file policies", () => {
         expect(yield* fixture.fs.exists(scratchRoot)).toBe(true);
       }),
     ),
+  );
+  it.effect(
+    "deletes scratch folder with read-only .git packfile and internal link without harming target",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fixture = yield* cleanupFixture();
+          const scratchRoot = `${fixture.config.baseDir}/scratch`;
+          const worktreePath = `${scratchRoot}/2026-06-10-git-thread1`;
+          const packDir = `${worktreePath}/.git/objects/pack`;
+          const externalDir = `${fixture.config.baseDir}/external-keep`;
+          yield* fixture.fs.makeDirectory(packDir, { recursive: true });
+          yield* fixture.fs.writeFileString(`${packDir}/test.idx`, "pack-index");
+          yield* fixture.fs.chmod(`${packDir}/test.idx`, 0o444);
+          yield* fixture.fs.makeDirectory(externalDir, { recursive: true });
+          yield* fixture.fs.writeFileString(`${externalDir}/precious.txt`, "keep me");
+          yield* Effect.tryPromise({
+            try: () =>
+              NodeFSP.symlink(
+                externalDir,
+                `${worktreePath}/linked-external`,
+                NodePath.sep === "\\" ? "junction" : "dir",
+              ),
+            catch: () => undefined,
+          }).pipe(Effect.ignore);
+          fixture.setProjectRoots([scratchRoot]);
+          const thread = shell({ worktreePath, branch: null });
+          fixture.setThreads([thread]);
+          const result = yield* fixture.service
+            .deleteThreadWithScratchFolder({ threadId: thread.id, worktreePath })
+            .pipe(
+              Effect.provideService(ThreadManagement.ThreadManagementService, {
+                dispatch: () =>
+                  Effect.sync(() => {
+                    fixture.setThreads([]);
+                    return {
+                      sequence: 1,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "thread.deleted",
+                            threadId: thread.id,
+                            payload: { ...thread, deletedAt: at(0) },
+                          },
+                        },
+                      ],
+                    };
+                  }),
+              } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+            );
+          expect(result.folderCleanupError).toBeNull();
+          expect(yield* fixture.fs.exists(worktreePath)).toBe(false);
+          expect(yield* fixture.fs.exists(`${externalDir}/precious.txt`)).toBe(true);
+        }),
+      ),
+  );
+  it.effect("retries Windows EPERM and ENOTEMPTY failures during scratch folder deletion", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const attemptSignals = [
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+          yield* Deferred.make<void>(),
+        ] as const;
+        let removalAttempts = 0;
+        const fixture = yield* cleanupFixture().pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            remove: (folder, options) => {
+              if (!folder.endsWith("2026-06-10-retry-thread1")) return fs.remove(folder, options);
+              removalAttempts += 1;
+              if (removalAttempts <= 2) {
+                const signal = attemptSignals[removalAttempts - 1]!;
+                return Deferred.succeed(signal, undefined).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new PlatformError.PlatformError(
+                        new PlatformError.SystemError({
+                          _tag: "PermissionDenied",
+                          module: "FileSystem",
+                          method: "remove",
+                          pathOrDescriptor: folder,
+                          cause: Object.assign(new Error("EPERM"), { code: "EPERM" }),
+                        }),
+                      ),
+                    ),
+                  ),
+                );
+              }
+              if (removalAttempts === 3) {
+                return Deferred.succeed(attemptSignals[2], undefined).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new PlatformError.PlatformError(
+                        new PlatformError.SystemError({
+                          _tag: "Unknown",
+                          module: "FileSystem",
+                          method: "remove",
+                          pathOrDescriptor: folder,
+                          cause: Object.assign(new Error("ENOTEMPTY"), { code: "ENOTEMPTY" }),
+                        }),
+                      ),
+                    ),
+                  ),
+                );
+              }
+              return fs.remove(folder, options);
+            },
+          }),
+        );
+        const scratchRoot = `${fixture.config.baseDir}/scratch`;
+        const worktreePath = `${scratchRoot}/2026-06-10-retry-thread1`;
+        yield* fixture.fs.makeDirectory(worktreePath, { recursive: true });
+        yield* fixture.fs.writeFileString(`${worktreePath}/notes.md`, "retry me");
+        fixture.setProjectRoots([scratchRoot]);
+        const thread = shell({ worktreePath, branch: null });
+        fixture.setThreads([thread]);
+        const removal = yield* fixture.service
+          .deleteThreadWithScratchFolder({ threadId: thread.id, worktreePath })
+          .pipe(
+            Effect.provideService(ThreadManagement.ThreadManagementService, {
+              dispatch: () =>
+                Effect.sync(() => {
+                  fixture.setThreads([]);
+                  return {
+                    sequence: 1,
+                    storedEvents: [
+                      {
+                        event: {
+                          type: "thread.deleted",
+                          threadId: thread.id,
+                          payload: { ...thread, deletedAt: at(0) },
+                        },
+                      },
+                    ],
+                  };
+                }),
+            } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+            Effect.forkScoped,
+          );
+        for (const signal of attemptSignals) {
+          yield* Deferred.await(signal);
+          yield* TestClock.adjust("500 millis");
+        }
+        expect((yield* Fiber.join(removal)).folderCleanupError).toBeNull();
+        expect(removalAttempts).toBe(4);
+        expect(yield* fixture.fs.exists(worktreePath)).toBe(false);
+      }),
+    ),
+  );
+  it.effect(
+    "normalizes Windows path casing during scratch inspection and cascades delegated subagent bindings",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const fixture = yield* cleanupFixture().pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              realPath: (target) =>
+                fs
+                  .realPath(target)
+                  .pipe(
+                    Effect.map((resolved) =>
+                      resolved.replace("2026-06-10-cascade-thread1", "2026-06-10-CASCADE-THREAD1"),
+                    ),
+                  ),
+            }),
+          );
+          const scratchRoot = `${fixture.config.baseDir}/scratch`;
+          const worktreePath = `${scratchRoot}/2026-06-10-cascade-thread1`;
+          yield* fixture.fs.makeDirectory(`${worktreePath}/sub`, { recursive: true });
+          yield* fixture.fs.writeFileString(`${worktreePath}/sub/notes.md`, "subagent output");
+          fixture.setProjectRoots([scratchRoot]);
+          const parentThread = shell({ worktreePath, branch: null });
+          const subagentThread = shell({
+            id: ThreadId.make("subagent-child-1"),
+            worktreePath,
+            branch: null,
+            lineage: {
+              rootThreadId: parentThread.id,
+              parentThreadId: parentThread.id,
+              relationshipToParent: "subagent",
+              sideChat: false,
+            },
+          });
+          fixture.setThreads([parentThread, subagentThread]);
+          const dispatchedDelegated: Array<ReadonlyArray<ThreadId> | undefined> = [];
+          const result = yield* fixture.service
+            .deleteThreadWithScratchFolder({ threadId: parentThread.id, worktreePath })
+            .pipe(
+              Effect.provideService(ThreadManagement.ThreadManagementService, {
+                dispatch: (command: { readonly delegatedThreadIds?: ReadonlyArray<ThreadId> }) =>
+                  Effect.sync(() => {
+                    dispatchedDelegated.push(command.delegatedThreadIds);
+                    const removed = new Set<ThreadId>([
+                      parentThread.id,
+                      ...(command.delegatedThreadIds ?? []),
+                    ]);
+                    fixture.setThreads(fixture.getThreads().filter(({ id }) => !removed.has(id)));
+                    return {
+                      sequence: 1,
+                      storedEvents: [
+                        {
+                          event: {
+                            type: "thread.deleted",
+                            threadId: parentThread.id,
+                            payload: { ...parentThread, deletedAt: at(0) },
+                          },
+                        },
+                      ],
+                    };
+                  }),
+              } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+            );
+          expect(dispatchedDelegated).toEqual([[subagentThread.id]]);
+          expect(result.folderCleanupError).toBeNull();
+          expect(yield* fixture.fs.exists(worktreePath)).toBe(false);
+        }),
+      ),
   );
   it.effect.each([
     {

@@ -40,9 +40,7 @@ import {
   type MessagesTimelineRow,
   workEntryDisplayLabel,
   workEntryIsVisibleInGroup,
-  workEntryReadOutput,
 } from "./MessagesTimeline.logic";
-import { workEntryIconName } from "./TimelineWorkEntryRow.logic";
 
 describe("resolveAssistantMessageCopyState", () => {
   it("copies the rendered representation of Codex directives", () => {
@@ -560,7 +558,6 @@ describe("deriveMessagesTimelineRows", () => {
       expect(notice.entry.sourceActivityKind).toBe(
         level === "info" ? undefined : "runtime.warning",
       );
-      expect(workEntryIconName(notice.entry)).toBe(level === "info" ? "zap" : "circle-alert");
       expect(workEntryDisplayLabel(notice.entry, undefined)).toBe(message);
     },
   );
@@ -5220,17 +5217,6 @@ describe("isTimelineMinimapTurnVisible", () => {
   });
 });
 
-describe("workEntryReadOutput", () => {
-  it("joins relative paths to the workspace root but keeps home paths as written", () => {
-    expect(
-      workEntryReadOutput(
-        { changedFiles: ["src/app.ts", "~/.claude/CLAUDE.md", "~\\.gitconfig"] },
-        "/workspace/coop",
-      ),
-    ).toBe("/workspace/coop/src/app.ts\n~/.claude/CLAUDE.md\n~/.gitconfig");
-  });
-});
-
 describe("plan management work entries", () => {
   it("recognizes prefixed task_plan and todo variants and formats toolSummary cleanly", () => {
     const fixture = makeStreamingTimelineFixture();
@@ -5442,11 +5428,9 @@ describe("coop_tool_call gateway unwrapping", () => {
     expect(liveWorkEntryLabel(previewOpenEntry, undefined, true)).toBe(
       "Opening a page in the preview browser",
     );
-    expect(workEntryIconName(previewOpenEntry)).toBe("browser");
     expect(workEntryDisplayLabel(previewSnapshotEntry, undefined)).toBe(
       "Took a snapshot of the preview page",
     );
-    expect(workEntryIconName(previewSnapshotEntry)).toBe("browser");
     expect(threadReadTargetId(threadReadEntry)).toBe("thread-target-42");
 
     const rows = deriveMessagesTimelineRows({

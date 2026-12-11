@@ -1,89 +1,45 @@
 :root {
   --activity-label-size: 13px;
-  --cmd-mono-font:
-    "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, "Sarasa Mono SC",
-    "Microsoft YaHei UI", monospace;
-  --cmd-card-bg: #f4f5f6;
-  --cmd-card-border: rgba(31, 30, 29, 0.09);
-  --cmd-card-border-error: rgba(196, 85, 82, 0.36);
-  --cmd-card-shadow: 0 1px 2px rgba(20, 30, 50, 0.04);
-  --cmd-well-bg: #eceef1;
-  --cmd-well-border: rgba(31, 30, 29, 0.07);
-  --cmd-header-text: #6e6c64;
-  --cmd-header-hover: #2d2c29;
-  --cmd-header-open: #3d3b36;
-  --cmd-prompt-color: #8a8880;
-  --cmd-stdout-text: #57554f;
-  --cmd-stderr-text: #b84442;
-  --cmd-footer-text: #8a8880;
-  --cmd-tok-cmd: #1d63b8;
-  --cmd-tok-flag: #5c5950;
-  --cmd-tok-str: #4f7755;
-  --cmd-tok-var: #a8561b;
-  --cmd-tok-type: #6d47c7;
-  --cmd-tok-op: #6f6d65;
-  --cmd-tok-comment: #85837a;
-  --cmd-tok-plain: #2c2b28;
-  --diff-pill-add-bg: rgba(46, 160, 67, 0.12);
-  --diff-pill-add-fg: #247838;
-  --diff-pill-del-bg: rgba(218, 54, 51, 0.12);
-  --diff-pill-del-fg: #b33230;
-  --diff-line-add-bg: rgba(46, 160, 67, 0.11);
-  --diff-line-del-bg: rgba(218, 54, 51, 0.11);
-  --diff-line-hunk-fg: #6d47c7;
-  --cmd-trigger-error: #b84442;
-  --cmd-trigger-warn: #a86b18;
-  --cmd-err-well-bg: #fbeeee;
-  --cmd-err-well-border: rgba(196, 85, 82, 0.25);
-  --cmd-err-well-fg: #a13533;
-  --thinking-body-fg: #66645c;
-  --thinking-rail-border: rgba(31, 30, 29, 0.12);
-  --cmd-body-prose: #383631;
-  --cmd-line-num: #98968e;
-  --cmd-badge-bg: rgba(31, 30, 29, 0.055);
-  --cmd-badge-border: rgba(31, 30, 29, 0.09);
-}
-
-.dark {
-  --cmd-card-bg: #1b1d20;
-  --cmd-card-border: rgba(255, 255, 255, 0.075);
-  --cmd-card-border-error: rgba(229, 140, 138, 0.32);
+  --cmd-mono-font: var(--font-mono);
+  --cmd-card-bg: var(--bg-subcard);
+  --cmd-card-border: var(--border-hairline);
+  --cmd-card-border-error: color-mix(in srgb, var(--error) 36%, transparent);
   --cmd-card-shadow: none;
-  --cmd-well-bg: #141619;
-  --cmd-well-border: rgba(255, 255, 255, 0.055);
-  --cmd-header-text: #8e8c84;
-  --cmd-header-hover: #cccac2;
-  --cmd-header-open: #b8b6ae;
-  --cmd-prompt-color: #6e6d68;
-  --cmd-stdout-text: #9c9a94;
-  --cmd-stderr-text: #e58c8a;
-  --cmd-footer-text: #6e6d68;
-  --cmd-tok-cmd: #6cb6ff;
-  --cmd-tok-flag: #b8b5ab;
-  --cmd-tok-str: #a5d677;
-  --cmd-tok-var: #e5a97c;
-  --cmd-tok-type: #c4b5fd;
-  --cmd-tok-op: #7c7a72;
-  --cmd-tok-comment: #68665f;
-  --cmd-tok-plain: #d6d4cc;
-  --diff-pill-add-bg: rgba(165, 214, 119, 0.13);
-  --diff-pill-add-fg: #a5d677;
-  --diff-pill-del-bg: rgba(229, 140, 138, 0.13);
-  --diff-pill-del-fg: #e58c8a;
-  --diff-line-add-bg: rgba(165, 214, 119, 0.1);
-  --diff-line-del-bg: rgba(229, 140, 138, 0.1);
-  --diff-line-hunk-fg: #c4b5fd;
-  --cmd-trigger-error: #d98886;
-  --cmd-trigger-warn: #e5a97c;
-  --cmd-err-well-bg: #201515;
-  --cmd-err-well-border: rgba(229, 140, 138, 0.2);
-  --cmd-err-well-fg: #e5a09e;
-  --thinking-body-fg: #929088;
-  --thinking-rail-border: rgba(255, 255, 255, 0.08);
-  --cmd-body-prose: #c8c6be;
-  --cmd-line-num: #585650;
-  --cmd-badge-bg: rgba(255, 255, 255, 0.045);
-  --cmd-badge-border: rgba(255, 255, 255, 0.08);
+  --cmd-well-bg: var(--bg-card);
+  --cmd-well-border: var(--border-hairline);
+  --cmd-header-text: var(--text-muted);
+  --cmd-header-hover: var(--text-primary);
+  --cmd-header-open: var(--text-secondary);
+  --cmd-prompt-color: var(--text-faint);
+  --cmd-stdout-text: var(--text-secondary);
+  --cmd-stderr-text: var(--error-foreground);
+  --cmd-footer-text: var(--text-muted);
+  --cmd-tok-cmd: var(--accent-soft-fg);
+  --cmd-tok-flag: var(--text-secondary);
+  --cmd-tok-str: var(--emerald-accent);
+  --cmd-tok-var: var(--warning-foreground);
+  --cmd-tok-type: var(--text-primary);
+  --cmd-tok-op: var(--text-muted);
+  --cmd-tok-comment: var(--text-faint);
+  --cmd-tok-plain: var(--text-primary);
+  --diff-pill-add-bg: var(--accent-soft);
+  --diff-pill-add-fg: var(--accent-soft-fg);
+  --diff-pill-del-bg: var(--error-surface);
+  --diff-pill-del-fg: var(--error-foreground);
+  --diff-line-add-bg: color-mix(in srgb, var(--emerald-accent) 10%, transparent);
+  --diff-line-del-bg: color-mix(in srgb, var(--error) 10%, transparent);
+  --diff-line-hunk-fg: var(--text-muted);
+  --cmd-trigger-error: var(--error-foreground);
+  --cmd-trigger-warn: var(--warning-foreground);
+  --cmd-err-well-bg: var(--error-surface);
+  --cmd-err-well-border: color-mix(in srgb, var(--error) 28%, transparent);
+  --cmd-err-well-fg: var(--error-foreground);
+  --thinking-body-fg: var(--text-muted);
+  --thinking-rail-border: var(--border-strong);
+  --cmd-body-prose: var(--text-secondary);
+  --cmd-line-num: var(--text-faint);
+  --cmd-badge-bg: var(--bg-track);
+  --cmd-badge-border: var(--border-hairline);
 }
 
 [data-claude-mono],
@@ -122,7 +78,7 @@
 [data-claude-error-well] {
   background-color: var(--cmd-err-well-bg);
   border: 1px solid var(--cmd-err-well-border);
-  border-radius: 8px;
+  border-radius: 12px;
   padding: 10px 14px;
   color: var(--cmd-err-well-fg);
 }
@@ -131,8 +87,10 @@
   color: var(--thinking-body-fg);
   font-size: var(--activity-label-size);
   font-weight: 400;
-  line-height: 13px;
-  border-inline-start: 2px solid var(--thinking-rail-border);
+  line-height: 1.5;
+  background-color: var(--bg-subcard);
+  border: 1px solid var(--border-hairline);
+  border-radius: 12px;
 }
 
 [data-claude-badge] {
@@ -150,9 +108,9 @@
 [data-claude-card] {
   background-color: var(--cmd-card-bg);
   border: 1px solid var(--cmd-card-border);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 12px 14px;
-  box-shadow: var(--cmd-card-shadow);
+  box-shadow: none;
 }
 
 [data-claude-card][data-error="true"] {
@@ -190,7 +148,7 @@
 
 [data-claude-action]:hover {
   color: var(--cmd-header-hover);
-  background-color: rgba(128, 126, 118, 0.12);
+  background-color: var(--bg-track);
 }
 
 [data-claude-tok="cmd"] {

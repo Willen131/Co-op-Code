@@ -11,13 +11,16 @@ import { memo, type ReactNode, useLayoutEffect, useRef } from "react";
 import { cn } from "~/lib/utils";
 
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
+import { Toggle as TogglePrimitive } from "@base-ui/react/toggle";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { useMobileSidebarSheetMounted } from "../ui/sidebar";
-import { Toggle } from "../ui/toggle";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 
 /** Matches the right inset of `ThreadPanelHeaderControl`. */
 const THREAD_PANEL_HEADER_INSET_PX = 12;
+
+const PANEL_LAYOUT_TOGGLE_CLASS =
+  "relative inline-flex size-8 shrink-0 cursor-pointer select-none items-center justify-center rounded-full border border-transparent text-text-secondary outline-none transition-colors hover:bg-track hover:text-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:text-text-faint data-pressed:border-hairline data-pressed:bg-float-pill data-pressed:text-text-primary data-pressed:shadow-float-pill sm:size-7 [-webkit-app-region:no-drag]";
 
 export interface PanelLayoutControlsProps {
   showThreadPanelControl?: boolean;
@@ -60,16 +63,15 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
 }: PanelLayoutControlsProps) {
   const gt = useGT();
   const threadPanelToggle = (
-    <Toggle
-      className="relative shrink-0 [-webkit-app-region:no-drag]"
+    <TogglePrimitive
+      data-slot="toggle"
+      className={PANEL_LAYOUT_TOGGLE_CLASS}
       pressed={threadPanelOpen}
       onPressedChange={threadPanelPresentation === "popover" ? undefined : onToggleThreadPanel}
       aria-label={gt("Toggle thread details panel")}
-      variant="ghost"
-      size="sm"
     >
-      <SquareMenuIcon className="size-4" />
-    </Toggle>
+      <SquareMenuIcon className="size-4" strokeWidth={1.75} />
+    </TogglePrimitive>
   );
   const threadPanelControl = (
     <Tooltip>
@@ -97,17 +99,16 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       {showTerminalControl ? (
         <Tooltip>
           <TooltipTrigger render={<span className="flex shrink-0" />}>
-            <Toggle
-              className="shrink-0 [-webkit-app-region:no-drag]"
+            <TogglePrimitive
+              data-slot="toggle"
+              className={PANEL_LAYOUT_TOGGLE_CLASS}
               pressed={terminalOpen}
               onPressedChange={onToggleTerminal}
               aria-label={gt("Toggle terminal drawer")}
-              variant="ghost"
-              size="sm"
               disabled={!terminalAvailable}
             >
-              <PanelBottomIcon className="size-4" />
-            </Toggle>
+              <PanelBottomIcon className="size-4" strokeWidth={1.75} />
+            </TogglePrimitive>
           </TooltipTrigger>
           <TooltipPopup side="bottom">
             {terminalAvailable
@@ -121,18 +122,17 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       {showRightPanelControl ? (
         <Tooltip>
           <TooltipTrigger render={<span className="flex shrink-0" />}>
-            <Toggle
-              className="shrink-0 [-webkit-app-region:no-drag]"
+            <TogglePrimitive
+              data-slot="toggle"
+              className={PANEL_LAYOUT_TOGGLE_CLASS}
               pressed={rightPanelOpen}
               onPressedChange={onToggleRightPanel}
               aria-label={gt("Toggle right panel")}
               data-right-panel-toggle
-              variant="ghost"
-              size="sm"
               disabled={!rightPanelAvailable}
             >
-              <PanelRightIcon className="size-4" />
-            </Toggle>
+              <PanelRightIcon className="size-4" strokeWidth={1.75} />
+            </TogglePrimitive>
           </TooltipTrigger>
           <TooltipPopup side="bottom">
             {rightPanelAvailable
@@ -160,20 +160,19 @@ export const RightPanelMaximizeControl = memo(function RightPanelMaximizeControl
     <Tooltip>
       <TooltipTrigger
         render={
-          <Toggle
-            className="shrink-0 [-webkit-app-region:no-drag]"
+          <TogglePrimitive
+            data-slot="toggle"
+            className={PANEL_LAYOUT_TOGGLE_CLASS}
             pressed={maximized}
             onPressedChange={onToggle}
             aria-label={label}
-            variant="ghost"
-            size="sm"
           >
             {maximized ? (
-              <Minimize2Icon className="size-4" />
+              <Minimize2Icon className="size-4" strokeWidth={1.75} />
             ) : (
-              <Maximize2Icon className="size-4" />
+              <Maximize2Icon className="size-4" strokeWidth={1.75} />
             )}
-          </Toggle>
+          </TogglePrimitive>
         }
       />
       <TooltipPopup side="bottom">{label}</TooltipPopup>

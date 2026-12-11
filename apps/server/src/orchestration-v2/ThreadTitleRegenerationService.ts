@@ -13,6 +13,7 @@ import {
 } from "@coop-code/contracts";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import type * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
@@ -56,12 +57,22 @@ type Outcome =
   | { readonly status: "failed"; readonly message: string };
 
 const MAX_FAILURE_MESSAGE_LENGTH = 300;
+const TITLE_GENERATION_ATTEMPT_TIMEOUT = Duration.seconds(20);
 const isTextGenerationError = Schema.is(TextGenerationError);
 const isProjectionStoreThreadNotFoundError = Schema.is(ProjectionStoreThreadNotFoundError);
 const isMissingThreadProjection = (error: { readonly _tag: string }) =>
   error._tag === "OrchestratorProjectionError" &&
   "cause" in error &&
   isProjectionStoreThreadNotFoundError(error.cause);
+
+const TRANSIENT_TITLE_ERROR_PATTERN =
+  /\b(429|502|503|504|rate[\s-]?limit|too many requests|overloaded|econnreset|econnrefused|enotfound|etimedout|socket hang up|network|temporarily unavailable)\b/i;
+
+function isTransientTitleGenerationError(error: unknown): boolean {
+  if (!isTextGenerationError(error)) return false;
+  if (/timed out/i.test(error.detail)) return false;
+  return TRANSIENT_TITLE_ERROR_PATTERN.test(error.detail);
+}
 
 function failureMessage(cause: Cause.Cause<unknown>): string {
   const error = Cause.squash(cause);
@@ -222,17 +233,30 @@ const make = Effect.gen(function* () {
       const worktreeExists =
         worktreePath !== null &&
         (yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => false)));
-      const result = yield* textGeneration.generateThreadTitle({
-        cwd: worktreeExists ? worktreePath : project.value.workspaceRoot,
-        message: context.message,
-        projectTitle: project.value.title,
-        attachments: context.attachments,
-        ...(input.kind.type === "regenerate" ? { previousTitle: projection.thread.title } : {}),
-        ...(inherited === undefined ? {} : { forkSource: inherited }),
-        instructions: settings.threadTitleInstructions,
-        modelSelection: settings.textGenerationModelSelection,
-        projectId: projection.thread.projectId,
-      });
+      const result = yield* textGeneration
+        .generateThreadTitle({
+          cwd: worktreeExists ? worktreePath : project.value.workspaceRoot,
+          message: context.message,
+          projectTitle: project.value.title,
+          attachments: context.attachments,
+          ...(input.kind.type === "regenerate" ? { previousTitle: projection.thread.title } : {}),
+          ...(inherited === undefined ? {} : { forkSource: inherited }),
+          instructions: settings.threadTitleInstructions,
+          modelSelection: settings.textGenerationModelSelection,
+          projectId: projection.thread.projectId,
+        })
+        .pipe(
+          Effect.timeoutOrElse({
+            duration: TITLE_GENERATION_ATTEMPT_TIMEOUT,
+            orElse: () =>
+              Effect.fail(
+                new TextGenerationError({
+                  operation: "generateThreadTitle",
+                  detail: "Thread title generation timed out after 20s.",
+                }),
+              ),
+          }),
+        );
       const generatedTitle = result.title.trim();
       return generatedTitle === "New thread" ||
         (input.kind.type === "regenerate" && generatedTitle === projection.thread.title.trim())
@@ -240,7 +264,8 @@ const make = Effect.gen(function* () {
         : { status: "renamed" as const, title: result.title };
     }).pipe(
       Effect.retry({
-        times: input.kind.type === "initial" ? 2 : 0,
+        times: input.kind.type === "initial" ? 1 : 0,
+        while: isTransientTitleGenerationError,
         schedule: Schedule.exponential("2 seconds"),
       }),
       Effect.catchCause((cause) =>

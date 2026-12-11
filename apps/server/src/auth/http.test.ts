@@ -27,6 +27,7 @@ import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as AuthHttp from "./http.ts";
+import * as MobileAccess from "../mobileAccess/MobileAccess.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 const DEV_TOKEN = "reusable-dev-auth-token-that-is-long-enough";
@@ -138,12 +139,25 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
             expect.stringMatching(/^coop_session_[^=]*=;.*Max-Age=0/),
           );
           expect(devCookies.filter((cookie) => /;\s*Secure/i.test(cookie))).toEqual([]);
-          const httpsResponse = await environmentA.handler(
+          const spoofedHttpsResponse = await environmentA.handler(
             postJson(
               "/api/auth/browser-session",
               { credential: DEV_TOKEN },
               { "x-forwarded-proto": "https" },
             ),
+            requestContext,
+          );
+          expect(
+            spoofedHttpsResponse.headers
+              .getSetCookie()
+              .filter((cookie) => /;\s*Secure/i.test(cookie)),
+          ).toEqual([]);
+          const httpsResponse = await environmentA.handler(
+            new Request("https://127.0.0.1/api/auth/browser-session", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: encodeJson({ credential: DEV_TOKEN }),
+            }),
             requestContext,
           );
           const httpsCookies = httpsResponse.headers.getSetCookie();
@@ -332,6 +346,102 @@ it.live("rejects oversized bodies on /api/auth/browser-session", () =>
           expect(normal.status).toBe(200);
         }),
       (environment) => Effect.promise(() => environment.dispose()),
+    );
+  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("gates mobile browser-session pairing on desktopMobileAccess", () =>
+  Effect.gen(function* () {
+    const random = yield* SecureRandom.SecureRandom;
+    const unusedSecretStore = ServerSecretStore.ServerSecretStore.of({
+      get: () => Effect.succeedNone,
+      set: () => Effect.void,
+      create: () => Effect.void,
+      getOrCreateRandom: () => Effect.die("Not used by these routes."),
+      remove: () => Effect.void,
+    });
+    const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
+      Context.add(ServerSecretStore.ServerSecretStore, unusedSecretStore),
+    );
+    const makeLayer = (desktopMobileAccess: boolean, onWithPairing: () => void) => {
+      const cfg = Layer.effect(
+        ServerConfig.ServerConfig,
+        Effect.gen(function* () {
+          const base = yield* ServerConfig.ServerConfig;
+          return {
+            ...base,
+            mode: "web" as const,
+            devUrl: new URL("http://127.0.0.1:5173"),
+            devAuthToken: Redacted.make(DEV_TOKEN),
+            desktopMobileAccess,
+          } satisfies ServerConfig.ServerConfig["Service"];
+        }),
+      ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "coop-auth-mobile-" })));
+      const auth = EnvironmentAuth.layer.pipe(
+        Layer.provide(ManagedPolicy.layerTest()),
+        Layer.provide(SqlitePersistence.layerMemory),
+        Layer.provide(ServerSecretStore.layer),
+        Layer.provide(ServerEnvironment.layerIdentity),
+        Layer.provide(cfg),
+      );
+      const mobile = Layer.mock(MobileAccess.MobileAccess)({
+        mapping: Effect.succeed(null),
+        withPairing: (effect) => Effect.sync(onWithPairing).pipe(Effect.andThen(effect)),
+      });
+      return HttpApiBuilder.layer(AuthTestApi).pipe(
+        Layer.provide(AuthHttp.layer),
+        Layer.provide(AuthHttp.layerAuthenticatedAuth),
+        Layer.provideMerge(auth),
+        Layer.provide(mobile),
+        Layer.provide(cfg),
+        Layer.provideMerge(
+          HttpPlatform.layer.pipe(
+            Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            Layer.provideMerge(Etag.layerWeak),
+          ),
+        ),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+    };
+    let disabledPairingCalls = 0;
+    let enabledPairingCalls = 0;
+    return yield* Effect.acquireUseRelease(
+      Effect.sync(
+        () =>
+          [
+            HttpRouter.toWebHandler(
+              makeLayer(false, () => {
+                disabledPairingCalls += 1;
+              }),
+              { disableLogger: true },
+            ),
+            HttpRouter.toWebHandler(
+              makeLayer(true, () => {
+                enabledPairingCalls += 1;
+              }),
+              { disableLogger: true },
+            ),
+          ] as const,
+      ),
+      ([disabledEnv, enabledEnv]) =>
+        Effect.promise(async () => {
+          const headers = { "tailscale-user-login": "alice@example.com" };
+          const disabledRes = await disabledEnv.handler(
+            postJson("/api/auth/browser-session", { credential: DEV_TOKEN }, headers),
+            requestContext,
+          );
+          expect(disabledRes.status).toBe(200);
+          expect(disabledPairingCalls).toBe(0);
+
+          const enabledRes = await enabledEnv.handler(
+            postJson("/api/auth/browser-session", { credential: DEV_TOKEN }, headers),
+            requestContext,
+          );
+          expect(enabledRes.status).toBe(401);
+          expect(enabledPairingCalls).toBe(1);
+        }),
+      ([disabledEnv, enabledEnv]) =>
+        Effect.promise(() => Promise.all([disabledEnv.dispose(), enabledEnv.dispose()])),
     );
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

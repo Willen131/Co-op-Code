@@ -17,7 +17,6 @@ import {
   type RightPanelSurface,
 } from "~/rightPanelStore";
 import { Button } from "~/components/ui/button";
-import { DiscoveryList } from "~/components/ui/discovery-list";
 import { Dialog } from "~/components/ui/dialog";
 import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
 import { WizardPopup } from "~/components/ui/wizard";
@@ -219,7 +218,7 @@ export function DevicePanel(props: {
       <div className="relative flex min-h-0 flex-1 flex-col">
         <div
           className={cn(
-            "shrink-0 bg-background",
+            "shrink-0 bg-canvas",
             loading && "absolute inset-x-0 top-0 z-10 max-h-[40%] overflow-y-auto",
           )}
         >
@@ -236,7 +235,10 @@ export function DevicePanel(props: {
           </div>
           <DeviceHostUpdates state={state} environmentId={environmentId} />
           {bootingDevices.length > 0 ? (
-            <div role="status" className="border-b px-3 py-2 text-xs text-muted-foreground">
+            <div
+              role="status"
+              className="border-b border-hairline bg-subcard px-3 py-2 text-xs text-text-muted"
+            >
               <T>
                 Starting <Var>{bootingDevices.map((device) => device.name).join(", ")}</Var>… This
                 can take a minute.
@@ -285,13 +287,13 @@ export function DevicePanel(props: {
               error={loadError !== null}
             >
               {loadError !== null ? (
-                <Button size="sm" variant="outline" onClick={refreshState}>
+                <Button size="sm-pill" variant="outline" onClick={refreshState}>
                   <T>Retry</T>
                 </Button>
               ) : null}
             </DeviceLoadingView>
           ) : (
-            <div className="scrollbar-gutter-both flex size-full flex-col overflow-y-auto px-5 py-8 text-sm text-muted-foreground">
+            <div className="scrollbar-gutter-both flex size-full flex-col overflow-y-auto bg-canvas px-5 py-8 text-sm text-text-muted">
               <div
                 className={cn(
                   "mx-auto flex w-full max-w-xl flex-col gap-6",
@@ -299,50 +301,52 @@ export function DevicePanel(props: {
                 )}
               >
                 {grouped.length === 0 ? (
-                  <>
-                    <Smartphone className="size-6 opacity-60" />
+                  <div className="flex w-full max-w-sm flex-col items-center gap-3 rounded-2xl bg-subcard px-8 py-7 text-center">
+                    <span className="flex size-10 items-center justify-center rounded-full border border-hairline bg-canvas text-text-secondary">
+                      <Smartphone className="size-4.5" strokeWidth={1.75} />
+                    </span>
                     <p
-                      className="max-h-32 w-full max-w-sm overflow-y-auto whitespace-pre-line break-words"
+                      className="max-h-32 w-full overflow-y-auto whitespace-pre-line break-words text-sm leading-relaxed text-text-muted"
                       tabIndex={state.hostStatus === "failed" ? 0 : undefined}
                     >
                       {state.hostStatus === "failed"
                         ? (state.hostStatusDetail ?? gt("The device hub failed to start."))
                         : gt("No simulators or emulators were found on this environment.")}
                     </p>
-                  </>
+                  </div>
                 ) : null}
                 {hostReady && grouped.length > 0 ? (
-                  <div className="w-full space-y-6 text-left">
+                  <div className="w-full space-y-5 text-left">
                     {grouped.map((group) => (
-                      <section key={group.platform} className="space-y-3">
-                        <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                          <Smartphone className="size-4 shrink-0" />
-                          <h3 className="font-medium">
+                      <section key={group.platform} className="space-y-2.5">
+                        <div className="flex items-center gap-2 px-1 text-xs font-medium tracking-wide text-text-muted">
+                          <Smartphone className="size-3.5 shrink-0" />
+                          <h3>
                             {group.platform === "ios"
                               ? gt("iOS Simulators")
                               : gt("Android Emulators")}
                           </h3>
                         </div>
-                        <DiscoveryList>
+                        <div className="flex flex-col gap-2 rounded-2xl bg-subcard p-2">
                           {group.devices.map((device) => (
                             <div
                               key={deviceKey(device)}
-                              className="flex items-center gap-3 px-3 py-3"
+                              className="flex items-center gap-3 rounded-xl border border-hairline bg-card px-3 py-2.5"
                             >
-                              <span className="grid size-8 shrink-0 place-items-center rounded-md border border-border/60">
-                                <Smartphone className="size-4" />
+                              <span className="grid size-8 shrink-0 place-items-center rounded-lg border border-hairline bg-subcard text-text-secondary">
+                                <Smartphone className="size-4" strokeWidth={1.75} />
                               </span>
                               <div className="flex min-w-0 flex-1 flex-col">
-                                <span className="truncate text-sm font-medium text-foreground">
+                                <span className="truncate text-sm font-medium text-text-primary">
                                   {device.name}
                                 </span>
-                                <span className="truncate text-xs text-muted-foreground">
+                                <span className="truncate text-xs text-text-muted">
                                   {`${state.hosts.find((host) => host.id === device.hostId)?.label} · ${device.version} · ${device.booted ? gt("Running", { $context: "device state" }) : gt("Stopped", { $context: "device state" })}`}
                                 </span>
                               </div>
                               <Button
                                 variant="outline"
-                                size="sm"
+                                size="sm-pill"
                                 disabled={pendingDeviceKey !== null}
                                 aria-label={
                                   device.booted
@@ -364,7 +368,7 @@ export function DevicePanel(props: {
                               </Button>
                             </div>
                           ))}
-                        </DiscoveryList>
+                        </div>
                       </section>
                     ))}
                   </div>
@@ -373,7 +377,7 @@ export function DevicePanel(props: {
                 !isAndroidDiscoveryUncertain(state) &&
                 !state.devices.some((device) => device.platform === "android") &&
                 !unavailablePlatforms.some((platform) => platform.platform === "android") ? (
-                  <p className="max-w-sm text-xs">
+                  <p className="max-w-sm text-xs text-text-muted">
                     <T>
                       No Android virtual devices found. Create one in Android Studio's Device
                       Manager, then refresh.
@@ -384,7 +388,7 @@ export function DevicePanel(props: {
                   <Button
                     className={grouped.length > 0 ? "self-start" : "self-center"}
                     variant="outline"
-                    size="sm"
+                    size="sm-pill"
                     onClick={() => void list({ environmentId, input: {} })}
                   >
                     <T>Refresh devices</T>
@@ -404,7 +408,7 @@ function DeviceNotice(props: { readonly onDismiss: () => void; readonly children
   return (
     <div
       role="alert"
-      className="flex items-start gap-2 border-b bg-destructive/5 px-3 py-2 text-xs text-destructive"
+      className="flex items-start gap-2 border-b border-hairline bg-error-surface px-3 py-2 text-xs text-destructive-foreground"
     >
       <CircleAlert className="mt-1 size-3.5 shrink-0" />
       <div
@@ -414,7 +418,7 @@ function DeviceNotice(props: { readonly onDismiss: () => void; readonly children
         {props.children}
       </div>
       <Button
-        size="icon-xs"
+        size="icon-sm-pill"
         variant="ghost"
         aria-label={gt("Dismiss device error")}
         onClick={props.onDismiss}
@@ -445,7 +449,7 @@ function DeviceDiscoveryWarning(props: {
   return (
     <div
       role="status"
-      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b px-3 py-1 text-xs text-muted-foreground"
+      className="flex flex-wrap items-center gap-x-2 gap-y-0.5 border-b border-hairline bg-subcard px-3 py-1.5 text-xs text-text-muted"
     >
       <span className="flex min-w-0 flex-1 basis-56 items-start gap-2">
         <CircleAlert className="mt-px size-3.5 shrink-0 text-warning-foreground" />
@@ -464,10 +468,10 @@ function DeviceDiscoveryWarning(props: {
               : gt("Device discovery on {host} reported a warning.", { host: props.label })}
         </span>
       </span>
-      <span className="ml-auto flex shrink-0 items-center gap-0.5">
+      <span className="ml-auto flex shrink-0 items-center gap-1">
         {platforms.length > 0 ? (
           <Button
-            size="micro"
+            size="sm-pill"
             variant="ghost"
             disabled={retrying}
             aria-label={gt("Retry device discovery on {host}", { host: props.label })}
@@ -482,18 +486,18 @@ function DeviceDiscoveryWarning(props: {
         <Popover open={open} onOpenChange={setOpen}>
           <PopoverTrigger
             aria-label={gt("Details for {host}", { host: props.label })}
-            render={<Button size="micro" variant="ghost" />}
+            render={<Button size="sm-pill" variant="ghost" />}
           >
             <T>Details</T>
           </PopoverTrigger>
           <PopoverPopup side="bottom" align="end" width="lg" padding="compact">
-            <p className="whitespace-pre-wrap break-words font-mono text-xs text-muted-foreground">
+            <p className="whitespace-pre-wrap break-words font-mono text-xs text-text-muted">
               {props.detail}
             </p>
           </PopoverPopup>
         </Popover>
         <Button
-          size="icon-micro"
+          size="icon-sm-pill"
           variant="ghost"
           aria-label={gt("Dismiss device warning for {host}", { host: props.label })}
           onClick={() => {

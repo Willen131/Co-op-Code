@@ -76,7 +76,6 @@ import { useStableCallback } from "~/hooks/useStableCallback";
 import { Button } from "~/components/ui/button";
 import { AndroidIcon, AppleIcon } from "~/components/Icons";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "~/components/ui/tooltip";
-import { Kbd } from "~/components/ui/kbd";
 import {
   Menu,
   MenuItem,
@@ -483,6 +482,9 @@ function RightPanelEmptyState(props: {
     );
   };
 
+  const shortcutKeycapBaseClass =
+    "pointer-events-none inline-flex h-6 min-w-6 select-none items-center justify-center rounded-md border bg-canvas px-1.5 font-mono font-medium text-2xs leading-none text-text-muted";
+
   return (
     <div
       data-workspace-focus-default
@@ -491,15 +493,15 @@ function RightPanelEmptyState(props: {
       aria-label={gt("Open a surface")}
       data-surface-launcher-keys={availableActions.map((action) => action.shortcut).join("")}
       className={cn(
-        "scrollbar-gutter-both flex min-h-0 flex-1 items-center justify-center overflow-y-auto px-6 outline-none",
+        "scrollbar-gutter-both flex min-h-0 flex-1 items-center justify-center overflow-y-auto bg-canvas px-6 outline-none",
         "pb-(--workspace-topbar-height)",
       )}
     >
       <div className="w-full max-w-xs py-6">
-        <h3 className="mb-3 text-center font-medium text-foreground text-sm">
+        <h3 className="mb-3 px-2 text-center text-xs font-medium tracking-wide text-text-muted">
           <T>Open a surface</T>
         </h3>
-        <div className="flex flex-col gap-0.5">
+        <div className="flex flex-col gap-1 rounded-2xl bg-subcard p-2">
           {actions.map((action) =>
             action.available ? (
               <div
@@ -516,20 +518,25 @@ function RightPanelEmptyState(props: {
                   type="button"
                   onClick={action.onClick}
                   className={cn(
-                    "flex h-8 w-full cursor-pointer items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm transition-colors group-hover:bg-accent/60",
-                    isHighlighted(action) && "bg-accent/60",
+                    "flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 text-left text-sm text-text-primary transition-colors group-hover:bg-float-pill group-hover:shadow-float-pill",
+                    isHighlighted(action) && "bg-float-pill shadow-float-pill",
                   )}
                 >
-                  {actionIcon(action, "size-4")}
+                  {actionIcon(action, "size-4 text-text-secondary")}
                   <span
                     className={cn(
                       "min-w-0 flex-1 truncate",
-                      action.label === "Browser" && props.browserProfiles.length > 1 && "pr-7",
+                      action.label === "Browser" && props.browserProfiles.length > 1 && "pr-9",
                     )}
                   >
                     {messages(action.label)}
                   </span>
-                  <Kbd>{action.shortcut}</Kbd>
+                  <kbd
+                    data-slot="kbd"
+                    className={cn(shortcutKeycapBaseClass, "border-border-strong")}
+                  >
+                    {action.shortcut}
+                  </kbd>
                 </button>
                 {action.label === "Browser" && props.browserProfiles.length > 1 ? (
                   <Menu>
@@ -537,13 +544,13 @@ function RightPanelEmptyState(props: {
                       render={
                         <Button
                           aria-label={gt("Open browser in a profile")}
-                          className="absolute top-1/2 right-8 -translate-y-1/2"
-                          size="icon-xs"
-                          variant="ghost-muted"
+                          className="absolute top-1/2 right-10 -translate-y-1/2"
+                          size="icon-sm-pill"
+                          variant="ghost"
                         />
                       }
                     >
-                      <ChevronDown className="size-3.5" />
+                      <ChevronDown className="size-3.5 text-text-secondary" />
                     </MenuTrigger>
                     <MenuPopup align="end" side="bottom" sideOffset={6} className="max-w-56">
                       {props.browserProfiles.map((profile) => (
@@ -566,11 +573,13 @@ function RightPanelEmptyState(props: {
                   <div
                     tabIndex={0}
                     aria-disabled="true"
-                    className="flex h-8 w-full cursor-default items-center gap-2.5 rounded-(--control-radius) px-2.5 text-left text-sm opacity-50"
+                    className="flex h-9 w-full cursor-default items-center gap-2.5 rounded-xl px-3 text-left text-sm text-text-muted opacity-75"
                   >
-                    {actionIcon(action, "size-4")}
+                    {actionIcon(action, "size-4 text-text-muted")}
                     <span className="min-w-0 flex-1 truncate">{messages(action.label)}</span>
-                    <Kbd>{action.shortcut}</Kbd>
+                    <kbd data-slot="kbd" className={cn(shortcutKeycapBaseClass, "border-hairline")}>
+                      {action.shortcut}
+                    </kbd>
                   </div>
                 }
               />
@@ -745,7 +754,7 @@ function SideChatTabIcon(props: { environmentId: EnvironmentId | null; threadId:
         <span
           className={cn(
             "absolute -top-0.5 -right-0.5 size-1.5 rounded-full",
-            state === "running" ? "bg-muted-foreground" : "bg-info",
+            state === "running" ? "bg-text-muted" : "bg-emerald-accent",
           )}
           aria-hidden
         />
@@ -985,7 +994,7 @@ function RightPanelTab(
             render={
               <button
                 type="button"
-                className="cursor-pointer flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted"
+                className="cursor-pointer flex size-4 shrink-0 items-center justify-center rounded-full hover:bg-track"
                 aria-label={
                   audio === "muted"
                     ? gt("Unmute {title}", { title })
@@ -1012,7 +1021,7 @@ function RightPanelTab(
       {props.renaming ? (
         <input
           aria-label={gt("Device tab name")}
-          className="w-24 min-w-0 rounded-sm bg-background px-1 outline-none ring-1 ring-inset ring-ring"
+          className="w-24 min-w-0 rounded-full bg-canvas px-1.5 outline-none ring-1 ring-inset ring-ring"
           defaultValue={title}
           ref={(element) => {
             element?.focus();
@@ -1079,11 +1088,11 @@ function RightPanelTab(
       ref={setNodeRef}
       style={{ transform: CSS.Translate.toString(transform), transition }}
       className={cn(
-        "cursor-pointer group/tab flex h-6 max-w-36 shrink-0 items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+        "cursor-pointer group/tab flex h-7 max-w-36 shrink-0 items-center gap-1 rounded-full border pr-2.5 pl-1.5 text-xs transition-colors",
         props.ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
         props.active
-          ? "bg-accent text-foreground"
-          : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+          ? "border-hairline bg-float-pill font-medium text-text-primary shadow-float-pill"
+          : "border-transparent bg-transparent text-text-muted hover:bg-track hover:text-text-primary",
         isDragging && "relative z-10",
       )}
     >
@@ -1424,7 +1433,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
     >
       <div
         className={cn(
-          "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 pl-2",
+          "flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center gap-1 bg-canvas pl-2",
           props.mode === "inline" && !props.layoutControls ? "pr-28" : "pr-3",
           ownsDesktopTitleBar && "drag-region",
           ownsDesktopTitleBar && "wco:pr-(--workspace-native-controls-inset)",
@@ -1496,7 +1505,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                     <Button
                       aria-label={gt("Add panel surface")}
                       className="shrink-0"
-                      size="icon-xs"
+                      size="icon-sm-pill"
                       variant="ghost-muted"
                     />
                   }
@@ -1578,7 +1587,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                       aria-label={gt("Scroll tabs left")}
                       disabled={!tabScrollState.canScrollLeft}
                       onClick={() => scrollTabs(-1)}
-                      size="icon-xs"
+                      size="icon-sm-pill"
                       variant="ghost"
                     >
                       <ChevronLeft />
@@ -1598,7 +1607,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
                       aria-label={gt("Scroll tabs right")}
                       disabled={!tabScrollState.canScrollRight}
                       onClick={() => scrollTabs(1)}
-                      size="icon-xs"
+                      size="icon-sm-pill"
                       variant="ghost"
                     >
                       <ChevronRight />
@@ -1623,7 +1632,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
           />
         ) : null}
       </div>
-      <div className="flex min-h-0 flex-1 flex-col" data-right-panel-surface-content>
+      <div className="flex min-h-0 flex-1 flex-col bg-canvas" data-right-panel-surface-content>
         {props.activeSurfaceId === null ? (
           <RightPanelEmptyState
             onAddBrowser={props.onAddBrowser}

@@ -65,6 +65,8 @@ interface DraftHeroHeadlineProps {
   readonly environmentControl?: ReactNode;
   readonly onEnableAutoMode?: (() => void) | undefined;
   readonly footer?: boolean;
+  readonly hideInlinePickers?: boolean;
+  readonly regionOwnedByParent?: boolean;
 }
 
 export function DraftHeroHeadline({
@@ -74,6 +76,8 @@ export function DraftHeroHeadline({
   environmentControl,
   onEnableAutoMode,
   footer = false,
+  hideInlinePickers = false,
+  regionOwnedByParent = false,
 }: DraftHeroHeadlineProps) {
   const gt = useGT();
   const router = useRouter();
@@ -219,8 +223,8 @@ export function DraftHeroHeadline({
     <Button
       type="button"
       variant="ghost-muted"
-      size={footer ? "xs" : "hero"}
-      className={footer ? "min-w-0" : "w-full justify-start"}
+      size={footer ? "xs" : "sm-pill"}
+      className="min-w-0"
       aria-label={gt("Choose a folder")}
       data-draft-project-trigger=""
       onClick={() => void pickNativeFolder()}
@@ -262,9 +266,9 @@ export function DraftHeroHeadline({
         <TooltipTrigger
           render={
             <ComboboxTrigger
-              render={<Button variant="ghost-muted" size={footer ? "xs" : "hero"} />}
+              render={<Button variant="ghost-muted" size={footer ? "xs" : "sm-pill"} />}
               data-draft-project-trigger=""
-              className={footer ? "min-w-0" : "w-full justify-start"}
+              className="min-w-0"
             />
           }
         >
@@ -336,9 +340,9 @@ export function DraftHeroHeadline({
     <Button
       type="button"
       onClick={openAddProject}
-      size={footer ? "xs" : "hero"}
+      size={footer ? "xs" : "sm-pill"}
       variant="ghost-muted"
-      className={footer ? "min-w-0" : "w-full justify-start"}
+      className="min-w-0"
     >
       <FolderIcon aria-hidden />
       <DraftProjectName value={draftFolderLabel} singleLine />
@@ -374,25 +378,45 @@ export function DraftHeroHeadline({
     );
   }
 
+  const heroContent = (
+    <>
+      <h1 className="font-editorial text-3xl text-text-primary sm:text-4xl">
+        <T>What should we work on?</T>
+      </h1>
+      {hideInlinePickers ? null : (
+        <div className="composer-hero-pill-bar inline-flex max-w-full flex-wrap items-center justify-center gap-1 rounded-full border border-hairline bg-subcard px-1.5 py-1 text-text-secondary">
+          <div className="min-w-0 max-w-full">{projectSelector}</div>
+          {environmentControl ? (
+            <>
+              <span aria-hidden className="h-3.5 w-px shrink-0 bg-hairline" />
+              <div className="min-w-0 max-w-full">{environmentControl}</div>
+            </>
+          ) : null}
+        </div>
+      )}
+      {orStartWithoutProject ? (
+        <div className="text-xs text-text-muted">{orStartWithoutProject}</div>
+      ) : null}
+    </>
+  );
+
   return (
     <>
-      <section
-        aria-label={gt("New thread")}
-        className="rounded-2xl border border-border/75 bg-card text-card-foreground"
-      >
-        <div className="min-w-0 px-2 py-1.5 sm:px-2.5 sm:py-1.75">{projectSelector}</div>
-        {environmentControl && (
-          <div className="min-w-0 border-t border-border/65 px-2 py-1.5 sm:px-2.5 sm:py-1.75">
-            {environmentControl}
-          </div>
-        )}
-        {orStartWithoutProject && (
-          <div className="border-t border-border/65 px-3 py-2 text-sm">{orStartWithoutProject}</div>
-        )}
-      </section>
+      {regionOwnedByParent ? (
+        <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col items-center gap-3 text-center">
+          {heroContent}
+        </div>
+      ) : (
+        <section
+          aria-label={gt("New thread")}
+          className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col items-center gap-3 text-center"
+        >
+          {heroContent}
+        </section>
+      )}
       {onEnableAutoMode && (
-        <div className="flex">
-          <Button size="sm" variant="outline" onClick={onEnableAutoMode}>
+        <div className="flex justify-center">
+          <Button size="sm-pill" variant="outline" onClick={onEnableAutoMode}>
             <ZapIcon aria-hidden />
             {gt("Enable auto mode")}
           </Button>

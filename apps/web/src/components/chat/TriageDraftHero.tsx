@@ -22,20 +22,20 @@ export function TriageDraftHero(props: {
     },
   });
   return (
-    <div className="mx-auto flex w-full max-w-5xl flex-col items-center">
-      <h1 className="w-full text-center font-normal text-2xl text-foreground tracking-tight sm:text-3xl">
+    <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col items-center text-center">
+      <h1 className="w-full text-center font-editorial text-3xl text-text-primary sm:text-4xl">
         <T>What went wrong?</T>
       </h1>
-      <p className="mt-2 flex h-6 w-full items-center justify-center gap-1.5 text-sm">
+      <p className="mt-3 inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-full border border-hairline bg-subcard px-3.5 py-1 text-xs text-text-secondary">
         <Tooltip>
           <TooltipTrigger
-            render={<span tabIndex={0} className="min-w-0 truncate font-medium text-foreground" />}
+            render={
+              <span tabIndex={0} className="min-w-0 truncate font-medium text-text-primary" />
+            }
           >
             {props.machineLabel ?? <T>This machine</T>}
             {props.serverVersion === null ? null : (
-              <span className="ml-1.5 font-normal text-muted-foreground">
-                v{props.serverVersion}
-              </span>
+              <span className="ml-1.5 font-normal text-text-muted">v{props.serverVersion}</span>
             )}
           </TooltipTrigger>
           <TooltipPopup side="bottom">
@@ -45,7 +45,7 @@ export function TriageDraftHero(props: {
             </T>
           </TooltipPopup>
         </Tooltip>
-        <span aria-hidden className="text-muted-foreground">
+        <span aria-hidden className="text-text-faint">
           ·
         </span>
         <Tooltip>

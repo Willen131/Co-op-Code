@@ -48,6 +48,7 @@ import {
   COOP_CODE_FOLDERLESS_SANDBOX_INSTRUCTIONS,
   COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS,
 } from "@coop-code/provider-core/server/orchestrationInstructions";
+import * as EffectAcpErrors from "effect-acp/errors";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -187,10 +188,30 @@ function startWithMissingWorktree(
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+        Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
+          prepareProviderHandoff: (handoffInput) =>
+            Effect.succeed({
+              id: ContextHandoffId.make("handoff-recovered-1"),
+              transferId: handoffInput.transferId,
+              threadId: handoffInput.threadId,
+              targetRunId: handoffInput.targetRunId,
+              fromProviderThreadIds: [...handoffInput.fromProviderThreadIds],
+              toProviderThreadId: handoffInput.toProviderThreadId,
+              coveredRunOrdinals: handoffInput.coveredRunOrdinals,
+              strategy: handoffInput.strategy,
+              status: "ready",
+              summaryMessageId: null,
+              summaryText: "Recovered prior context summary",
+              createdByProviderInstanceId: null,
+              createdAt: handoffInput.createdAt,
+              updatedAt: handoffInput.createdAt,
+            }),
+        }),
         Layer.mock(EventSink.EventSinkV2)({ writeIfRunCurrent }),
         IdAllocator.layer,
-        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+          allocate: () => Effect.succeed(1),
+        }),
         Layer.succeed(FileSystem.FileSystem, {
           exists: () => Effect.succeed(false),
           realPath: (target: string) =>
@@ -1223,7 +1244,19 @@ function makeLocalCommandHarness(input: {
                 ? Effect.succeed({
                     driver: providerThread.driver,
                     providerSession,
-                    ensureThread: () => Effect.succeed(providerThread),
+                    ensureThread: (ensureInput?: { readonly forceNewNativeThread?: boolean }) =>
+                      Effect.succeed(
+                        ensureInput?.forceNewNativeThread === true
+                          ? {
+                              ...providerThread,
+                              nativeThreadRef: {
+                                driver: providerThread.driver,
+                                nativeId: "native-hardening-recovered",
+                                strength: "strong" as const,
+                              },
+                            }
+                          : providerThread,
+                      ),
                     resumeThread: () => Effect.succeed(projection.providerThreads[0]),
                   } as never)
                 : Effect.die("A local command must not open a native session."),
@@ -1374,7 +1407,9 @@ function makeLocalCommandHarness(input: {
             }),
         }),
         IdAllocator.layer,
-        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+          allocate: () => Effect.succeed(1),
+        }),
         layerWorktreeLocation(input.worktreesDir),
         input.fileSystem === undefined
           ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
@@ -1791,7 +1826,9 @@ effectIt.effect("preserves a replacement committed before exhausted start settle
           McpAppModelContext.layerEmpty,
           PreviewAgentActivity.layer,
           Layer.mock(CheckpointService.CheckpointServiceV2)({ captureBaseline: () => Effect.void }),
-          Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+          Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+            allocate: () => Effect.succeed(1),
+          }),
           Layer.mock(EventSink.EventSinkV2)({
             consumeProviderEvents: (source, process, after) =>
               source.pipe(
@@ -3685,7 +3722,19 @@ function makeHardeningTurnStartHarness(input: {
       updatedAt: now,
       lastError: null,
     },
-    ensureThread: () => Effect.succeed(providerThread),
+    ensureThread: (ensureInput?: { readonly forceNewNativeThread?: boolean }) =>
+      Effect.succeed(
+        ensureInput?.forceNewNativeThread === true
+          ? {
+              ...providerThread,
+              nativeThreadRef: {
+                driver: providerThread.driver,
+                nativeId: "native-hardening-recovered",
+                strength: "strong" as const,
+              },
+            }
+          : providerThread,
+      ),
     resumeThread: () => Effect.succeed(providerThread),
     startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) =>
       Effect.sync(() => {
@@ -3695,7 +3744,25 @@ function makeHardeningTurnStartHarness(input: {
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
+        Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
+          prepareProviderHandoff: (handoffInput) =>
+            Effect.succeed({
+              id: ContextHandoffId.make("handoff-recovered-1"),
+              transferId: handoffInput.transferId,
+              threadId: handoffInput.threadId,
+              targetRunId: handoffInput.targetRunId,
+              fromProviderThreadIds: [...handoffInput.fromProviderThreadIds],
+              toProviderThreadId: handoffInput.toProviderThreadId,
+              coveredRunOrdinals: handoffInput.coveredRunOrdinals,
+              strategy: handoffInput.strategy,
+              status: "ready",
+              summaryMessageId: null,
+              summaryText: "Recovered prior context summary",
+              createdByProviderInstanceId: null,
+              createdAt: handoffInput.createdAt,
+              updatedAt: handoffInput.createdAt,
+            }),
+        }),
         Layer.mock(EventSink.EventSinkV2)({
           writeIfRunCurrent: ({ events: incoming }) =>
             Effect.sync(() => {
@@ -3713,7 +3780,9 @@ function makeHardeningTurnStartHarness(input: {
             }),
         }),
         IdAllocator.layer,
-        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({}),
+        Layer.mock(TurnItemPositionStore.TurnItemPositionStoreV2)({
+          allocate: () => Effect.succeed(1),
+        }),
         Layer.mock(ServerConfig.ServerConfig)({
           worktreesDir: managedWorktreesDir,
           ...(input.stateDir === undefined ? {} : { stateDir: input.stateDir }),
@@ -4330,5 +4399,62 @@ effectIt.effect(
       });
       yield* freshTurn.start;
       expect(freshTurn.startTurnCalls[0]?.message.text).toBe("Start fresh topic");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect(
+  "recovers a lost native session before prompt delivery and guards against duplicate recovery",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeHardeningTurnStartHarness({ text: "Continue task" });
+      yield* harness.start;
+      const runInput = harness.startRootRunCalls[0]!;
+      expect(runInput.recoverLostNativeSession).toBeTypeOf("function");
+
+      const turnInput: ProviderAdapter.ProviderAdapterV2TurnInput = {
+        appThread: runInput.appThread,
+        threadId: runInput.appThread.id,
+        runId: runInput.run.id,
+        runOrdinal: runInput.run.ordinal,
+        rootNodeId: runInput.rootNode.id,
+        attemptId: runInput.attemptId,
+        providerThread: runInput.providerThread,
+        providerTurnOrdinal: runInput.providerTurnOrdinal,
+        modelSelection: runInput.modelSelection,
+        runtimePolicy: runInput.runtimePolicy,
+        message: runInput.message,
+      };
+      const nonLoadError = new ProviderAdapter.ProviderAdapterTurnStartError({
+        driver: runInput.providerThread.driver,
+        threadId: runInput.appThread.id,
+        providerThreadId: runInput.providerThread.id,
+        runId: runInput.run.id,
+        cause: new Error("ordinary prompt failure"),
+      });
+      expect(yield* runInput.recoverLostNativeSession!(turnInput, nonLoadError)).toBeUndefined();
+
+      const lostSessionError = new ProviderAdapter.ProviderAdapterTurnStartError({
+        driver: runInput.providerThread.driver,
+        threadId: runInput.appThread.id,
+        providerThreadId: runInput.providerThread.id,
+        runId: runInput.run.id,
+        cause: new EffectAcpErrors.AcpRequestError({
+          code: -32000,
+          errorMessage: "session not found",
+          method: "session/load",
+        }),
+      });
+      const recovered = yield* runInput.recoverLostNativeSession!(turnInput, lostSessionError);
+      expect(recovered?.nativeThreadRef?.nativeId).toBe("native-hardening-recovered");
+      expect(harness.startTurnCalls).toHaveLength(2);
+      expect(harness.startTurnCalls[1]?.providerThread.nativeThreadRef?.nativeId).toBe(
+        "native-hardening-recovered",
+      );
+      expect(harness.startTurnCalls[1]?.message.text).toContain("Recovered prior context summary");
+      expect(harness.projection().contextHandoffs).toHaveLength(1);
+      // A second recovery within the same run is rejected once fallback already happened.
+      expect(
+        yield* runInput.recoverLostNativeSession!(turnInput, lostSessionError),
+      ).toBeUndefined();
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -49,6 +49,114 @@ function cursorSandboxUnsupported(cause: unknown): boolean {
   return false;
 }
 
+export const runCursorTextGenerationInProcess = Effect.fn("CursorTextGeneration.runInProcess")(
+  function* (input: CursorAgentSdk.CursorAgentSdkTextGenerateInput) {
+    const sdk = yield* CursorSdk.CursorSdk;
+    const { Agent } = yield* Effect.try({
+      try: sdk.load,
+      catch: (cause) =>
+        new CursorAgentSdk.CursorAgentSdkRunnerError({ method: "textGenerate.load", cause }),
+    });
+    const store = yield* Effect.acquireRelease(
+      Effect.tryPromise({
+        try: () =>
+          sdk.loadSqlite().SqliteLocalAgentStore.open({
+            workspaceRef: input.cwd,
+            stateRoot: input.stateRoot,
+          }),
+        catch: (cause) =>
+          new CursorAgentSdk.CursorAgentSdkRunnerError({ method: "textGenerate.store", cause }),
+      }),
+      (openedStore) =>
+        Effect.tryPromise({
+          try: () => openedStore.dispose(),
+          catch: (cause) =>
+            new CursorAgentSdk.CursorAgentSdkRunnerError({
+              method: "textGenerate.storeDispose",
+              cause,
+            }),
+        }).pipe(Effect.ignore),
+    );
+    const agentOptions = {
+      apiKey: input.apiKey,
+      mode: "plan",
+      model: input.model,
+      local: {
+        cwd: input.cwd,
+        store,
+        autoReview: false,
+        sandboxOptions: { enabled: true },
+        settingSources: [],
+        enableAgentRetries: true,
+      },
+    } satisfies AgentOptions;
+
+    const runPrompt = Effect.fn("CursorTextGeneration.runInProcessPrompt")(function* (
+      sandboxEnabled: boolean,
+    ) {
+      const agent = yield* Effect.acquireRelease(
+        Effect.tryPromise({
+          try: (signal) =>
+            Agent.create(
+              sandboxEnabled
+                ? agentOptions
+                : {
+                    ...agentOptions,
+                    local: { ...agentOptions.local, sandboxOptions: { enabled: false } },
+                  },
+            ).then((created) => {
+              if (signal.aborted) created.close();
+              return created;
+            }),
+          catch: (cause) =>
+            new CursorAgentSdk.CursorAgentSdkRunnerError({ method: "textGenerate.create", cause }),
+        }),
+        (created) =>
+          Effect.tryPromise({
+            try: () => created[Symbol.asyncDispose](),
+            catch: (cause) =>
+              new CursorAgentSdk.CursorAgentSdkRunnerError({
+                method: "textGenerate.dispose",
+                cause,
+              }),
+          }).pipe(Effect.timeout("5 seconds"), Effect.ignore),
+        { interruptible: true },
+      );
+      const run = yield* Effect.tryPromise({
+        try: (signal) =>
+          agent.send(input.prompt).then((started) => {
+            if (signal.aborted) void started.cancel().catch(() => undefined);
+            return started;
+          }),
+        catch: (cause) =>
+          new CursorAgentSdk.CursorAgentSdkRunnerError({ method: "textGenerate.send", cause }),
+      });
+      yield* Effect.addFinalizer(() =>
+        run.status === "running"
+          ? Effect.tryPromise({
+              try: () => run.cancel(),
+              catch: (cause) =>
+                new CursorAgentSdk.CursorAgentSdkRunnerError({
+                  method: "textGenerate.cancel",
+                  cause,
+                }),
+            }).pipe(Effect.timeout("5 seconds"), Effect.ignore)
+          : Effect.void,
+      );
+      return yield* Effect.tryPromise({
+        try: () => run.wait(),
+        catch: (cause) =>
+          new CursorAgentSdk.CursorAgentSdkRunnerError({ method: "textGenerate.wait", cause }),
+      });
+    }, Effect.scoped);
+
+    return yield* runPrompt(true).pipe(
+      Effect.catchIf(cursorSandboxUnsupported, () => runPrompt(false)),
+    );
+  },
+  Effect.scoped,
+);
+
 export const makeCursorTextGeneration = Effect.fn("makeCursorTextGeneration")(function* (
   cursorSettings: CursorSettings,
   environment?: NodeJS.ProcessEnv,

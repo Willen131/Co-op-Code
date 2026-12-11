@@ -1,6 +1,7 @@
 import {
   CheckIcon,
   CopyIcon,
+  MonitorIcon,
   MoonIcon,
   PaintbrushIcon,
   PenLineIcon,
@@ -153,12 +154,11 @@ function ThemeLibraryCard({
         render={
           <div
             className={cn(
-              "cursor-pointer overflow-hidden rounded-xl border border-border/70 bg-card/60 transition-colors hover:bg-accent/10",
-              isActive && "bg-accent/30",
+              "cursor-pointer overflow-hidden rounded-2xl border border-hairline bg-card transition-colors hover:bg-subcard",
+              isActive && "border-border-strong bg-subcard ring-1 ring-inset ring-text-primary/40",
             )}
             data-theme-library-card={theme.id}
             onClick={onUse}
-            style={isActive ? { boxShadow: "inset 0 0 0 1px var(--ring)" } : undefined}
           >
             <div className="relative">
               {variantNavigation ? (
@@ -232,11 +232,11 @@ function ThemeLibraryCard({
                             {isActive ? (
                               <span
                                 aria-hidden
-                                className="pointer-events-none absolute inset-0 rounded-full ring-2 ring-inset ring-ring"
+                                className="pointer-events-none absolute inset-0 rounded-full ring-1 ring-inset ring-text-primary/60"
                               />
                             ) : null}
                             {isActive ? (
-                              <span className="pointer-events-none absolute -bottom-0.5 -right-0.5 flex size-4 items-center justify-center rounded-full border border-border/70 bg-background text-foreground shadow-sm">
+                              <span className="pointer-events-none absolute -bottom-0.5 -right-0.5 flex size-4 items-center justify-center rounded-full border border-border-strong bg-float-pill text-text-primary shadow-float-pill">
                                 {mode === "light" ? (
                                   <SunIcon className="size-2.5" />
                                 ) : (
@@ -290,10 +290,10 @@ function ThemeLibraryCard({
                                     }
                                     aria-pressed={optionIsActive}
                                     className={cn(
-                                      "absolute left-1/2 top-1 z-30 flex size-7 items-center justify-center rounded-full bg-background shadow-sm outline-none transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                                      "absolute left-1/2 top-1 z-30 flex size-7 items-center justify-center rounded-full bg-float-pill shadow-float-pill outline-none transition-[opacity,transform] duration-200 ease-out motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                                       optionIsActive
-                                        ? "ring-2 ring-inset ring-ring"
-                                        : "ring-1 ring-border/70",
+                                        ? "ring-1 ring-inset ring-text-primary/60"
+                                        : "ring-1 ring-inset ring-hairline",
                                     )}
                                     style={{
                                       opacity: isOpen ? 1 : 0,
@@ -735,42 +735,68 @@ export function ThemeLibrary({
   );
 
   const renderModeTiles = () => (
-    <div aria-label={gt("Appearance mode")} className="grid w-full grid-cols-3 gap-3" role="group">
-      {(["system", "light", "dark"] as const).map((mode) => {
-        const isActive = appearanceMode === mode;
-        return (
-          <button
-            aria-label={
-              mode === "system"
-                ? gt("Follow the system appearance")
-                : mode === "light"
-                  ? gt("Use light mode")
-                  : gt("Use dark mode")
-            }
-            aria-pressed={isActive}
-            className={cn(
-              // The accent ring marks the picked tile; focus is a neutral ring set inside it with a gap.
-              "flex cursor-pointer flex-col items-stretch gap-1.5 rounded-xl border p-2 outline-none transition-colors focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-7 focus-visible:outline-foreground/60",
-              isActive
-                ? "border-transparent bg-accent/30 ring-2 ring-inset ring-ring"
-                : "border-border/70 bg-card/60 hover:bg-accent/10",
-            )}
-            key={mode}
-            onClick={() => setMode(mode)}
-            type="button"
-          >
-            {renderWireframe(mode)}
-            <span
+    <div className="space-y-3 rounded-2xl border border-hairline bg-card p-3">
+      <div
+        aria-label={gt("Appearance mode")}
+        className="grid w-full grid-cols-3 gap-1 rounded-full bg-track p-1 dark:bg-chassis dark:ring-1 dark:ring-inset dark:ring-hairline"
+        role="group"
+      >
+        {(["system", "light", "dark"] as const).map((mode) => {
+          const isActive = appearanceMode === mode;
+          return (
+            <button
+              aria-label={
+                mode === "system"
+                  ? gt("Follow the system appearance")
+                  : mode === "light"
+                    ? gt("Use light mode")
+                    : gt("Use dark mode")
+              }
+              aria-pressed={isActive}
               className={cn(
-                "flex items-center justify-center text-xs font-medium",
-                isActive ? "text-foreground" : "text-muted-foreground",
+                "flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                isActive
+                  ? "bg-float-pill font-medium text-text-primary shadow-float-pill dark:ring-1 dark:ring-inset dark:ring-border-strong"
+                  : "font-medium text-text-muted hover:text-text-primary",
               )}
+              key={mode}
+              onClick={() => setMode(mode)}
+              type="button"
             >
-              {mode === "system" ? gt("System") : mode === "light" ? gt("Light") : gt("Dark")}
-            </span>
-          </button>
-        );
-      })}
+              {mode === "system" ? (
+                <MonitorIcon aria-hidden className="size-3.5 shrink-0" />
+              ) : mode === "light" ? (
+                <SunIcon aria-hidden className="size-3.5 shrink-0" />
+              ) : (
+                <MoonIcon aria-hidden className="size-3.5 shrink-0" />
+              )}
+              <span>
+                {mode === "system" ? gt("System") : mode === "light" ? gt("Light") : gt("Dark")}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="grid w-full grid-cols-3 gap-3">
+        {(["system", "light", "dark"] as const).map((mode) => {
+          const isActive = appearanceMode === mode;
+          return (
+            <div
+              aria-hidden
+              className={cn(
+                "cursor-pointer rounded-xl p-1.5 transition-colors",
+                isActive
+                  ? "bg-card ring-1 ring-inset ring-text-primary/60"
+                  : "bg-subcard ring-1 ring-inset ring-hairline hover:bg-track hover:ring-border-strong",
+              )}
+              key={mode}
+              onClick={() => setMode(mode)}
+            >
+              {renderWireframe(mode)}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 
@@ -899,15 +925,17 @@ export function ThemeLibrary({
 
   return (
     <div className="space-y-3">
-      <h3 className="flex min-h-7 items-center px-3 text-base font-semibold text-foreground sm:px-4">
+      <h3 className="flex min-h-7 items-center px-1 text-base font-semibold tracking-tight text-text-primary sm:px-1.5">
         {setting("color-scheme").title}
       </h3>
       {renderModeTiles()}
-      <div className="flex min-h-8 flex-wrap items-center justify-between gap-3 px-3 pt-5 sm:px-4">
-        <h3 className="text-base font-semibold text-foreground">{setting("theme").title}</h3>
+      <div className="flex min-h-8 flex-wrap items-center justify-between gap-3 px-1 pt-5 sm:px-1.5">
+        <h3 className="text-base font-semibold tracking-tight text-text-primary">
+          {setting("theme").title}
+        </h3>
         <div className="flex flex-wrap items-center justify-end gap-2">
           <Button
-            size="xs"
+            size="sm-pill"
             variant="outline"
             onClick={() =>
               openThemeEditor({
@@ -921,7 +949,7 @@ export function ThemeLibrary({
             <PaintbrushIcon />
             <T>Create theme</T>
           </Button>
-          <Button size="xs" variant="outline" onClick={() => onImportOpenChange(true)}>
+          <Button size="sm-pill" variant="outline" onClick={() => onImportOpenChange(true)}>
             <PlusIcon />
             <T>Add theme</T>
           </Button>
@@ -1007,7 +1035,7 @@ export function ThemeLibrary({
                 const checkboxId = `remove-theme-${customTheme.id}`;
                 return (
                   <label
-                    className="group relative flex min-h-28 cursor-pointer flex-col items-center justify-center gap-2 rounded-lg border border-border/70 bg-muted/25 p-3 has-checked:border-ring has-checked:bg-accent/20 hover:bg-muted/40"
+                    className="group relative flex min-h-28 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-transparent bg-subcard p-3 has-checked:border-accent-border has-checked:bg-accent-soft hover:bg-track"
                     htmlFor={checkboxId}
                     key={customTheme.id}
                   >

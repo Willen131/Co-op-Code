@@ -1,6 +1,7 @@
 import type {
   OrchestrationV2NativeChildStep,
   OrchestrationV2NativeChildWork,
+  SubagentVerifiedReceipt,
 } from "@coop-code/contracts";
 import { COOP_TOOL_CALL_NAME, unwrapCoopGatewayToolCall } from "@coop-code/shared/mcpToolPrewarm";
 
@@ -518,4 +519,73 @@ export function buildNativeChildTimeline(
   }
   flushGroup();
   return timeline;
+}
+
+export type SubagentReceiptBadgeItem =
+  | {
+      readonly key: "files";
+      readonly tone: "neutral";
+      readonly count: number;
+      readonly insertions: number;
+      readonly deletions: number;
+    }
+  | {
+      readonly key: "scope";
+      readonly tone: "success" | "danger";
+      readonly status: "clean" | "violation";
+      readonly violationCount: number;
+    }
+  | {
+      readonly key: "verify";
+      readonly tone: "success" | "danger";
+      readonly status: "passed" | "failed";
+      readonly exitCode: number;
+    }
+  | {
+      readonly key: "diet";
+      readonly tone: "neutral";
+      readonly tokensSaved: number;
+    };
+
+export function buildSubagentReceiptBadges(
+  receipt: SubagentVerifiedReceipt | undefined,
+): ReadonlyArray<SubagentReceiptBadgeItem> {
+  if (!receipt) return [];
+  const badges: Array<SubagentReceiptBadgeItem> = [
+    {
+      key: "files",
+      tone: "neutral",
+      count: receipt.changedFileCount,
+      insertions: receipt.insertions,
+      deletions: receipt.deletions,
+    },
+  ];
+  if (receipt.scopeStatus === "clean") {
+    badges.push({ key: "scope", tone: "success", status: "clean", violationCount: 0 });
+  } else if (receipt.scopeStatus === "violation") {
+    badges.push({
+      key: "scope",
+      tone: "danger",
+      status: "violation",
+      violationCount: receipt.outOfScopeFiles.length,
+    });
+  }
+  if (receipt.verifyStatus === "passed") {
+    badges.push({ key: "verify", tone: "success", status: "passed", exitCode: 0 });
+  } else if (receipt.verifyStatus === "failed") {
+    badges.push({
+      key: "verify",
+      tone: "danger",
+      status: "failed",
+      exitCode: receipt.verifyExitCode ?? 1,
+    });
+  }
+  if (receipt.foldedEstimatedTokensSaved > 0) {
+    badges.push({
+      key: "diet",
+      tone: "neutral",
+      tokensSaved: receipt.foldedEstimatedTokensSaved,
+    });
+  }
+  return badges;
 }

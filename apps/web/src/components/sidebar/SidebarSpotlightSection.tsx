@@ -45,7 +45,7 @@ function SpotlightStatusIcon({
         <span
           data-sidebar-fusion-pulse=""
           data-sidebar-spotlight-dot="approval"
-          className="size-2 rounded-full"
+          className="size-2 rounded-full bg-emerald-accent"
         />
       </span>
     );
@@ -101,8 +101,8 @@ export const SidebarSpotlightSection = memo(function SidebarSpotlightSection({
   }
 
   return (
-    <section data-sidebar-spotlight="" className="mb-2 pb-2.5">
-      <div data-sidebar-spotlight-heading="" className="mb-1.5 px-1 font-medium">
+    <section data-sidebar-spotlight="" className="mb-3">
+      <div data-sidebar-spotlight-heading="" className="mb-1.5 px-2 font-medium">
         {gt("Live focus · {count}", { count: threads.length })}
       </div>
       <div className="flex flex-col gap-1.5">
@@ -137,7 +137,7 @@ export const SidebarSpotlightSection = memo(function SidebarSpotlightSection({
                 );
               }}
               data-sidebar-fork={forkRowKeys.has(thread.id) || undefined}
-              className="cursor-pointer px-2.5 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className="cursor-pointer rounded-xl px-2.5 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               <div className="flex items-center gap-1.5">
                 <SpotlightStatusIcon liveState={thread.liveState} />

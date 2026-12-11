@@ -155,7 +155,12 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
   const files = NodeFS.readdirSync(dist);
   const cli = files.find((file) => /^binCli-.*\.mjs$/.test(file));
   if (!cli) throw new Error("Missing bundled server CLI");
-  const servers = files.filter((file) => /^server-.*\.mjs$/.test(file));
+  let servers = files.filter((file) => /^server-.*\.mjs$/.test(file));
+  if (servers.length > 1) {
+    const cliSource = NodeFS.readFileSync(NodePath.join(dist, cli), "utf8");
+    const referenced = servers.filter((file) => cliSource.includes(`./${file}`));
+    if (referenced.length === 1) servers = referenced;
+  }
   if (servers.length > 1) throw new Error("Ambiguous bundled server entry");
   const server = servers[0];
   if (!server) throw new Error("Missing bundled server entry");

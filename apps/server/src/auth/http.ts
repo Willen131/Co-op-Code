@@ -41,6 +41,7 @@ import * as EnvironmentAuth from "./EnvironmentAuth.ts";
 import * as SessionStore from "./SessionStore.ts";
 import { deriveAuthClientMetadata } from "./utils.ts";
 import { checkRequestDpopProof } from "./dpop.ts";
+import * as ServerConfig from "../config.ts";
 import { requestUrl } from "../requestUrl.ts";
 import * as MobileAccess from "../mobileAccess/MobileAccess.ts";
 import { isMobileTransport } from "../mobileAccess/request.ts";
@@ -346,6 +347,7 @@ const authGroupLayer = HttpApiBuilder.group(
   EnvironmentHttpApi,
   "auth",
   Effect.fnUntraced(function* (handlers) {
+    const config = yield* ServerConfig.ServerConfig;
     const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const sessions = yield* SessionStore.SessionStore;
     const allowPairingAttempt = makePairingRateLimiter();
@@ -406,7 +408,10 @@ const authGroupLayer = HttpApiBuilder.group(
               sessions.legacyCookieName,
             );
             const mobile = yield* Effect.serviceOption(MobileAccess.MobileAccess);
-            const isMobile = Option.isSome(mobile) && isMobileTransport(request.headers);
+            const isMobile =
+              config.desktopMobileAccess === true &&
+              Option.isSome(mobile) &&
+              isMobileTransport(request.headers);
             const exchange = serverAuth.createBrowserSession(
               args.payload.credential,
               deriveAuthClientMetadata({ request }),

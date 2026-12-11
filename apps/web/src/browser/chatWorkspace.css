@@ -6,7 +6,8 @@
   min-width: 0;
 }
 .coop-rail[data-macos] header {
-  padding-left: 82px;
+  margin-left: -8px;
+  padding-left: max(10px, var(--desktop-window-controls-inset, 90px));
 }
 .coop-code-layer.coop-away {
   visibility: hidden;
@@ -17,22 +18,23 @@
   pointer-events: none;
 }
 
-/* The Chat surfaces read the app's semantic tokens, so they follow light/dark and themes. */
+/* The Chat surfaces read the app's OpenDesign tokens, so they follow light/dark and themes. */
 :root {
-  --coop-canvas: var(--background);
-  --coop-rail: var(--sidebar);
-  --coop-card: var(--card);
-  --coop-hover: var(--sidebar-row-hover);
-  --coop-selected: var(--sidebar-row-selected);
-  --coop-control: var(--sidebar-control-surface);
-  --coop-edge: var(--contrast-border);
-  --coop-ink: var(--contrast-foreground);
-  --coop-secondary: var(--contrast-muted-foreground);
-  --coop-accent: var(--primary);
+  --coop-chassis: var(--bg-chassis);
+  --coop-canvas: var(--bg-canvas);
+  --coop-rail: var(--bg-chassis);
+  --coop-card: var(--bg-card);
+  --coop-hover: var(--bg-track);
+  --coop-selected: var(--bg-float-pill);
+  --coop-control: var(--bg-track);
+  --coop-edge: var(--border-hairline);
+  --coop-ink: var(--text-primary);
+  --coop-secondary: var(--text-muted);
+  --coop-accent: var(--emerald-accent);
   --coop-ease: cubic-bezier(0.2, 0, 0, 1);
 }
 
-/* Chat / Code segmented control: 28px tall to line up with the titlebar icon buttons. */
+/* Chat / Code segmented control: 28px tall pill to line up with the titlebar icon buttons. */
 .coop-mode {
   -webkit-app-region: no-drag;
   position: relative;
@@ -42,9 +44,9 @@
   flex: none;
   height: 28px;
   padding: 2px;
-  border-radius: 8px;
-  background: var(--coop-control);
-  color: var(--coop-secondary);
+  border-radius: 9999px;
+  background: var(--bg-track);
+  color: var(--text-muted);
 }
 .coop-mode::before {
   content: "";
@@ -53,11 +55,9 @@
   inset-block: 2px;
   inset-inline-start: 2px;
   width: calc(50% - 2px);
-  border-radius: 6px;
-  background: var(--coop-card);
-  box-shadow:
-    inset 0 0 0 1px var(--coop-edge),
-    0 1px 2px rgb(0 0 0 / 8%);
+  border-radius: 9999px;
+  background: var(--bg-float-pill);
+  box-shadow: var(--od-shadow-float-pill);
   transition: transform 160ms var(--coop-ease);
 }
 .coop-mode:has(> button:last-child[aria-pressed="true"])::before {
@@ -74,10 +74,10 @@
   justify-content: center;
   gap: 4px;
   height: 24px;
-  padding: 0 7px;
-  border-radius: 6px;
+  padding: 0 9px;
+  border-radius: 9999px;
   background: transparent;
-  color: var(--coop-secondary);
+  color: var(--text-muted);
   font: inherit;
   font-size: 12px;
   font-weight: 500;
@@ -86,21 +86,21 @@
   transition:
     background-color 140ms var(--coop-ease),
     color 140ms var(--coop-ease),
-    font-weight 140ms var(--coop-ease);
+    opacity 140ms var(--coop-ease);
 }
 .coop-mode > button[aria-pressed="false"]:enabled:hover {
-  background: var(--coop-hover);
-  color: var(--coop-ink);
+  background: var(--bg-track-hover);
+  color: var(--text-primary);
 }
 .coop-mode > button[aria-pressed="true"] {
-  color: var(--coop-ink);
+  color: var(--text-primary);
   font-weight: 600;
 }
 .coop-mode > button[aria-pressed="true"]:enabled:hover {
-  background: color-mix(in srgb, var(--coop-ink) 4%, transparent);
+  background: transparent;
 }
 .coop-mode > button[aria-pressed]:enabled:active {
-  background: var(--sidebar-row-active);
+  opacity: 0.85;
 }
 .coop-mode > button[aria-pressed]:disabled {
   cursor: default;
@@ -128,8 +128,8 @@
   inset: 0;
   z-index: 80;
   display: flex;
-  background: var(--coop-canvas);
-  color: var(--coop-ink);
+  background: var(--bg-chassis);
+  color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 13px;
 }
@@ -141,8 +141,8 @@
   gap: 6px;
   min-width: 28px;
   height: 28px;
-  padding: 0 6px;
-  border-radius: 7px;
+  padding: 0 7px;
+  border-radius: 9999px;
   color: inherit;
   font: inherit;
   line-height: 1.3;
@@ -152,7 +152,7 @@
     opacity 120ms var(--coop-ease);
 }
 .coop-browser button:hover {
-  background: var(--coop-hover);
+  background: var(--bg-track);
 }
 .coop-browser button:disabled {
   opacity: 0.35;
@@ -167,22 +167,20 @@
 .coop-browser input {
   min-width: 0;
   height: 28px;
-  padding: 0 10px;
+  padding: 0 12px;
   border: 1px solid transparent;
-  border-radius: 8px;
-  background: var(--coop-control);
-  color: var(--coop-ink);
+  border-radius: 12px;
+  background: var(--bg-track);
+  color: var(--text-primary);
   font: inherit;
   outline: none;
   transition:
     border-color 120ms var(--coop-ease),
-    box-shadow 120ms var(--coop-ease),
     background-color 120ms var(--coop-ease);
 }
 .coop-browser input:focus {
-  background: var(--coop-card);
-  border-color: color-mix(in srgb, var(--coop-accent) 45%, var(--coop-edge));
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--coop-accent) 14%, transparent);
+  background: var(--bg-canvas);
+  border-color: var(--border-strong);
 }
 .coop-browser button:focus-visible,
 .coop-mode button:focus-visible {
@@ -194,22 +192,22 @@
 .coop-rail {
   display: flex;
   flex-direction: column;
-  gap: 1px;
-  width: clamp(184px, 18vw, 240px);
+  gap: 2px;
+  width: clamp(200px, 18vw, 240px);
   padding: 0 8px 8px;
   overflow: auto;
-  background: var(--coop-rail);
-  border-right: 1px solid var(--coop-edge);
+  background: var(--bg-chassis);
+  border-right: 0;
 }
 .coop-rail header {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  height: 40px;
+  height: var(--workspace-topbar-height, 52px);
   flex: none;
   padding: 0 2px;
-  margin-bottom: 6px;
+  margin-bottom: 4px;
   -webkit-app-region: drag;
 }
 .coop-rail header img {
@@ -228,31 +226,55 @@
 .coop-rail-label {
   justify-content: space-between;
   padding: 4px 2px 4px 8px;
-  color: var(--coop-secondary);
+  color: var(--text-muted);
   font-size: 11.5px;
   font-weight: 500;
 }
 .coop-rail-label button {
-  color: var(--coop-secondary);
+  color: var(--text-muted);
 }
 .coop-site {
   justify-content: space-between;
-  border-radius: 8px;
+  border-radius: 12px;
+  color: var(--text-secondary);
+  transition:
+    background-color 120ms var(--coop-ease),
+    color 120ms var(--coop-ease),
+    box-shadow 120ms var(--coop-ease);
+}
+.coop-site:hover {
+  background: var(--bg-track);
+  color: var(--text-primary);
+}
+.coop-site[data-active="true"],
+.coop-site[data-active="true"]:hover {
+  background: var(--bg-float-pill);
+  color: var(--text-primary);
+  box-shadow: var(--od-shadow-float-pill);
 }
 .coop-site > button:first-child {
   flex: 1;
   min-width: 0;
-  height: 32px;
+  height: 34px;
   justify-content: flex-start;
   gap: 9px;
-  padding: 0 6px;
+  padding: 0 8px;
+  border-radius: 12px;
   overflow: hidden;
   text-align: left;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.coop-site > button:first-child:hover {
+  background: transparent;
+}
+.coop-site[data-active="true"] > button:first-child {
+  font-weight: 500;
+}
 .coop-site > button:last-child {
-  color: var(--coop-secondary);
+  flex: none;
+  margin-right: 3px;
+  color: var(--text-muted);
   opacity: 0;
 }
 .coop-site:hover > button:last-child,
@@ -265,12 +287,16 @@
   flex: none;
   width: 22px;
   height: 22px;
-  border: 1px solid var(--coop-edge);
-  border-radius: 6px;
-  background: var(--coop-card);
-  color: var(--coop-secondary);
+  border: 0;
+  border-radius: 8px;
+  background: var(--bg-track);
+  color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
+}
+.coop-site[data-active="true"] span {
+  background: var(--bg-subcard);
+  color: var(--text-primary);
 }
 
 /* Tab strip and address bar */
@@ -284,27 +310,32 @@
 }
 .coop-pages {
   position: relative;
+  margin: 8px 8px 8px 0;
+  border-radius: 16px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  overflow: hidden;
 }
 .coop-guest-tab[data-active="false"] {
   position: absolute;
-  inset: 40px 0 0;
+  inset: var(--workspace-topbar-height, 52px) 0 0;
   transform: translateX(-200vw);
   pointer-events: none;
 }
 .coop-tabs,
 .coop-nav {
-  padding: 0 8px;
-  background: var(--coop-rail);
+  padding: 0 10px;
+  background: var(--bg-canvas);
 }
 .coop-tabs {
   flex: none;
-  background: var(--app-chrome-background);
-  height: 40px;
-  gap: 2px;
+  height: var(--workspace-topbar-height, 52px);
+  gap: 4px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  padding-right: max(8px, var(--workspace-native-controls-inset));
+  padding-right: max(10px, var(--workspace-native-controls-inset));
+  border-bottom: 1px solid var(--border-hairline);
   -webkit-app-region: drag;
 }
 .coop-tabs::-webkit-scrollbar {
@@ -318,27 +349,32 @@
   display: flex;
   align-items: center;
   flex: 0 1 auto;
-  min-width: 72px;
-  max-width: 200px;
-  height: 28px;
-  padding-right: 2px;
-  border-radius: 8px;
-  color: var(--coop-secondary);
+  min-width: 76px;
+  max-width: 210px;
+  height: 30px;
+  padding-right: 4px;
+  border: 1px solid transparent;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--text-muted);
   -webkit-app-region: no-drag;
   transition:
     background-color 120ms var(--coop-ease),
+    border-color 120ms var(--coop-ease),
+    box-shadow 120ms var(--coop-ease),
     color 120ms var(--coop-ease);
 }
 .coop-tabs > div:hover {
-  background: var(--coop-hover);
-  color: var(--coop-ink);
+  background: var(--bg-track);
+  color: var(--text-primary);
 }
 .coop-tabs > div > button:first-child {
   display: block;
   flex: 1;
   min-width: 0;
   height: 28px;
-  padding: 0 4px 0 10px;
+  padding: 0 4px 0 12px;
+  border-radius: 9999px;
   overflow: hidden;
   text-align: left;
   text-overflow: ellipsis;
@@ -353,7 +389,7 @@
   width: 20px;
   height: 20px;
   padding: 0;
-  border-radius: 5px;
+  border-radius: 9999px;
   opacity: 0;
 }
 .coop-tabs > div:hover > button:last-child,
@@ -362,52 +398,47 @@
   opacity: 1;
 }
 .coop-tabs > div > button:last-child svg {
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
 }
 .coop-tabs > [data-active="true"],
 .coop-tabs > [data-active="true"]:hover {
-  background: var(--coop-card);
-  color: var(--coop-ink);
-  box-shadow:
-    0 1px 2px color-mix(in srgb, var(--coop-ink) 8%, transparent),
-    0 0 0 1px color-mix(in srgb, var(--coop-ink) 6%, transparent);
-}
-.dark .coop-tabs > [data-active="true"],
-.dark .coop-tabs > [data-active="true"]:hover {
-  background: var(--coop-selected);
-  box-shadow: none;
+  background: var(--bg-float-pill);
+  border-color: var(--border-hairline);
+  color: var(--text-primary);
+  font-weight: 500;
+  box-shadow: var(--od-shadow-float-pill);
 }
 .coop-tabs > button {
   flex: none;
-  color: var(--coop-secondary);
+  color: var(--text-muted);
 }
 .coop-nav {
   flex: none;
-  height: 38px;
-  border-bottom: 1px solid var(--coop-edge);
+  height: 40px;
+  border-bottom: 1px solid var(--border-hairline);
 }
 .coop-nav button {
-  color: var(--coop-secondary);
+  color: var(--text-muted);
 }
 .coop-nav button:enabled:hover,
 .coop-error button:enabled:hover,
 .coop-zoom-controls button:enabled:hover {
-  background: color-mix(in srgb, var(--accent) 50%, transparent);
-  color: var(--coop-ink);
+  background: var(--bg-track);
+  color: var(--text-primary);
 }
 .coop-nav button:enabled:active,
 .coop-error button:enabled:active,
 .coop-zoom-controls button:enabled:active {
-  background: var(--accent);
+  background: var(--bg-track-hover);
 }
 .coop-nav button:disabled {
-  opacity: 0.5;
+  opacity: 0.45;
 }
 .coop-nav input {
   flex: 1;
   margin: 0 4px;
-  border-color: var(--coop-edge);
+  border-color: var(--border-hairline);
   font-size: 12.5px;
   font-variant-ligatures: none;
 }
@@ -420,7 +451,7 @@
 .coop-zoom-trigger > button {
   display: inline-flex;
   width: auto;
-  padding: 0 7px;
+  padding: 0 9px;
   gap: 5px;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
@@ -442,7 +473,7 @@
   height: 30px;
   min-width: 30px;
   padding: 0 8px;
-  border-radius: 6px;
+  border-radius: 9999px;
 }
 .coop-zoom-controls button:disabled {
   opacity: 0.5;
@@ -454,51 +485,66 @@
 .coop-guest-tab webview {
   flex: 1;
   min-height: 0;
-  margin: 4px;
-  border: 1px solid var(--coop-edge);
-  background: var(--coop-card);
+  margin: 0;
+  border: 0;
+  background: var(--bg-canvas);
 }
 
 /* Empty state */
 .coop-home {
   margin: auto;
   max-width: 560px;
-  padding: 32px;
+  padding: 48px 32px;
   text-align: center;
 }
 .coop-home > svg {
-  width: 28px;
-  height: 28px;
-  margin: 0 auto 14px;
-  color: var(--coop-accent);
+  width: 30px;
+  height: 30px;
+  margin: 0 auto 18px;
+  color: var(--emerald-accent);
 }
 .coop-home h1 {
-  margin-bottom: 10px;
-  font-size: 22px;
-  font-weight: 550;
-  letter-spacing: -0.01em;
+  margin-bottom: 14px;
+  font-family: var(--font-serif);
+  font-size: 28px;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
 }
 .coop-home p {
-  margin-bottom: 20px;
-  color: var(--coop-secondary);
-  line-height: 1.6;
+  margin: 0 auto 24px;
+  max-width: 400px;
+  color: var(--text-muted);
+  font-size: 13.5px;
+  line-height: 1.65;
 }
 .coop-home > div {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 8px;
+  gap: 10px;
+  margin-top: 24px;
 }
 .coop-home button {
-  height: 36px;
-  padding: 0 16px;
-  border: 1px solid var(--coop-edge);
-  border-radius: 10px;
-  background: var(--coop-card);
+  height: 38px;
+  padding: 0 18px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 9999px;
+  background: var(--bg-subcard);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+  transition:
+    background-color 140ms var(--coop-ease),
+    border-color 140ms var(--coop-ease),
+    box-shadow 140ms var(--coop-ease),
+    color 140ms var(--coop-ease);
 }
 .coop-home button:hover {
-  background: var(--coop-card);
-  border-color: color-mix(in srgb, var(--coop-ink) 22%, transparent);
+  background: var(--bg-float-pill);
+  border-color: var(--border-strong);
+  box-shadow: var(--od-shadow-float-pill);
 }
 
 .coop-error {
@@ -509,10 +555,15 @@
   margin: 4px 4px 0;
   padding: 4px 8px;
   border: 1px solid color-mix(in srgb, var(--error-foreground) 22%, transparent);
-  border-radius: var(--radius-md);
+  border-radius: 12px;
   background: var(--error-surface);
   color: var(--error-foreground);
   font-size: 12px;
+
+  @variant dark {
+    background: color-mix(in srgb, var(--error) 12%, var(--bg-canvas));
+    color: color-mix(in srgb, var(--error-foreground) 78%, var(--text-primary));
+  }
 }
 .coop-error button {
   flex: none;
@@ -524,10 +575,6 @@
 }
 .coop-error button:enabled:hover {
   text-decoration: underline;
-}
-.dark .coop-error {
-  background: color-mix(in srgb, var(--error) 12%, var(--coop-canvas));
-  color: color-mix(in srgb, var(--error-foreground) 78%, var(--foreground));
 }
 .coop-error span {
   min-width: 0;
@@ -543,7 +590,7 @@
     display: none;
   }
   .coop-tabs {
-    padding-right: 5px;
+    padding-right: 6px;
   }
   .coop-site span {
     display: none;

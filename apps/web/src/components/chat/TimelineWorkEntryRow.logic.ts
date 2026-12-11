@@ -1,13 +1,6 @@
 import type { PluggableList } from "unified";
 import type { Root, RootContent } from "mdast";
-import {
-  resolveWorkEntryToolPresentation,
-  toolGroupAction,
-} from "@coop-code/client-runtime/work-log/presentation";
-import { isJavaScriptReplTool } from "@coop-code/shared/toolActivity";
-import { m } from "../../i18n/messages";
-import { unwrapCoopGatewayWorkEntry } from "./coopGatewayTool.logic";
-import { type TimelineWorkEntry, type TimelineRow } from "./timelineRowContext";
+import { type TimelineRow } from "./timelineRowContext";
 import { type WorkEntryIconName } from "./TimelineToolActivityIcon";
 
 export function toolGroupSummaryIconName(
@@ -51,87 +44,6 @@ export function toolGroupSummaryIconName(
     case "mixed":
       return "hammer";
   }
-}
-
-function workToneIcon(tone: TimelineWorkEntry["tone"]): {
-  iconName: WorkEntryIconName;
-  className: string;
-} {
-  if (tone === "error") {
-    return {
-      iconName: "circle-alert",
-      className: "text-foreground/92",
-    };
-  }
-  if (tone === "thinking") {
-    return {
-      iconName: "brain",
-      className: "text-icon-muted",
-    };
-  }
-  if (tone === "info") {
-    return {
-      iconName: "check",
-      className: "text-muted-foreground",
-    };
-  }
-  return {
-    iconName: "zap",
-    className: "text-foreground/92",
-  };
-}
-
-export function workEntryIconName(rawWorkEntry: TimelineWorkEntry): WorkEntryIconName {
-  const workEntry = unwrapCoopGatewayWorkEntry(rawWorkEntry);
-  if (workEntry.structuredPayload?.type === "notification") {
-    if (workEntry.structuredPayload.outcome === "failed") return "circle-alert";
-    const source = workEntry.structuredPayload.source;
-    switch (source.kind) {
-      case "subagent":
-      case "delegated_task":
-        return "bot";
-      case "command":
-        return "terminal";
-      case "monitor":
-        return "eye";
-      case "background_task":
-        return "zap";
-      case "system":
-        return "coop-code";
-      default:
-        source satisfies never;
-        return "zap";
-    }
-  }
-  if (workEntry.itemType === "system_notice") {
-    return workEntry.structuredPayload?.type === "system_notice" &&
-      workEntry.structuredPayload.level === "info"
-      ? "zap"
-      : "circle-alert";
-  }
-  if (workEntry.itemType === "user_input_request" || workEntry.itemType === "approval_request") {
-    return "message-circle";
-  }
-  if (workEntry.itemType === "todo_list") return "list-todo";
-  if (workEntry.toolSurface) return workEntry.toolSurface;
-  if (
-    workEntry.structuredPayload?.type === "dynamic_tool" &&
-    isJavaScriptReplTool(workEntry.structuredPayload.toolName)
-  )
-    return "code";
-  const toolPresentation = resolveWorkEntryToolPresentation(workEntry, undefined, m);
-  if (toolPresentation) return toolPresentation.icon;
-  const action = toolGroupAction(workEntry);
-  if (action !== "other") return toolGroupSummaryIconName(action);
-
-  switch (workEntry.itemType) {
-    case "dynamic_tool":
-      return "wrench";
-    case "subagent":
-      return "bot";
-  }
-
-  return workToneIcon(workEntry.tone).iconName;
 }
 
 // Look past the visible label so long destinations and inline delimiters can close.

@@ -344,7 +344,7 @@ function ExpandedWorkGroupEntries({
           data-tool-group-scroll
           style={{ maxHeight: `calc(min(18rem, 50dvh) + ${expandedContentHeight}px)` }}
           className={cn(
-            "scrollbar-gutter-stable scroll-py-6 overflow-x-hidden rounded-md focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+            "scrollbar-gutter-stable scroll-py-6 overflow-x-hidden rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
             getVirtualizedScrollFadeClassName(fades),
           )}
         />
@@ -371,8 +371,8 @@ export function WorkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind: 
     <T>Working...</T>
   );
   return (
-    <div className="border-b border-border/60 pb-2 pt-1">
-      <div className="flex min-h-6 min-w-0 items-center gap-2 text-(length:--activity-label-size) leading-4.5 text-muted-foreground tabular-nums">
+    <div className="border-b border-hairline pb-2 pt-1">
+      <div className="flex min-h-6 min-w-0 items-center gap-2 text-(length:--activity-label-size) leading-4.5 text-text-muted tabular-nums">
         <ActivityStatusDot />
         <span className="min-w-0 truncate">{label}</span>
         {backgroundWorktreeSetup ? (
@@ -425,7 +425,7 @@ function BackgroundWorktreeSetupChip({ snapshot }: { snapshot: WorktreeSetupSnap
 
 function CompactingLabel({ createdAt }: { createdAt: string | null }) {
   return (
-    <span className="inline-flex items-center gap-1.5">
+    <span className="inline-flex items-center gap-1.5 tabular-nums">
       <Minimize2Icon aria-hidden="true" className="size-3" />
       {createdAt ? (
         <span>
@@ -465,14 +465,14 @@ export function ThinkingTimelineRow({ row }: { row: Extract<TimelineRow, { kind:
   return (
     <button
       type="button"
-      className="group/live-work flex min-h-6 w-full max-w-full cursor-pointer items-center rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+      className="group/live-work flex min-h-6 w-full max-w-full cursor-pointer items-center rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       aria-expanded={row.expanded === true}
       onClick={() => ctx.onToggleWorkGroup(groupId, row.id)}
     >
       {activity}
       <ChevronDownIcon
         aria-hidden
-        className="ms-1 size-3.5 shrink-0 text-muted-foreground group-aria-expanded/live-work:rotate-180"
+        className="ms-1 size-3.5 shrink-0 text-text-muted group-aria-expanded/live-work:rotate-180"
       />
     </button>
   );
@@ -493,7 +493,7 @@ function LiveActivityRow({
         "flex min-h-6 min-w-0 max-w-full items-center gap-1.5 text-(length:--activity-label-size) leading-4.5 tabular-nums",
         failed
           ? "text-destructive-foreground"
-          : "text-secondary-label group-hover/live-work:text-foreground group-focus-visible/live-work:text-foreground",
+          : "text-text-muted group-hover/live-work:text-text-primary group-focus-visible/live-work:text-text-primary",
       )}
     >
       {active && !failed && <ActivityStatusDot />}
@@ -550,7 +550,7 @@ export function LiveWorkEntryTimelineRow({
     <button
       type="button"
       className={cn(
-        "group/live-work flex w-full max-w-full cursor-pointer rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+        "group/live-work flex w-full max-w-full cursor-pointer rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
         thoughtLine ? "flex-col items-start" : "min-h-6 items-center",
       )}
       aria-label={
@@ -564,7 +564,7 @@ export function LiveWorkEntryTimelineRow({
       onClick={() => ctx.onToggleWorkGroup(row.groupId, row.id)}
     >
       {thoughtLine ? (
-        <span className="line-clamp-4 border-s-2 border-(--thinking-rail-border) ps-3 text-(length:--activity-label-size) leading-3.25 text-(--thinking-body-fg)">
+        <span className="my-1.5 line-clamp-4 w-full rounded-xl border border-hairline bg-subcard px-3 py-2 text-(length:--activity-label-size) leading-relaxed text-text-muted">
           <ChatMarkdown
             inline
             text={thoughtLine}
@@ -610,7 +610,7 @@ export function LiveWorkEntryTimelineRow({
         />
         <ChevronDownIcon
           aria-hidden
-          className="size-3.5 shrink-0 text-muted-foreground group-aria-expanded/live-work:rotate-180"
+          className="size-3.5 shrink-0 text-text-muted group-aria-expanded/live-work:rotate-180"
         />
       </div>
     </button>
@@ -658,14 +658,14 @@ function WorkGroupHeader(props: {
           icon={props.toolIcon}
           fallbackName={props.iconName}
           strokeWidth={1.5}
-          className="size-3.5 shrink-0 text-icon-muted"
+          className="size-3.5 shrink-0 text-text-muted"
           muted
         />
       }
       label={
         <span
           style={props.failed ? { color: "var(--cmd-trigger-error)" } : undefined}
-          className="flex w-fit max-w-full min-w-0 items-center gap-1.5 text-(length:--activity-label-size) leading-4.5 tabular-nums group-hover/timeline-row:text-foreground group-focus-visible/timeline-row:text-foreground"
+          className="flex w-fit max-w-full min-w-0 items-center gap-1.5 text-(length:--activity-label-size) leading-4.5 tabular-nums group-hover/timeline-row:text-text-primary group-focus-visible/timeline-row:text-text-primary"
         >
           <span className="min-w-0 truncate">{displayLabel}</span>
           <ChevronDownIcon

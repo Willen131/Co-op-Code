@@ -73,7 +73,7 @@ export function NativeChildWorkDialog(props: {
         setOpen(nextOpen);
       }}
     >
-      <Button size="sm" variant="ghost" onClick={() => setOpen(true)}>
+      <Button size="sm-pill" variant="ghost" onClick={() => setOpen(true)}>
         <ListTreeIcon />
         <span className="@max-[420px]/composer-surface:sr-only">
           <T>Subagent work</T>
@@ -134,31 +134,37 @@ function NativeChildWorkContent(props: {
     <>
       <DialogPanel>
         {query.error !== null ? (
-          <p className="text-sm text-destructive-foreground">{query.error}</p>
+          <p className="rounded-xl border border-destructive/30 bg-error-surface px-4 py-3 text-sm text-destructive-foreground">
+            {query.error}
+          </p>
         ) : children === undefined ? (
-          <p className="text-sm text-muted-foreground">
+          <p className="rounded-xl border border-hairline bg-subcard px-4 py-3 text-sm text-text-muted">
             <T>Loading…</T>
           </p>
         ) : children.length === 0 ? (
-          <p className="text-sm text-muted-foreground">
+          <p className="rounded-xl border border-hairline bg-subcard px-4 py-3 text-sm text-text-muted">
             <T>The provider has no record of which subagents this call started.</T>
           </p>
         ) : (
-          <div className="flex min-w-0 flex-col gap-6">
+          <div className="flex min-w-0 flex-col gap-4">
             {children.map((child) => (
-              <NativeChildWorkTimeline
+              <div
                 key={child.conversationId}
-                child={child}
-                expandedKeys={expandedKeys}
-                onToggleKey={toggleKey}
-                onImageExpand={props.onImageExpand}
-              />
+                className="rounded-xl border border-hairline bg-subcard p-3.5"
+              >
+                <NativeChildWorkTimeline
+                  child={child}
+                  expandedKeys={expandedKeys}
+                  onToggleKey={toggleKey}
+                  onImageExpand={props.onImageExpand}
+                />
+              </div>
             ))}
           </div>
         )}
       </DialogPanel>
       <DialogFooter variant="bare">
-        <Button size="sm" variant="outline" disabled={query.isPending} onClick={query.refresh}>
+        <Button size="sm-pill" variant="outline" disabled={query.isPending} onClick={query.refresh}>
           <T>Refresh</T>
         </Button>
       </DialogFooter>

@@ -46,21 +46,21 @@ function PairingCode({ pairing }: { readonly pairing: NonNullable<MobileAccessSt
   }, [expired]);
   if (expired)
     return (
-      <p className="px-4 py-3 text-sm text-muted-foreground">
+      <p className="mx-3 mb-3 rounded-xl bg-subcard px-4 py-3 text-sm text-muted-foreground sm:mx-4">
         <T>Pairing code expired.</T>
       </p>
     );
   return (
-    <div className="grid justify-items-start gap-3 px-4 py-3">
+    <div className="mx-3 mb-3 grid justify-items-start gap-3 rounded-xl bg-subcard p-4 sm:mx-4">
       <canvas
         aria-label={gt("Phone pairing QR code")}
         role="img"
-        className="max-w-full rounded-sm [image-rendering:pixelated]"
+        className="max-w-full rounded-lg border border-hairline bg-card p-1.5 [image-rendering:pixelated]"
         ref={draw}
       />
       <div className="flex flex-wrap items-center gap-2.5">
         <Button
-          size="sm"
+          size="sm-pill"
           variant="outline"
           onClick={() =>
             void navigator.clipboard.writeText(pairing.url).then(
@@ -165,15 +165,27 @@ function DesktopMobileAccessSettings({
           ? gt("Mobile Access could not complete this request.")
           : null;
 
+  const statusDotClass =
+    status === "available"
+      ? "bg-emerald-accent"
+      : status === "portInUse" || status === "publicPort" || status === "checkFailed"
+        ? "bg-warning"
+        : "bg-text-faint";
+
   return (
     <>
       <SettingsSection title={gt("Tailscale status")} id="mobile-access">
         <SettingsRow
-          title={statusText}
+          title={
+            <span className="inline-flex items-center gap-2">
+              <span className={`size-2 shrink-0 rounded-full ${statusDotClass}`} aria-hidden />
+              <span>{statusText}</span>
+            </span>
+          }
           description={state?.origin && <span className="wrap-anywhere">{state.origin}</span>}
           control={
             <Button
-              size="sm"
+              size="sm-pill"
               variant="outline"
               disabled={busy}
               onClick={() => void run({ action: "detect" })}
@@ -208,14 +220,17 @@ function DesktopMobileAccessSettings({
           }
         />
         {error && (
-          <p role="alert" className="px-4 py-3 text-sm text-destructive">
+          <p
+            role="alert"
+            className="mx-3 my-2 rounded-xl bg-error-surface px-3.5 py-2.5 text-sm text-destructive sm:mx-4"
+          >
             {error}
           </p>
         )}
         {state?.problem === "cleanupFailed" && (
           <div className="px-4 py-3">
             <Button
-              size="sm"
+              size="sm-pill"
               variant="outline"
               disabled={busy}
               onClick={() => void run({ action: "disable" })}
@@ -264,7 +279,7 @@ function DesktopMobileAccessSettings({
                   control={
                     <Button
                       disabled={busy}
-                      size="sm"
+                      size="sm-pill"
                       variant="outline"
                       onClick={() => void run({ action: "removeFolder", path })}
                     >
@@ -273,17 +288,19 @@ function DesktopMobileAccessSettings({
                   }
                 />
               ))}
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy}
-                onClick={async () => {
-                  const path = await window.desktopBridge?.pickFolder();
-                  if (path) await run({ action: "addFolder", path });
-                }}
-              >
-                {gt("Add folder")}
-              </Button>
+              <div className="px-4 py-3">
+                <Button
+                  size="sm-pill"
+                  variant="outline"
+                  disabled={busy}
+                  onClick={async () => {
+                    const path = await window.desktopBridge?.pickFolder();
+                    if (path) await run({ action: "addFolder", path });
+                  }}
+                >
+                  {gt("Add folder")}
+                </Button>
+              </div>
             </>
           )}
         </SettingsSection>
@@ -293,7 +310,7 @@ function DesktopMobileAccessSettings({
           <SettingsRow
             title={gt("Scan once with your phone")}
             control={
-              <Button size="sm" disabled={busy} onClick={() => void run({ action: "pair" })}>
+              <Button size="sm-pill" disabled={busy} onClick={() => void run({ action: "pair" })}>
                 <T>Generate pairing QR code</T>
               </Button>
             }
@@ -306,7 +323,7 @@ function DesktopMobileAccessSettings({
           title={gt("Paired devices")}
           headerAction={
             <Button
-              size="sm"
+              size="sm-pill"
               variant="outline"
               disabled={busy}
               onClick={() => void run({ action: "status" })}
@@ -331,7 +348,11 @@ function DesktopMobileAccessSettings({
                         {gt("Paired {time}", { time: new Date(device.issuedAt).toLocaleString() })}
                       </span>
                       {device.connected ? (
-                        <span>
+                        <span className="inline-flex w-fit items-center gap-1.5 rounded-full border border-accent-border bg-accent-soft px-2 py-0.5 text-xs font-medium text-accent-soft-fg">
+                          <span
+                            className="size-1.5 shrink-0 rounded-full bg-emerald-accent"
+                            aria-hidden
+                          />
                           <T>Connected</T>
                         </span>
                       ) : (
@@ -347,7 +368,7 @@ function DesktopMobileAccessSettings({
                   }
                   control={
                     <Button
-                      size="sm"
+                      size="sm-pill"
                       variant="destructive-outline"
                       disabled={busy}
                       onClick={() => void run({ action: "revoke", sessionId: device.sessionId })}
@@ -359,7 +380,7 @@ function DesktopMobileAccessSettings({
               ))}
               <div className="px-4 py-3">
                 <Button
-                  size="sm"
+                  size="sm-pill"
                   variant="destructive-outline"
                   disabled={busy}
                   onClick={() => void run({ action: "revokeAll" })}
@@ -371,7 +392,7 @@ function DesktopMobileAccessSettings({
           )}
         </SettingsSection>
       )}
-      <p className="px-3 text-sm text-muted-foreground wrap-anywhere">
+      <p className="rounded-xl bg-subcard px-4 py-3 text-sm text-muted-foreground wrap-anywhere">
         <T>
           If your phone and computer are on the same LAN but the connection is slow, check proxy
           rules such as Clash TUN. On Windows, place a DIRECT rule for tailscaled.exe before proxy
@@ -391,7 +412,7 @@ export function MobileAccessSettingsPage() {
       ) : readMobileAccessOrigin() ? (
         <MobileSharedFiles />
       ) : (
-        <p className="text-sm text-muted-foreground">
+        <p className="rounded-xl bg-subcard px-4 py-3 text-sm text-muted-foreground">
           <T>Manage Mobile Access on the computer running Co-op Code.</T>
         </p>
       )}

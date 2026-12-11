@@ -390,9 +390,9 @@ export function showContextMenuFallback<T extends string>(
 
       const menu = document.createElement("div");
       menu.className =
-        "dropdown-glass fixed z-[10000] min-w-32 max-w-sm overflow-hidden rounded-lg bg-clip-padding text-popover-foreground outline-none";
+        "dropdown-glass fixed z-[10000] min-w-32 max-w-sm overflow-hidden rounded-xl border border-border-strong bg-card bg-clip-padding text-popover-foreground shadow-modal outline-none";
       menu.style.cssText =
-        "position:fixed;z-index:10000;min-width:8rem;max-width:24rem;overflow:hidden;border-radius:var(--radius-lg);background-clip:padding-box;color:var(--contrast-popover-foreground);outline:none;pointer-events:auto;";
+        "position:fixed;z-index:10000;min-width:8rem;max-width:24rem;overflow:hidden;border-radius:14px;background:var(--bg-card);border:1px solid var(--border-strong);box-shadow:var(--od-shadow-modal);backdrop-filter:none;background-clip:padding-box;color:var(--contrast-popover-foreground);outline:none;pointer-events:auto;";
       menu.style.left = `${preferredLeft}px`;
       menu.style.top = `${preferredTop}px`;
       menu.dataset.level = String(level);
@@ -410,9 +410,9 @@ export function showContextMenuFallback<T extends string>(
       for (const item of entries) {
         if (item.separatorBefore === true && inner.children.length > 0) {
           const separator = document.createElement("div");
-          separator.className = "mx-1.5 my-1 h-px bg-border";
+          separator.className = "mx-1.5 my-1 h-px bg-hairline";
           separator.style.cssText =
-            "height:1px;margin:0.25rem 0.375rem;background:var(--contrast-border);";
+            "height:1px;margin:0.25rem 0.375rem;background:var(--border-hairline);";
           separator.dataset.contextMenuSeparator = "true";
           separator.setAttribute("role", "separator");
           inner.appendChild(separator);
@@ -438,14 +438,14 @@ export function showContextMenuFallback<T extends string>(
         button.setAttribute("role", "menuitem");
         button.setAttribute("aria-disabled", String(isDisabled));
         const rowBase =
-          "flex w-full cursor-default select-none items-center gap-2 rounded-md px-2 py-1 text-left outline-none transition-colors sm:min-h-8 sm:text-[13px] min-h-8 text-base";
+          "flex w-full cursor-default select-none items-center gap-2 rounded-lg px-2 py-1 text-left outline-none transition-colors sm:min-h-8 sm:text-[13px] min-h-8 text-base";
         button.className = isDisabled
           ? `${rowBase} pointer-events-none cursor-not-allowed text-muted-foreground opacity-64`
           : isLeafDestructive
             ? `${rowBase} text-destructive-foreground hover:bg-destructive/15 hover:text-destructive-foreground`
-            : `${rowBase} text-foreground hover:bg-accent hover:text-accent-foreground`;
+            : `${rowBase} text-foreground hover:bg-track hover:text-accent-foreground`;
         button.style.cssText =
-          "display:flex;width:100%;min-height:2rem;align-items:center;gap:0.5rem;border:0;border-radius:var(--radius-md);background:transparent;padding:0.25rem 0.5rem;color:var(--contrast-foreground);font-family:var(--font-sans,system-ui,sans-serif);font-size:0.8125rem;line-height:1.125rem;text-align:left;cursor:default;";
+          "display:flex;width:100%;min-height:2rem;align-items:center;gap:0.5rem;border:0;border-radius:8px;background:transparent;padding:0.25rem 0.5rem;color:var(--contrast-foreground);font-family:var(--font-sans,system-ui,sans-serif);font-size:0.8125rem;line-height:1.125rem;text-align:left;cursor:default;";
         if (isLeafDestructive) {
           button.style.color = "var(--destructive-foreground)";
         }
@@ -514,7 +514,7 @@ export function showContextMenuFallback<T extends string>(
             button.style.background = isHighlighted
               ? isLeafDestructive
                 ? "color-mix(in srgb, var(--destructive) 15%, transparent)"
-                : "var(--accent)"
+                : "var(--bg-track)"
               : "transparent";
             button.style.color = isHighlighted
               ? isLeafDestructive

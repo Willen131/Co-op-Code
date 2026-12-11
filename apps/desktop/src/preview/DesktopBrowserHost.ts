@@ -46,6 +46,8 @@ export interface DesktopBrowserTabDebugger {
   readonly debugger: Electron.Debugger;
   /** Runs after the server clears the tab's cookies, so state kept beside them goes too. */
   readonly cookiesCleared?: () => Promise<void>;
+  /** Paints a base64 PNG's transparent pixels white. */
+  readonly flattenScreenshot?: (pngBase64: string) => string;
 }
 
 const keyOf = ({ threadId, tabId }: DesktopBrowserTabKey) => `${threadId}\u0000${tabId}`;
@@ -404,6 +406,14 @@ function* makeHost() {
                 : paintUntilAnswered(tab, sendUnlessStale);
             return change === null ? run() : change.then(run);
           };
+          const flattenScreenshot = (result: unknown) => {
+            const flatten = tab.debuggee.flattenScreenshot;
+            const data = (result as { readonly data?: unknown } | null)?.data;
+            if (!flatten || (params["format"] ?? "png") !== "png" || typeof data !== "string") {
+              return result;
+            }
+            return { ...(result as object), data: flatten(data) };
+          };
           return method === "Page.captureScreenshot"
             ? takeScreenshot(
                 tab,
@@ -411,7 +421,7 @@ function* makeHost() {
                 () => owner === undefined || !detachedOwners.has(owner),
                 (current, held) =>
                   held ? holdFocus(tab, owner, () => forward(current)) : forward(current),
-              )
+              ).then(flattenScreenshot)
             : method === "Page.startScreencast"
               ? holdFocus(tab, owner, forward).then(
                   (result) => {

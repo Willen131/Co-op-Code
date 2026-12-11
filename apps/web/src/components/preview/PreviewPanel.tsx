@@ -38,12 +38,14 @@ export function PreviewPanel({
   if (!canOperatePreview || !available) {
     return (
       <PreviewPanelShell mode={mode}>
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
-          <p className="max-w-sm text-sm text-muted-foreground">
-            {canOperatePreview
-              ? gt("Preview is only available in the Co-op Code desktop app.")
-              : gt("Pair this client again with preview access to control browser previews.")}
-          </p>
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-canvas p-8 text-center">
+          <div className="max-w-sm rounded-2xl bg-subcard px-6 py-5">
+            <p className="text-sm leading-relaxed text-text-muted">
+              {canOperatePreview
+                ? gt("Preview is only available in the Co-op Code desktop app.")
+                : gt("Pair this client again with preview access to control browser previews.")}
+            </p>
+          </div>
         </div>
       </PreviewPanelShell>
     );

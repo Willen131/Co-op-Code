@@ -93,7 +93,7 @@ function FusionThreadRenameInput(props: {
       onClick={(event) => event.stopPropagation()}
       onDoubleClick={(event) => event.stopPropagation()}
       data-sidebar-fusion-rename-input=""
-      className="-mx-1 min-w-0 flex-1 rounded px-1 outline-none"
+      className="-mx-1 min-w-0 flex-1 rounded-lg px-1.5 outline-none"
     />
   );
 }
@@ -146,7 +146,7 @@ export const SidebarFusionThreadRow = memo(function SidebarFusionThreadRow(
       data-sidebar-row={isRenaming ? thread.id : undefined}
       data-sidebar-parent={isRenaming ? navigationParent : undefined}
       data-sidebar-fork={props.isFork || undefined}
-      className="group/fusion-row relative flex items-center rounded-lg transition-colors"
+      className="group/fusion-row relative flex items-center rounded-xl transition-colors"
     >
       {isRenaming ? (
         <div className="flex min-w-0 flex-1 items-center px-2.5 py-2">
@@ -167,7 +167,7 @@ export const SidebarFusionThreadRow = memo(function SidebarFusionThreadRow(
             title={tooltipTitle}
             onClick={(event) => onSelect(event, thread)}
             onDoubleClick={(event) => props.onStartRename(event, thread)}
-            className="flex min-w-0 flex-1 items-center rounded-lg px-2.5 py-2 text-start outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring group-hover/fusion-row:pe-16 group-focus-within/fusion-row:pe-16"
+            className="flex min-w-0 flex-1 items-center rounded-xl px-2.5 py-2 text-start outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring group-hover/fusion-row:pe-16 group-focus-within/fusion-row:pe-16"
           >
             <span data-sidebar-fusion-title="" className="min-w-0 truncate">
               {thread.cleanTitle || thread.rawTitle}
@@ -180,7 +180,7 @@ export const SidebarFusionThreadRow = memo(function SidebarFusionThreadRow(
             {branchPill ? (
               <span
                 data-sidebar-fusion-branch-pill=""
-                className="ms-1.5 max-w-[35%] shrink-0 truncate rounded px-1 py-0.5 font-mono text-2xs"
+                className="ms-1.5 shrink-0 truncate rounded-full px-1.5 py-0.5 font-mono text-2xs"
               >
                 {branchPill}
               </span>
@@ -201,7 +201,7 @@ export const SidebarFusionThreadRow = memo(function SidebarFusionThreadRow(
                 event.stopPropagation();
                 onToggleArchive(thread);
               }}
-              className="flex size-6 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              className="flex size-6 cursor-pointer items-center justify-center rounded-full text-text-secondary transition-colors hover:text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
             >
               {thread.isArchived ? (
                 <RotateCcwIcon className="size-3.5" />
@@ -217,7 +217,7 @@ export const SidebarFusionThreadRow = memo(function SidebarFusionThreadRow(
                 event.stopPropagation();
                 onMoreClick(thread, event);
               }}
-              className="flex size-6 items-center justify-center rounded-md transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              className="flex size-6 cursor-pointer items-center justify-center rounded-full text-text-secondary transition-colors hover:text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
             >
               <MoreHorizontalIcon className="size-3.5" />
             </button>

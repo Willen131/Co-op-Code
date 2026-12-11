@@ -1261,8 +1261,8 @@ export function resolveThreadStatusPill(input: {
   ) {
     return {
       label: msg("Working"),
-      colorClass: "text-sky-600 dark:text-sky-300/80",
-      dotClass: "bg-sky-500 dark:bg-sky-300/80",
+      colorClass: "text-emerald-accent",
+      dotClass: "bg-emerald-accent",
       pulse: true,
     };
   }
@@ -1274,8 +1274,8 @@ export function resolveThreadStatusPill(input: {
   ) {
     return {
       label: msg("Connecting"),
-      colorClass: "text-sky-600 dark:text-sky-300/80",
-      dotClass: "bg-sky-500 dark:bg-sky-300/80",
+      colorClass: "text-emerald-accent",
+      dotClass: "bg-emerald-accent",
       pulse: true,
     };
   }
@@ -1495,4 +1495,14 @@ export function sortScopedProjectsForSidebar<
       left.environmentId.localeCompare(right.environmentId) ||
       left.id.localeCompare(right.id),
   );
+}
+
+export const TITLE_SHIMMER_STALE_MS = 60_000;
+
+export function titleRegenerationShimmerDeadlineMs(
+  titleRegeneration: { readonly startedAt: string } | null | undefined,
+): number | null {
+  if (titleRegeneration == null) return null;
+  const startedMs = Date.parse(titleRegeneration.startedAt);
+  return Number.isNaN(startedMs) ? null : startedMs + TITLE_SHIMMER_STALE_MS;
 }

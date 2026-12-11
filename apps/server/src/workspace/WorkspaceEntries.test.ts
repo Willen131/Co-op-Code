@@ -13,6 +13,7 @@ import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as HostProcess from "@coop-code/shared/HostProcess";
+import { symlinksSupported } from "@coop-code/shared/testing/symlinks";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./WorkspaceEntries.ts";
@@ -425,6 +426,152 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         expect(images.truncated).toBe(false);
       }),
     );
+
+    it.effect(
+      "excludes stateDir/secretsDir/logsDir and symlinks into them while allowing attachments and browser-artifacts",
+      () =>
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+
+          const stateRel = path.relative(config.baseDir, config.stateDir).split(path.sep).join("/");
+          const attachmentsRel = path
+            .relative(config.baseDir, config.attachmentsDir)
+            .split(path.sep)
+            .join("/");
+          const browserArtifactsRel = path
+            .relative(config.baseDir, config.browserArtifactsDir)
+            .split(path.sep)
+            .join("/");
+          const secretsRel = path
+            .relative(config.baseDir, config.secretsDir)
+            .split(path.sep)
+            .join("/");
+          const logsRel = path.relative(config.baseDir, config.logsDir).split(path.sep).join("/");
+
+          yield* fileSystem.makeDirectory(config.secretsDir, { recursive: true });
+          yield* fileSystem.makeDirectory(config.logsDir, { recursive: true });
+          yield* fileSystem.makeDirectory(path.join(config.attachmentsDir, "empty-attach"), {
+            recursive: true,
+          });
+          yield* fileSystem.makeDirectory(path.join(config.browserArtifactsDir, "empty-browser"), {
+            recursive: true,
+          });
+          yield* fileSystem.makeDirectory(path.join(config.baseDir, "empty-dir"), {
+            recursive: true,
+          });
+          yield* fileSystem.makeDirectory(path.join(config.baseDir, "sub", "empty-sub"), {
+            recursive: true,
+          });
+          yield* fileSystem.writeFileString(path.join(config.stateDir, "statev2.sqlite"), "db");
+          yield* fileSystem.writeFileString(path.join(config.secretsDir, "token.json"), "{}");
+          yield* fileSystem.writeFileString(path.join(config.logsDir, "server.log"), "log");
+          yield* fileSystem.writeFileString(path.join(config.attachmentsDir, "img.png"), "png");
+          yield* fileSystem.writeFileString(
+            path.join(config.browserArtifactsDir, "shot.png"),
+            "png",
+          );
+          yield* fileSystem.writeFileString(path.join(config.baseDir, "sub", "ok.txt"), "ok");
+
+          const standalone = yield* makeTempDir({ prefix: "coop-workspace-symlink-internal-" });
+          yield* fileSystem.makeDirectory(path.join(standalone, "empty"), { recursive: true });
+          if (symlinksSupported) {
+            yield* fileSystem.symlink(
+              path.join(config.secretsDir, "token.json"),
+              path.join(config.baseDir, "root-to-secrets"),
+            );
+            yield* fileSystem.symlink(
+              path.join(config.stateDir, "statev2.sqlite"),
+              path.join(config.baseDir, "sub", "to-state"),
+            );
+            yield* fileSystem.symlink(
+              config.secretsDir,
+              path.join(config.baseDir, "sub", "to-secrets"),
+            );
+            yield* fileSystem.symlink(
+              path.join(config.logsDir, "server.log"),
+              path.join(config.baseDir, "sub", "to-logs"),
+            );
+            yield* fileSystem.symlink(
+              path.join(config.attachmentsDir, "img.png"),
+              path.join(config.baseDir, "sub", "to-attachment"),
+            );
+            yield* fileSystem.symlink(
+              path.join(config.secretsDir, "token.json"),
+              path.join(standalone, "leak-secret"),
+            );
+          }
+
+          const rootEntries = yield* workspaceEntries.list({
+            cwd: config.baseDir,
+            directoryPath: "",
+          });
+          const rootPaths = rootEntries.entries.map((entry) => entry.path);
+          expect(rootPaths).toContain("empty-dir");
+          expect(rootPaths).toContain("sub");
+          expect(rootPaths).not.toContain(stateRel);
+          expect(rootPaths).not.toContain("root-to-secrets");
+
+          const subEntries = yield* workspaceEntries.list({
+            cwd: config.baseDir,
+            directoryPath: "sub",
+          });
+          const subPaths = subEntries.entries.map((entry) => entry.path);
+          expect(subPaths).toContain("sub/ok.txt");
+          expect(subPaths).toContain("sub/empty-sub");
+          expect(subPaths).not.toContain("sub/to-state");
+          expect(subPaths).not.toContain("sub/to-secrets");
+          expect(subPaths).not.toContain("sub/to-logs");
+          if (symlinksSupported) {
+            expect(subPaths).toContain("sub/to-attachment");
+          }
+
+          const attachEntries = yield* workspaceEntries.list({
+            cwd: config.baseDir,
+            directoryPath: attachmentsRel,
+          });
+          expect(attachEntries.entries.map((entry) => entry.path).toSorted()).toEqual([
+            `${attachmentsRel}/empty-attach`,
+            `${attachmentsRel}/img.png`,
+          ]);
+
+          const browserEntries = yield* workspaceEntries.list({
+            cwd: config.baseDir,
+            directoryPath: browserArtifactsRel,
+          });
+          expect(browserEntries.entries.map((entry) => entry.path).toSorted()).toEqual([
+            `${browserArtifactsRel}/empty-browser`,
+            `${browserArtifactsRel}/shot.png`,
+          ]);
+
+          for (const blockedDir of [stateRel, secretsRel, logsRel]) {
+            const error = yield* workspaceEntries
+              .list({ cwd: config.baseDir, directoryPath: blockedDir })
+              .pipe(Effect.flip);
+            expect(error._tag).toBe("WorkspaceEntriesReadDirectoryError");
+          }
+
+          const standaloneEntries = yield* workspaceEntries.list({
+            cwd: standalone,
+            directoryPath: "",
+          });
+          expect(standaloneEntries.entries.map((entry) => entry.path)).toEqual(["empty"]);
+        }).pipe(
+          Effect.provide(
+            Layer.fresh(WorkspaceEntries.layer).pipe(
+              Layer.provide(WorkspacePaths.layer),
+              Layer.provide(layerKnownWorkspacesTest),
+              Layer.provideMerge(
+                ServerConfig.ServerConfig.layerTest(process.cwd(), {
+                  prefix: "coop-workspace-internal-list-",
+                }),
+              ),
+            ),
+          ),
+        ),
+    );
   });
 
   describe("listIgnoredFiles", () => {
@@ -461,6 +608,62 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         const listed = yield* workspaceEntries.listIgnoredFiles({ cwd, query: "file-205" });
         expect(listed.files).toContainEqual({ path: "file-205.secret", byteLength: 1 });
       }),
+    );
+
+    it.effect(
+      "excludes ignored files under stateDir/secretsDir/logsDir while allowing attachments and browser-artifacts",
+      () =>
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const workspaceEntries = yield* WorkspaceEntries.WorkspaceEntries;
+
+          yield* git(config.baseDir, ["init"]);
+          yield* writeTextFile(config.baseDir, ".gitignore", "*.secret\n*.log\n*.sqlite\n*.png\n");
+          for (const dir of [
+            config.stateDir,
+            config.secretsDir,
+            config.logsDir,
+            config.attachmentsDir,
+            config.browserArtifactsDir,
+          ]) {
+            yield* fileSystem.makeDirectory(dir, { recursive: true });
+            yield* fileSystem.writeFileString(path.join(dir, ".keep"), "");
+          }
+          yield* git(config.baseDir, ["add", "."]);
+          yield* fileSystem.writeFileString(path.join(config.stateDir, "statev2.sqlite"), "db");
+          yield* fileSystem.writeFileString(path.join(config.secretsDir, "api.secret"), "sec");
+          yield* fileSystem.writeFileString(path.join(config.logsDir, "run.log"), "log");
+          yield* fileSystem.writeFileString(path.join(config.attachmentsDir, "clip.png"), "png");
+          yield* fileSystem.writeFileString(
+            path.join(config.browserArtifactsDir, "shot.png"),
+            "png",
+          );
+          yield* writeTextFile(config.baseDir, "local.log", "ok");
+
+          const listed = yield* workspaceEntries.listIgnoredFiles({ cwd: config.baseDir });
+          const rel = (abs: string) => path.relative(config.baseDir, abs).split(path.sep).join("/");
+          expect(listed.files.map((file) => file.path)).toEqual(
+            [
+              "local.log",
+              rel(path.join(config.attachmentsDir, "clip.png")),
+              rel(path.join(config.browserArtifactsDir, "shot.png")),
+            ].toSorted(),
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.fresh(WorkspaceEntries.layer).pipe(
+              Layer.provide(WorkspacePaths.layer),
+              Layer.provide(layerKnownWorkspacesTest),
+              Layer.provideMerge(
+                ServerConfig.ServerConfig.layerTest(process.cwd(), {
+                  prefix: "coop-workspace-internal-ignored-",
+                }),
+              ),
+            ),
+          ),
+        ),
     );
   });
 

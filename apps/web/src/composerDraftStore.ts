@@ -686,6 +686,7 @@ interface ComposerDraftStoreState {
     options?: { allowDuplicates?: boolean },
   ) => string[];
   removeImage: (threadRef: ComposerThreadTarget, imageId: string) => void;
+  replaceImageFile: (threadRef: ComposerThreadTarget, imageId: string, file: File) => boolean;
   /** Returns the ids of files appended; a re-pick that replaces a marker is not listed. */
   addFiles: (
     threadRef: ComposerThreadTarget,
@@ -3673,6 +3674,41 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
             }
             return { draftsByThreadKey: nextDraftsByThreadKey };
           });
+        },
+        replaceImageFile: (threadRef, imageId, file) => {
+          const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";
+          if (threadKey.length === 0) return false;
+          const existing = get().draftsByThreadKey[threadKey];
+          const currentImage = existing?.images.find((image) => image.id === imageId);
+          if (!existing || !currentImage) return false;
+          const previewUrl = URL.createObjectURL(file);
+          let replaced = false;
+          set((state) => {
+            const current = state.draftsByThreadKey[threadKey];
+            if (!current) return state;
+            const index = current.images.findIndex((image) => image.id === imageId);
+            if (index < 0) return state;
+            const prev = current.images[index]!;
+            revokeObjectPreviewUrl(prev.previewUrl);
+            const nextImages = current.images.slice();
+            nextImages[index] = {
+              ...prev,
+              name: file.name || prev.name,
+              mimeType: file.type || prev.mimeType,
+              sizeBytes: file.size,
+              file,
+              previewUrl,
+            };
+            replaced = true;
+            return {
+              draftsByThreadKey: {
+                ...state.draftsByThreadKey,
+                [threadKey]: { ...current, images: nextImages },
+              },
+            };
+          });
+          if (!replaced) revokeObjectPreviewUrl(previewUrl);
+          return replaced;
         },
         addFiles: (threadRef, files, options) => {
           const threadKey = resolveComposerDraftKey(get(), threadRef) ?? "";

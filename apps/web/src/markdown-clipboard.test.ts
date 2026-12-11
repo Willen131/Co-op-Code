@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test"
 import {
   serializeCodeBlockToMarkdown,
   serializeRenderedMarkdownFragment,
+  serializeTableElementToCsv,
   serializeTableElementToMarkdown,
 } from "./markdown-clipboard";
 import { EnvironmentId, MessageId, ThreadId } from "@coop-code/contracts";
@@ -525,5 +526,24 @@ describe("copying rendered Markdown tables", () => {
         ) as Element,
       ),
     ).toBe("| Command | Diagram |\n| --- | --- |\n| a  b | ```mermaid A -->\\|hi\\| B ``` |");
+  });
+
+  it("aligns merged cells in CSV", () => {
+    const thead = new FakeElement("THEAD").append(
+      new FakeElement("TR").append(
+        new FakeElement("TH").append(new FakeText("项目")),
+        new FakeElement("TH", [], { align: "right" }).append(new FakeText("Score")),
+      ),
+    );
+    const tbody = new FakeElement("TBODY").append(
+      new FakeElement("TR").append(
+        new FakeElement("TD", [], { rowspan: "2" }).append(new FakeText("中文")),
+        new FakeElement("TD").append(new FakeText("10")),
+      ),
+      new FakeElement("TR").append(new FakeElement("TD").append(new FakeText("20"))),
+    );
+    const table = new FakeElement("TABLE").append(thead, tbody);
+
+    expect(serializeTableElementToCsv(asNode(table) as Element)).toBe("项目,Score\n中文,10\n,20");
   });
 });

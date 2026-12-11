@@ -3,10 +3,10 @@ import { MessageId, type RunId, type TurnItemId } from "@coop-code/contracts";
 import { canForkProjectedAssistantItem } from "@coop-code/client-runtime/state/thread-workflows";
 import { agentWorkingDirectories } from "@coop-code/client-runtime/workspace-basename-lookup";
 import { T, useGT, useMessages } from "gt-react";
-import { memo, use, useState } from "react";
+import { memo, use, useState, useSyncExternalStore } from "react";
 import { type ChatMessage, type TurnDiffSummary } from "../../types";
 import ChatMarkdown from "../ChatMarkdown";
-import { GitForkIcon, ReplyIcon } from "lucide-react";
+import { GitForkIcon, ReplyIcon, Volume2Icon } from "lucide-react";
 import { captureAssistantMessageOpening } from "~/lib/assistantTextSelection";
 import { responseContextRecord } from "~/lib/composerContextRecords";
 import { Button } from "../ui/button";
@@ -25,7 +25,20 @@ import {
 import { MessageCopyButton } from "./MessageCopyButton";
 import { AssistantCitationSource } from "./AssistantCitationSource";
 import { resolveAssistantMessageCopyState } from "./MessagesTimeline.logic";
+import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import {
+  DEFAULT_LOCAL_READ_ALOUD_SETTINGS,
+  readAloudButtonAction,
+  readAloudController,
+} from "../../speech/readAloud";
+import {
+  clearReadAloudHover,
+  hoverReadAloudWord,
+  jumpReadAloudOnClick,
+  readAloudHighlightRoot,
+} from "../../speech/readAloudHighlight";
 import { cn } from "~/lib/utils";
 import { useUiStateStore } from "~/uiStateStore";
 import { formatChatTimestampTooltip, formatDayAwareTimestamp } from "../../timestampFormat";
@@ -50,12 +63,33 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
   const text = liveText ?? row.message.text;
   const messageText =
     text || (row.message.streaming || row.suppressEmptyResponse ? "" : gt("(empty response)"));
+  const readAloudId = `${ctx.routeThreadKey}:${row.message.id}`;
 
   return (
     <>
       <div className="relative min-w-0 px-1 py-0.5">
         <MessageAuthorHeading>Co-op Code</MessageAuthorHeading>
-        <div data-thread-find-text="true">
+        <div
+          data-thread-find-text="true"
+          ref={readAloudHighlightRoot(readAloudId)}
+          onMouseMove={(event) => hoverReadAloudWord(readAloudId, event.nativeEvent)}
+          onMouseLeave={() => clearReadAloudHover(readAloudId)}
+          onClick={(event) => {
+            const reading = jumpReadAloudOnClick(readAloudId, messageText, event.nativeEvent);
+            if (reading) {
+              void reading.then(() => {
+                const state = readAloudController.getSnapshot();
+                if (state.id === readAloudId && state.status === "error") {
+                  toastManager.add({
+                    type: "error",
+                    title: gt("Could not read aloud"),
+                    description: state.error,
+                  });
+                }
+              });
+            }
+          }}
+        >
           <AssistantCitationSource
             messageId={row.message.id}
             {...(ctx.threadRef ? { threadRef: ctx.threadRef } : {})}
@@ -84,7 +118,7 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
           </AssistantCitationSource>
         </div>
         {row.message.streaming && (
-          <div className="flex h-4 items-center text-muted-foreground">
+          <div className="flex h-4 items-center text-text-muted">
             <ActivityStatusDot />
           </div>
         )}
@@ -178,7 +212,7 @@ function AssistantForkButton({
         render={
           <Button
             type="button"
-            size="icon-xs"
+            size="icon-sm-pill"
             variant="ghost-muted"
             disabled={busy}
             onClick={() => {
@@ -191,7 +225,7 @@ function AssistantForkButton({
           />
         }
       >
-        <GitForkIcon className="size-3.5" />
+        <GitForkIcon className="size-3.5" strokeWidth={1.75} />
       </TooltipTrigger>
       <TooltipPopup side="top">
         <T>Fork from this response</T>
@@ -240,7 +274,7 @@ function AssistantMessageMeta({
   return (
     <div
       className={cn(
-        "flex items-center gap-1.5 text-xs tabular-nums motion-safe:transition-opacity",
+        "flex items-center gap-1 text-xs text-text-muted tabular-nums motion-safe:transition-opacity",
         alwaysVisible
           ? "opacity-100"
           : "opacity-0 pointer-coarse:opacity-100 [@media(hover:none)]:opacity-100 group-focus-within/assistant:opacity-100 group-hover/assistant:opacity-100",
@@ -255,6 +289,9 @@ function AssistantMessageMeta({
         showCopyButton={showCopyButton}
         streaming={copyStreaming}
       />
+      {!copyStreaming && message.text?.trim() ? (
+        <AssistantReadAloudButton id={`${ctx.routeThreadKey}:${message.id}`} text={message.text} />
+      ) : null}
       {projectedItem?.item.type === "assistant_message" ? (
         <AssistantForkButton projectedItem={projectedItem} />
       ) : null}
@@ -263,7 +300,7 @@ function AssistantMessageMeta({
       ) : null}
       {!message.streaming && (
         <Tooltip>
-          <TooltipTrigger render={<p className="text-muted-foreground text-xs tabular-nums" />}>
+          <TooltipTrigger render={<p className="ps-1 text-text-muted text-xs tabular-nums" />}>
             {formatDayAwareTimestamp(
               message.updatedAt,
               ctx.timestampFormat,
@@ -314,14 +351,14 @@ function AssistantReplyButton({ message, itemId }: { message: ChatMessage; itemI
         render={
           <Button
             type="button"
-            size="icon-xs"
+            size="icon-sm-pill"
             variant="ghost-muted"
             onClick={reply}
             aria-label={gt("Reply to this response")}
           />
         }
       >
-        <ReplyIcon className="size-3.5" />
+        <ReplyIcon className="size-3.5" strokeWidth={1.75} />
       </TooltipTrigger>
       <TooltipPopup side="top">
         <T>Reply to this response</T>
@@ -332,9 +369,56 @@ function AssistantReplyButton({ message, itemId }: { message: ChatMessage; itemI
 
 function AssistantStatusBadge({ status }: { status: string }) {
   return (
-    <span className="rounded-full border border-border/70 px-1.5 py-0.5 font-mono text-3xs text-muted-foreground">
+    <span className="rounded-full border border-hairline bg-subcard px-2 py-0.5 font-mono text-3xs text-text-muted">
       {status}
     </span>
+  );
+}
+
+function AssistantReadAloudButton({ id, text }: { id: string; text: string }) {
+  const gt = useGT();
+  const state = useSyncExternalStore(
+    readAloudController.subscribe,
+    readAloudController.getSnapshot,
+  );
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return null;
+  const action = readAloudButtonAction(state, id);
+  const reading = action !== "read";
+  const label =
+    action === "stop" || action === "cancel"
+      ? gt("Stop reading")
+      : action === "resume"
+        ? gt("Resume reading")
+        : gt("Read aloud");
+  return (
+    <SharedTooltipTrigger
+      render={
+        <Button
+          type="button"
+          size="icon-sm-pill"
+          variant={reading ? "ghost" : "ghost-muted"}
+          aria-label={label}
+          aria-pressed={reading}
+          onClick={() => {
+            void readAloudController
+              .toggle(id, text, DEFAULT_LOCAL_READ_ALOUD_SETTINGS)
+              .then(() => {
+                const next = readAloudController.getSnapshot();
+                if (next.id === id && next.status === "error") {
+                  toastManager.add({
+                    type: "error",
+                    title: gt("Could not read aloud"),
+                    description: next.error,
+                  });
+                }
+              });
+          }}
+        />
+      }
+      label={state.id === id && state.error ? state.error : label}
+    >
+      <Volume2Icon className="size-3.5" strokeWidth={1.75} />
+    </SharedTooltipTrigger>
   );
 }
 

@@ -15,6 +15,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 
@@ -34,7 +35,9 @@ import { inferImageExtension } from "../imageMime.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 
 export const ATTACHMENT_UPLOAD_ROUTE_PREFIX = "/api/attachments/upload";
+export const MAX_CONCURRENT_ATTACHMENT_UPLOADS = 8;
 
+const attachmentUploadSemaphore = Semaphore.makeUnsafe(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
 const PENDING_ATTACHMENT_SWEEP_INTERVAL_MS = 15 * 60_000;
 const lastPendingSweepByDirectory = new Map<string, number>();
 
@@ -181,89 +184,154 @@ export const storeAttachmentUpload = Effect.fn("AttachmentUpload.store")(functio
 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  let receivedBytes = 0;
   const bodyStream = body instanceof Uint8Array ? Stream.make(body) : body;
-  return yield* Effect.gen(function* () {
-    yield* fileSystem.makeDirectory(path.dirname(finalPath), { recursive: true });
-    yield* Stream.run(
-      bodyStream.pipe(
-        Stream.takeWhile((chunk) => {
-          receivedBytes += chunk.byteLength;
-          return receivedBytes <= claims.sizeBytes;
-        }),
-      ),
-      fileSystem.sink(partPath),
-    );
-    if (receivedBytes !== claims.sizeBytes) {
-      return {
-        ok: false,
-        status: 400,
-        detail: `Body was ${receivedBytes} bytes, expected ${claims.sizeBytes}.`,
-      } satisfies StoreAttachmentUploadResult;
-    }
-    // Publishing without replacement keeps an upload and its cached text immutable.
-    const published = yield* fileSystem.link(partPath, finalPath).pipe(
-      Effect.as(true),
-      Effect.catch((error) => {
-        if (error.reason._tag === "AlreadyExists") return Effect.succeed(false);
-        return Effect.tryPromise({
-          try: () => NodeFSP.copyFile(partPath, finalPath, NodeFSP.constants.COPYFILE_EXCL),
-          catch: (cause) =>
-            PlatformError.systemError({
-              _tag:
-                cause instanceof Error && "code" in cause && cause.code === "EEXIST"
-                  ? "AlreadyExists"
-                  : "Unknown",
-              module: "FileSystem",
-              method: "copyFile",
-              pathOrDescriptor: finalPath,
-              cause,
-            }),
-        }).pipe(
-          Effect.as(true),
+  return yield* attachmentUploadSemaphore.withPermits(1)(
+    Effect.gen(function* () {
+      let receivedBytes = 0;
+      let wrotePart = false;
+      return yield* Effect.gen(function* () {
+        const existingStat = yield* fileSystem.stat(finalPath).pipe(
+          Effect.asSome,
           Effect.catchIf(
-            (error) => error.reason._tag === "AlreadyExists",
-            () => Effect.succeed(false),
+            (error) => error.reason._tag === "NotFound",
+            () => Effect.succeedNone,
           ),
         );
-      }),
-    );
-    if (!published) {
-      if (Number((yield* fileSystem.stat(finalPath)).size) !== receivedBytes) {
-        return { ok: false, status: 409, detail: "Attachment already uploaded." };
-      }
-      const hashes = yield* Effect.forEach([partPath, finalPath], (file) =>
-        fileSystem.stream(file).pipe(
-          Stream.runFold(
-            () => NodeCrypto.createHash("sha256"),
-            (hash, chunk) => hash.update(chunk),
+        if (Option.isSome(existingStat)) {
+          if (Number(existingStat.value.size) !== claims.sizeBytes) {
+            return {
+              ok: false,
+              status: 409,
+              detail: "Attachment already uploaded.",
+            } satisfies StoreAttachmentUploadResult;
+          }
+          const incomingHash = NodeCrypto.createHash("sha256");
+          yield* Stream.runForEach(
+            bodyStream.pipe(
+              Stream.takeWhile((chunk) => {
+                receivedBytes += chunk.byteLength;
+                return receivedBytes <= claims.sizeBytes;
+              }),
+            ),
+            (chunk) =>
+              Effect.sync(() => {
+                incomingHash.update(chunk);
+              }),
+          );
+          if (receivedBytes !== claims.sizeBytes) {
+            return {
+              ok: false,
+              status: 400,
+              detail: `Body was ${receivedBytes} bytes, expected ${claims.sizeBytes}.`,
+            } satisfies StoreAttachmentUploadResult;
+          }
+          const existingDigest = yield* fileSystem.stream(finalPath).pipe(
+            Stream.runFold(
+              () => NodeCrypto.createHash("sha256"),
+              (hash, chunk) => hash.update(chunk),
+            ),
+            Effect.map((hash) => hash.digest("hex")),
+          );
+          if (incomingHash.digest("hex") !== existingDigest) {
+            return {
+              ok: false,
+              status: 409,
+              detail: "Attachment already uploaded.",
+            } satisfies StoreAttachmentUploadResult;
+          }
+          const documents = yield* DocumentText.DocumentText;
+          yield* documents.ensure(finalPath);
+          return { ok: true } satisfies StoreAttachmentUploadResult;
+        }
+        yield* fileSystem.makeDirectory(path.dirname(finalPath), { recursive: true });
+        wrotePart = true;
+        yield* Stream.run(
+          bodyStream.pipe(
+            Stream.takeWhile((chunk) => {
+              receivedBytes += chunk.byteLength;
+              return receivedBytes <= claims.sizeBytes;
+            }),
           ),
-          Effect.map((hash) => hash.digest("hex")),
+          fileSystem.sink(partPath),
+        );
+        if (receivedBytes !== claims.sizeBytes) {
+          return {
+            ok: false,
+            status: 400,
+            detail: `Body was ${receivedBytes} bytes, expected ${claims.sizeBytes}.`,
+          } satisfies StoreAttachmentUploadResult;
+        }
+        // Publishing without replacement keeps an upload and its cached text immutable.
+        const published = yield* fileSystem.link(partPath, finalPath).pipe(
+          Effect.as(true),
+          Effect.catch((error) => {
+            if (error.reason._tag === "AlreadyExists") return Effect.succeed(false);
+            return Effect.tryPromise({
+              try: () => NodeFSP.copyFile(partPath, finalPath, NodeFSP.constants.COPYFILE_EXCL),
+              catch: (cause) =>
+                PlatformError.systemError({
+                  _tag:
+                    cause instanceof Error && "code" in cause && cause.code === "EEXIST"
+                      ? "AlreadyExists"
+                      : "Unknown",
+                  module: "FileSystem",
+                  method: "copyFile",
+                  pathOrDescriptor: finalPath,
+                  cause,
+                }),
+            }).pipe(
+              Effect.as(true),
+              Effect.catchIf(
+                (error) => error.reason._tag === "AlreadyExists",
+                () => Effect.succeed(false),
+              ),
+            );
+          }),
+        );
+        if (!published) {
+          if (Number((yield* fileSystem.stat(finalPath)).size) !== receivedBytes) {
+            return { ok: false, status: 409, detail: "Attachment already uploaded." };
+          }
+          const hashes = yield* Effect.forEach([partPath, finalPath], (file) =>
+            fileSystem.stream(file).pipe(
+              Stream.runFold(
+                () => NodeCrypto.createHash("sha256"),
+                (hash, chunk) => hash.update(chunk),
+              ),
+              Effect.map((hash) => hash.digest("hex")),
+            ),
+          );
+          if (hashes[0] !== hashes[1]) {
+            return { ok: false, status: 409, detail: "Attachment already uploaded." };
+          }
+        }
+        const documents = yield* DocumentText.DocumentText;
+        yield* documents.ensure(finalPath);
+        return { ok: true } satisfies StoreAttachmentUploadResult;
+      }).pipe(
+        Effect.catch((cause) =>
+          Effect.logError("Failed to persist attachment upload.", {
+            attachmentId: claims.attachmentId,
+            cause,
+          }).pipe(
+            Effect.as({
+              ok: false,
+              status: 500,
+              detail: "Failed to persist upload.",
+            } satisfies StoreAttachmentUploadResult),
+          ),
+        ),
+        Effect.ensuring(
+          Effect.suspend(() =>
+            wrotePart
+              ? fileSystem
+                  .remove(partPath, { force: true })
+                  .pipe(Effect.orElseSucceed(() => undefined))
+              : Effect.void,
+          ),
         ),
       );
-      if (hashes[0] !== hashes[1]) {
-        return { ok: false, status: 409, detail: "Attachment already uploaded." };
-      }
-    }
-    const documents = yield* DocumentText.DocumentText;
-    yield* documents.ensure(finalPath);
-    return { ok: true } satisfies StoreAttachmentUploadResult;
-  }).pipe(
-    Effect.catch((cause) =>
-      Effect.logError("Failed to persist attachment upload.", {
-        attachmentId: claims.attachmentId,
-        cause,
-      }).pipe(
-        Effect.as({
-          ok: false,
-          status: 500,
-          detail: "Failed to persist upload.",
-        } satisfies StoreAttachmentUploadResult),
-      ),
-    ),
-    Effect.ensuring(
-      fileSystem.remove(partPath, { force: true }).pipe(Effect.orElseSucceed(() => undefined)),
-    ),
+    }),
   );
 });
 

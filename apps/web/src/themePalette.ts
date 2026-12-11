@@ -453,16 +453,16 @@ export function getStandardThemeColors(appearance: ThemeAppearance): ThemeColors
 // palette mobile uses.
 const STANDARD_WEB_PAINTED_COLORS: Record<ThemeAppearance, Partial<ThemeColors>> = {
   light: {
-    canvas: "#faf9f5",
+    canvas: "#ffffff",
     surface: "#ffffff",
     surfaceRaised: "#ffffff",
-    messageSurface: "#efede5",
+    messageSurface: "#f3f2ef",
   },
   dark: {
-    canvas: "#262624",
-    surface: "#30302e",
-    surfaceRaised: "#30302e",
-    messageSurface: "#333337",
+    canvas: "#1c1c1a",
+    surface: "#22221f",
+    surfaceRaised: "#22221f",
+    messageSurface: "#292925",
   },
 };
 
