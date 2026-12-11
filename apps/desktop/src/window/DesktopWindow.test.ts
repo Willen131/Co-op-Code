@@ -1550,8 +1550,8 @@ describe("DesktopWindow", () => {
   );
 
   it.effect.each([
-    { dark: false, background: "#F4F3F0", overlay: "#F4F3F0", symbol: "#1f2937" },
-    { dark: true, background: "#141413", overlay: "#141413", symbol: "#f8fafc" },
+    { dark: false, background: "#F4F3F0", overlay: "#F4F3F0", symbol: "#18181b" },
+    { dark: true, background: "#141413", overlay: "#141413", symbol: "#ecece8" },
   ])(
     "keeps Windows controls on the rendered appearance when the native theme repaints (dark=$dark)",
     (appearance) =>
@@ -1600,22 +1600,22 @@ describe("DesktopWindow", () => {
         ]);
         const renderedOverlay = {
           color: appearance.dark ? "#F4F3F0" : "#141413",
-          height: 40,
-          symbolColor: appearance.dark ? "#1f2937" : "#f8fafc",
+          height: 38,
+          symbolColor: appearance.dark ? "#18181b" : "#ecece8",
         };
         assert.deepEqual(vi.mocked(overlay.window.setTitleBarOverlay).mock.calls, [
           [
             {
               color: appearance.overlay,
-              height: 40,
+              height: 38,
               symbolColor: appearance.symbol,
             },
           ],
           [renderedOverlay],
           [renderedOverlay],
-          [{ color: "#f4f3f0", height: 40, symbolColor: "#000000" }],
-          [{ color: "#141413", height: 40, symbolColor: "#ffffff" }],
-          [{ color: "#141413", height: 40, symbolColor: "#ffffff" }],
+          [{ color: "#f4f3f0", height: 38, symbolColor: "#18181b" }],
+          [{ color: "#141413", height: 38, symbolColor: "#ecece8" }],
+          [{ color: "#141413", height: 38, symbolColor: "#ecece8" }],
         ]);
       }),
   );

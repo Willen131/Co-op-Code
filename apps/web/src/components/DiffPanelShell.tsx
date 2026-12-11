@@ -13,7 +13,7 @@ function getDiffPanelHeaderRowClassName(mode: DiffPanelMode) {
     "flex items-center justify-between gap-2",
     mode === "embedded" ? "px-2" : "px-4",
     shouldUseDragRegion
-      ? "drag-region h-[var(--workspace-topbar-height)] border-b border-hairline bg-canvas wco:pr-(--workspace-native-controls-inset)"
+      ? "not-wco:drag-region h-[var(--workspace-topbar-height)] border-b border-hairline bg-canvas"
       : "flex h-10 min-h-10 shrink-0 items-center border-b border-hairline bg-subcard in-data-[preview-panel-mode=inline]:h-9 in-data-[preview-panel-mode=inline]:min-h-9",
   );
 }

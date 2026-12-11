@@ -25,9 +25,9 @@ export function NoProjectsHero() {
       role="main"
       className="h-dvh min-h-0 overflow-hidden overscroll-y-none"
     >
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-canvas">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-hairline bg-canvas">
         {/* The desktop window only moves where CSS opts in, so keep a titlebar strip. */}
-        {isElectron ? <WorkspacePageHeader electron /> : null}
+        {isElectron ? <WorkspacePageHeader electron className="wco:hidden" /> : null}
         <Empty size="hero" className="flex-1">
           <div className="mx-auto w-full max-w-(--chat-content-max-width) px-6 pt-8 pb-20">
             <EmptyHeader className="max-w-none">
