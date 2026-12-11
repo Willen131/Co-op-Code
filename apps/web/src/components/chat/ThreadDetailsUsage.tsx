@@ -118,14 +118,14 @@ export function ThreadDetailsContext({
     used == null
       ? []
       : [
-          { id: "used", label: gt("Used"), tokens: used, color: "#3b82f6" },
+          { id: "used", label: gt("Used"), tokens: used, color: "var(--emerald-accent)" },
           ...(space.buffer > 0
             ? [
                 {
                   id: "buffer",
                   label: gt("Auto-compaction buffer"),
                   tokens: space.buffer,
-                  color: "#737373",
+                  color: "var(--text-faint)",
                 },
               ]
             : []),
@@ -135,7 +135,7 @@ export function ThreadDetailsContext({
                   id: "free",
                   label: gt("Free space"),
                   tokens: space.free,
-                  color: "rgba(156,163,175,0.16)",
+                  color: "var(--bg-track)",
                 },
               ]
             : []),
@@ -190,20 +190,20 @@ export function ThreadDetailsContext({
           />
         }
       >
-        <div className="flex flex-col gap-2.5 px-2.5 pt-0.5 pb-1 text-xs">
+        <div className="flex flex-col gap-2.5 px-1 pt-0.5 text-xs">
           <div className="flex items-baseline justify-between">
-            <span className="text-sm font-semibold text-foreground">
+            <span className="text-sm font-semibold tabular-nums text-text-primary">
               {used == null || !maxTokens ? "–" : gt("{percent}% used", { percent: usedPct })}
             </span>
-            <span className="text-xs tabular-nums text-muted-foreground">
+            <span className="text-xs tabular-nums text-text-muted">
               {used == null ? "–" : formatTokens(used)} /{" "}
               {maxTokens ? formatTokens(maxTokens) : "–"}
             </span>
           </div>
           <div
             aria-hidden
-            className="w-full overflow-hidden rounded-full bg-muted-foreground/20"
-            style={{ height: 5, background: contextTrack(rows, maxTokens) }}
+            className="h-1.5 w-full overflow-hidden rounded-full bg-track"
+            style={{ background: contextTrack(rows, maxTokens) }}
           />
           <div className="mt-0.5 flex flex-col gap-0.5">
             {rows.map((row) => (
@@ -218,17 +218,14 @@ export function ThreadDetailsContext({
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <span
-                    className="size-2.5 shrink-0"
-                    style={{
-                      borderRadius: 3.5,
-                      backgroundColor: row.color,
-                    }}
+                    className="size-2 shrink-0 rounded-full"
+                    style={{ backgroundColor: row.color }}
                   />
-                  <span className="truncate text-muted-foreground">{row.label}</span>
+                  <span className="truncate text-text-muted">{row.label}</span>
                 </div>
                 <div className="flex shrink-0 items-center gap-3 tabular-nums">
-                  <span className="text-muted-foreground">{formatTokens(row.tokens)}</span>
-                  <span className="w-11 text-right font-medium text-foreground/90">
+                  <span className="text-text-muted">{formatTokens(row.tokens)}</span>
+                  <span className="w-11 text-right font-medium text-text-primary">
                     {formatPct(row.tokens)}
                   </span>
                 </div>
@@ -248,9 +245,9 @@ export function ThreadDetailsContext({
             </span>
           ) : null}
           {lastTurnUsage.length > 0 ? (
-            <div className="grid gap-1 border-t border-border/60 pt-2">
-              <span className="font-medium">{gt("Last turn")}</span>
-              <dl className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-muted-foreground">
+            <div className="grid gap-1 border-t border-hairline pt-2">
+              <span className="font-medium text-text-primary">{gt("Last turn")}</span>
+              <dl className="grid grid-cols-2 gap-x-3 gap-y-0.5 text-text-muted">
                 {lastTurnUsage.map(({ label, tokens }) => (
                   <div key={label} className="flex min-w-0 justify-between gap-1">
                     <dt className="truncate">{label}</dt>
@@ -261,7 +258,7 @@ export function ThreadDetailsContext({
             </div>
           ) : null}
           {compactAt != null && used != null ? (
-            <span className="text-muted-foreground">
+            <span className="tabular-nums text-text-muted">
               {gt("{count} tokens until auto-compaction", {
                 count: formatTokens(Math.max(0, compactAt - used)),
               })}
@@ -271,10 +268,10 @@ export function ThreadDetailsContext({
             {launchSkills && (
               <button
                 type="button"
-                className="inline-flex items-center gap-1.5 rounded-md py-1 text-start hover:text-foreground disabled:opacity-50"
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2 py-1 text-start text-text-secondary transition-colors hover:bg-track hover:text-text-primary disabled:opacity-50"
                 onClick={launchSkills}
               >
-                <BookOpenIcon aria-hidden className="size-3.5 text-muted-foreground" />
+                <BookOpenIcon aria-hidden className="size-3.5 text-text-muted" />
                 {gt("Skills")}
               </button>
             )}
@@ -282,7 +279,7 @@ export function ThreadDetailsContext({
               type="button"
               disabled={!d?.onCompactContext || Boolean(d?.compactDisabled)}
               onClick={() => d?.onCompactContext?.()}
-              className="rounded-md bg-secondary/80 px-2.5 py-1 text-xs font-medium text-secondary-foreground transition-colors hover:bg-secondary active:scale-[0.98] disabled:opacity-40 cursor-pointer"
+              className="cursor-pointer rounded-full bg-track px-2.5 py-1 text-xs font-medium text-text-primary transition-colors hover:bg-track-hover active:scale-98 disabled:opacity-40"
             >
               {gt("Compact thread")}
             </button>
@@ -303,7 +300,7 @@ export function ThreadDetailsContext({
         >
           <ul
             aria-label={gt("Connectors used in this thread")}
-            className="max-h-40 overflow-y-auto px-2.5"
+            className="max-h-40 overflow-y-auto px-1"
           >
             {connectors.map((source) => (
               <li key={source.key} className="flex min-h-8 items-center gap-2 text-sm">
@@ -328,7 +325,7 @@ export function ThreadDetailsContext({
             ) : undefined
           }
         >
-          <div className="flex flex-col gap-0.5 px-1">
+          <div className="flex flex-col gap-0.5">
             {outputs.slice(0, 12).map((file) => (
               <Tooltip key={file.fullPath}>
                 <TooltipTrigger

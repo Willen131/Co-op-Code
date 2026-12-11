@@ -2,15 +2,21 @@
 import * as NodeCrypto from "node:crypto";
 import type { ThreadId } from "@coop-code/contracts";
 import type { HtmlRenderReference } from "@coop-code/shared/htmlRender";
+import { stableStringify } from "@coop-code/shared/relaySigning";
+import { resolveCoopMcpToolId } from "@coop-code/shared/coopMcpToolPresentation";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Predicate from "effect/Predicate";
 import * as Ref from "effect/Ref";
 
 import type { McpProviderSessionConfig } from "./mcpSession.ts";
 
 // Other providers may never consume these references.
 const MAX_KEPT_HTML_RENDERS = 64;
+export const MAX_KEPT_TOOL_RESULTS = 64;
+// Screenshots make kept results large; a thread keeps at most this much until its turn ends.
+export const MAX_KEPT_TOOL_RESULT_BYTES = 32 * 1024 * 1024;
 
 // Antigravity truncates long HTML arguments to a marked tail of at most 8,000 characters.
 const BOUNDED_TEXT_MARKER = "[Earlier output truncated]\n\n";
@@ -26,7 +32,24 @@ interface KeptHtmlRender {
   readonly reference: HtmlRenderReference;
 }
 
+interface KeptToolResult {
+  readonly toolName: string;
+  readonly inputHash: string;
+  readonly outputJson: string;
+  readonly output: Record<string, unknown>;
+}
+
+interface ToolResultState {
+  readonly entries: ReadonlyMap<ThreadId, ReadonlyArray<KeptToolResult>>;
+  readonly epochs: ReadonlyMap<ThreadId, number>;
+}
+
 const hashHtml = (html: string) => NodeCrypto.createHash("sha256").update(html).digest("hex");
+
+const hashToolInput = (input: unknown): string => {
+  const normalized = Predicate.isObject(input) && !Array.isArray(input) ? input : {};
+  return hashHtml(stableStringify(normalized));
+};
 
 export class McpProviderSessions extends Context.Service<
   McpProviderSessions,
@@ -51,6 +74,26 @@ export class McpProviderSessions extends Context.Service<
       input: PageInput,
       reported?: HtmlRenderReference,
     ) => Effect.Effect<HtmlRenderReference | undefined>;
+    readonly toolResultEpoch: (threadId: ThreadId) => Effect.Effect<number>;
+    readonly recordToolResult: (
+      threadId: ThreadId,
+      toolName: string,
+      input: unknown,
+      output: Record<string, unknown>,
+      options?: {
+        readonly providerSessionId?: string | undefined;
+        readonly epoch?: number | undefined;
+      },
+    ) => Effect.Effect<void>;
+    // A reported output consumes only an exact (tool, input, output) match; input-only recovery
+    // consumes a match only when all matching candidates carry the same output.
+    readonly takeToolResult: (
+      threadId: ThreadId,
+      toolName: string,
+      input: unknown,
+      reported?: Record<string, unknown>,
+    ) => Effect.Effect<Record<string, unknown> | undefined>;
+    readonly clearToolResults: (threadId: ThreadId) => Effect.Effect<void>;
   }
 >()("@coop-code/provider-core/server/McpProviderSessions") {}
 
@@ -103,9 +146,65 @@ const matchingPageIndex = (kept: ReadonlyArray<KeptHtmlRender>, input: PageInput
   return matches.length === 1 ? matches[0]! : -1;
 };
 
+const matchingToolResultIndex = (
+  kept: ReadonlyArray<KeptToolResult>,
+  toolName: string,
+  input: unknown,
+  reported?: Record<string, unknown>,
+): number => {
+  const inputHash = hashToolInput(input);
+  if (reported !== undefined) {
+    const reportedJson = stableStringify(reported);
+    return kept.findIndex(
+      (entry) =>
+        entry.toolName === toolName &&
+        entry.inputHash === inputHash &&
+        entry.outputJson === reportedJson,
+    );
+  }
+  const matches = kept.flatMap((entry, index) =>
+    entry.toolName === toolName && entry.inputHash === inputHash ? [index] : [],
+  );
+  if (matches.length === 0) return -1;
+  if (matches.length === 1) return matches[0]!;
+  // Identical outputs are interchangeable; differing outputs stay unclaimed to avoid misattribution.
+  const firstOutput = kept[matches[0]!]!.outputJson;
+  return matches.every((index) => kept[index]!.outputJson === firstOutput) ? matches[0]! : -1;
+};
+
+/**
+ * Drops the oldest results until the thread fits. Every result kept for the same call input goes
+ * with it, so an input-only lookup can never hand the dropped call's sibling output to another call.
+ */
+const withinByteLimit = (kept: ReadonlyArray<KeptToolResult>): ReadonlyArray<KeptToolResult> => {
+  let rest = kept;
+  let bytes = rest.reduce((total, entry) => total + entry.outputJson.length, 0);
+  while (bytes > MAX_KEPT_TOOL_RESULT_BYTES && rest.length > 0) {
+    const oldest = rest[0]!;
+    const dropped = rest.filter(
+      (entry) => entry.toolName === oldest.toolName && entry.inputHash === oldest.inputHash,
+    );
+    rest = rest.filter((entry) => !dropped.includes(entry));
+    bytes -= dropped.reduce((total, entry) => total + entry.outputJson.length, 0);
+  }
+  return rest;
+};
+
+const clearThreadToolResults = (state: ToolResultState, threadId: ThreadId): ToolResultState => {
+  const entries = new Map(state.entries);
+  entries.delete(threadId);
+  const epochs = new Map(state.epochs);
+  epochs.set(threadId, (state.epochs.get(threadId) ?? 0) + 1);
+  return { entries, epochs };
+};
+
 const make = Effect.gen(function* () {
   const sessions = yield* Ref.make(new Map<ThreadId, McpProviderSessionConfig>());
   const htmlRenders = yield* Ref.make(new Map<ThreadId, ReadonlyArray<KeptHtmlRender>>());
+  const toolResultState = yield* Ref.make<ToolResultState>({
+    entries: new Map(),
+    epochs: new Map(),
+  });
   return McpProviderSessions.of({
     set: Effect.fn("McpProviderSessions.set")(function* (config) {
       const current = yield* Ref.get(sessions);
@@ -115,6 +214,9 @@ const make = Effect.gen(function* () {
           next.delete(config.threadId);
           return next;
         });
+        yield* Ref.update(toolResultState, (state) =>
+          clearThreadToolResults(state, config.threadId),
+        );
       }
       yield* Ref.update(sessions, (current) => new Map(current).set(config.threadId, config));
     }),
@@ -133,6 +235,9 @@ const make = Effect.gen(function* () {
             next.delete(threadId);
             return next;
           }),
+        ),
+        Effect.andThen(
+          Ref.update(toolResultState, (state) => clearThreadToolResults(state, threadId)),
         ),
       );
     }),
@@ -182,6 +287,71 @@ const make = Effect.gen(function* () {
         });
       },
     ),
+    toolResultEpoch: Effect.fn("McpProviderSessions.toolResultEpoch")(function (threadId) {
+      return Ref.get(toolResultState).pipe(
+        Effect.map((current) => current.epochs.get(threadId) ?? 0),
+      );
+    }),
+    recordToolResult: Effect.fn("McpProviderSessions.recordToolResult")(
+      function* (threadId, toolName, input, output, options) {
+        const providerSessionId = options?.providerSessionId;
+        const canonicalTool = resolveCoopMcpToolId(toolName) ?? toolName;
+        const entry: KeptToolResult = {
+          toolName: canonicalTool,
+          inputHash: hashToolInput(input),
+          outputJson: stableStringify(output),
+          output,
+        };
+        const expectedEpoch = options?.epoch;
+        if (providerSessionId !== undefined) {
+          const activeSession = (yield* Ref.get(sessions)).get(threadId);
+          // A handler finishing after session replacement must not populate the new session.
+          if (
+            activeSession !== undefined &&
+            activeSession.providerSessionId !== providerSessionId
+          ) {
+            return;
+          }
+        }
+        yield* Ref.update(toolResultState, (state) => {
+          // A handler finishing after its turn closed must not populate the next turn.
+          if (expectedEpoch !== undefined && (state.epochs.get(threadId) ?? 0) !== expectedEpoch) {
+            return state;
+          }
+          const entries = new Map(state.entries);
+          entries.set(
+            threadId,
+            withinByteLimit(
+              [...(entries.get(threadId) ?? []), entry].slice(-MAX_KEPT_TOOL_RESULTS),
+            ),
+          );
+          return { ...state, entries };
+        });
+      },
+    ),
+    takeToolResult: Effect.fn("McpProviderSessions.takeToolResult")(
+      function (threadId, toolName, input, reported) {
+        const canonicalTool = resolveCoopMcpToolId(toolName) ?? toolName;
+        return Ref.modify(toolResultState, (state) => {
+          const kept = state.entries.get(threadId) ?? [];
+          const index = matchingToolResultIndex(kept, canonicalTool, input, reported);
+          if (index === -1) {
+            return [undefined, state];
+          }
+          const rest = kept.filter((_, keptIndex) => keptIndex !== index);
+          const entries = new Map(state.entries);
+          if (rest.length === 0) {
+            entries.delete(threadId);
+          } else {
+            entries.set(threadId, rest);
+          }
+          return [kept[index]!.output, { ...state, entries }];
+        });
+      },
+    ),
+    clearToolResults: Effect.fn("McpProviderSessions.clearToolResults")(function (threadId) {
+      return Ref.update(toolResultState, (state) => clearThreadToolResults(state, threadId));
+    }),
   });
 });
 

@@ -83,15 +83,7 @@ export function ConfirmDialogHost() {
     >
       <AlertDialogPopup>
         <AlertDialogHeader>
-          <AlertDialogTitle>
-            <span
-              className={
-                confirmVariant === "destructive" ? "border-s-2 border-destructive ps-3" : undefined
-              }
-            >
-              {copy.title}
-            </span>
-          </AlertDialogTitle>
+          <AlertDialogTitle>{copy.title}</AlertDialogTitle>
           {copy.description ? (
             <AlertDialogDescription className="whitespace-pre-line">
               {copy.description}
@@ -99,7 +91,7 @@ export function ConfirmDialogHost() {
           ) : null}
         </AlertDialogHeader>
         {state.status !== "idle" && state.choices.length > 0 ? (
-          <div className="mx-6 mb-4 space-y-3 rounded-lg border border-border/70 bg-muted/30 p-3">
+          <div className="mx-6 mb-4 space-y-3 rounded-xl bg-subcard p-3.5">
             {state.choices.map((choice, index) => (
               <div key={choice.label}>
                 <label className="flex items-center gap-2">
@@ -129,15 +121,15 @@ export function ConfirmDialogHost() {
           </div>
         ) : null}
         <AlertDialogFooter>
-          <AlertDialogClose render={<Button variant="outline" />}>
+          <AlertDialogClose render={<Button size="sm-pill" variant="outline" />}>
             <T>Cancel</T>
           </AlertDialogClose>
           {focusConfirm && confirmVariant === "default" ? (
-            <AlertDialogAction onClick={onConfirm}>
+            <AlertDialogAction size="sm-pill" onClick={onConfirm}>
               <T>Confirm</T>
             </AlertDialogAction>
           ) : (
-            <Button variant={confirmVariant} onClick={onConfirm}>
+            <Button size="sm-pill" variant={confirmVariant} onClick={onConfirm}>
               <T>Confirm</T>
             </Button>
           )}

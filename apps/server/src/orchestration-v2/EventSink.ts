@@ -303,17 +303,111 @@ const layerBase: Layer.Layer<
       OrchestrationV2DomainEvent["type"],
       PubSub.PubSub<OrchestrationV2StoredEvent>
     >();
+    const liveEventsByThread = new Map<
+      ThreadId,
+      { readonly pubsub: PubSub.PubSub<OrchestrationV2StoredEvent>; subscribers: number }
+    >();
+    const publishByKey =
+      /* Shares publishLiveEvents's enclosing span; called per event batch. */
+      Effect.fnUntraced(function* <K>(
+        events: ReadonlyArray<OrchestrationV2StoredEvent>,
+        keyOf: (stored: OrchestrationV2StoredEvent) => K,
+        getPubSub: (key: K) => PubSub.PubSub<OrchestrationV2StoredEvent> | undefined,
+      ) {
+        if (events.length === 1) {
+          const first = events[0]!;
+          const pubsub = getPubSub(keyOf(first));
+          if (pubsub !== undefined) {
+            yield* PubSub.publish(pubsub, first);
+          }
+          return;
+        }
+        const firstKey = keyOf(events[0]!);
+        let sameKey = true;
+        for (let i = 1; i < events.length; i += 1) {
+          if (keyOf(events[i]!) !== firstKey) {
+            sameKey = false;
+            break;
+          }
+        }
+        if (sameKey) {
+          const pubsub = getPubSub(firstKey);
+          if (pubsub !== undefined) {
+            yield* PubSub.publishAll(pubsub, events);
+          }
+          return;
+        }
+        const grouped = new Map<
+          PubSub.PubSub<OrchestrationV2StoredEvent>,
+          Array<OrchestrationV2StoredEvent>
+        >();
+        for (const stored of events) {
+          const pubsub = getPubSub(keyOf(stored));
+          if (pubsub === undefined) continue;
+          const bucket = grouped.get(pubsub);
+          if (bucket === undefined) {
+            grouped.set(pubsub, [stored]);
+          } else {
+            bucket.push(stored);
+          }
+        }
+        for (const [pubsub, bucket] of grouped) {
+          yield* PubSub.publishAll(pubsub, bucket);
+        }
+      });
     const publishLiveEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (events: ReadonlyArray<OrchestrationV2StoredEvent>) {
+        if (events.length === 0) return;
         yield* PubSub.publishAll(liveEvents, events);
-        for (const [type, pubsub] of liveEventsByType) {
-          yield* PubSub.publishAll(
-            pubsub,
-            events.filter((stored) => stored.event.type === type),
+        if (liveEventsByType.size > 0) {
+          yield* publishByKey(
+            events,
+            (stored) => stored.event.type,
+            (type) => liveEventsByType.get(type),
+          );
+        }
+        if (liveEventsByThread.size > 0) {
+          yield* publishByKey(
+            events,
+            (stored) => stored.event.threadId,
+            (threadId) => liveEventsByThread.get(threadId)?.pubsub,
           );
         }
       });
+    const getOrCreateTypePubSub =
+      /* Runs once per stream subscription setup; no per-lookup span needed. */
+      Effect.fnUntraced(function* (eventType: OrchestrationV2DomainEvent["type"]) {
+        const existing = liveEventsByType.get(eventType);
+        if (existing !== undefined) return existing;
+        const created = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
+        const current = liveEventsByType.get(eventType) ?? created;
+        liveEventsByType.set(eventType, current);
+        return current;
+      });
+    const subscribeToThreadLiveEvents = (threadId: ThreadId) =>
+      Effect.acquireRelease(
+        Effect.gen(function* () {
+          let entry = liveEventsByThread.get(threadId);
+          if (entry === undefined) {
+            const created = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
+            entry = liveEventsByThread.get(threadId);
+            if (entry === undefined) {
+              entry = { pubsub: created, subscribers: 0 };
+              liveEventsByThread.set(threadId, entry);
+            }
+          }
+          entry.subscribers += 1;
+          return entry;
+        }),
+        (entry) =>
+          Effect.sync(() => {
+            entry.subscribers -= 1;
+            if (entry.subscribers === 0 && liveEventsByThread.get(threadId) === entry) {
+              liveEventsByThread.delete(threadId);
+            }
+          }),
+      ).pipe(Effect.flatMap((entry) => PubSub.subscribe(entry.pubsub)));
     const runOutcomes = makeRunOutcomeRecorder((threadId) =>
       // One payload row; unlike the shell, it still resolves a deleted child thread.
       projectionStore
@@ -1096,20 +1190,15 @@ const layerBase: Layer.Layer<
         }).pipe(Stream.filter(matches));
       return Stream.unwrap(
         Effect.gen(function* () {
-          let pubsub = liveEvents;
-          if (input?.eventType !== undefined) {
-            const existing = liveEventsByType.get(input.eventType);
-            if (existing !== undefined) {
-              pubsub = existing;
-            } else {
-              const created = yield* PubSub.unbounded<OrchestrationV2StoredEvent>();
-              pubsub = liveEventsByType.get(input.eventType) ?? created;
-              liveEventsByType.set(input.eventType, pubsub);
-            }
-          }
+          const subscribe =
+            input?.eventType !== undefined
+              ? PubSub.subscribe(yield* getOrCreateTypePubSub(input.eventType))
+              : input?.threadId !== undefined
+                ? subscribeToThreadLiveEvents(input.threadId)
+                : PubSub.subscribe(liveEvents);
           if (input?.bounded === true) {
             return replayAndBufferProjectedLiveEvents({
-              subscribe: PubSub.subscribe(pubsub),
+              subscribe,
               latestSequence: eventStore.latestSequence(),
               afterSequence,
               filter: matches,
@@ -1117,7 +1206,7 @@ const layerBase: Layer.Layer<
               project: projectStoredEventForWire,
             });
           }
-          const subscription = yield* PubSub.subscribe(pubsub);
+          const subscription = yield* subscribe;
           const highWater = yield* eventStore.latestSequence();
           const live = Stream.fromSubscription(subscription).pipe(
             Stream.filter((stored) => stored.sequence > Math.max(highWater, afterSequence)),

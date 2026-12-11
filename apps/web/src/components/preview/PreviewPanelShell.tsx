@@ -161,16 +161,17 @@ function PreviewPanelShellFrame(
       onMouseDown={props.onMouseDown}
       onMouseUp={props.onMouseUp}
       className={cn(
-        "relative flex h-full min-h-0 min-w-0 max-w-full flex-col self-stretch bg-background",
+        "relative flex h-full min-h-0 min-w-0 max-w-full flex-col self-stretch",
         isInline
           ? maximized
-            ? // Maximizing meets the sidebar border or window edge; omit the duplicate border.
-              "flex-1"
-            : "shrink-0 border-l border-border"
-          : "w-full",
+            ? "flex-1 bg-transparent"
+            : cn("shrink-0 bg-transparent", open ? "pl-2" : "pl-0")
+          : "w-full bg-canvas",
         collapsible &&
-          "[[data-panel-animations=true]_&]:transition-[width] [[data-panel-animations=true]_&]:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:ease-out",
-        collapsible && open && "[[data-panel-animations=true]_&]:starting:w-0!",
+          "[[data-panel-animations=true]_&]:transition-[width,padding-left] [[data-panel-animations=true]_&]:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:ease-out",
+        collapsible &&
+          open &&
+          "[[data-panel-animations=true]_&]:starting:w-0! [[data-panel-animations=true]_&]:starting:pl-0!",
         collapsible && !open && "pointer-events-none",
       )}
       style={
@@ -189,13 +190,18 @@ function PreviewPanelShellFrame(
       data-preview-panel-mode={props.mode}
       data-preview-panel-maximized={maximized ? "true" : "false"}
     >
-      {isInline && !maximized ? <RightPanelResizeHandle handlers={handlers} /> : null}
+      {isInline && !maximized && open ? <RightPanelResizeHandle handlers={handlers} /> : null}
       {/* Content stays pinned to the right edge, so closing uncovers the chat
           instead of sliding the tab bar under the title bar controls. */}
       <div
         className={cn(
           "h-full min-h-0 w-full",
-          collapsible && "overflow-clip",
+          isInline &&
+            cn(
+              "overflow-hidden rounded-2xl bg-canvas",
+              !collapsible || open ? "border border-hairline" : "border-0",
+            ),
+          !isInline && collapsible && "overflow-clip",
           collapsible && !maximized && "flex justify-end",
         )}
       >
@@ -206,7 +212,7 @@ function PreviewPanelShellFrame(
           )}
           style={
             collapsible && !maximized
-              ? { width: `calc(var(${RESIZABLE_WIDTH_PROPERTY}) - 1px)` }
+              ? { width: `calc(var(${RESIZABLE_WIDTH_PROPERTY}) - 10px)` }
               : undefined
           }
         >

@@ -31,6 +31,23 @@ import { UsageMonitorProviders } from "./UsageMonitorProviders.ts";
 type ProviderId = UsageSnapshot["provider"];
 type Snapshot = { readonly configKey: string; readonly snapshot: UsageSnapshot };
 
+/** Keeps the last good reading for the same provider config when a refresh fails transiently. */
+function keepLastGoodReading(
+  previous: Snapshot | undefined,
+  next: UsageSnapshot,
+  configKey: string,
+): UsageSnapshot {
+  if (
+    next.status === "unavailable" &&
+    previous !== undefined &&
+    previous.configKey === configKey &&
+    previous.snapshot.status === "ok"
+  ) {
+    return previous.snapshot;
+  }
+  return next;
+}
+
 export class UsageMonitor extends Context.Service<
   UsageMonitor,
   {
@@ -162,12 +179,13 @@ export const make = Effect.gen(function* () {
           checkedAt: DateTime.formatIso(yield* DateTime.now),
           ...data,
         };
-        yield* SubscriptionRef.update(cache, (entries) =>
-          new Map(entries).set(provider, {
-            snapshot,
+        yield* SubscriptionRef.update(cache, (entries) => {
+          const kept = keepLastGoodReading(entries.get(provider), snapshot, selection.configKey);
+          return new Map(entries).set(provider, {
+            snapshot: kept,
             configKey: selection.configKey,
-          }),
-        );
+          });
+        });
       }
     },
     (effect) => lock.withPermits(1)(effect),

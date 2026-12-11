@@ -26,6 +26,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import { replayAndBufferProjectedLiveEvents } from "../orchestration-v2/LiveStreamBudget.ts";
+import { makeShellChangeLog, type ShellChanges } from "../orchestration-v2/ShellChangeLog.ts";
 
 import {
   toPersistenceDecodeError,
@@ -131,6 +132,9 @@ export class OrchestrationEventStore extends Context.Service<
       readonly skipUnknownEventTypes?: boolean;
     }) => Stream.Stream<ShellEventHeader, OrchestrationEventStoreError>;
 
+    /** Bounded in-memory index of recent changed aggregates for O(1) long-gap shell resume. */
+    readonly shellChangesAfter: (afterSequence: number) => Effect.Effect<ShellChanges | undefined>;
+
     /** Publish only after the surrounding event/projection transaction commits. */
     readonly publishCommitted: (
       events: ReadonlyArray<ApplicationStoredEvent>,
@@ -205,8 +209,21 @@ interface ApplicationEventRow {
 const decodeV2EventJson = Schema.decodeUnknownEffect(OrchestrationV2DomainEventJson);
 const encodeV2EventJson = Schema.encodeEffect(OrchestrationV2DomainEventJson);
 const decodeV2StoredEvent = Schema.decodeUnknownEffect(OrchestrationV2StoredEvent);
+// decodeV2EventJson already validated the event; decoding it again here is the hot cost in replay.
+const decodeV2StoredEventHeader = Schema.decodeUnknownEffect(
+  OrchestrationV2StoredEvent.mapFields(({ event: _event, ...fields }) => fields),
+);
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+// Same result as decodeJson; only malformed input pays for the schema's error.
+const parseJson = (json: string) => {
+  if (typeof json !== "string") return decodeJson(json);
+  try {
+    return Effect.succeed<unknown>(JSON.parse(json));
+  } catch {
+    return decodeJson(json);
+  }
+};
 
 function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, unknown> {
   return {
@@ -222,8 +239,8 @@ function metadataForV2Event(event: OrchestrationV2DomainEvent): Record<string, u
 
 // Per-row replay decoders stay untraced to avoid allocating a span per event row.
 const rowToV2StoredEvent = Effect.fnUntraced(function* (row: ApplicationEventRow) {
-  const payload = yield* decodeJson(row.payload_json);
-  const metadata = yield* decodeJson(row.metadata_json);
+  const payload = yield* parseJson(row.payload_json);
+  const metadata = yield* parseJson(row.metadata_json);
   const values =
     typeof metadata === "object" && metadata !== null ? (metadata as Record<string, unknown>) : {};
   const event = yield* decodeV2EventJson({
@@ -240,11 +257,11 @@ const rowToV2StoredEvent = Effect.fnUntraced(function* (row: ApplicationEventRow
       : { providerInstanceId: values.providerInstanceId }),
     ...(values.rawEventId === undefined ? {} : { rawEventId: values.rawEventId }),
   });
-  return yield* decodeV2StoredEvent({
+  const { sequence, commandId } = yield* decodeV2StoredEventHeader({
     sequence: row.sequence,
     commandId: row.command_id,
-    event,
   });
+  return { sequence, commandId, event };
 });
 
 const rowToProjectEvent = Effect.fnUntraced(function* (row: ApplicationEventRow) {
@@ -258,8 +275,8 @@ const rowToProjectEvent = Effect.fnUntraced(function* (row: ApplicationEventRow)
     commandId: row.command_id,
     causationEventId: row.causation_event_id,
     correlationId: row.correlation_id,
-    payload: yield* decodeJson(row.payload_json),
-    metadata: yield* decodeJson(row.metadata_json),
+    payload: yield* parseJson(row.payload_json),
+    metadata: yield* parseJson(row.metadata_json),
   });
 });
 
@@ -316,6 +333,7 @@ function toPersistenceSqlOrDecodeError(sqlOperation: string, decodeOperation: st
 const makeEventStore = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const committedEvents = yield* PubSub.unbounded<ApplicationStoredEvent>();
+  const shellChanges = makeShellChangeLog();
   const promptHints = new Map<string, number>();
   const restoredPayloadJson = sql`CASE
     WHEN orchestration_events.event_type IN ('subagent.updated', 'turn-item.updated')
@@ -875,7 +893,14 @@ const makeEventStore = Effect.gen(function* () {
     prunedThroughSequence,
     readApplicationEvents: catchUpApplicationEvents,
     readShellEventHeaders,
-    publishCommitted: (events) => PubSub.publishAll(committedEvents, events).pipe(Effect.asVoid),
+    shellChangesAfter: (afterSequence) =>
+      Effect.sync(() => shellChanges.changesAfter(afterSequence)),
+    // Record first, so no cursor a live subscriber reaches is past the log's head.
+    publishCommitted: (events) =>
+      Effect.sync(() => shellChanges.record(events)).pipe(
+        Effect.andThen(PubSub.publishAll(committedEvents, events)),
+        Effect.asVoid,
+      ),
     streamApplicationEvents,
     streamProjectedApplicationEvents,
   } satisfies OrchestrationEventStore["Service"];

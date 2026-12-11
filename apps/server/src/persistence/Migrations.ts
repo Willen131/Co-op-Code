@@ -114,6 +114,7 @@ import Migration0103 from "./Migrations/103_DeletedThreadIds.ts";
 import Migration0104 from "./Migrations/104_ThreadCleanupOwnership.ts";
 import Migration0105 from "./Migrations/105_MaintenanceIndexes.ts";
 import Migration0106 from "./Migrations/106_ScheduledTaskSilentChecks.ts";
+import Migration0107 from "./Migrations/107_StripStoredToolOutputImageBytes.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -223,6 +224,7 @@ const migrationEntries = [
   [104, "ThreadCleanupOwnership", Migration0104],
   [105, "MaintenanceIndexes", Migration0105],
   [106, "ScheduledTaskSilentChecks", Migration0106],
+  [107, "StripStoredToolOutputImageBytes", Migration0107],
 ] as const;
 
 export const migrationManifest = migrationEntries.map(([id, name]) => [id, name] as const);

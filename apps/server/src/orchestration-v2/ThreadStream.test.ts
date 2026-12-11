@@ -2,17 +2,23 @@ import {
   ContextHandoffId,
   ContextTransferId,
   EventId,
+  MessageId,
+  NodeId,
   OrchestrationV2ThreadStreamItem,
+  PlanId,
   ProviderThreadId,
   RunId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2PlanArtifact,
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2ThreadStreamItem as ThreadStreamItem,
   type OrchestrationV2TurnItem,
 } from "@coop-code/contracts";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 import { boundedSnapshotProjection } from "@coop-code/shared/orchestrationV2BoundedSnapshot";
@@ -21,6 +27,7 @@ import {
   buildBoundedThreadStreamSnapshot,
   decideThreadResume,
   isThreadReplayRawPayloadSafe,
+  makeLiveTextDeltaBatchEncoder,
   threadReplayEncodedBytes,
   THREAD_RESUME_MAX_RAW_PAYLOAD_BYTES,
   THREAD_RESUME_MAX_REPLAY_ENCODED_BYTES,
@@ -307,5 +314,261 @@ describe("compact bounded snapshots", () => {
       throw new Error("Expected snapshots");
     }
     expect(boundedSnapshotProjection(decodedCompact)).toEqual(decodedFull.projection);
+  });
+});
+
+describe("makeLiveTextDeltaBatchEncoder", () => {
+  const RUN_ID = RunId.make("run-delta-test");
+  const NODE_ID = NodeId.make("node-delta-test");
+  const MESSAGE_ID = MessageId.make("msg-delta-test");
+  const REPLY_ITEM_ID = TurnItemId.make("item-reply-delta-test");
+  const atMs = (offsetMs: number) => DateTime.makeUnsafe(DateTime.toEpochMillis(NOW) + offsetMs);
+
+  const makeMessage = (
+    text: string,
+    options: { readonly streaming?: boolean; readonly updatedAt?: DateTime.Utc } = {},
+  ): OrchestrationV2ConversationMessage => ({
+    id: MESSAGE_ID,
+    threadId: THREAD_ID,
+    runId: RUN_ID,
+    nodeId: NODE_ID,
+    role: "assistant",
+    text,
+    attachments: [],
+    streaming: options.streaming ?? true,
+    createdBy: "agent",
+    creationSource: "provider",
+    createdAt: NOW,
+    updatedAt: options.updatedAt ?? NOW,
+  });
+
+  const makeReplyItem = (
+    text: string,
+    options: {
+      readonly streaming?: boolean;
+      readonly status?: OrchestrationV2TurnItem["status"];
+      readonly updatedAt?: DateTime.Utc;
+      readonly completedAt?: DateTime.Utc | null;
+      readonly textOmitted?: true;
+    } = {},
+  ): OrchestrationV2TurnItem => ({
+    id: REPLY_ITEM_ID,
+    type: "assistant_message",
+    threadId: THREAD_ID,
+    runId: RUN_ID,
+    nodeId: NODE_ID,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 3,
+    status: options.status ?? "running",
+    title: null,
+    startedAt: NOW,
+    completedAt: options.completedAt ?? null,
+    updatedAt: options.updatedAt ?? NOW,
+    messageId: MESSAGE_ID,
+    text,
+    streaming: options.streaming ?? true,
+    ...(options.textOmitted === true ? { textOmitted: true as const } : {}),
+  });
+
+  const eventItem = (
+    sequence: number,
+    event: Extract<ThreadStreamItem, { readonly kind: "event" }>["event"],
+  ): Extract<ThreadStreamItem, { readonly kind: "event" }> => ({
+    kind: "event",
+    sequence,
+    event,
+  });
+
+  it("seeds streaming state from compact snapshots and falls back on non-append edits", () => {
+    const encoder = makeLiveTextDeltaBatchEncoder();
+    const base = timelineProjection(0);
+    const snapshot: Extract<ThreadStreamItem, { readonly kind: "snapshot" }> = {
+      kind: "snapshot",
+      snapshotSequence: 10,
+      turnItemsOmitLocalVisible: true,
+      projection: {
+        ...base,
+        messages: [makeMessage("Start")],
+        turnItems: [],
+        visibleTurnItems: [
+          {
+            position: 0,
+            visibility: "local",
+            sourceThreadId: THREAD_ID,
+            sourceItemId: REPLY_ITEM_ID,
+            item: makeReplyItem("", { textOmitted: true }),
+          },
+        ],
+      },
+    };
+    const t1 = atMs(100);
+    const batch1 = encoder([
+      snapshot,
+      eventItem(11, {
+        id: EventId.make("s1"),
+        type: "message.updated",
+        threadId: THREAD_ID,
+        occurredAt: t1,
+        payload: makeMessage("Start+more", { updatedAt: t1 }),
+      }),
+      eventItem(12, {
+        id: EventId.make("s2"),
+        type: "turn-item.updated",
+        threadId: THREAD_ID,
+        occurredAt: t1,
+        payload: makeReplyItem("Start+more", { updatedAt: t1 }),
+      }),
+    ]);
+    expect(batch1).toHaveLength(2);
+    expect(batch1[1]).toEqual({
+      kind: "text-delta",
+      sequence: 12,
+      target: "message",
+      id: MESSAGE_ID,
+      mirrorItemId: REPLY_ITEM_ID,
+      offset: 5,
+      chunk: "+more",
+      occurredAt: t1,
+    });
+
+    const batch2 = encoder([
+      eventItem(13, {
+        id: EventId.make("s3"),
+        type: "message.updated",
+        threadId: THREAD_ID,
+        occurredAt: t1,
+        payload: makeMessage("Rewritten", { updatedAt: t1 }),
+      }),
+    ]);
+    expect(batch2[0]?.kind).toBe("event");
+  });
+
+  it("emits deltas for turn items and plans, and falls back on non-append or metadata edits", () => {
+    const encoder = makeLiveTextDeltaBatchEncoder();
+    const reasoningId = TurnItemId.make("item-reasoning-delta");
+    const planId = PlanId.make("plan-delta");
+    const t1 = atMs(100);
+    const t2 = atMs(200);
+    const makeReasoning = (
+      text: string,
+      overrides: Partial<Extract<OrchestrationV2TurnItem, { readonly type: "reasoning" }>> = {},
+    ): Extract<OrchestrationV2TurnItem, { readonly type: "reasoning" }> => ({
+      id: reasoningId,
+      type: "reasoning",
+      threadId: THREAD_ID,
+      runId: RUN_ID,
+      nodeId: NODE_ID,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "running",
+      title: null,
+      startedAt: NOW,
+      completedAt: null,
+      updatedAt: NOW,
+      text,
+      streaming: true,
+      ...overrides,
+    });
+    const makePlan = (
+      markdown: string,
+      overrides: Partial<
+        Extract<OrchestrationV2PlanArtifact, { readonly kind: "proposed_plan" }>
+      > = {},
+    ): Extract<OrchestrationV2PlanArtifact, { readonly kind: "proposed_plan" }> => ({
+      id: planId,
+      threadId: THREAD_ID,
+      runId: RUN_ID,
+      nodeId: NODE_ID,
+      kind: "proposed_plan",
+      status: "draft",
+      markdown,
+      ...overrides,
+    });
+
+    const seeded = encoder([
+      eventItem(1, {
+        id: EventId.make("r1"),
+        type: "turn-item.updated",
+        threadId: THREAD_ID,
+        occurredAt: NOW,
+        payload: makeReasoning("Step 1"),
+      }),
+      eventItem(2, {
+        id: EventId.make("p1"),
+        type: "plan.updated",
+        threadId: THREAD_ID,
+        occurredAt: NOW,
+        payload: makePlan("# Plan"),
+      }),
+    ]);
+    expect(seeded.map((item) => item.kind)).toEqual(["event", "event"]);
+
+    const appended = encoder([
+      eventItem(3, {
+        id: EventId.make("r2"),
+        type: "turn-item.updated",
+        threadId: THREAD_ID,
+        occurredAt: t1,
+        payload: makeReasoning("Step 1 -> 2", { updatedAt: t1 }),
+      }),
+      eventItem(4, {
+        id: EventId.make("p2"),
+        type: "plan.updated",
+        threadId: THREAD_ID,
+        occurredAt: t1,
+        payload: makePlan("# Plan\n- A"),
+      }),
+    ]);
+    expect(appended).toEqual([
+      {
+        kind: "text-delta",
+        sequence: 3,
+        target: "turn-item",
+        id: reasoningId,
+        offset: 6,
+        chunk: " -> 2",
+        occurredAt: t1,
+      },
+      {
+        kind: "text-delta",
+        sequence: 4,
+        target: "plan",
+        id: planId,
+        offset: 6,
+        chunk: "\n- A",
+        occurredAt: t1,
+      },
+    ]);
+
+    const fallbacks = encoder([
+      eventItem(5, {
+        id: EventId.make("r3"),
+        type: "turn-item.updated",
+        threadId: THREAD_ID,
+        occurredAt: t2,
+        payload: makeReasoning("Step 1 -> 2 -> 3", { title: "Thinking", updatedAt: t2 }),
+      }),
+      eventItem(6, {
+        id: EventId.make("p3"),
+        type: "plan.updated",
+        threadId: THREAD_ID,
+        occurredAt: t2,
+        payload: makePlan("# Rewritten"),
+      }),
+      eventItem(7, {
+        id: EventId.make("p4"),
+        type: "plan.updated",
+        threadId: THREAD_ID,
+        occurredAt: t2,
+        payload: makePlan("# Rewritten\n- B", { detailInTurnItem: true }),
+      }),
+    ]);
+    expect(fallbacks.map((item) => item.kind)).toEqual(["event", "event", "event"]);
   });
 });

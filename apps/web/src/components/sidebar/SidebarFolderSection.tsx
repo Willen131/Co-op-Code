@@ -129,8 +129,8 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
   );
 
   return (
-    <div data-sidebar-folder={folder.id} className="mt-3.5 first:mt-0">
-      <div className="group/folder-header relative flex items-center">
+    <div data-sidebar-folder={folder.id} className="mt-3 first:mt-0">
+      <div className="group/folder-header relative flex items-center pe-1">
         <button
           type="button"
           data-sidebar-row={rowId}
@@ -146,13 +146,13 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
               contextMenuSourceOf(event),
             );
           }}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 rounded-md px-1.5 py-1.5 text-left font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-left font-medium transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <span className="truncate">{folder.name}</span>
           <ChevronDownIcon
             aria-hidden="true"
             className={cn(
-              "size-[13px] shrink-0 transition-transform duration-150",
+              "size-3.5 shrink-0 transition-transform duration-150",
               expanded ? "rotate-0" : "-rotate-90",
             )}
           />
@@ -160,7 +160,7 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
             <span
               aria-hidden="true"
               data-sidebar-folder-dot=""
-              className="size-1.5 shrink-0 rounded-full"
+              className="size-1.5 shrink-0 rounded-full bg-emerald-accent"
             />
           ) : null}
         </button>
@@ -169,37 +169,37 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
           data-sidebar-folder-add=""
           aria-label={gt("New thread in {project}", { project: folder.name })}
           onClick={() => onNewThreadInFolder(folder)}
-          className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md opacity-0 transition-opacity duration-150 outline-none group-hover/folder-header:opacity-100 group-focus-within/folder-header:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full opacity-0 transition-opacity duration-150 outline-none group-hover/folder-header:opacity-100 group-focus-within/folder-header:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
         >
           <PlusIcon aria-hidden="true" className="size-3.5" />
         </button>
       </div>
       {expanded ? (
-        <div className="mt-0.5 flex flex-col gap-0.5">
+        <div className="mt-0.5 flex flex-col gap-0.5 ps-2">
           {visibleActiveThreads.map(renderThreadRow)}
           {remainingActiveCount > 0 ? (
             <button
               type="button"
               data-sidebar-folder-more=""
               onClick={() => setShowAllActive(true)}
-              className="mt-0.5 w-full cursor-pointer rounded-md px-2 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              className="mx-1 mt-0.5 cursor-pointer rounded-xl px-2.5 py-1.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               {gt("Show {count} more", { count: remainingActiveCount })}
             </button>
           ) : null}
           {folder.archivedThreads.length > 0 ? (
-            <div className="mt-1">
+            <div className="mt-1.5 flex flex-col">
               <button
                 type="button"
                 data-sidebar-folder-archived-trigger=""
                 aria-expanded={archivedExpanded}
                 onClick={() => onToggleArchived(folder.id)}
-                className="flex w-full cursor-pointer items-center gap-1 rounded-md px-1.5 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                className="mx-1 flex cursor-pointer items-center gap-1.5 rounded-xl px-2 py-1.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
                 <ChevronRightIcon
                   aria-hidden="true"
                   className={cn(
-                    "size-[12.5px] shrink-0 transition-transform duration-150",
+                    "size-3 shrink-0 transition-transform duration-150",
                     archivedExpanded ? "rotate-90" : "rotate-0",
                   )}
                 />
@@ -208,7 +208,7 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
               {archivedExpanded ? (
                 <div
                   data-sidebar-folder-archived-list=""
-                  className="mt-0.5 ml-2.5 flex flex-col gap-0.5 pl-2"
+                  className="mt-0.5 flex flex-col gap-0.5 ps-2"
                 >
                   {visibleArchivedThreads.map(renderThreadRow)}
                   {remainingArchivedCount > 0 ? (
@@ -216,7 +216,7 @@ export const SidebarFolderSection = memo(function SidebarFolderSection({
                       type="button"
                       data-sidebar-folder-more=""
                       onClick={() => setArchivedPages(nextArchivedPages)}
-                      className="mt-0.5 w-full cursor-pointer rounded-md px-2 py-1 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      className="mx-1 mt-0.5 cursor-pointer rounded-xl px-2.5 py-1.5 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                     >
                       {gt("Show {count} more", { count: remainingArchivedCount })}
                     </button>

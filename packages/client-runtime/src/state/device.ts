@@ -68,12 +68,6 @@ export function createDeviceEnvironmentAtoms<R, E>(
       scheduler,
       concurrency,
     }),
-    shutdown: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:device:shutdown",
-      tag: WS_METHODS.deviceShutdown,
-      scheduler,
-      concurrency,
-    }),
     detail: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:device:detail",
       tag: WS_METHODS.deviceDetail,

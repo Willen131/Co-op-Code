@@ -95,6 +95,15 @@ function makeFakeBrowserWindow(id = 1) {
   const webContents = {
     id,
     mainFrame: { url: "coop-code-dev://app/" },
+    session: {
+      setPermissionRequestHandler: vi.fn(),
+      availableSpellCheckerLanguages: ["en-GB", "en-US"],
+      getSpellCheckerLanguages: vi.fn(() => ["en-US"]),
+      setSpellCheckerLanguages: vi.fn(),
+      webRequest: {
+        onBeforeSendHeaders: vi.fn(),
+      },
+    },
     executeJavaScript: vi.fn(async () => false),
     copyImageAt: vi.fn(),
     focus: vi.fn(),
@@ -130,7 +139,9 @@ function makeFakeBrowserWindow(id = 1) {
 
   const window = {
     close: vi.fn(),
+    destroy: vi.fn(),
     focus: vi.fn(),
+    getBackgroundColor: vi.fn(() => "#111111"),
     getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
     setBounds: vi.fn(),
     getNormalBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
@@ -162,6 +173,7 @@ function makeFakeBrowserWindow(id = 1) {
 
   return {
     window: window as unknown as Electron.BrowserWindow,
+    destroy: window.destroy,
     focusContents: webContents.focus,
     getBounds: window.getBounds,
     getNormalBounds: window.getNormalBounds,
@@ -181,6 +193,7 @@ function makeFakeBrowserWindow(id = 1) {
     setZoomLevel: webContents.setZoomLevel,
     setWindowButtonPosition: window.setWindowButtonPosition,
     setBackgroundThrottling: webContents.setBackgroundThrottling,
+    setWindowOpenHandler: webContents.setWindowOpenHandler,
     setAutoHideCursor: window.setAutoHideCursor,
     setFullScreen: window.setFullScreen,
     setOpacity: window.setOpacity,
@@ -196,6 +209,7 @@ const layerDesktopClientSettings = Layer.mock(DesktopClientSettings.DesktopClien
 
 const layerElectronApp = Layer.mock(ElectronApp.ElectronApp)({
   quit: Effect.void,
+  preferredSystemLanguages: Effect.succeed(["en-US"]),
 });
 
 const layerDesktopAssets = Layer.succeed(DesktopAssets.DesktopAssets, {
@@ -313,6 +327,7 @@ function layerTest(input: {
     setWslBackendEnabled: () => Effect.die("unexpected WSL backend toggle"),
     setWslDistro: () => Effect.die("unexpected WSL distro change"),
     setWslOnly: () => Effect.die("unexpected WSL-only toggle"),
+    setCustomFrontend: () => Effect.die("unexpected custom frontend change"),
     setLocalEnvironmentEnabled: () => Effect.die("unexpected local environment toggle"),
     applyWslWindowsFallback: Effect.die("unexpected WSL Windows fallback"),
     applyWslWindowsFallbackInMemory: Effect.die("unexpected WSL Windows fallback"),
@@ -1535,8 +1550,8 @@ describe("DesktopWindow", () => {
   );
 
   it.effect.each([
-    { dark: false, background: "#faf9f5", overlay: "#faf9f5", symbol: "#1f2937" },
-    { dark: true, background: "#262624", overlay: "#262624", symbol: "#f8fafc" },
+    { dark: false, background: "#F4F3F0", overlay: "#F4F3F0", symbol: "#1f2937" },
+    { dark: true, background: "#141413", overlay: "#141413", symbol: "#f8fafc" },
   ])(
     "keeps Windows controls on the rendered appearance when the native theme repaints (dark=$dark)",
     (appearance) =>
@@ -1563,9 +1578,9 @@ describe("DesktopWindow", () => {
           yield* desktopWindow.syncAppearance;
           yield* desktopWindow.setWindowControlsAppearance(appearance.dark ? "light" : "dark");
           yield* desktopWindow.syncAppearance;
-          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#ffffff" });
-          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#ffffff" });
-          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#191d20" });
+          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#f4f3f0" });
+          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#f4f3f0" });
+          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#141413" });
           yield* desktopWindow.syncAppearance;
         }).pipe(Effect.provide(layer));
 
@@ -1577,14 +1592,14 @@ describe("DesktopWindow", () => {
         assert.lengthOf(vi.mocked(framed.window.setTitleBarOverlay).mock.calls, 0);
         assert.deepEqual(vi.mocked(overlay.window.setBackgroundColor).mock.calls, [
           [appearance.background],
-          [appearance.dark ? "#faf9f5" : "#262624"],
-          [appearance.dark ? "#faf9f5" : "#262624"],
-          ["#ffffff"],
-          ["#191d20"],
-          ["#191d20"],
+          [appearance.dark ? "#F4F3F0" : "#141413"],
+          [appearance.dark ? "#F4F3F0" : "#141413"],
+          ["#f4f3f0"],
+          ["#141413"],
+          ["#141413"],
         ]);
         const renderedOverlay = {
-          color: appearance.dark ? "#faf9f5" : "#262624",
+          color: appearance.dark ? "#F4F3F0" : "#141413",
           height: 40,
           symbolColor: appearance.dark ? "#1f2937" : "#f8fafc",
         };
@@ -1598,9 +1613,9 @@ describe("DesktopWindow", () => {
           ],
           [renderedOverlay],
           [renderedOverlay],
-          [{ color: "#ffffff", height: 40, symbolColor: "#000000" }],
-          [{ color: "#191d20", height: 40, symbolColor: "#ffffff" }],
-          [{ color: "#191d20", height: 40, symbolColor: "#ffffff" }],
+          [{ color: "#f4f3f0", height: 40, symbolColor: "#000000" }],
+          [{ color: "#141413", height: 40, symbolColor: "#ffffff" }],
+          [{ color: "#141413", height: 40, symbolColor: "#ffffff" }],
         ]);
       }),
   );
@@ -2036,6 +2051,81 @@ describe("DesktopWindow", () => {
         assert.equal(yield* Ref.get(createCount), 1);
         assert.equal(fakeWindow.send.mock.calls.length, 0);
         assert.equal(onReveal.mock.calls.length, 0);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("manages threadPopouts zoom, throttling hold, and cleanup on main navigation", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const popoutOne = makeFakeBrowserWindow(10);
+      const popoutTwo = makeFakeBrowserWindow(11);
+      const createCount = yield* Ref.make(0);
+      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+      const revealed: Array<Electron.BrowserWindow> = [];
+      const layer = layerTest({
+        window: fakeWindow.window,
+        createCount,
+        mainWindow,
+        onReveal: (win) => {
+          revealed.push(win);
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.ensureMain;
+        yield* desktopWindow.zoomMain("in");
+        fakeWindow.setBackgroundThrottling.mockClear();
+
+        // Only explicitly allowed about:blank pop-outs are permitted.
+        const openHandler = fakeWindow.setWindowOpenHandler.mock.calls[0]?.[0] as (
+          details: Electron.HandlerDetails,
+        ) => Electron.WindowOpenHandlerResponse;
+        assert.equal(
+          openHandler({ url: "about:blank", frameName: "thread:1" } as Electron.HandlerDetails)
+            .action,
+          "deny",
+        );
+        yield* desktopWindow.allowThreadPopout!("thread:1");
+        assert.equal(
+          openHandler({ url: "about:blank", frameName: "thread:1" } as Electron.HandlerDetails)
+            .action,
+          "allow",
+        );
+        // One-shot allowance is consumed on open.
+        assert.equal(
+          openHandler({ url: "about:blank", frameName: "thread:1" } as Electron.HandlerDetails)
+            .action,
+          "deny",
+        );
+
+        const onDidCreate = fakeWindow.webContentsListeners.get("did-create-window");
+        assert.isDefined(onDidCreate);
+        onDidCreate!(popoutOne.window, { frameName: "thread:1" });
+        onDidCreate!(popoutTwo.window, { frameName: "thread:2" });
+
+        assert.deepEqual(fakeWindow.setBackgroundThrottling.mock.calls, [[false], [false]]);
+        assert.equal(popoutOne.window.webContents.getZoomLevel(), 0.5);
+        assert.equal(popoutTwo.window.webContents.getZoomLevel(), 0.5);
+
+        // Main window zoom propagates to all open pop-outs.
+        yield* desktopWindow.zoomMain("in");
+        assert.equal(popoutOne.window.webContents.getZoomLevel(), 1);
+        assert.equal(popoutTwo.window.webContents.getZoomLevel(), 1);
+
+        // Reveal focuses the requested pop-out window.
+        yield* desktopWindow.revealThreadPopout!("thread:1");
+        assert.deepEqual(revealed, [popoutOne.window]);
+
+        // Closing one pop-out keeps background throttling disabled while another remains open.
+        popoutOne.windowListeners.get("closed")?.();
+        assert.deepEqual(fakeWindow.setBackgroundThrottling.mock.calls, [[false], [false]]);
+
+        // Main navigation destroys remaining pop-outs and releases the throttling hold.
+        fakeWindow.webContentsListeners.get("did-navigate")?.();
+        assert.equal(popoutTwo.destroy.mock.calls.length, 1);
+        assert.deepEqual(fakeWindow.setBackgroundThrottling.mock.calls, [[false], [false], [true]]);
       }).pipe(Effect.provide(layer));
     }),
   );

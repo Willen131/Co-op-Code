@@ -8,7 +8,7 @@ export function SettingsGroup({
   className,
   ...props
 }: ComponentProps<"div"> & {
-  variant?: "grouped" | "plain";
+  variant?: "grouped" | "plain" | "subcard";
   divided?: boolean;
 }) {
   return (
@@ -16,13 +16,15 @@ export function SettingsGroup({
       data-slot="settings-group"
       {...props}
       className={cn(
-        "relative overflow-visible text-foreground",
+        "relative overflow-visible text-text-primary",
         variant === "grouped"
-          ? "rounded-xl border border-border/60 bg-card/40 shadow-xs/5"
-          : "space-y-1",
-        variant === "grouped" &&
+          ? "rounded-2xl border border-hairline bg-card"
+          : variant === "subcard"
+            ? "rounded-xl bg-subcard"
+            : "space-y-1",
+        variant !== "plain" &&
           divided &&
-          "*:not-first:border-t *:not-first:border-border/50 [&>[data-slot=settings-row]]:rounded-none",
+          "*:not-first:border-t *:not-first:border-hairline [&>[data-slot=settings-row]]:rounded-none",
         className,
       )}
     />

@@ -65,6 +65,7 @@ export type VoiceInputSessionSnapshot = {
 
 export type VoiceInputSessionActivity = {
   readonly level: number;
+  readonly levels: number;
   readonly preview: SpeechStreamText | null;
 };
 
@@ -73,7 +74,8 @@ type SessionKey = {
   readonly grantId: string;
 };
 
-const SILENT_ACTIVITY: VoiceInputSessionActivity = { level: 0, preview: null };
+const SILENT_ACTIVITY: VoiceInputSessionActivity = { level: 0, levels: 0, preview: null };
+const LEVEL_HISTORY_LENGTH = 128;
 
 function cleanupContext({ text, selection }: DraftInput): DraftInput {
   const limit = 1_024;
@@ -101,6 +103,7 @@ export class VoiceInputSession {
     recordingStartedAt: null,
   };
   private activity = SILENT_ACTIVITY;
+  private readonly levelHistory = new Float32Array(LEVEL_HISTORY_LENGTH);
   private readonly listeners = new Set<() => void>();
   private readonly activityListeners = new Set<() => void>();
   private disposed = false;
@@ -154,7 +157,15 @@ export class VoiceInputSession {
         };
       },
       getMicrophoneId: chooseRecordingMicrophone,
-      onLevel: (level) => this.publishActivity({ ...this.activity, level }),
+      onLevel: (level) => {
+        this.levelHistory.copyWithin(0, 1);
+        this.levelHistory[this.levelHistory.length - 1] = level;
+        this.publishActivity({
+          ...this.activity,
+          level,
+          levels: this.activity.levels + 1,
+        });
+      },
       onDurationLimit: () => void this.controller.stop(),
       onText: (preview) => {
         if (!this.disposed) this.publishActivity({ ...this.activity, preview });
@@ -217,8 +228,10 @@ export class VoiceInputSession {
         const recordingStartedAt =
           state.phase !== "recording" ? null : (this.snapshot.recordingStartedAt ?? Date.now());
         this.publish({ ...this.snapshot, state, recordingStartedAt });
-        if (state.phase !== "recording" && state.phase !== "transcribing")
+        if (state.phase !== "recording" && state.phase !== "transcribing") {
+          this.levelHistory.fill(0);
           this.publishActivity(SILENT_ACTIVITY);
+        }
       },
     });
   }
@@ -244,6 +257,8 @@ export class VoiceInputSession {
   };
 
   readonly getActivity = (): VoiceInputSessionActivity => this.activity;
+
+  readonly getLevelHistory = (): Float32Array => this.levelHistory;
 
   /** Starts recording into `target`, or does nothing while another draft holds the microphone. */
   start(target: VoiceInputTarget): Promise<void> {
@@ -296,7 +311,11 @@ export class VoiceInputSession {
   }
 
   private publishActivity(activity: VoiceInputSessionActivity): void {
-    if (activity.level === this.activity.level && activity.preview === this.activity.preview)
+    if (
+      activity.level === this.activity.level &&
+      activity.levels === this.activity.levels &&
+      activity.preview === this.activity.preview
+    )
       return;
     this.activity = activity;
     for (const listener of this.activityListeners) listener();

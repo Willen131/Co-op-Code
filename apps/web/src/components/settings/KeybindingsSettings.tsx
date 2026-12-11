@@ -377,7 +377,7 @@ function WhenExpressionNodeEditor({
       : [condition.identifier];
 
     return (
-      <div className="flex items-center gap-2 rounded-md border border-border/70 bg-background/60 px-2 py-2">
+      <div className="flex items-center gap-2 rounded-xl bg-subcard px-2.5 py-2">
         <Toggle
           pressed={condition.negated}
           onPressedChange={(pressed) => onChange(setConditionNegated(node, pressed))}
@@ -408,8 +408,8 @@ function WhenExpressionNodeEditor({
     return (
       <div
         className={cn(
-          "space-y-2 rounded-lg border border-border/70 bg-muted/20 p-2",
-          depth > 0 && "border-border/50 bg-background/50",
+          "space-y-2 rounded-xl bg-subcard p-2.5",
+          depth > 0 && "border border-hairline bg-card",
         )}
       >
         <div className="flex items-center gap-2">
@@ -432,8 +432,8 @@ function WhenExpressionNodeEditor({
           ) : null}
         </div>
         <div className="relative pl-4">
-          <span className="absolute top-0 bottom-0 left-1.5 w-px bg-border/70" aria-hidden />
-          <span className="absolute top-4 left-1.5 h-px w-2.5 bg-border/70" aria-hidden />
+          <span className="absolute top-0 bottom-0 left-1.5 w-px bg-hairline" aria-hidden />
+          <span className="absolute top-4 left-1.5 h-px w-2.5 bg-hairline" aria-hidden />
           <WhenExpressionNodeEditor
             node={node.node}
             variables={variables}
@@ -510,8 +510,8 @@ function WhenExpressionNodeEditor({
   return (
     <div
       className={cn(
-        "space-y-2 rounded-lg border border-border/60 bg-muted/10 p-2",
-        depth > 0 && "border-border/70 bg-background/55",
+        "space-y-2 rounded-xl bg-subcard p-2.5",
+        depth > 0 && "border border-hairline bg-card",
       )}
     >
       <div className="flex flex-wrap items-center gap-2">
@@ -550,14 +550,14 @@ function WhenExpressionNodeEditor({
             <span
               className={cn(
                 "absolute top-0 bottom-0 left-1.5 w-px",
-                depth === 0 ? "bg-border" : "bg-border/70",
+                depth === 0 ? "bg-border-strong" : "bg-hairline",
               )}
               aria-hidden
             />
             <span
               className={cn(
                 "absolute top-4 left-1.5 h-px w-2.5",
-                depth === 0 ? "bg-border" : "bg-border/70",
+                depth === 0 ? "bg-border-strong" : "bg-hairline",
               )}
               aria-hidden
             />
@@ -680,7 +680,7 @@ function WhenExpressionBuilder({
             onRemove={() => updateExpressionValue(undefined)}
           />
         ) : (
-          <div className="rounded-md border border-dashed border-border/80 bg-muted/15 p-3">
+          <div className="rounded-xl border border-dashed border-border-strong bg-subcard p-3">
             <div className="flex flex-wrap gap-2">
               <Button type="button" size="compact" onClick={addRootCondition}>
                 <PlusIcon className="size-3.5" />
@@ -694,7 +694,7 @@ function WhenExpressionBuilder({
           </div>
         )}
         {parseError ? (
-          <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-lg border border-destructive/30 bg-background/75 p-4 text-center text-xs text-destructive backdrop-blur-xs">
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center rounded-xl border border-destructive/30 bg-card/95 p-4 text-center text-xs text-destructive">
             <T>Fix the expression above to continue editing visually.</T>
           </div>
         ) : null}
@@ -870,7 +870,7 @@ function KeybindingKeyControl({
     <>
       {isDirty ? (
         <Button
-          size="sm"
+          size="sm-pill"
           disabled={isSaving || keyDraft.trim().length === 0 || !isWhenDraftValid}
           onClick={save}
         >
@@ -889,7 +889,7 @@ function KeybindingKeyControl({
               : formatShortcutLabel(row.binding.shortcut),
           })}
           className={cn(
-            "inline-flex h-8 cursor-pointer items-center rounded-md border border-transparent px-1.5 sm:h-7 outline-none transition-colors hover:border-border/70 hover:bg-accent focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-inset focus-visible:ring-ring/24",
+            "inline-flex h-8 cursor-pointer items-center rounded-lg border border-transparent px-2 sm:h-7 outline-none transition-colors hover:border-hairline hover:bg-track focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-inset focus-visible:ring-ring/24",
             pillClassName,
           )}
         >
@@ -1338,7 +1338,7 @@ function NewKeybindingSettingsRow(props: NewKeybindingProps) {
 
   return (
     <SettingsRow
-      className="bg-muted/15"
+      className="bg-subcard"
       title={gt("New keybinding")}
       description={
         <span className="flex h-6 items-center gap-1.5">
@@ -1357,7 +1357,7 @@ function NewKeybindingSettingsRow(props: NewKeybindingProps) {
           />
           <KeybindingConflictWarning labels={draft.conflictLabels} />
           <NewKeybindingKeyInput draft={draft} className="w-44" />
-          <Button size="sm" disabled={isSaving || !draft.canSave} onClick={draft.save}>
+          <Button size="sm-pill" disabled={isSaving || !draft.canSave} onClick={draft.save}>
             {isSaving ? gt("Saving") : gt("Save", { $context: "verb" })}
           </Button>
           <NewKeybindingCancelIcon isSaving={isSaving} onCancel={onCancel} />
@@ -1622,6 +1622,7 @@ export function KeybindingsSettingsPanel() {
           <Button
             type="button"
             variant="outline"
+            size="sm-pill"
             disabled={isAddingBinding || !canWriteSettings}
             onClick={() => setIsAddingBinding(true)}
           >
@@ -1634,7 +1635,7 @@ export function KeybindingsSettingsPanel() {
                 <Button
                   type="button"
                   variant="outline"
-                  size="icon"
+                  size="icon-sm-pill"
                   disabled={!keybindingsConfigPath || !canOpenKeybindingsFile}
                   onClick={openKeybindingsFile}
                   aria-label={gt("Open keybindings.json")}

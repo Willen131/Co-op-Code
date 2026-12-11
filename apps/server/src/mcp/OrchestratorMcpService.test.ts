@@ -5309,6 +5309,48 @@ describe("OrchestratorMcpService thread lookup", () => {
       );
     }),
   );
+
+  it.effect("refuses waiting on a thread that delegated to the caller", () =>
+    Effect.gen(function* () {
+      const sent = yield* Ref.make(0);
+      const delegator = liveThreadShell(ThreadId.make("thread:delegator"));
+      const child = {
+        ...launched,
+        lineage: {
+          parentThreadId: delegator.id,
+          rootThreadId: delegator.id,
+          relationshipToParent: "subagent" as const,
+        },
+      };
+      return yield* Effect.gen(function* () {
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const error = yield* mcp
+          .waitForThread(
+            {
+              ...client,
+              thread: {
+                threadId: child.id,
+                providerSessionId: "provider-session:wait-parent",
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+            },
+            { threadId: delegator.id },
+          )
+          .pipe(Effect.flip);
+        assert.equal(error.code, "invalid_request");
+      }).pipe(
+        Effect.provide(
+          service([], sent, {
+            getThreadShell: (threadId) =>
+              Effect.succeed(threadId === delegator.id ? delegator : child),
+            getThreadRecords: () => Effect.succeed(idleThreadProjection(child)),
+            getProjectThreadRecords: () => Effect.succeed(idleThreadProjection(delegator)),
+            waitForThread: () => Effect.die("an ancestor wait must be refused first"),
+          }),
+        ),
+      );
+    }),
+  );
 });
 
 describe("OrchestratorMcpService thread list", () => {

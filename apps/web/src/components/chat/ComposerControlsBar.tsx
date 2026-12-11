@@ -41,7 +41,8 @@ import { resolveComposerControlsOwnership } from "./composerControlsOwnership";
  * expanded footer or the resting controls host.
  */
 // Model and effort share one trigger; it stays filled while its popup is open.
-const MODEL_TRIGGER_STATES = "data-popup-open:bg-accent data-popup-open:text-foreground";
+const MODEL_TRIGGER_STATES =
+  "rounded-full data-popup-open:bg-track data-popup-open:text-text-primary";
 
 export function ComposerControlsBar(props: {
   environmentId: EnvironmentId;
@@ -271,9 +272,7 @@ export function ComposerControlsBar(props: {
       terminalOpen={terminalOpen}
       open={modelPickerOpen}
       instanceIndicatorBackground={
-        composerControlsCollapsed
-          ? "color-mix(in srgb, var(--chat-composer-glass-surface) var(--glass-opacity), transparent)"
-          : "var(--contrast-input)"
+        composerControlsCollapsed ? "var(--bg-composer)" : "var(--bg-track)"
       }
       {...(modelPickerIconClassName
         ? { activeProviderIconClassName: modelPickerIconClassName }
@@ -296,7 +295,7 @@ export function ComposerControlsBar(props: {
         }
       }}
       data-chat-provider-unavailable="true"
-      className="shrink-0"
+      className="shrink-0 rounded-full"
     >
       <CircleAlertIcon className="size-4" />
       {providerSetupInstanceId ? gt("Open provider settings") : gt("No provider available")}

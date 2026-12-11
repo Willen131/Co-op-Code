@@ -6,7 +6,10 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as FileSystem from "effect/FileSystem";
 
+import { ProjectId, ThreadId } from "@coop-code/contracts";
 import * as ServerConfig from "../config.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as GitManager from "./GitManager.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
@@ -75,6 +78,63 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
               execute: (input) => Effect.die(`spawned Git in ${input.cwd}`),
             }),
           ),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("blocks switchRef while an active thread is running in the shared checkout", () =>
+    Effect.gen(function* () {
+      const workflow = yield* GitWorkflowService.GitWorkflowService;
+      const error = yield* workflow
+        .switchRef({ cwd: "/repo", refName: "feature" })
+        .pipe(Effect.flip);
+      assert.include(error.detail, "'busy thread'");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          GitWorkflowService.layer.pipe(
+            Layer.provide(
+              Layer.mock(VcsDriverRegistry.VcsDriverRegistry)({
+                resolve: () =>
+                  Effect.succeed({
+                    kind: "git",
+                    repository: { rootPath: "/repo" },
+                  } as VcsDriverRegistry.VcsDriverHandle),
+                detect: () =>
+                  Effect.succeed({
+                    kind: "git",
+                    repository: { rootPath: "/repo" },
+                  } as VcsDriverRegistry.VcsDriverHandle),
+              }),
+            ),
+            Layer.provide(Layer.mock(GitManager.GitManager)({})),
+            Layer.provide(
+              Layer.mock(GitVcsDriver.GitVcsDriver)({
+                switchRef: () => Effect.die("switchRef must not run when checkout is busy"),
+              }),
+            ),
+          ),
+          Layer.mock(ProjectService.ProjectService)({
+            snapshot: Effect.succeed({
+              projects: [{ id: ProjectId.make("p1"), workspaceRoot: "/repo" }],
+            } as never),
+          }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getShellSnapshot: () =>
+              Effect.succeed({
+                threads: [
+                  {
+                    id: ThreadId.make("t1"),
+                    title: "busy thread",
+                    projectId: ProjectId.make("p1"),
+                    worktreePath: null,
+                    activityRunStatus: "running",
+                  },
+                ],
+                archivedThreads: [],
+              } as never),
+          }),
         ),
       ),
     ),

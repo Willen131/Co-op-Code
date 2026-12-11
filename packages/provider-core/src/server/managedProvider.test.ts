@@ -1030,4 +1030,54 @@ describe("makeManagedServerProvider", () => {
       }),
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
+
+  it.effect(
+    "keeps a known version advisory across rechecks until the installed version changes",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const advisory = (currentVersion: string, latestVersion: string | null) => ({
+            status: latestVersion === null ? ("unknown" as const) : ("behind_latest" as const),
+            currentVersion,
+            latestVersion,
+            updateCommand: null,
+            canUpdate: false,
+            checkedAt: null,
+            message: null,
+          });
+          const versionRef = yield* Ref.make("1.0.0");
+          const publishKnown = yield* Deferred.make<void>();
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: Ref.get(versionRef).pipe(
+              Effect.map((version) => ({
+                ...refreshedSnapshot,
+                version,
+                versionAdvisory: advisory(version, null),
+              })),
+            ),
+            enrichSnapshot: ({ snapshot, publishSnapshot }) =>
+              snapshot.version === "1.0.0" && !snapshot.versionAdvisory?.latestVersion
+                ? publishSnapshot({
+                    ...snapshot,
+                    versionAdvisory: advisory("1.0.0", "2.0.0"),
+                  }).pipe(Effect.andThen(Deferred.succeed(publishKnown, undefined)))
+                : Effect.void,
+            refreshInterval: "1 hour",
+          });
+
+          yield* Deferred.await(publishKnown);
+          const rechecked = yield* provider.refresh;
+          assert.deepStrictEqual(rechecked.versionAdvisory, advisory("1.0.0", "2.0.0"));
+
+          yield* Ref.set(versionRef, "2.0.0");
+          const updated = yield* provider.refresh;
+          assert.deepStrictEqual(updated.versionAdvisory, advisory("2.0.0", null));
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
 });

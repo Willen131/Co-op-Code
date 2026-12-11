@@ -104,4 +104,41 @@ describe("parseElicitationForm", () => {
       q0__other: "SQLite",
     });
   });
+
+  it("disambiguates colliding oneOf/anyOf option titles and blank const values", () => {
+    const form = parseElicitationForm(
+      {
+        type: "object",
+        properties: {
+          env: {
+            type: "string",
+            oneOf: [
+              { const: "prod-us", title: "Production" },
+              { const: "prod-eu", title: "Production" },
+              { const: "   " },
+            ],
+          },
+          collidingQuote: {
+            type: "string",
+            oneOf: [
+              { const: "a", title: "Same" },
+              { const: "b", title: "Same" },
+              { const: "c", title: '"a"' },
+            ],
+          },
+        },
+        required: ["env", "collidingQuote"],
+      },
+      "Pick",
+    );
+    assert(form !== undefined);
+    assert.deepStrictEqual(
+      form.questions[0]?.options.map((o) => o.label),
+      ['"prod-us"', '"prod-eu"', '"   "'],
+    );
+    assert.deepStrictEqual(
+      form.questions[1]?.options.map((o) => o.label),
+      ['"a"', '"b"', '"c"'],
+    );
+  });
 });

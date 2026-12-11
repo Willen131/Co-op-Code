@@ -19,6 +19,7 @@ export const MCP_READONLY_LEAF_TOOL_NAMES: ReadonlySet<string> = new Set([
   "task_plan",
   "send_to_user",
   "coop_web_fetch",
+  "coop_expand_ref",
 ]);
 
 export const MCP_CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
@@ -31,6 +32,8 @@ export const MCP_CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
   "request_secret",
   "send_to_user",
   "coop_background_wait",
+  "coop_expand_ref",
+  "coop_smart_exec",
 ]);
 
 export const MCP_GATEWAY_TOOL_NAMES: ReadonlySet<string> = new Set([

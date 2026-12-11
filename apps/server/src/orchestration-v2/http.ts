@@ -4,7 +4,6 @@ import {
   type OrchestrationProjectShell,
 } from "@coop-code/contracts";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
@@ -18,8 +17,6 @@ import {
   failEnvironmentNotFound,
   requireEnvironmentScope,
 } from "../auth/http.ts";
-import { isDevOrTestMode } from "../auth/RpcAuthorization.ts";
-import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { withLocalTracing } from "@coop-code/shared/relayTracing";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
@@ -61,9 +58,6 @@ export const layer = HttpApiBuilder.group(
   "orchestration",
   Effect.fnUntraced(function* (handlers) {
     const sql = yield* SqlClient.SqlClient;
-    const serverConfig = Option.getOrUndefined(
-      yield* Effect.serviceOption(ServerConfig.ServerConfig),
-    );
     const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
     const threadManagement = yield* ThreadManagementService.ThreadManagementService;
     const applicationEvents = yield* OrchestrationEventStore.OrchestrationEventStore;
@@ -125,29 +119,6 @@ export const layer = HttpApiBuilder.group(
       });
     });
 
-    const loadThreadSnapshot = Effect.fn("http.orchestration.loadThreadSnapshot")(function* (
-      threadId: Parameters<typeof threadManagement.getThreadSnapshot>[0],
-      failureReason:
-        | "orchestration_thread_snapshot_failed"
-        | "orchestration_thread_bounded_snapshot_failed"
-        | "orchestration_thread_history_failed",
-    ) {
-      return yield* threadManagement.getThreadSnapshot(threadId).pipe(
-        Effect.map((snapshot) => ({
-          ...snapshot,
-          projection: projectThreadProjectionForWire(snapshot.projection),
-        })),
-        Effect.catch(
-          Effect.fnUntraced(function* (error) {
-            if (isThreadNotFound(error)) {
-              return yield* failEnvironmentNotFound("thread_not_found");
-            }
-            return yield* failEnvironmentInternal(failureReason, error);
-          }),
-        ),
-      );
-    });
-
     const loadThreadSnapshotWindow = Effect.fn("http.orchestration.loadThreadSnapshotWindow")(
       function* (
         threadId: Parameters<typeof threadManagement.getThreadSnapshot>[0],
@@ -199,24 +170,6 @@ export const layer = HttpApiBuilder.group(
               failEnvironmentInternal("orchestration_snapshot_failed", cause),
             ),
           );
-        }),
-      )
-      .handle(
-        "threadSnapshot",
-        Effect.fn("environment.orchestration.threadSnapshot")(function* (args) {
-          yield* annotateEnvironmentRequest(args.endpoint.name);
-          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
-          if (!isDevOrTestMode(serverConfig)) {
-            return yield* failEnvironmentNotFound("thread_not_found");
-          }
-          const snapshot = yield* loadThreadSnapshot(
-            args.params.threadId,
-            "orchestration_thread_snapshot_failed",
-          ).pipe(withLocalTracing);
-          return {
-            snapshotSequence: snapshot.snapshotSequence,
-            projection: snapshot.projection,
-          };
         }),
       )
       .handle(

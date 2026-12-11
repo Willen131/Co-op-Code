@@ -147,3 +147,35 @@ it("offers to copy the path when a cache directory does not exist", async () => 
   expect(write).toHaveBeenCalledWith("/isolated/userdata");
   expect(state.open).not.toHaveBeenCalled();
 });
+
+it("renders only Copy path and Open folder for No-project session cache", async () => {
+  setup();
+  state.hasFileManager = true;
+  state.canOperate = true;
+  state.items = [
+    {
+      id: "scratchSessions",
+      directory: "/isolated/scratch",
+      bytes: 1024,
+      directoryAvailable: true,
+    },
+  ];
+  await using screen = await render(panel());
+  await expect.element(screen.getByText("No-project session cache")).toBeVisible();
+  await expect.element(screen.getByText("/isolated/scratch")).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Copy path" })).toBeVisible();
+  await expect.element(screen.getByRole("button", { name: "Open folder" })).toBeEnabled();
+  await expect
+    .element(screen.getByRole("button", { name: "Clear No-project session cache" }))
+    .not.toBeInTheDocument();
+
+  using write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+  await screen.getByRole("button", { name: "Copy path" }).click();
+  expect(write).toHaveBeenCalledWith("/isolated/scratch");
+
+  await screen.getByRole("button", { name: "Open folder" }).click();
+  expect(state.open).toHaveBeenCalledExactlyOnceWith({
+    environmentId: "local",
+    input: { editor: "file-manager", cwd: "/isolated/scratch" },
+  });
+});

@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   SERVER_EXIT_CODE_MANAGED_POLICY,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
@@ -10,6 +11,12 @@ import {
   DATABASE_MIGRATIONS_FINISHED_MESSAGE,
   DATABASE_MIGRATIONS_STARTED_MESSAGE,
 } from "@coop-code/shared/databaseMigrationLog";
+import {
+  DESKTOP_READINESS_CHALLENGE_PARAM,
+  DESKTOP_READINESS_PROOF_PATH,
+  desktopReadinessProof,
+} from "@coop-code/shared/desktopReadinessProof";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import { assert, describe, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -851,6 +858,147 @@ describe("DesktopBackendManager", () => {
       yield* TestClock.adjust(Duration.seconds(1));
       yield* Fiber.join(quitFiber);
       assert.isTrue(yield* Deferred.isDone(teardownFinished));
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("scrubs Linux AppImage runtime env when spawning extended-env backend processes", () =>
+    Effect.gen(function* () {
+      const capturedEnv = yield* Ref.make<Record<string, unknown> | undefined>(undefined);
+      const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+      const instance = yield* makeTestInstance({
+        spawnerLayer: Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) =>
+            Effect.acquireRelease(
+              Effect.gen(function* () {
+                if (command._tag === "StandardCommand") {
+                  yield* Ref.set(capturedEnv, command.options.env);
+                }
+                return makeProcess({
+                  exitCode: Deferred.await(exit),
+                  kill: () =>
+                    Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid),
+                });
+              }),
+              () => Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0)),
+            ),
+          ),
+        ),
+      });
+
+      yield* instance.start;
+      assert.isTrue(yield* instance.waitForReady(Duration.seconds(5)));
+      const env = yield* Ref.get(capturedEnv);
+      assert.isDefined(env);
+      assert.isUndefined(env?.APPIMAGE);
+      assert.isUndefined(env?.APPDIR);
+      assert.isUndefined(env?.ARGV0);
+      assert.isUndefined(env?.OWD);
+      assert.equal(env?.PATH, "/usr/local/bin:/usr/bin");
+      assert.equal(env?.LD_LIBRARY_PATH, "/usr/lib");
+      assert.equal(env?.ELECTRON_RUN_AS_NODE, "1");
+      yield* instance.stop();
+    }).pipe(
+      Effect.provideService(HostProcess.Environment, {
+        APPIMAGE: "/opt/Co-op-Code.AppImage",
+        APPDIR: "/tmp/.mount_coop",
+        ARGV0: "/opt/Co-op-Code.AppImage",
+        OWD: "/home/dev",
+        PATH: "/tmp/.mount_coop/usr/bin:/usr/local/bin:/usr/bin",
+        LD_LIBRARY_PATH: "/tmp/.mount_coop/usr/lib:/usr/lib",
+      }),
+    ),
+  );
+
+  it.effect("verifies desktop readiness proof and supports 404 fallback when unmounted", () =>
+    Effect.gen(function* () {
+      const secret = "test-readiness-secret";
+      const challenge = "challenge-123";
+      const validProof = yield* desktopReadinessProof(secret, challenge).pipe(
+        Effect.provide(NodeCrypto.layerMac),
+      );
+      const probe = yield* DesktopBackendManager.makeDesktopReadinessProbe({
+        secret,
+        challenge,
+        fallbackPath: "/.well-known/coop/environment",
+      }).pipe(Effect.provide(NodeCrypto.layerMac));
+
+      let proofAttempts = 0;
+      const exit1 = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+      const instance1 = yield* makeTestInstance({
+        config: { ...baseConfig, readinessProbe: Effect.succeed(probe) },
+        spawnerLayer: Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.acquireRelease(
+              Effect.succeed(
+                makeProcess({
+                  exitCode: Deferred.await(exit1),
+                  kill: () =>
+                    Deferred.succeed(exit1, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid),
+                }),
+              ),
+              () => Deferred.succeed(exit1, ChildProcessSpawner.ExitCode(0)),
+            ),
+          ),
+        ),
+        httpClientLayer: Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) => {
+            const url = new URL(request.url);
+            assert.equal(url.pathname, DESKTOP_READINESS_PROOF_PATH);
+            assert.equal(url.searchParams.get(DESKTOP_READINESS_CHALLENGE_PARAM), challenge);
+            proofAttempts += 1;
+            const body = proofAttempts === 1 ? "wrong-proof" : validProof;
+            return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(body)));
+          }),
+        ),
+      });
+      yield* instance1.start;
+      const readyFiber = yield* instance1.waitForReady(Duration.seconds(5)).pipe(Effect.forkChild);
+      yield* TestClock.adjust(Duration.millis(200));
+      assert.isTrue(yield* Fiber.join(readyFiber));
+      assert.equal(proofAttempts, 2);
+      yield* instance1.stop();
+
+      // When server returns 404 for the proof route, falls back to /.well-known/coop/environment.
+      const seenPaths: Array<string> = [];
+      const exit2 = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+      const instance2 = yield* makeTestInstance({
+        config: { ...baseConfig, readinessProbe: Effect.succeed(probe) },
+        spawnerLayer: Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make(() =>
+            Effect.acquireRelease(
+              Effect.succeed(
+                makeProcess({
+                  exitCode: Deferred.await(exit2),
+                  kill: () =>
+                    Deferred.succeed(exit2, ChildProcessSpawner.ExitCode(0)).pipe(Effect.asVoid),
+                }),
+              ),
+              () => Deferred.succeed(exit2, ChildProcessSpawner.ExitCode(0)),
+            ),
+          ),
+        ),
+        httpClientLayer: Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) => {
+            const url = new URL(request.url);
+            seenPaths.push(url.pathname);
+            if (url.pathname === DESKTOP_READINESS_PROOF_PATH) {
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(request, new Response("Not Found", { status: 404 })),
+              );
+            }
+            return Effect.succeed(HttpClientResponse.fromWeb(request, new Response("{}")));
+          }),
+        ),
+      });
+      yield* instance2.start;
+      assert.isTrue(yield* instance2.waitForReady(Duration.seconds(5)));
+      assert.deepEqual(seenPaths, [DESKTOP_READINESS_PROOF_PATH, "/.well-known/coop/environment"]);
+      yield* instance2.stop();
     }).pipe(Effect.provide(TestClock.layer())),
   );
 });

@@ -107,11 +107,11 @@ function RedactedAccount(props: { readonly account: string | null }) {
 function itemStatusDot(item: VcsDiscoveryItem | SourceControlProviderDiscoveryItem): string {
   if (isProviderDiscoveryItem(item)) {
     return item.status === "available" && item.auth.status === "authenticated"
-      ? "bg-success"
-      : "bg-muted-foreground/35";
+      ? "bg-emerald-accent"
+      : "bg-text-faint";
   }
   if (item.status !== "available") return "bg-warning";
-  return "bg-success";
+  return "bg-emerald-accent";
 }
 
 function sourceControlItemIcon(
@@ -141,7 +141,7 @@ function SourceControlItemMark({
       {icon}
       <span
         className={cn(
-          "pointer-events-none absolute -left-0.5 -top-0.5 size-2 rounded-full ring-2 ring-background",
+          "pointer-events-none absolute -left-0.5 -top-0.5 size-2 rounded-full outline-2 outline-card",
           dotClassName,
         )}
         aria-hidden
@@ -224,7 +224,7 @@ function itemSummary({
           <T>
             <Var>{item.label}</Var> is not authenticated on this server. Sign in or configure
             credentials using the{" "}
-            <code className="rounded bg-muted px-1 py-px text-2xs">
+            <code className="rounded-lg bg-subcard px-1.5 py-0.5 text-2xs">
               <Var>{item.executable}</Var>
             </code>{" "}
             tool on the server host to enable change request features.
@@ -280,7 +280,7 @@ function DiscoveryItemRow({
   if (seenSearchTargetId !== searchTargetId) setSeenSearchTargetId(searchTargetId);
 
   return (
-    <div className="first:rounded-t-xl last:rounded-b-xl transition-colors hover:bg-muted/20">
+    <div className="first:rounded-t-2xl last:rounded-b-2xl transition-colors hover:bg-subcard/70">
       <div className="px-3 py-3 sm:px-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="min-w-0 flex-1 space-y-1">
@@ -338,7 +338,9 @@ function DiscoveryItemRow({
       {hasDetails ? (
         <Collapsible open={isExpanded} onOpenChange={setIsExpanded}>
           <CollapsibleContent>
-            <div className="px-3 pb-4 pt-1 sm:px-4">{children}</div>
+            <div className="px-3 pb-4 pt-1 sm:px-4">
+              <div className="rounded-xl bg-subcard p-3.5">{children}</div>
+            </div>
           </CollapsibleContent>
         </Collapsible>
       ) : null}
@@ -356,7 +358,7 @@ function SourceControlSectionSkeleton({
   return (
     <SettingsSection title={title} headerAction={headerAction}>
       {SOURCE_CONTROL_SKELETON_ROWS.map((row) => (
-        <div key={row} className="first:rounded-t-xl last:rounded-b-xl px-3 py-3 sm:px-4">
+        <div key={row} className="first:rounded-t-2xl last:rounded-b-2xl px-3 py-3 sm:px-4">
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 flex-1 space-y-2">
               <div className="flex items-center gap-2">
@@ -416,7 +418,7 @@ function EmptySourceControlDiscovery({
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
-          <Button size="sm" variant="outline" onClick={onScan} disabled={isPending}>
+          <Button size="sm-pill" variant="outline" onClick={onScan} disabled={isPending}>
             <RefreshIcon size="sm" refreshing={isPending} />
             <T>Scan</T>
           </Button>
@@ -493,9 +495,9 @@ export function SourceControlSettingsPanel() {
             ) : null}
             {credentials.appSignIn && item.appSignIn === true ? (
               <div className="flex items-center gap-3 text-2xs text-muted-foreground">
-                <span aria-hidden className="h-px flex-1 bg-border" />
+                <span aria-hidden className="h-px flex-1 bg-hairline" />
                 <T>Or use your own credentials</T>
-                <span aria-hidden className="h-px flex-1 bg-border" />
+                <span aria-hidden className="h-px flex-1 bg-hairline" />
               </div>
             ) : null}
             <SourceControlTokenSettings

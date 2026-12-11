@@ -119,16 +119,16 @@ export function V2LifecycleRow(props: {
       return (
         <div
           data-v2-item-type={item.type}
-          className="flex min-w-0 items-center gap-3 rounded-lg border border-border/60 p-3"
+          className="flex min-w-0 items-center gap-3 rounded-xl border border-hairline bg-subcard p-3"
         >
-          <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted/60">
-            <MessageSquareIcon className="size-4 text-secondary-label" aria-hidden />
+          <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-hairline bg-canvas">
+            <MessageSquareIcon className="size-4 text-text-muted" aria-hidden />
           </span>
-          <span className="min-w-0 flex-1 truncate text-sm font-medium">
+          <span className="min-w-0 flex-1 truncate text-sm font-medium text-text-primary">
             {item.title ?? gt("Created thread")}
           </span>
           <Button
-            size="xs"
+            size="sm-pill"
             variant="outline"
             aria-label={
               item.title != null
@@ -195,23 +195,46 @@ export function V2LifecycleRow(props: {
 
 const STATUS_VISUALS: Record<
   OrchestrationV2TurnItem["status"],
-  { dotClass: string; label: string }
+  { dotClass: string; badgeClass: string; label: string }
 > = {
-  pending: { dotClass: "bg-info", label: msg("Queued", { $context: "subagent status" }) },
-  running: { dotClass: "bg-info", label: msg("Running", { $context: "subagent status" }) },
-  waiting: { dotClass: "bg-info", label: msg("Waiting", { $context: "subagent status" }) },
+  pending: {
+    dotClass: "bg-emerald-accent",
+    badgeClass: "border-accent-border bg-accent-soft text-accent-soft-fg",
+    label: msg("Queued", { $context: "subagent status" }),
+  },
+  running: {
+    dotClass: "bg-emerald-accent",
+    badgeClass: "border-accent-border bg-accent-soft text-accent-soft-fg",
+    label: msg("Running", { $context: "subagent status" }),
+  },
+  waiting: {
+    dotClass: "bg-emerald-accent",
+    badgeClass: "border-accent-border bg-accent-soft text-accent-soft-fg",
+    label: msg("Waiting", { $context: "subagent status" }),
+  },
   idle: {
-    dotClass: "bg-muted-foreground/50",
+    dotClass: "bg-text-faint",
+    badgeClass: "border-hairline bg-track text-text-muted",
     label: msg("Idle · resumable", { $context: "subagent status" }),
   },
-  completed: { dotClass: "bg-success", label: msg("Completed", { $context: "subagent status" }) },
-  failed: { dotClass: "bg-destructive", label: msg("Failed", { $context: "subagent status" }) },
+  completed: {
+    dotClass: "bg-emerald-accent",
+    badgeClass: "border-accent-border bg-accent-soft text-accent-soft-fg",
+    label: msg("Completed", { $context: "subagent status" }),
+  },
+  failed: {
+    dotClass: "bg-destructive",
+    badgeClass: "border-destructive/30 bg-error-surface text-destructive-foreground",
+    label: msg("Failed", { $context: "subagent status" }),
+  },
   cancelled: {
-    dotClass: "bg-muted-foreground/60",
+    dotClass: "bg-text-faint",
+    badgeClass: "border-hairline bg-track text-text-muted",
     label: msg("Stopped", { $context: "subagent status" }),
   },
   interrupted: {
-    dotClass: "bg-muted-foreground/60",
+    dotClass: "bg-text-faint",
+    badgeClass: "border-hairline bg-track text-text-muted",
     label: msg("Stopped", { $context: "subagent status" }),
   },
 };
@@ -258,7 +281,7 @@ function SubagentAvatar({
     <span
       aria-hidden
       className={cn(
-        "relative inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-border/70 bg-muted ring-2 ring-background",
+        "relative inline-flex size-6 shrink-0 items-center justify-center rounded-full border border-hairline bg-canvas ring-2 ring-background",
         className,
       )}
     >
@@ -494,11 +517,11 @@ function SubagentTimelineLink(props: {
       />
       <span className="min-w-0 flex-1">
         <span className="flex items-baseline gap-2">
-          <span className="min-w-0 truncate text-xs font-medium text-foreground">
+          <span className="min-w-0 truncate text-xs font-medium text-text-primary">
             {props.title}
           </span>
           {remote !== undefined ? (
-            <span className="shrink-0 text-xs text-muted-foreground">
+            <span className="shrink-0 text-xs text-text-muted">
               {gt("on {environment}", { environment: remote.label })}
             </span>
           ) : null}
@@ -506,7 +529,7 @@ function SubagentTimelineLink(props: {
         <span
           className={cn(
             "block text-2xs leading-relaxed",
-            failed ? "text-destructive" : "text-muted-foreground",
+            failed ? "text-destructive-foreground" : "text-text-muted",
           )}
         >
           {detail === null ? (
@@ -520,24 +543,27 @@ function SubagentTimelineLink(props: {
       </span>
       {detail !== null && (props.event !== undefined || status !== "completed") ? (
         <span
-          className={cn("shrink-0 text-xs", failed ? "text-destructive" : "text-muted-foreground")}
+          className={cn(
+            "shrink-0 rounded-full border px-2 py-0.5 text-2xs font-medium",
+            subagentStatusVisual(status ?? liveStatus).badgeClass,
+          )}
         >
           {statusLabel}
         </span>
       ) : null}
-      <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+      <span className="shrink-0 text-xs text-text-muted tabular-nums">
         {props.event ? props.event.timestamp : <SubagentElapsed agent={timing} />}
       </span>
       {open !== null ? (
         <ChevronRightIcon
           aria-hidden
-          className="size-3.5 shrink-0 text-muted-foreground/60 transition-colors group-hover/subagent:text-foreground"
+          className="size-3.5 shrink-0 text-text-faint transition-colors group-hover/subagent:text-text-primary"
         />
       ) : null}
     </>
   );
   const className =
-    "group/subagent flex w-full min-w-0 items-center gap-2.5 rounded-md px-2 py-1.5 text-left";
+    "group/subagent flex w-full min-w-0 items-center gap-2.5 rounded-xl border border-hairline bg-subcard px-3 py-2 text-left";
   return (
     <Tooltip>
       <TooltipTrigger
@@ -560,7 +586,7 @@ function SubagentTimelineLink(props: {
               onClick={open}
               className={cn(
                 className,
-                "cursor-pointer transition-colors hover:bg-accent/20 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70",
+                "cursor-pointer transition-colors hover:bg-track focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
               )}
             >
               {content}
@@ -741,7 +767,7 @@ function HandoffEndpoint(props: {
         render={
           <span
             tabIndex={0}
-            className="inline-flex min-w-0 items-center gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className="inline-flex min-w-0 items-center gap-1.5 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
             <ProviderInstanceIcon
               driverKind={entry?.driverKind ?? ProviderDriverKind.make(props.instanceId)}

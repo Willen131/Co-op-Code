@@ -140,7 +140,12 @@ it.effect.each([
         viewports.push(JSON.parse(event.data));
         return;
       }
-      frames.push(new Uint8Array(event.data as ArrayBuffer));
+      const data = new Uint8Array(event.data as ArrayBuffer);
+      if (data.byteLength === 0) {
+        socket.send(JSON.stringify({ type: "ack" }));
+        return;
+      }
+      frames.push(data);
       for (const message of mutations) socket.send(JSON.stringify(message));
       socket.send("malformed input");
       socket.send(JSON.stringify({ type: "ack" }));
@@ -174,8 +179,22 @@ it.effect("sends replies ahead of stale frames and only the newest frame after a
     const frame = (id: number): ServerBrowser.ServerBrowserViewerOutput => ({
       _tag: "frame",
       data: new Uint8Array([id]),
-      ack: Effect.sync(() => void released.push(id)),
+      ack: Effect.sync(() => {
+        released.push(id);
+        onRelease();
+      }),
     });
+    let onRelease = () => {};
+    const releasedCount = (count: number) =>
+      Effect.promise(
+        () =>
+          new Promise<void>((resolve) => {
+            onRelease = () => {
+              if (released.length >= count) resolve();
+            };
+            onRelease();
+          }),
+      );
     const browser = ServerBrowser.ServerBrowser.of({
       clearProfile: () => Effect.void,
       profileReporter: Effect.succeed(() => Effect.void),
@@ -213,6 +232,7 @@ it.effect("sends replies ahead of stale frames and only the newest frame after a
     );
     socket.binaryType = "arraybuffer";
     socket.addEventListener("message", (event) => {
+      if (typeof event.data !== "string" && (event.data as ArrayBuffer).byteLength === 0) return;
       received.push(
         typeof event.data === "string"
           ? JSON.parse(event.data).type
@@ -232,13 +252,40 @@ it.effect("sends replies ahead of stale frames and only the newest frame after a
     ]);
     yield* Effect.promise(() => next.promise);
     expect(received).toEqual([1, "probe"]);
+    yield* releasedCount(2);
     expect(released).toEqual([2, 3]);
 
+    const ackProbeAndFrame = () => {
+      socket.send(JSON.stringify({ type: "ack" }));
+      socket.send(JSON.stringify({ type: "ack" }));
+    };
     next = Promise.withResolvers();
-    socket.send(JSON.stringify({ type: "ack" }));
+    ackProbeAndFrame();
     yield* Effect.promise(() => next.promise);
     expect(received).toEqual([1, "probe", 4]);
+    yield* releasedCount(3);
     expect(released).toEqual([2, 3, 1]);
+
+    ackProbeAndFrame();
+    yield* releasedCount(4);
+    const receivedCount = (count: number) =>
+      Effect.promise(async () => {
+        while (received.length < count) {
+          next = Promise.withResolvers();
+          await next.promise;
+        }
+      });
+    yield* Queue.offerAll(output, [
+      ...[5, 6, 7, 8, 9, 10, 11, 12].map(frame),
+      { _tag: "probe", x: 0, y: 0, editable: false },
+    ]);
+    yield* receivedCount(10);
+    expect(received).toEqual([1, "probe", 4, 5, 6, 7, 8, 9, 10, "probe"]);
+    yield* releasedCount(11);
+    expect(released).toEqual([2, 3, 1, 4, 5, 6, 7, 8, 9, 10, 11]);
+    ackProbeAndFrame();
+    yield* receivedCount(11);
+    expect(received).toEqual([1, "probe", 4, 5, 6, 7, 8, 9, 10, "probe", 12]);
 
     const closed = new Promise<void>((resolve) =>
       socket.addEventListener("close", () => resolve(), { once: true }),

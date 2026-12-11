@@ -32,7 +32,48 @@ function toSafeWorkspaceSegment(threadId: string): string {
   ) {
     return `thread-${digest}`;
   }
-  return cleaned === trimmed ? cleaned : `${cleaned}-${digest}`;
+  // Always suffixed: case-insensitive filesystems fold `ThreadA` and `threada` into one directory.
+  return `${cleaned}-${digest}`;
+}
+
+const realpathNative = (target: string) =>
+  (NodeFS.realpathSync.native ?? NodeFS.realpathSync)(target);
+
+function lstatOrUndefined(target: string): NodeFS.Stats | undefined {
+  try {
+    return NodeFS.lstatSync(target);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Removes a file, link, or junction without following it; Windows junctions need rmdir. */
+function removeEntryWithoutFollowing(target: string): void {
+  try {
+    NodeFS.unlinkSync(target);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return;
+    if (code !== "EPERM" && code !== "EISDIR") throw error;
+    NodeFS.rmdirSync(target);
+  }
+}
+
+/** A link or junction at the workspace or base root would let rm/mkdir reach outside stateDir. */
+function assertNoLinkEscape(workspacePath: string, baseRoot: string): void {
+  const baseStat = lstatOrUndefined(baseRoot);
+  if (baseStat === undefined) return;
+  if (baseStat.isSymbolicLink() || !baseStat.isDirectory()) {
+    throw new Error(`Unsafe read-only workspace root: ${baseRoot}`);
+  }
+  const workspaceStat = lstatOrUndefined(workspacePath);
+  if (workspaceStat === undefined) return;
+  if (workspaceStat.isSymbolicLink()) {
+    throw new Error(`Unsafe read-only empty workspace link: ${workspacePath}`);
+  }
+  if (!isPathInsideDir(realpathNative(workspacePath), realpathNative(baseRoot))) {
+    throw new Error(`Unsafe read-only empty workspace path: ${workspacePath}`);
+  }
 }
 
 function isFilesystemRoot(candidate: string, normalized: string): boolean {
@@ -59,17 +100,25 @@ function assertSafeWorkspacePath(workspacePath: string, baseRoot: string): void 
   }
 }
 
-export function resolveReadOnlyEmptyWorkspacePath(input: {
-  readonly stateDir: string;
-  readonly threadId: string;
-}): string {
+/** Lexical location only: the guard below follows links, which must not run before a stale link is removed. */
+function workspaceLocation(input: { readonly stateDir: string; readonly threadId: string }) {
   const trimmedStateDir = input.stateDir.trim();
   if (trimmedStateDir.length === 0) {
     throw new Error("stateDir must be a non-empty path");
   }
   const baseRoot = NodePath.resolve(trimmedStateDir, EMPTY_WORKSPACES_DIRNAME);
-  const safeSegment = toSafeWorkspaceSegment(input.threadId);
-  const workspacePath = NodePath.resolve(baseRoot, safeSegment);
+  const workspacePath = NodePath.resolve(baseRoot, toSafeWorkspaceSegment(input.threadId));
+  if (NodePath.dirname(workspacePath) !== baseRoot) {
+    throw new Error(`Unsafe read-only empty workspace path: ${workspacePath}`);
+  }
+  return { baseRoot, workspacePath };
+}
+
+export function resolveReadOnlyEmptyWorkspacePath(input: {
+  readonly stateDir: string;
+  readonly threadId: string;
+}): string {
+  const { baseRoot, workspacePath } = workspaceLocation(input);
   assertSafeWorkspacePath(workspacePath, baseRoot);
   return workspacePath;
 }
@@ -78,10 +127,17 @@ export function ensureReadOnlyEmptyWorkspaceSync(input: {
   readonly stateDir: string;
   readonly threadId: string;
 }): string {
-  const workspacePath = resolveReadOnlyEmptyWorkspacePath(input);
-  const baseRoot = NodePath.resolve(input.stateDir.trim(), EMPTY_WORKSPACES_DIRNAME);
+  const { baseRoot, workspacePath } = workspaceLocation(input);
+  NodeFS.mkdirSync(baseRoot, { recursive: true });
+  const existing = lstatOrUndefined(workspacePath);
+  // A stale file or link with the workspace's name is replaced, never followed.
+  if (existing !== undefined && (existing.isSymbolicLink() || !existing.isDirectory())) {
+    removeEntryWithoutFollowing(workspacePath);
+  }
+  assertNoLinkEscape(workspacePath, baseRoot);
   NodeFS.mkdirSync(workspacePath, { recursive: true });
   assertSafeWorkspacePath(workspacePath, baseRoot);
+  assertNoLinkEscape(workspacePath, baseRoot);
   return workspacePath;
 }
 
@@ -93,8 +149,16 @@ export const ensureReadOnlyEmptyWorkspace = Effect.fn("ReadOnlySandboxWorkspace.
 
 export const cleanupReadOnlyEmptyWorkspace = Effect.fn("ReadOnlySandboxWorkspace.cleanup")(
   function* (input: { readonly stateDir: string; readonly threadId: string }) {
-    const workspacePath = resolveReadOnlyEmptyWorkspacePath(input);
+    const { baseRoot, workspacePath } = workspaceLocation(input);
     yield* Effect.sync(() => {
+      const existing = lstatOrUndefined(workspacePath);
+      if (existing === undefined) return;
+      if (existing.isSymbolicLink() || !existing.isDirectory()) {
+        removeEntryWithoutFollowing(workspacePath);
+        return;
+      }
+      assertNoLinkEscape(workspacePath, baseRoot);
+      assertSafeWorkspacePath(workspacePath, baseRoot);
       NodeFS.rmSync(workspacePath, {
         recursive: true,
         force: true,

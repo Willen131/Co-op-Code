@@ -7,6 +7,7 @@ import {
 import { msg } from "gt-react";
 
 import { m } from "../i18n/messages";
+import { focusedClipboard } from "../threadPopoutStore";
 import { useStableCallback } from "./useStableCallback";
 
 /** `msg()` sentences, resolved when the error is shown, so users read whole ones. */
@@ -166,15 +167,16 @@ export async function writeTextToClipboard(
       ),
     };
 
-  if (typeof navigator === "undefined" || !navigator.clipboard?.writeText) {
+  if (typeof navigator === "undefined" || !focusedClipboard()?.writeText) {
     if (writeTextWithExecCommand(value, extraFlavors)) return true;
     throw new ClipboardApiUnavailableError(clipboardTargetFields(target, "unavailable"));
   }
 
   try {
-    if (extraFlavors && typeof ClipboardItem !== "undefined" && navigator.clipboard.write) {
+    const clipboard = focusedClipboard();
+    if (extraFlavors && typeof ClipboardItem !== "undefined" && clipboard.write) {
       try {
-        await navigator.clipboard.write([
+        await clipboard.write([
           new ClipboardItem({
             "text/plain": new Blob([value], { type: "text/plain" }),
             ...Object.fromEntries(
@@ -191,7 +193,7 @@ export async function writeTextToClipboard(
         const html = extraFlavors["text/html"];
         if (html) {
           try {
-            await navigator.clipboard.write([
+            await clipboard.write([
               new ClipboardItem({
                 "text/plain": new Blob([value], { type: "text/plain" }),
                 "text/html": new Blob([html], { type: "text/html" }),
@@ -202,7 +204,28 @@ export async function writeTextToClipboard(
         }
       }
     }
-    await navigator.clipboard.writeText(value);
+    await clipboard.writeText(value);
+    return true;
+  } catch (cause) {
+    throw new ClipboardWriteError({ ...clipboardTargetFields(target, "failure"), cause });
+  }
+}
+
+async function writePngToClipboard(
+  png: () => Promise<Blob>,
+  target?: ClipboardTarget,
+): Promise<boolean> {
+  if (
+    typeof navigator === "undefined" ||
+    !focusedClipboard()?.write ||
+    typeof ClipboardItem === "undefined"
+  ) {
+    throw new ClipboardApiUnavailableError(clipboardTargetFields(target, "unavailable"));
+  }
+  try {
+    const image = png();
+    void image.catch(() => undefined);
+    await focusedClipboard().write([new ClipboardItem({ "image/png": image })]);
     return true;
   } catch (cause) {
     throw new ClipboardWriteError({ ...clipboardTargetFields(target, "failure"), cause });
@@ -237,11 +260,15 @@ export function useCopyToClipboard<TContext = void>({
   onCopy?: (ctx: TContext) => void;
   onError?: (error: Error, ctx: TContext) => void;
   extraFlavors?: Readonly<Record<string, string>>;
-} = {}): { copyToClipboard: (value: string, ctx: TContext) => void; isCopied: boolean } {
+} = {}): {
+  copyToClipboard: (value: string, ctx: TContext) => void;
+  copyPngToClipboard: (png: () => Promise<Blob>, ctx: TContext) => void;
+  isCopied: boolean;
+} {
   const [isCopied, setIsCopied] = React.useState(false);
   const timeoutIdRef = React.useRef<NodeJS.Timeout | null>(null);
-  const copyToClipboard = useStableCallback((value: string, ctx: TContext): void => {
-    void writeTextToClipboard(value, target, extraFlavors).then(
+  const settleCopy = (write: Promise<boolean>, ctx: TContext): void => {
+    void write.then(
       (didCopy) => {
         if (!didCopy) return;
         if (timeoutIdRef.current) {
@@ -263,6 +290,12 @@ export function useCopyToClipboard<TContext = void>({
         onError?.(error, ctx);
       },
     );
+  };
+  const copyToClipboard = useStableCallback((value: string, ctx: TContext): void => {
+    settleCopy(writeTextToClipboard(value, target, extraFlavors), ctx);
+  });
+  const copyPngToClipboard = useStableCallback((png: () => Promise<Blob>, ctx: TContext): void => {
+    settleCopy(writePngToClipboard(png, target), ctx);
   });
 
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- clears the copied-state reset timer on unmount
@@ -274,5 +307,5 @@ export function useCopyToClipboard<TContext = void>({
     };
   }, []);
 
-  return { copyToClipboard, isCopied };
+  return { copyToClipboard, copyPngToClipboard, isCopied };
 }

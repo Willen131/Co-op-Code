@@ -17,7 +17,7 @@ import { useAtomCommand } from "../../state/use-atom-command";
 import { agentSessionScan } from "../../state/agentSessions";
 import { serverEnvironment } from "../../state/server";
 import { Button } from "../ui/button";
-import { SettingsRow, SettingsSection } from "./settingsLayout";
+import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
 
 const fields = (value: unknown): Record<string, unknown> =>
@@ -115,71 +115,79 @@ export function DetectedLocalAgents({
       setBusy(false);
     });
   }
+  const isLoading = result.waiting || result._tag === "Initial";
   return (
-    <SettingsSection
-      title={gt("Detected local agents")}
-      headerAction={
+    <div className="overflow-hidden rounded-xl bg-subcard">
+      <div className="flex items-center justify-between gap-2 px-3 py-2">
+        <h3 className="text-xs font-medium text-text-muted">{gt("Detected local agents")}</h3>
         <Button
           size="xs"
-          variant="ghost"
+          variant="secondary"
           disabled={result.waiting}
           onClick={() => registry.refresh(query)}
         >
           {gt("Refresh")}
         </Button>
-      }
-    >
-      {tools.map((tool) => {
-        const { instanceId, driver } = target(tool);
-        const existing = settings.providerInstances[instanceId];
-        const usable =
-          tool.kind.endsWith("-cli") &&
-          tool.launchPath &&
-          isManagedDriverAllowed(config?.managedPolicy, driver);
-        const matches =
-          (tool.kind === "claude-cli" && !existing) ||
-          (existing?.driver === driver &&
-            existing.enabled !== false &&
-            fields(existing.config).enabled !== false &&
-            (tool.kind === "claude-cli"
-              ? !fields(existing.config).binaryPath ||
-                fields(existing.config).binaryPath === tool.launchPath
-              : matchesLocalCommand(existing.config, tool)));
-        return (
-          <SettingsRow
-            key={tool.kind}
-            title={NAMES[tool.kind]}
-            description={tool.executable}
-            control={
-              usable ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={
-                    busy || readOnly || matches || (!!existing && existing.driver !== driver)
-                  }
-                  onClick={() => void add(tool)}
-                >
-                  {matches ? gt("Enabled") : gt("Enable")}
-                </Button>
-              ) : tool.kind === "claude-desktop" ? (
-                <span className="text-xs text-muted-foreground">{gt("Installed.")}</span>
-              ) : undefined
-            }
-          />
-        );
-      })}
-      {!tools.length && (
-        <SettingsRow
-          title={
-            result._tag === "Failure"
-              ? gt("Could not detect local agents")
-              : result.waiting || result._tag === "Initial"
-                ? gt("Loading")
-                : gt("No local CLI found")
-          }
-        />
-      )}
-    </SettingsSection>
+      </div>
+      <div className="divide-y divide-hairline border-t border-hairline">
+        {tools.map((tool) => {
+          const { instanceId, driver } = target(tool);
+          const existing = settings.providerInstances[instanceId];
+          const usable =
+            tool.kind.endsWith("-cli") &&
+            tool.launchPath &&
+            isManagedDriverAllowed(config?.managedPolicy, driver);
+          const matches =
+            (tool.kind === "claude-cli" && !existing) ||
+            (existing?.driver === driver &&
+              existing.enabled !== false &&
+              fields(existing.config).enabled !== false &&
+              (tool.kind === "claude-cli"
+                ? !fields(existing.config).binaryPath ||
+                  fields(existing.config).binaryPath === tool.launchPath
+                : matchesLocalCommand(existing.config, tool)));
+          return (
+            <div key={tool.kind} className="flex items-center justify-between gap-3 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-xs font-medium text-text-primary">
+                  {NAMES[tool.kind]}
+                </div>
+                <div className="truncate font-mono text-2xs text-text-muted">{tool.executable}</div>
+              </div>
+              <div className="flex shrink-0 items-center justify-end">
+                {usable ? (
+                  <Button
+                    size="xs"
+                    variant={matches ? "secondary" : "outline"}
+                    disabled={
+                      busy || readOnly || matches || (!!existing && existing.driver !== driver)
+                    }
+                    onClick={() => void add(tool)}
+                  >
+                    {matches ? gt("Enabled") : gt("Enable")}
+                  </Button>
+                ) : (
+                  <span className="inline-flex h-6 items-center rounded-full bg-track px-2.5 text-2xs font-medium text-text-muted">
+                    {gt("Installed.").replace(/[。.]+$/, "")}
+                  </span>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        {!tools.length && (
+          <div className="flex items-center gap-2 px-3 py-2 text-xs text-text-muted">
+            {isLoading && result._tag !== "Failure" ? <Spinner size="xs" tone="muted" /> : null}
+            <span>
+              {result._tag === "Failure"
+                ? gt("Could not detect local agents")
+                : isLoading
+                  ? gt("Loading")
+                  : gt("No local CLI found")}
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }

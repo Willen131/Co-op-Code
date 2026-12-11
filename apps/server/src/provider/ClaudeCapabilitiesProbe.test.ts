@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import * as SpawnWorker from "../process/SpawnWorker.ts";
 
 import {
   buildClaudeCapabilitiesProbeQueryOptions,
@@ -113,5 +114,82 @@ it.effect("keeps the probe subprocess alive while gateway model discovery can fi
     assert.equal(abortSignal?.aborted, false);
     yield* TestClock.adjust("3 seconds");
     assert.equal(abortSignal?.aborted, true);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it("disables hooks, unsets FORCE_CODE_TERMINAL, and spawns off-thread with drained stderr on Windows", () => {
+  const resume = vi.fn();
+  const fakeChild = {
+    stderr: { resume },
+  } as unknown as ReturnType<typeof SpawnWorker.spawnPiped>;
+  const spawnPiped = vi.spyOn(SpawnWorker, "spawnPiped").mockReturnValue(fakeChild);
+  try {
+    const options = buildClaudeCapabilitiesProbeQueryOptions({
+      executablePath: "C:\\Tools\\claude.exe",
+      abortController: new AbortController(),
+      environment: { FORCE_CODE_TERMINAL: "1", PATH: "C:\\Tools" },
+      cwd: "C:\\Work",
+      managedMcpConfig: false,
+      spawnVia: "launcher-thread",
+    });
+
+    assert.deepEqual(options.settings, { disableAllHooks: true });
+    assert.equal("FORCE_CODE_TERMINAL" in (options.env ?? {}), true);
+    assert.equal(options.env?.FORCE_CODE_TERMINAL, undefined);
+    assert.equal(options.env?.CLAUDE_CODE_AUTO_CONNECT_IDE, "0");
+    assert.equal(options.env?.CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL, "1");
+    assert.equal(typeof options.spawnClaudeCodeProcess, "function");
+
+    const signal = new AbortController().signal;
+    const spawned = options.spawnClaudeCodeProcess?.({
+      command: "C:\\Tools\\claude.exe",
+      args: ["--probe"],
+      cwd: "C:\\Work",
+      env: options.env ?? {},
+      signal,
+    });
+    assert.equal(spawned, fakeChild);
+    assert.equal(spawnPiped.mock.calls.length, 1);
+    assert.deepEqual(spawnPiped.mock.calls[0]?.[2], {
+      cwd: "C:\\Work",
+      env: options.env ?? {},
+      signal,
+      windowsHide: true,
+    });
+    assert.equal(resume.mock.calls.length, 1);
+  } finally {
+    spawnPiped.mockRestore();
+  }
+});
+
+it.effect("uses launcher-thread on win32 and ignores non-string argumentHint arrays", () =>
+  Effect.gen(function* () {
+    let capturedSpawn: unknown;
+    const query = vi.spyOn(ClaudeSdk, "query").mockImplementation(({ options }) => {
+      capturedSpawn = options?.spawnClaudeCodeProcess;
+      return {
+        initializationResult: async () => ({
+          account: { email: "dev@example.com", subscriptionType: "pro", tokenSource: "oauth" },
+          commands: [
+            {
+              name: "review",
+              description: "Review changes",
+              argumentHint: ["a", "b"] as unknown as string,
+            },
+          ],
+        }),
+      } as ReturnType<typeof ClaudeSdk.query>;
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+
+    const capabilities = yield* probeClaudeCapabilities(
+      yield* decodeClaudeSettings({ binaryPath: "claude" }),
+      { PATH: (yield* HostProcess.Environment).PATH },
+    ).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+
+    assert.equal(typeof capturedSpawn, "function");
+    assert.deepEqual(capabilities.slashCommands, [
+      { name: "review", description: "Review changes" },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

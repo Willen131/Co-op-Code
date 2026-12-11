@@ -9,6 +9,7 @@ import type {
   SendOptions,
   SteerAckOutcome,
 } from "@cursor/sdk";
+import * as NodeAsyncHooks from "node:async_hooks";
 import {
   NonNegativeInt,
   type OrchestrationV2ProviderSession,
@@ -63,6 +64,28 @@ export function isCursorUsageLimitError(cause: unknown): boolean {
   );
 }
 
+/**
+ * Names of the inline MCP servers a Cursor team policy rejected. The SDK refuses the whole run
+ * with an InlineMcpServersBlockedError, which it wraps in an UnknownAgentError.
+ */
+export function blockedInlineMcpServers(cause: unknown): ReadonlyArray<string> {
+  const seen = new Set<unknown>();
+  let current = isCursorAgentSdkRunnerError(cause) ? cause.cause : cause;
+  while (typeof current === "object" && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const servers = Reflect.get(current, "servers");
+    if (Reflect.get(current, "name") === "InlineMcpServersBlockedError" && Array.isArray(servers)) {
+      return servers.flatMap((server: unknown) => {
+        const name =
+          typeof server === "object" && server !== null ? Reflect.get(server, "name") : undefined;
+        return typeof name === "string" ? [name] : [];
+      });
+    }
+    current = Reflect.get(current, "cause");
+  }
+  return [];
+}
+
 const GENERIC_SDK_ERROR_CODES = new Set(["", "error", "unknown"]);
 
 function sdkErrorReason(cause: unknown): string | undefined {
@@ -99,7 +122,26 @@ export interface CursorAgentSdkSendInput<Error> {
   readonly summarize?: boolean;
   /** Runs `agent.resume()`: Cursor's ResumeAction from the latest checkpoint, with no message. */
   readonly resume?: boolean;
+  /** Runs when a background shell this agent starts begins or finishes. */
+  readonly onBackgroundShell?: (event: CursorBackgroundShellEvent) => Effect.Effect<void>;
+  /** Runs as the SDK enters each slow step of preparing the run, before the run starts. */
+  readonly onStartupPhase?: (phase: string) => Effect.Effect<void>;
 }
+
+interface CursorBackgroundShellRef {
+  readonly id: string;
+  readonly pid: number | undefined;
+  readonly command: string;
+}
+
+export type CursorBackgroundShellEvent =
+  | (CursorBackgroundShellRef & { readonly type: "started"; readonly stop: () => void })
+  | (CursorBackgroundShellRef & {
+      readonly type: "ended";
+      readonly stopped: boolean;
+      readonly exitCode: number | undefined;
+      readonly outputPath: string | undefined;
+    });
 
 export interface CursorAgentSdkRun {
   readonly runId: string;
@@ -142,7 +184,19 @@ export interface CursorAgentSdkSession {
    * The open agent keeps its old conversation in memory, so reopen it before the next send.
    */
   readonly rewindAfterRun?: (runId: string) => Effect.Effect<void, CursorAgentSdkRunnerError>;
+  /** False once an out-of-process worker has terminated or started closing; absent on in-process sessions. */
+  readonly isAlive?: () => boolean;
+  /** Completes once `isAlive` turns false; absent on in-process sessions. */
+  readonly ended?: Effect.Effect<void>;
   readonly close: Effect.Effect<void, CursorAgentSdkRunnerError>;
+}
+
+export interface CursorAgentSdkTextGenerateInput {
+  readonly prompt: string;
+  readonly apiKey: string;
+  readonly model: NonNullable<AgentOptions["model"]>;
+  readonly cwd: string;
+  readonly stateRoot: string;
 }
 
 export class CursorAgentSdkRunner extends Context.Service<
@@ -152,6 +206,10 @@ export class CursorAgentSdkRunner extends Context.Service<
       input: CursorAgentSdkOpenInput,
     ) => Effect.Effect<CursorAgentSdkSession, CursorAgentSdkRunnerError>;
     readonly assertComplete: Effect.Effect<void, CursorAgentSdkRunnerError>;
+    /** Absent on in-process test doubles; the out-of-process runner provides it. */
+    readonly textGenerate?: (
+      input: CursorAgentSdkTextGenerateInput,
+    ) => Effect.Effect<RunResult, CursorAgentSdkRunnerError>;
   }
 >()("@coop-code/provider-cursor/server/CursorAgentSdk/CursorAgentSdkRunner") {}
 
@@ -367,7 +425,7 @@ export function loggedCursorAgentOptions(options: AgentOptions): CursorAgentSdkL
   };
 }
 
-function loggedCursorSendOptions(
+export function loggedCursorSendOptions(
   options: Omit<SendOptions, "onDelta"> | undefined,
 ): CursorAgentSdkLoggedSendOptions {
   if (options === undefined) {
@@ -438,6 +496,67 @@ function subscribeShellStreamOutput(listener: (output: CursorShellStreamOutput) 
   return () => {
     shellStreamListeners.delete(listener);
   };
+}
+
+interface CursorBackgroundShell {
+  readonly conversationId?: unknown;
+  readonly command?: unknown;
+  readonly shell: {
+    readonly id?: unknown;
+    readonly pid?: unknown;
+    readonly abort: () => void;
+    readonly onComplete: (
+      listener: (completion: {
+        readonly code?: unknown;
+        readonly aborted?: unknown;
+        readonly outputPath?: unknown;
+      }) => void,
+    ) => void;
+  };
+}
+
+// The SDK names no step while it prepares a run, so patched SDK builds invoke this hook per phase.
+const STARTUP_PHASE_HOOK = Symbol.for("@cursor/sdk.startupPhase");
+const startupPhaseListener = new NodeAsyncHooks.AsyncLocalStorage<(phase: string) => void>();
+
+function listeningForStartupPhases<A>(listener: (phase: string) => void, start: () => A): A {
+  const hooks = globalThis as Record<symbol, unknown>;
+  hooks[STARTUP_PHASE_HOOK] ??= (phase: unknown) => {
+    if (typeof phase === "string") startupPhaseListener.getStore()?.(phase);
+  };
+  return startupPhaseListener.run(listener, start);
+}
+
+const BACKGROUND_SHELL_HOOK = Symbol.for("@cursor/sdk.backgroundShell");
+const backgroundShellListeners = new Map<string, (event: CursorBackgroundShellEvent) => void>();
+
+function listenForBackgroundShells(
+  agentId: string,
+  listener: (event: CursorBackgroundShellEvent) => void,
+) {
+  const hooks = globalThis as Record<symbol, unknown>;
+  hooks[BACKGROUND_SHELL_HOOK] ??= ({ conversationId, command, shell }: CursorBackgroundShell) => {
+    const notify =
+      typeof conversationId === "string" ? backgroundShellListeners.get(conversationId) : undefined;
+    if (notify === undefined) return false;
+    const ref = {
+      id: String(shell.id),
+      pid: typeof shell.pid === "number" ? shell.pid : undefined,
+      command: typeof command === "string" ? command : "",
+    };
+    notify({ ...ref, type: "started", stop: () => shell.abort() });
+    shell.onComplete((completion) =>
+      notify({
+        ...ref,
+        type: "ended",
+        stopped: completion.aborted === true,
+        exitCode: typeof completion.code === "number" ? completion.code : undefined,
+        outputPath: typeof completion.outputPath === "string" ? completion.outputPath : undefined,
+      }),
+    );
+    return true;
+  };
+  backgroundShellListeners.set(agentId, listener);
 }
 
 export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(function* (
@@ -600,25 +719,41 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
             return callbackChain;
           };
 
+          if (sendInput.onBackgroundShell !== undefined) {
+            const notifyShell = sendInput.onBackgroundShell;
+            listenForBackgroundShells(agent.agentId, (event) => {
+              void Effect.runPromiseWith(context)(notifyShell(event).pipe(Effect.ignore));
+            });
+          }
           const startRun = () =>
             Effect.tryPromise({
               try: () => {
-                if (sendInput.summarize === true) return agent.summarize();
-                const options: SendOptions = {
-                  ...sendInput.options,
-                  onDelta: async ({ update }) => {
-                    if (!callbacksReady) {
-                      pendingUpdates.push(update);
-                      return;
-                    }
-                    await dispatchUpdate(update);
-                  },
+                const start = () => {
+                  if (sendInput.summarize === true) return agent.summarize();
+                  const options: SendOptions = {
+                    ...sendInput.options,
+                    onDelta: async ({ update }) => {
+                      if (!callbacksReady) {
+                        pendingUpdates.push(update);
+                        return;
+                      }
+                      await dispatchUpdate(update);
+                    },
+                  };
+                  if (sendInput.resume !== true) return agent.send(sendInput.message, options);
+                  if (agent.resume === undefined) {
+                    throw new Error("This Cursor SDK agent cannot resume.");
+                  }
+                  return agent.resume(options);
                 };
-                if (sendInput.resume !== true) return agent.send(sendInput.message, options);
-                if (agent.resume === undefined) {
-                  throw new Error("This Cursor SDK agent cannot resume.");
-                }
-                return agent.resume(options);
+                const onStartupPhase = sendInput.onStartupPhase;
+                return onStartupPhase === undefined
+                  ? start()
+                  : listeningForStartupPhases((phase) => {
+                      void Effect.runPromiseWith(context)(
+                        onStartupPhase(phase).pipe(Effect.ignore),
+                      );
+                    }, start);
               },
               catch: (cause) =>
                 runnerError(cause, sendInput.resume === true ? "run.resume" : "run.start"),
@@ -915,7 +1050,10 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
         }).pipe(
           Effect.andThen(
             Effect.try({
-              try: () => agent.close(),
+              try: () => {
+                backgroundShellListeners.delete(agent.agentId);
+                agent.close();
+              },
               catch: (cause) => runnerError(cause, "agent.close"),
             }),
           ),

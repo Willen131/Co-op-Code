@@ -2,6 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
+import { notebookOutputGroups, notebookStreamText } from "@coop-code/shared/notebookOutput";
 import { characterEntities } from "character-entities";
 import { SaxesParser } from "saxes";
 import * as Yauzl from "yauzl";
@@ -34,6 +35,14 @@ const HIDDEN = new Set([
   "sizeRelH",
   "sizeRelV",
   "fldData",
+  // An OpenDocument index keeps its templates beside the generated index; only the latter is content.
+  "table-of-content-source",
+  "illustration-index-source",
+  "table-index-source",
+  "object-index-source",
+  "user-index-source",
+  "alphabetical-index-source",
+  "bibliography-source",
 ]);
 
 // @effect-diagnostics-next-line extendsNativeError:off - this worker loads no Effect runtime; Truncation is a local throw sentinel.
@@ -44,8 +53,25 @@ interface XmlNode {
   attrs: Record<string, string>;
   children: Array<XmlNode | string>;
   spaceCount?: number;
+  wordOutlineHeadingLevel?: number;
   hasText?: boolean;
   hasTextChoice?: boolean;
+}
+
+function separateRubyReadings(ruby: XmlNode) {
+  const parts = ruby.children.filter((part) =>
+    typeof part === "string"
+      ? part.trim() !== ""
+      : !HIDDEN.has(part.name) && (part.name !== "rp" || part.hasText),
+  );
+  const isFallback = (part: XmlNode | string | undefined) =>
+    typeof part !== "string" && part?.name === "rp";
+  for (const [index, part] of parts.entries()) {
+    if (typeof part === "string" || part.name !== "rt" || !part.hasText) continue;
+    if (isFallback(parts[index - 1]) || isFallback(parts[index + 1])) continue;
+    part.children.unshift("(");
+    part.children.push(")");
+  }
 }
 
 // ODF 1.3 Part 3 §6.1.2: paragraph character data turns TAB, CR and LF into spaces, collapses
@@ -105,6 +131,15 @@ function xml(source: string, extension: string): XmlNode {
     const node = stack.pop()!;
     const parent = stack.at(-1)!;
     if (odf && (node.name === "p" || node.name === "h")) collapseOdfWhitespace(node);
+    if (extension === ".epub" && node.name === "ruby") separateRubyReadings(node);
+    if (extension === ".docx" && node.name === "outlineLvl" && parent.name === "pPr") {
+      const owner = stack.at(-2);
+      const outline = Number(node.attrs.val?.match(/^\s*[+-]?\d+\s*$/u)?.[0]);
+      if ((owner?.name === "p" || owner?.name === "style") && outline >= 0 && outline <= 9) {
+        // Word's outline is zero-based, with 9 reserved for body text.
+        owner.wordOutlineHeadingLevel = outline === 9 ? 0 : outline + 1;
+      }
+    }
     if (
       (extension === ".docx" && node.name === "del") ||
       (odf && node.name === "annotation" && parent.name !== "semantics")
@@ -197,13 +232,17 @@ function* paragraphs(node: XmlNode): Generator<TextPart, void> {
     else if (["br", "line-break", "cr"].includes(child.name)) yield "\n";
     else if (["tbl", "table"].includes(child.name)) yield* table(child);
     else if (["p", "h"].includes(child.name) || /^h[1-6]$/.test(child.name)) {
-      const style = all(child, "pStyle").next().value?.attrs.val ?? "";
+      const pStyleNode = all(child, "pStyle").next().value;
+      const style = pStyleNode?.attrs.val ?? "";
+      const outlineLevel = child.wordOutlineHeadingLevel ?? pStyleNode?.wordOutlineHeadingLevel;
       const level =
         child.name === "h"
           ? Number(child.attrs["outline-level"]) || 1
           : /^h[1-6]$/.test(child.name)
             ? Number(child.name[1])
-            : Number(style.match(/^Heading([1-6])$/i)?.[1]) || 0;
+            : outlineLevel !== undefined
+              ? outlineLevel
+              : Number(style.match(/^Heading([1-6])$/i)?.[1]) || 0;
       if (level) yield `${"#".repeat(Math.min(6, level))} `;
       yield* text(child);
       yield "\n";
@@ -373,9 +412,12 @@ function* notebook(source: string): Generator<string, void> {
         if (typeof line === "string") yield line;
       }
   }
-  function outputText(value: unknown): string {
-    // Notebook fragments can split a terminal escape sequence.
-    return NodeUtil.stripVTControlCharacters([...lines(value)].join(""));
+  function outputText(value: unknown, stream = false): string {
+    // Notebook fragments can split a terminal escape sequence or a CRLF pair.
+    const text = [...lines(value)].join("");
+    return stream
+      ? notebookStreamText(text, NodeUtil.stripVTControlCharacters)
+      : NodeUtil.stripVTControlCharacters(text);
   }
   for (const [index, cell] of book.cells.entries()) {
     if (index >= 10_000) throw new Truncation("Notebook cell limit");
@@ -386,9 +428,18 @@ function* notebook(source: string): Generator<string, void> {
     if ("source" in cell) yield* lines(cell.source);
     if ("outputs" in cell && Array.isArray(cell.outputs)) {
       yield "\nOutput:\n";
-      for (const output of cell.outputs) {
+      for (const group of notebookOutputGroups(cell.outputs, (value) =>
+        [...lines(value)].join(""),
+      )) {
+        if (group.kind === "stream") {
+          yield outputText(group.text, true);
+          yield "\n";
+          continue;
+        }
+        const output = group.output;
         if (!output || typeof output !== "object") continue;
-        if ("text" in output) yield outputText(output.text);
+        if ("text" in output)
+          yield outputText(output.text, "output_type" in output && output.output_type === "stream");
         else if (
           "data" in output &&
           output.data &&
@@ -537,12 +588,19 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
   else if (extension === ".rtf") yield* rtf((await NodeFSP.readFile(path)).toString("latin1"));
   else {
     const files = await archive(path);
+    // OPC part names compare case-insensitively for ASCII letters; exact names win.
+    const foldAscii = (name: string) => name.replaceAll(/[A-Z]/gu, (char) => char.toLowerCase());
+    const folded = new Map<string, string>();
+    for (const name of files.keys())
+      if (!folded.has(foldAscii(name))) folded.set(foldAscii(name), name);
+    const part = (name: string) => (files.has(name) ? name : (folded.get(foldAscii(name)) ?? name));
+    const has = (name: string) => files.has(part(name));
     const notes: string[] = [];
     const skip = (name: string) =>
       notes.push(`\n[Skipped document part: ${name} (missing or invalid XML).]\n`);
     const read = (name: string): XmlNode => {
       try {
-        const data = files.get(name);
+        const data = files.get(part(name));
         if (!data) throw new Error("Missing document part");
         return xml(data, extension);
       } catch (error) {
@@ -551,34 +609,126 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
         return { name: "root", attrs: {}, children: [] };
       }
     };
+    const partRels = (name: string) =>
+      NodePath.posix.join(
+        NodePath.posix.dirname(name),
+        "_rels",
+        `${NodePath.posix.basename(name)}.rels`,
+      );
     const relations = (name: string) =>
       new Map(
         [...all(read(name), "Relationship")]
           .filter((rel) => rel.attrs.TargetMode !== "External")
           .map((rel) => [rel.attrs.Id, rel.attrs.Target]),
       );
-    if (extension === ".docx") yield* paragraphs(read("word/document.xml"));
-    else if ([".odt", ".ods", ".odp"].includes(extension)) {
+    const mainPart = (fallback: string) => {
+      const target = has("_rels/.rels")
+        ? [...all(read("_rels/.rels"), "Relationship")].find(
+            (rel) =>
+              rel.attrs.Type?.endsWith("/officeDocument") && rel.attrs.TargetMode !== "External",
+          )?.attrs.Target
+        : undefined;
+      const main = target && NodePath.posix.normalize(target).replace(/^\//, "");
+      return main && has(main) ? main : fallback;
+    };
+    if (extension === ".docx") {
+      const main = mainPart("word/document.xml");
+      const relsPath = partRels(main);
+      const mainRelations = has(relsPath) ? [...all(read(relsPath), "Relationship")] : [];
+      const relationTarget = (type: string) =>
+        mainRelations.find(
+          (rel) => rel.attrs.Type?.endsWith(`/${type}`) && rel.attrs.TargetMode !== "External",
+        )?.attrs.Target;
+      const dir = `/${NodePath.posix.dirname(main)}`;
+      const doc = read(main);
+      for (const kind of ["footnote", "endnote"]) {
+        const noteTarget = relationTarget(`${kind}s`);
+        const notePath = noteTarget && NodePath.posix.resolve(dir, noteTarget).slice(1);
+        if (!notePath || !has(notePath)) continue;
+        const bodies = new Map<string, string>();
+        for (const note of all(read(notePath), kind)) {
+          const body = [...all(note, "p")]
+            .map((paragraph) => [...text(paragraph)].join(""))
+            .join("\n")
+            .trim();
+          if (note.attrs.id !== undefined && body) bodies.set(note.attrs.id, body);
+        }
+        for (const reference of all(doc, `${kind}Reference`)) {
+          const body = bodies.get(reference.attrs.id ?? "");
+          if (body) reference.children = [`[Note: ${body}]`];
+        }
+      }
+      const stylesPath = NodePath.posix
+        .resolve(dir, relationTarget("styles") || "styles.xml")
+        .slice(1);
+      if (has(stylesPath)) {
+        const styles = read(stylesPath);
+        const headings = new Map<string, string>();
+        const outlines = new Map<string, number>();
+        for (const style of all(styles, "style")) {
+          const id = style.attrs.styleId;
+          if ((style.attrs.type ?? "paragraph") !== "paragraph" || !id) continue;
+          if (style.wordOutlineHeadingLevel !== undefined)
+            outlines.set(id, style.wordOutlineHeadingLevel);
+          const name = children(style).find((c) => c.name === "name")?.attrs.val;
+          const level = name?.match(/^heading ([1-6])$/i)?.[1];
+          if (level && id !== `Heading${level}`) headings.set(id, `Heading${level}`);
+        }
+        if (outlines.size || headings.size)
+          for (const pStyle of all(doc, "pStyle")) {
+            const id = pStyle.attrs.val ?? "";
+            const outline = outlines.get(id);
+            if (outline !== undefined) pStyle.wordOutlineHeadingLevel = outline;
+            else {
+              const heading = headings.get(id);
+              if (heading) pStyle.attrs.val = heading;
+            }
+          }
+      }
+      yield* paragraphs(doc);
+    } else if ([".odt", ".ods", ".odp"].includes(extension)) {
       const content = read("content.xml");
-      if (extension === ".odt") yield* paragraphs(content);
+      if (extension === ".odt")
+        yield* paragraphs(
+          children(children(content)[0]).find((child) => child.name === "body") ?? content,
+        );
       else {
         let index = 0;
-        for (const part of all(content, extension === ".ods" ? "table" : "page")) {
+        for (const partNode of all(content, extension === ".ods" ? "table" : "page")) {
           yield extension === ".ods"
-            ? `\n\n## Sheet: ${part.attrs.name ?? "Untitled"}\n`
+            ? `\n\n## Sheet: ${partNode.attrs.name?.trim() ? partNode.attrs.name : "Untitled"}\n`
             : `\n\n## Slide ${++index}\n`;
-          if (extension === ".ods") yield* table(part);
-          else yield* paragraphs(part);
+          if (extension === ".ods") yield* table(partNode);
+          else {
+            for (const field of all(partNode, "page-number"))
+              if (field.children.join("") === "<number>") field.children = [String(index)];
+            const slideNotes = children(partNode).find((child) => child.name === "notes");
+            yield* paragraphs({
+              ...partNode,
+              children: partNode.children.filter((child) => child !== slideNotes),
+            });
+            if (slideNotes && hasCellText(slideNotes)) {
+              yield "\nNotes:\n";
+              yield* paragraphs(slideNotes);
+            }
+          }
         }
       }
     } else if (extension === ".xlsx") {
-      const workbook = read("xl/workbook.xml");
+      const workbookPath = mainPart("xl/workbook.xml");
+      const workbookDir = NodePath.posix.dirname(workbookPath);
+      const resolveWorkbookPart = (target: string) =>
+        NodePath.posix.resolve(`/${workbookDir}`, target).slice(1);
+      const workbook = read(workbookPath);
       const dateSystem = ["1", "true"].includes(
         all(workbook, "workbookPr").next().value?.attrs.date1904 ?? "",
       )
         ? "1904"
         : "1900";
-      const styles = files.has("xl/styles.xml") ? read("xl/styles.xml") : undefined;
+      const relsPath = partRels(workbookPath);
+      const rels = relations(relsPath);
+      const stylesPath = resolveWorkbookPart("styles.xml");
+      const styles = has(stylesPath) ? read(stylesPath) : undefined;
       const customFormats = new Map(
         styles
           ? [...all(styles, "numFmt")].map((node) => [node.attrs.numFmtId, node.attrs.formatCode])
@@ -586,11 +736,9 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
       );
       const cellFormats = styles ? all(styles, "cellXfs").next().value : undefined;
       const formats = cellFormats ? children(cellFormats) : [];
-      const strings = files.has("xl/sharedStrings.xml")
-        ? [...all(read("xl/sharedStrings.xml"), "si")]
-        : [];
+      const sharedStringsPath = resolveWorkbookPart("sharedStrings.xml");
+      const strings = has(sharedStringsPath) ? [...all(read(sharedStringsPath), "si")] : [];
       const populatedStrings = strings.map(hasCellText);
-      const rels = relations("xl/_rels/workbook.xml.rels");
       for (const sheet of all(workbook, "sheet")) {
         yield `\n## Sheet: ${sheet.attrs.name}\n`;
         const target = rels.get(sheet.attrs["r:id"] ?? sheet.attrs.id);
@@ -598,9 +746,7 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
           skip(`sheet relationship ${sheet.attrs.name}`);
           continue;
         }
-        const name = target.startsWith("/")
-          ? target.slice(1)
-          : NodePath.posix.normalize(`xl/${target}`);
+        const name = resolveWorkbookPart(target);
         const populated = (cell: XmlNode) => {
           const value = all(cell, "v").next().value;
           if (cell.attrs.t === "s") {
@@ -662,8 +808,10 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
         }
       }
     } else if (extension === ".pptx") {
-      const rels = relations("ppt/_rels/presentation.xml.rels");
-      const [presentation] = children(read("ppt/presentation.xml"));
+      const presentationPath = mainPart("ppt/presentation.xml");
+      const presentationDir = NodePath.posix.dirname(presentationPath);
+      const rels = relations(partRels(presentationPath));
+      const [presentation] = children(read(presentationPath));
       const slideList = children(presentation).find((node) => node.name === "sldIdLst");
       let index = 0;
       for (const slide of children(slideList).filter((node) => node.name === "sldId")) {
@@ -673,16 +821,10 @@ async function* document(path: string, extension: string): AsyncGenerator<TextPa
           skip(`slide relationship ${index}`);
           continue;
         }
-        const name = target.startsWith("/")
-          ? target.slice(1)
-          : NodePath.posix.normalize(`ppt/${target}`);
+        const name = NodePath.posix.resolve(`/${presentationDir}`, target).slice(1);
         yield* paragraphs(read(name));
-        const slideRels = NodePath.posix.join(
-          NodePath.posix.dirname(name),
-          "_rels",
-          `${NodePath.posix.basename(name)}.rels`,
-        );
-        if (!files.has(slideRels)) continue;
+        const slideRels = partRels(name);
+        if (!has(slideRels)) continue;
         for (const rel of all(read(slideRels), "Relationship")) {
           const target = rel.attrs.Target;
           if (

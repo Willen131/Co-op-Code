@@ -1,13 +1,22 @@
 import { useGT } from "gt-react";
-import { useImperativeHandle, useRef, useState, useSyncExternalStore, type Ref } from "react";
+import {
+  useImperativeHandle,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+  type Ref,
+} from "react";
 import { flushSync } from "react-dom";
 
+import { cn } from "~/lib/utils";
 import {
   onWindowControlsOverlayGeometryChange,
   windowControlsOverlayHeight,
 } from "../../lib/windowControlsOverlay";
 
 import { AttachmentImage } from "../media/AttachmentImage";
+import { ImageAnnotationNaturalSizeContext } from "./ImageAnnotationOverlay";
 
 const MAX_ZOOM = 8;
 
@@ -44,19 +53,22 @@ export function ZoomableImage({
   name,
   mimeType,
   onError,
+  overlay,
   ref,
 }: {
   src: string;
   name: string;
   mimeType?: string | undefined;
   onError: () => void;
+  overlay?: ReactNode;
   ref?: Ref<ZoomableImageHandle>;
 }) {
   const gt = useGT();
   const viewportRef = useRef<HTMLDivElement>(null);
   const [naturalSize, setNaturalSize] = useState({ width: 0, height: 0 });
   const viewerSize = useSyncExternalStore(subscribeViewerSize, getViewerSize);
-  const [zoom, setZoom] = useState(1);
+  const [zoomState, setZoom] = useState(1);
+  const zoom = overlay ? 1 : zoomState;
   // A resized viewer refits the image.
   const [zoomViewerSize, setZoomViewerSize] = useState(viewerSize);
   if (zoomViewerSize !== viewerSize) {
@@ -119,7 +131,7 @@ export function ZoomableImage({
   const changeZoom = (next: number, point?: { x: number; y: number }) => {
     const viewport = viewportRef.current;
     const clamped = Math.min(MAX_ZOOM, Math.max(1, next));
-    if (!viewport || zoom === clamped) return;
+    if (!viewport || overlay || zoom === clamped) return;
     const bounds = viewport.getBoundingClientRect();
     const x = point ? point.x - bounds.left : viewport.clientWidth / 2;
     const y = point ? point.y - bounds.top : viewport.clientHeight / 2;
@@ -157,7 +169,7 @@ export function ZoomableImage({
   };
 
   return (
-    <div className="min-w-0">
+    <div className={cn("min-w-0", overlay && "relative")}>
       <div
         ref={attachViewport}
         role="region"
@@ -165,13 +177,13 @@ export function ZoomableImage({
         aria-description={gt(
           "Click to zoom in or return to fit. Pinch or Ctrl+scroll to zoom, scroll or drag to pan. Use Enter to toggle zoom, plus or minus to zoom, and 0 to fit.",
         )}
-        tabIndex={0}
+        tabIndex={overlay ? -1 : 0}
         className="max-w-[var(--media-width)] overflow-auto overscroll-contain rounded-lg bg-background shadow-2xl ring-1 ring-border/70 outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-ring"
         style={{
           width: width || undefined,
           height: height || undefined,
           maxHeight,
-          cursor: zoom > 1 ? (dragging ? "grabbing" : "grab") : "zoom-in",
+          cursor: overlay ? "default" : zoom > 1 ? (dragging ? "grabbing" : "grab") : "zoom-in",
         }}
         onClick={(event) => {
           // Pointer capture emits a click after dragging; preserve zoom.
@@ -260,6 +272,11 @@ export function ZoomableImage({
       <span className="sr-only" aria-live="polite">
         {gt("{percent}% zoom", { percent: Math.round(zoom * 100) })}
       </span>
+      {overlay && naturalSize.width ? (
+        <ImageAnnotationNaturalSizeContext value={naturalSize}>
+          {overlay}
+        </ImageAnnotationNaturalSizeContext>
+      ) : null}
     </div>
   );
 }

@@ -5,7 +5,7 @@ import type {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
 } from "@coop-code/contracts";
-import { ProjectId, ProviderInstanceId, ThreadId } from "@coop-code/contracts";
+import { MessageId, ProjectId, ProviderInstanceId, ThreadId } from "@coop-code/contracts";
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -17,12 +17,10 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import {
-  activeShellRowsForSubscriber,
   bufferShellLiveStream,
   composeShellStreamWithEnrichment,
   dedupeShellEnrichment,
   omitIdleSubagentShells,
-  omitOlderSettledShells,
   shellStreamItemFromEnrichmentRefresh,
   shellStreamItemsFromInitialSnapshot,
   shellStreamItemsFromResumeSnapshot,
@@ -197,137 +195,6 @@ describe("omitIdleSubagentShells", () => {
       "background",
       "middle",
     ]);
-  });
-
-  it("still filters the transcript events of omitted children for a subscriber that opts in", () => {
-    const threads = [row("root", null), row("idle", "root")];
-    const omitted = activeShellRowsForSubscriber(threads, true);
-    expect(omitted.threads.map((thread) => thread.id)).toEqual(["root"]);
-    expect(
-      shouldPublishShellApplicationEvent(
-        {
-          event: {
-            threadId: "idle",
-            type: "turn-item.updated",
-            payload: { type: "command_execution" },
-          },
-        } as ApplicationStoredEvent,
-        omitted.subagentThreadIds,
-      ),
-    ).toBe(false);
-  });
-});
-
-describe("omitOlderSettledShells", () => {
-  const DAY = 24 * 60 * 60 * 1000;
-  const now = DateTime.makeUnsafe(100 * DAY);
-  const row = (
-    id: string,
-    settledDaysAgo: number | null,
-    overrides: Partial<OrchestrationV2ThreadShell> = {},
-  ) =>
-    shellFixture({
-      id: ThreadId.make(id),
-      projectId: ProjectId.make(id.startsWith("b-") ? "project-b" : "project-a"),
-      lineage: {
-        parentThreadId: null,
-        relationshipToParent: null,
-        rootThreadId: ThreadId.make(id),
-      },
-      status: "completed",
-      activityRunStatus: null,
-      pendingRuntimeRequest: null,
-      pendingBackgroundTasks: [],
-      settledOverride: settledDaysAgo === null ? null : "settled",
-      settledAt:
-        settledDaysAgo === null ? null : DateTime.makeUnsafe(100 * DAY - settledDaysAgo * DAY),
-      ...overrides,
-    });
-  const newest = Array.from({ length: 25 }, (_, index) => row(`new-${index}`, index / 10));
-  const omit = (threads: ReadonlyArray<OrchestrationV2ThreadShell>) =>
-    omitOlderSettledShells({ threads, snapshotSequence: 7, now });
-
-  it("keeps the 25 newest settled threads and counts the rest per project", () => {
-    const sideChat = row("side-chat", 0, {
-      lineage: {
-        parentThreadId: ThreadId.make("new-0"),
-        relationshipToParent: "fork",
-        rootThreadId: ThreadId.make("new-0"),
-        sideChat: true,
-      },
-    });
-    const result = omit([
-      ...newest,
-      sideChat,
-      row("old", 30),
-      row("b-old", 40),
-      row("unsettled", null),
-    ]);
-    expect(result.threads.map((thread) => thread.id)).toEqual([
-      ...newest.map((thread) => thread.id),
-      "side-chat",
-      "unsettled",
-    ]);
-    expect(result.olderSettled).toEqual({
-      before: DateTime.formatIso(DateTime.makeUnsafe(100 * DAY - 2.4 * DAY)),
-      asOfSequence: 7,
-      counts: [
-        { projectId: "project-a", count: 1 },
-        { projectId: "project-b", count: 1 },
-      ],
-    });
-  });
-
-  it("keeps threads tied with the 25th newest", () => {
-    const result = omit([...newest, row("tie", 2.4), row("older", 2.5)]);
-    expect(result.threads.map((thread) => thread.id).slice(25)).toEqual(["tie"]);
-  });
-
-  it("omits nothing with fewer than 25 settled threads, however old", () => {
-    const old = Array.from({ length: 5 }, (_, index) => row(`old-${index}`, 300 + index));
-    const result = omit(old);
-    expect(result.threads).toEqual(old);
-    expect(result.olderSettled.counts).toEqual([]);
-  });
-
-  it("keeps older rows that are snoozed, live, or above a kept subagent or side chat, and still counts them", () => {
-    const threads = [
-      ...newest,
-      row("snoozed", 30, { snoozedUntil: DateTime.makeUnsafe(101 * DAY) }),
-      row("woke", 30, { snoozedUntil: DateTime.makeUnsafe(99 * DAY) }),
-      row("running", 30, { activityRunStatus: "running" }),
-      row("parent", 30),
-      shellFixture({
-        id: ThreadId.make("child"),
-        projectId: ProjectId.make("project-a"),
-        lineage: {
-          parentThreadId: ThreadId.make("parent"),
-          relationshipToParent: "subagent",
-          rootThreadId: ThreadId.make("parent"),
-        },
-        settledOverride: null,
-        settledAt: null,
-      }),
-      row("side-chat-parent", 30),
-      row("side-chat", null, {
-        lineage: {
-          parentThreadId: ThreadId.make("side-chat-parent"),
-          relationshipToParent: "fork",
-          rootThreadId: ThreadId.make("side-chat-parent"),
-          sideChat: true,
-        },
-      }),
-    ];
-    const result = omit(threads);
-    expect(result.threads.map((thread) => thread.id).slice(25)).toEqual([
-      "snoozed",
-      "running",
-      "parent",
-      "child",
-      "side-chat-parent",
-      "side-chat",
-    ]);
-    expect(result.olderSettled.counts).toEqual([{ projectId: "project-a", count: 5 }]);
   });
 });
 
@@ -708,6 +575,90 @@ describe("skipUnchangedThreadShells", () => {
         updated(3, shell("a")),
       ]);
       expect(sent).toEqual([1, 2, 3]);
+    }),
+  );
+
+  it.effect(
+    "skips unchanged updates under 5000ms, resends at 5000ms, and detects nested changes",
+    () =>
+      Effect.gen(function* () {
+        const sent = yield* run([
+          updated(1, shell("a", { updatedAt: at(0) })),
+          { advanceMs: 4_999 },
+          updated(2, shell("a", { updatedAt: at(4_999) })),
+          { advanceMs: 1 },
+          updated(3, shell("a", { updatedAt: at(5_000) })),
+          { advanceMs: 100 },
+          updated(4, shell("a", { updatedAt: at(5_100) })),
+          updated(
+            5,
+            shell("a", {
+              updatedAt: at(5_100),
+              latestVisibleMessage: {
+                id: MessageId.make("m1"),
+                role: "assistant",
+                text: "hi",
+                updatedAt: at(5_100),
+              },
+            }),
+          ),
+          updated(
+            6,
+            shell("a", {
+              updatedAt: at(5_200),
+              latestVisibleMessage: {
+                id: MessageId.make("m1"),
+                role: "assistant",
+                text: "hi",
+                updatedAt: at(5_100),
+              },
+            }),
+          ),
+          updated(
+            7,
+            shell("a", {
+              updatedAt: at(5_200),
+              latestVisibleMessage: {
+                id: MessageId.make("m1"),
+                role: "assistant",
+                text: "hi",
+                updatedAt: at(5_200),
+              },
+            }),
+          ),
+        ]);
+        expect(sent).toEqual([1, 3, 5, 7]);
+      }),
+  );
+
+  it.effect("bounds dedupe memory at 256 threads and refreshes order on write", () =>
+    Effect.gen(function* () {
+      const steps: Array<Step> = [];
+      let seq = 1;
+      for (let i = 0; i < 256; i += 1) {
+        steps.push(updated(seq++, shell(`t-${i}`)));
+      }
+      // Refresh t-0 via a real change so t-1 becomes the oldest entry.
+      const refreshedSeq = seq++;
+      steps.push(updated(refreshedSeq, shell("t-0", { title: "Updated" })));
+      // Adding the 257th distinct thread evicts t-1 while retaining t-0 and t-256.
+      const overflowSeq = seq++;
+      steps.push(updated(overflowSeq, shell("t-256")));
+      const resentEvictedSeq = seq++;
+      steps.push(updated(resentEvictedSeq, shell("t-1", { updatedAt: at(10) })));
+      const skippedRefreshedSeq = seq++;
+      steps.push(
+        updated(skippedRefreshedSeq, shell("t-0", { title: "Updated", updatedAt: at(10) })),
+      );
+      const skippedLatestSeq = seq++;
+      steps.push(updated(skippedLatestSeq, shell("t-256", { updatedAt: at(10) })));
+
+      const sent = yield* run(steps);
+      expect(sent).toContain(refreshedSeq);
+      expect(sent).toContain(overflowSeq);
+      expect(sent).toContain(resentEvictedSeq);
+      expect(sent).not.toContain(skippedRefreshedSeq);
+      expect(sent).not.toContain(skippedLatestSeq);
     }),
   );
 });

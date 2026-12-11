@@ -193,7 +193,7 @@ function ProjectThreadFoldersRow() {
       }
     >
       {settings.boringSidebarEnabled ? (
-        <div className="mt-2 mb-2 border-l-2 border-border/60 ps-3">
+        <div className="mt-2.5 rounded-xl bg-subcard px-3.5 py-1">
           <ProjectThreadFolderDetailsRow />
         </div>
       ) : null}
@@ -627,7 +627,7 @@ export function GeneralSettingsPanel() {
             {...setting("welcome-page")}
             description={gt("Find installed agents and import your projects.")}
             control={
-              <Button size="sm" variant="outline" render={<Link to="/welcome" />}>
+              <Button size="sm-pill" variant="outline" render={<Link to="/welcome" />}>
                 <T context="verb, opens a page">Open</T>
               </Button>
             }
@@ -1305,7 +1305,11 @@ export function ThreadsSettingsPanel() {
             {...setting("import-sessions")}
             description={gt("Import projects and their threads")}
             control={
-              <Button variant="outline" size="sm" render={<Link to="/welcome" hash="import" />}>
+              <Button
+                variant="outline"
+                size="sm-pill"
+                render={<Link to="/welcome" hash="import" />}
+              >
                 {gt("Import sessions")}
               </Button>
             }
@@ -1804,7 +1808,7 @@ export function AboutSettingsPanel() {
           description={gt("View the licenses and notices for bundled software.")}
           control={
             <Button
-              size="sm"
+              size="sm-pill"
               variant="outline"
               render={<Link to="/settings/open-source-licenses" />}
             >
@@ -1833,7 +1837,7 @@ export function AboutSettingsPanel() {
           control={
             <Button
               type="button"
-              size="sm"
+              size="sm-pill"
               variant="outline"
               onClick={() => void ensureLocalApi().shell.openExternal(UPDATES_REPOSITORY_URL)}
             >

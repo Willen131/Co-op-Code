@@ -8,10 +8,13 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import * as NodePath from "node:path";
 
 import {
+  acpChangedPathsOfToolCall,
   acpClientExecuteDisposition,
   acpMcpToolApprovalElicitationDisposition,
+  acpMutationStaysInWorkspace,
   acpPermissionDisposition,
   makeAcpClientPolicyGrants,
+  mergeAcpChangedPaths,
   type AcpRuntimePolicy,
 } from "./clientPolicy.ts";
 
@@ -89,10 +92,30 @@ describe("acpPermissionDisposition", () => {
     assert.equal(acpPermissionDisposition(policy, permissionRequest("execute")), "deny");
   });
 
-  it("auto-accept-edits approves file changes without locations and asks for the rest", () => {
-    const autoAcceptEdits: AcpRuntimePolicy = { runtimeMode: "auto-accept-edits", cwd };
+  it("auto-accept-edits approves in-workspace file changes and asks for unknown or outside paths", () => {
+    const outside = NodePath.resolve(cwd, "..", "outside.ts");
+    const autoAcceptEdits: AcpRuntimePolicy = {
+      runtimeMode: "auto-accept-edits",
+      cwd,
+      workspace: { extraRoots: [writableRoot] },
+    };
     for (const kind of ["edit", "delete", "move"] as const) {
-      assert.equal(acpPermissionDisposition(autoAcceptEdits, permissionRequest(kind)), "allow");
+      assert.equal(
+        acpPermissionDisposition(autoAcceptEdits, permissionRequest(kind, [{ path: "src/a.ts" }])),
+        "allow",
+      );
+      assert.equal(
+        acpPermissionDisposition(
+          autoAcceptEdits,
+          permissionRequest(kind, [{ path: NodePath.join(writableRoot, "ok.ts") }]),
+        ),
+        "allow",
+      );
+      assert.equal(acpPermissionDisposition(autoAcceptEdits, permissionRequest(kind)), "ask");
+      assert.equal(
+        acpPermissionDisposition(autoAcceptEdits, permissionRequest(kind, [{ path: outside }])),
+        "ask",
+      );
     }
     for (const kind of ["execute", "fetch", "other"] as const) {
       assert.equal(acpPermissionDisposition(autoAcceptEdits, permissionRequest(kind)), "ask");
@@ -101,9 +124,44 @@ describe("acpPermissionDisposition", () => {
     assert.equal(
       acpPermissionDisposition(
         { ...autoAcceptEdits, approvalPolicy: "on-request" },
-        permissionRequest("edit"),
+        permissionRequest("edit", [{ path: "src/a.ts" }]),
       ),
       "ask",
+    );
+  });
+
+  it("extracts changed paths from locations, diff changes, and rawInput and fails closed on uncheckable inputs", () => {
+    assert.deepEqual(
+      acpChangedPathsOfToolCall({
+        locations: [{ path: "a.ts" }],
+        content: [
+          {
+            type: "diff",
+            changes: [
+              { operation: "move", oldPath: "old.ts", path: "new.ts" },
+              { operation: "copy", oldPath: "../outside.ts", path: "copied.ts" },
+              { operation: "modify", path: "a.ts" },
+            ],
+          },
+        ],
+        rawInput: { file_path: "raw.ts" },
+      }),
+      ["a.ts", "old.ts", "new.ts", "copied.ts", "raw.ts"],
+    );
+    assert.equal(acpChangedPathsOfToolCall({ rawInput: { path: "~/secret.txt" } }), "unknown");
+    assert.equal(
+      acpChangedPathsOfToolCall({ rawInput: { path: "file:///etc/passwd" } }),
+      "unknown",
+    );
+    assert.equal(acpChangedPathsOfToolCall({ rawInput: { path: "bad\0name" } }), "unknown");
+    assert.equal(
+      acpChangedPathsOfToolCall({ content: [{ type: "diff", changes: [{ operation: "chmod" }] }] }),
+      "unknown",
+    );
+    assert.equal(mergeAcpChangedPaths(["a.ts"], "unknown"), "unknown");
+    assert.equal(
+      acpMutationStaysInWorkspace({ runtimeMode: "auto-accept-edits", cwd }, {}, "unknown"),
+      false,
     );
   });
 

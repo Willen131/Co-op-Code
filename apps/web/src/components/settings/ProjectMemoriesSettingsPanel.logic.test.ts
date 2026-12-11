@@ -3,47 +3,24 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   appendCard,
-  appendCardText,
   buildMemoryExportFilename,
   buildProjectMemoryExportFilename,
   cardsToMarkdown,
-  cardTextsToMarkdown,
   computeProjectMemoryBudget,
   GLOBAL_MEMORY_SELECT_VALUE,
   isLargeMemoryCapacityTier,
   isPresetMemoryCapacity,
   markdownToCards,
-  markdownToCardTexts,
   moveCard,
-  moveCardText,
   parseCustomMemoryCapacityKb,
   removeCard,
-  removeCardText,
   resolveSelectedMemoryScope,
   trimMemoryToMaxBytes,
   updateCard,
-  updateCardText,
 } from "./ProjectMemoriesSettingsPanel.logic";
 
 describe("ProjectMemoriesSettingsPanel.logic", () => {
-  it("converts seamlessly between Markdown bullets and card texts", () => {
-    const raw =
-      "# Project Memories\n\n- Use Effect.fn for services\n1. Avoid restyling shadcn ui\n";
-    const cards = markdownToCardTexts(raw);
-    expect(cards).toEqual(["Use Effect.fn for services", "Avoid restyling shadcn ui"]);
-    expect(cardTextsToMarkdown(cards)).toBe(
-      "- Use Effect.fn for services\n- Avoid restyling shadcn ui\n",
-    );
-  });
-
   it("supports adding, editing, moving, and removing card entries", () => {
-    const added = appendCardText(["first"], "  second   item ");
-    expect(added).toEqual(["first", "second item"]);
-    expect(appendCardText(added, "   ")).toEqual(added);
-    const updated = updateCardText(added, 0, "updated first");
-    expect(moveCardText(updated, 1, -1)).toEqual(["second item", "updated first"]);
-    expect(removeCardText(updated, 0)).toEqual(["second item"]);
-
     const idCards = appendCard(markdownToCards("- alpha\n"), "beta");
     expect(idCards).toEqual([
       { id: "mem-1", text: "alpha" },

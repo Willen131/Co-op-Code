@@ -692,3 +692,122 @@ it.effect(
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.effect("holds queued turns and workspace changes behind an unsettled checkpoint capture", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "coop-capture-barrier-" });
+    const threadId = ThreadId.make("thread:capture-barrier");
+    const layer = makeTestLayer({
+      name: "capture-barrier",
+      cwd,
+      runEffectWorker: false,
+      onStartTurn: (turn, _now, emit) =>
+        emit({
+          type: "turn.terminal",
+          driver,
+          providerThreadId: turn.providerThread.id,
+          providerTurnId: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+          runOrdinal: 1,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        }),
+    });
+
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create-capture-barrier"),
+        threadId,
+        projectId: ProjectId.make("project:capture-barrier"),
+        title: "Capture barrier",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const waiting = yield* orchestrator.streamDomainEvents.pipe(
+        Stream.filter(
+          (event) =>
+            event.type === "run.updated" &&
+            event.threadId === threadId &&
+            event.payload.status === "waiting",
+        ),
+        Stream.take(1),
+        Stream.runDrain,
+        Effect.forkScoped,
+      );
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("msg-capture-barrier-1"),
+        threadId,
+        messageId: MessageId.make("msg:capture-barrier:1"),
+        text: "First turn",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+      });
+      yield* worker.runOnce();
+      yield* Fiber.join(waiting);
+      const afterFirst = yield* orchestrator.getThreadProjection(threadId);
+      const firstRun = afterFirst.runs[0]!;
+      assert.equal(firstRun.status, "waiting");
+
+      const scopeId = afterFirst.checkpointScopes[0]!.id;
+      const settledAt = firstRun.startedAt ?? firstRun.requestedAt;
+      // Simulate a run that already settled to `completed` with checkpointId=null while capture is pending.
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      yield* projections.apply({
+        id: "event:capture-barrier:completed-before-capture" as never,
+        type: "run.updated",
+        threadId,
+        runId: firstRun.id,
+        providerInstanceId: firstRun.providerInstanceId,
+        occurredAt: settledAt,
+        payload: { ...firstRun, status: "completed", completedAt: settledAt, checkpointId: null },
+      });
+      yield* outbox.enqueue([
+        {
+          id: `effect:checkpoint.capture:${firstRun.id}`,
+          commandId: CommandId.make(`command:effect:checkpoint.capture:${firstRun.id}`),
+          threadId,
+          request: { type: "checkpoint.capture", runId: firstRun.id, scopeId },
+        },
+      ]);
+
+      // While capture is pending, settling the thread is rejected as if the run were still
+      // waiting, and a new message queues instead of starting concurrently.
+      const settleResult = yield* orchestrator
+        .dispatch({
+          type: "thread.settle",
+          commandId: CommandId.make("settle-during-capture"),
+          threadId,
+        })
+        .pipe(Effect.exit);
+      assert.equal(settleResult._tag, "Failure");
+
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "user",
+        creationSource: "web",
+        commandId: CommandId.make("msg-capture-barrier-2"),
+        threadId,
+        messageId: MessageId.make("msg:capture-barrier:2"),
+        text: "Second turn during capture",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const whileHeld = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(whileHeld.runs.length, 2);
+      assert.equal(whileHeld.runs[1]?.status, "queued");
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

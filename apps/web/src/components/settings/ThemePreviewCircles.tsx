@@ -41,17 +41,17 @@ const STANDARD_THEME_PREVIEW_COLORS: Record<
   Readonly<Record<ThemePreviewRole, string>>
 > = {
   light: {
-    sidebar: "#fafafa",
+    sidebar: "#f4f3f0",
     surface: "#ffffff",
-    accentSurface: "#f4f4f5",
-    messageSurface: "#e4e4e7",
+    accentSurface: "#eae9e5",
+    messageSurface: "#f3f2ef",
     ...SHARED_STANDARD_THEME_PREVIEW_COLORS.light,
   },
   dark: {
-    sidebar: "#0f0f10",
-    surface: "#121212",
-    accentSurface: "#27272a",
-    messageSurface: "#27272a",
+    sidebar: "#141413",
+    surface: "#22221f",
+    accentSurface: "#2c2c28",
+    messageSurface: "#292925",
     ...SHARED_STANDARD_THEME_PREVIEW_COLORS.dark,
   },
 };
@@ -102,21 +102,23 @@ function getThemePreviewStyle(
 ): CSSProperties {
   const spec = THEME_PREVIEW_RENDER_SPECS[mode];
   const modeBase = `color-mix(in oklab, ${colors.canvas} ${spec.baseWeight * 100}%, ${spec.baseTarget})`;
+  const secondaryBase = `color-mix(in oklab, ${colors.sidebar} 70%, ${spec.baseTarget})`;
   const accentPosition = `${spec.accent.center[0] * 100}% ${spec.accent.center[1] * 100}%`;
   const actionPosition = `${spec.action.center[0] * 100}% ${spec.action.center[1] * 100}%`;
   return {
     backgroundColor: modeBase,
     backgroundImage: [
-      `radial-gradient(circle at ${accentPosition} in oklab, ${colors.accent} 0%, color-mix(in oklab, ${colors.accent} ${spec.accent.middleOpacity * 100}%, transparent) ${spec.accent.middleOffset * 100}%, transparent ${spec.accent.endOffset * 100}%)`,
+      `radial-gradient(circle at ${accentPosition} in oklab, color-mix(in oklab, ${colors.accent} 58%, transparent) 0%, color-mix(in oklab, ${colors.accent} ${spec.accent.middleOpacity * 100}%, transparent) ${spec.accent.middleOffset * 100}%, transparent ${spec.accent.endOffset * 100}%)`,
       `radial-gradient(circle at ${actionPosition} in oklab, color-mix(in oklab, ${colors.messageAction} ${spec.action.startOpacity * 100}%, transparent) 0%, transparent ${spec.action.endOffset * 100}%)`,
+      `linear-gradient(145deg in oklab, ${modeBase} 0%, ${secondaryBase} 100%)`,
     ].join(", "),
   };
 }
 
 function themePreviewEdgeShadow(mode: ThemeAppearance): string {
   return mode === "dark"
-    ? "inset 0 0 0 1px rgb(255 255 255 / 0.14), 0 1px 2px rgb(0 0 0 / 0.18)"
-    : "inset 0 0 0 1px rgb(0 0 0 / 0.10), 0 1px 2px rgb(0 0 0 / 0.08)";
+    ? "inset 0 0 0 1px rgb(255 255 255 / 0.16), 0 1px 2px rgb(0 0 0 / 0.24)"
+    : "inset 0 0 0 1px rgb(0 0 0 / 0.10), 0 1px 2px rgb(0 0 0 / 0.06)";
 }
 
 export function ThemePreviewCircle({
@@ -132,7 +134,7 @@ export function ThemePreviewCircle({
     <span
       aria-hidden
       className={cn(
-        "relative block size-14 shrink-0 overflow-hidden rounded-full border-2 border-background",
+        "relative block size-14 shrink-0 overflow-hidden rounded-full border-2 border-canvas",
         className,
       )}
       style={{ boxShadow: themePreviewEdgeShadow(mode) }}
@@ -192,12 +194,11 @@ export function ThemePreviewCircles({
                     <>
                       <span
                         aria-hidden
-                        className="pointer-events-none absolute inset-0 rounded-full"
-                        style={{ boxShadow: "inset 0 0 0 2px var(--ring)" }}
+                        className="pointer-events-none absolute inset-0 rounded-full ring-1 ring-inset ring-text-primary/60"
                       />
                       <span
                         aria-hidden
-                        className="pointer-events-none absolute bottom-0.5 right-0.5 flex size-5 items-center justify-center rounded-full border border-border/70 bg-background text-foreground shadow-sm"
+                        className="pointer-events-none absolute bottom-0 right-0 flex size-5 items-center justify-center rounded-full border border-border-strong bg-float-pill text-text-primary shadow-float-pill"
                       >
                         {mode === "light" ? (
                           <SunIcon className="size-3" />

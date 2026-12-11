@@ -6,6 +6,7 @@ import {
   type PreviewStreamClient,
   type PreviewStreamControl,
   type PreviewStreamDownload,
+  type PreviewStreamEvents,
   type PreviewStreamFileChooser,
   uploadPreviewStreamFiles,
   type PreviewStreamInput,
@@ -38,6 +39,7 @@ import { AgentCursorMark } from "~/components/preview/AgentBrowserCursor";
 import { CommandBlock } from "~/components/CommandBlock";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
+import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem } from "~/components/ui/menu";
 import { toastManager } from "~/components/ui/toast";
 import { thrownErrorMessage } from "@coop-code/client-runtime/errors";
 import { m } from "~/i18n/messages";
@@ -72,6 +74,32 @@ const MULTI_CLICK_SLOP_PX = 4;
 const WHEEL_LINE_PX = 16;
 // The server answers a new viewer with a still within seconds, so silence means Chromium is not painting.
 const NO_FRAME_TIMEOUT_MS = 10_000;
+
+export interface PreviewStreamSelectMenuOption {
+  readonly label: string;
+  readonly disabled: boolean;
+}
+
+/** A native `<select>` pressed on the streamed page; box coordinates are in page CSS px. */
+export interface PreviewStreamSelectMenu {
+  readonly id: string;
+  readonly options: ReadonlyArray<PreviewStreamSelectMenuOption>;
+  readonly selectedIndex: number;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+type PreviewStreamSelectMenuInput = {
+  readonly type: "selectMenu";
+  readonly id: string;
+  readonly index: number;
+};
+
+type PreviewStreamSurfaceEvents = PreviewStreamEvents & {
+  readonly onSelectMenu?: (menu: PreviewStreamSelectMenu | null) => void;
+};
 
 type MouseInput = Extract<PreviewStreamInput, { type: "mouse" }>;
 type WheelInput = Extract<PreviewStreamInput, { type: "wheel" }>;
@@ -190,6 +218,7 @@ export function ServerBrowserSurface(props: {
   const [control, setControl] = useState<PreviewStreamControl | null>(null);
   const [promptText, setPromptText] = useState("");
   const [fileChooser, setFileChooser] = useState<PreviewStreamFileChooser | null>(null);
+  const [selectMenu, setSelectMenu] = useState<PreviewStreamSelectMenu | null>(null);
   const [agentCursor, setAgentCursor] = useState<AgentCursorPlacement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const answerFileChooser = (files: ReadonlyArray<File>) => {
@@ -236,6 +265,13 @@ export function ServerBrowserSurface(props: {
   // Keep clearInput stable: a new identity reconnects the stream.
   const send = (input: PreviewStreamInput) => {
     clientRef.current?.send(input);
+  };
+  const sendSelectMenu = (id: string, index: number) => {
+    const payload: PreviewStreamSelectMenuInput = { type: "selectMenu", id, index };
+    const dispatch = clientRef.current?.send as
+      | ((input: PreviewStreamInput | PreviewStreamSelectMenuInput) => boolean)
+      | undefined;
+    dispatch?.(payload);
   };
 
   const clearInput = () => {
@@ -393,84 +429,88 @@ export function ServerBrowserSurface(props: {
       setFramesStalled(false);
       firstFrame();
     });
+    const streamEvents: PreviewStreamSurfaceEvents = {
+      onFrame: (jpeg) => {
+        unauthorizedRef.current = 0;
+        painter.paint(jpeg);
+      },
+      onProbe: (result) => {
+        if (controlRef.current?.controller !== "you") return;
+        lastProbeRef.current = { ...result, at: performance.now() };
+        const probe = probeRef.current;
+        if (!probe || probe.x !== result.x || probe.y !== result.y) return;
+        probe.editable = result.editable;
+        probe.answered = true;
+        if (!probe.tapped) return;
+        probeRef.current = null;
+        if (result.editable) inputRef.current?.focus({ preventScroll: true });
+        else inputRef.current?.blur();
+      },
+      onPointer: (pointer) => {
+        const placed = placeAgentCursor(pointer, canvasRef.current, viewportRef.current);
+        if (placed) setAgentCursor(placed);
+      },
+      onClipboard: (text) => void copyPageText(text),
+      onDownload: offerDownload,
+      onPopup: popupOpened,
+      onFileChooser: setFileChooser,
+      onSelectMenu: setSelectMenu,
+      onViewport: (viewport) => {
+        viewportRef.current = viewport;
+        viewportChanged(viewport);
+      },
+      onControl: (next) => {
+        const previous = controlRef.current;
+        controlRef.current = next;
+        setControl(next);
+        controlChanged(next);
+        if (
+          next.dialog?.message !== previous?.dialog?.message ||
+          next.dialog?.defaultValue !== previous?.dialog?.defaultValue
+        )
+          setPromptText(next.dialog?.defaultValue ?? "");
+        if (next.controller !== "you") {
+          setSelectMenu(null);
+          clearInput();
+        } else if (previous?.controller !== "you") {
+          const size = sizeRef.current;
+          if (followSize && size) client.send({ type: "resize", ...size });
+        }
+      },
+      onConnectedChange: (connected) => {
+        clearNoFrameTimer();
+        if (connected) {
+          if (!hasFrameRef.current)
+            noFrameTimer = setTimeout(() => {
+              setFramesStalled(true);
+              noFrames();
+            }, NO_FRAME_TIMEOUT_MS);
+          return;
+        }
+        setFileChooser(null);
+        setSelectMenu(null);
+        controlRef.current = null;
+        setControl(null);
+        controlChanged(null);
+        clearInput();
+      },
+      onHostSetup: setHostSetup,
+      onUnauthorized: () => {
+        const refusals = ++unauthorizedRef.current;
+        if (refusals >= MAX_UNAUTHORIZED_REFUSALS) {
+          inputRef.current?.blur();
+          setAccessDenied(true);
+          return;
+        }
+        refreshTimer = setTimeout(
+          () => refreshPreviewStreamAccess(environmentId),
+          refusals === 1 ? 0 : 1_000 * 2 ** (refusals - 1),
+        );
+      },
+    };
     const client = createPreviewStreamClient(
       { access, threadId, tabId, maxWidth: cap.width, maxHeight: cap.height },
-      {
-        onFrame: (jpeg) => {
-          unauthorizedRef.current = 0;
-          painter.paint(jpeg);
-        },
-        onProbe: (result) => {
-          if (controlRef.current?.controller !== "you") return;
-          lastProbeRef.current = { ...result, at: performance.now() };
-          const probe = probeRef.current;
-          if (!probe || probe.x !== result.x || probe.y !== result.y) return;
-          probe.editable = result.editable;
-          probe.answered = true;
-          if (!probe.tapped) return;
-          probeRef.current = null;
-          if (result.editable) inputRef.current?.focus({ preventScroll: true });
-          else inputRef.current?.blur();
-        },
-        onPointer: (pointer) => {
-          const placed = placeAgentCursor(pointer, canvasRef.current, viewportRef.current);
-          if (placed) setAgentCursor(placed);
-        },
-        onClipboard: (text) => void copyPageText(text),
-        onDownload: offerDownload,
-        onPopup: popupOpened,
-        onFileChooser: setFileChooser,
-        onViewport: (viewport) => {
-          viewportRef.current = viewport;
-          viewportChanged(viewport);
-        },
-        onControl: (next) => {
-          const previous = controlRef.current;
-          controlRef.current = next;
-          setControl(next);
-          controlChanged(next);
-          if (
-            next.dialog?.message !== previous?.dialog?.message ||
-            next.dialog?.defaultValue !== previous?.dialog?.defaultValue
-          )
-            setPromptText(next.dialog?.defaultValue ?? "");
-          if (next.controller !== "you") {
-            clearInput();
-          } else if (previous?.controller !== "you") {
-            const size = sizeRef.current;
-            if (followSize && size) client.send({ type: "resize", ...size });
-          }
-        },
-        onConnectedChange: (connected) => {
-          clearNoFrameTimer();
-          if (connected) {
-            if (!hasFrameRef.current)
-              noFrameTimer = setTimeout(() => {
-                setFramesStalled(true);
-                noFrames();
-              }, NO_FRAME_TIMEOUT_MS);
-            return;
-          }
-          setFileChooser(null);
-          controlRef.current = null;
-          setControl(null);
-          controlChanged(null);
-          clearInput();
-        },
-        onHostSetup: setHostSetup,
-        onUnauthorized: () => {
-          const refusals = ++unauthorizedRef.current;
-          if (refusals >= MAX_UNAUTHORIZED_REFUSALS) {
-            inputRef.current?.blur();
-            setAccessDenied(true);
-            return;
-          }
-          refreshTimer = setTimeout(
-            () => refreshPreviewStreamAccess(environmentId),
-            refusals === 1 ? 0 : 1_000 * 2 ** (refusals - 1),
-          );
-        },
-      },
+      streamEvents,
     );
     clientRef.current = client;
     return () => {
@@ -481,6 +521,7 @@ export function ServerBrowserSurface(props: {
       if (clientRef.current === client) clientRef.current = null;
       controlRef.current = null;
       setControl(null);
+      setSelectMenu(null);
       controlChanged(null);
       clearInput();
     };
@@ -851,6 +892,38 @@ export function ServerBrowserSurface(props: {
             if (text) send({ type: "text", text });
           }}
         />
+        {selectMenu && control?.controller === "you" ? (
+          <Menu open modal={false} onOpenChange={(open) => !open && setSelectMenu(null)}>
+            <MenuPopup
+              anchor={() => selectMenuAnchor(selectMenu, canvasRef.current, viewportRef.current)}
+              align="start"
+              sideOffset={0}
+              finalFocus={inputRef}
+              aria-label={gt("Page select options")}
+            >
+              <MenuRadioGroup
+                value={selectMenu.selectedIndex}
+                onValueChange={(index: number) => {
+                  setSelectMenu(null);
+                  sendSelectMenu(selectMenu.id, index);
+                }}
+              >
+                {selectMenu.options
+                  .map((option, index) => ({ ...option, index }))
+                  .map((option) => (
+                    <MenuRadioItem
+                      key={option.index}
+                      value={option.index}
+                      disabled={option.disabled}
+                      closeOnClick
+                    >
+                      {option.label}
+                    </MenuRadioItem>
+                  ))}
+              </MenuRadioGroup>
+            </MenuPopup>
+          </Menu>
+        ) : null}
         {visible && framesStalled && !pdfUrl ? (
           <div className="absolute inset-0 flex items-center justify-center bg-background p-4 text-center">
             <p role="alert" className="max-w-sm text-sm text-muted-foreground">
@@ -974,6 +1047,28 @@ export function ServerBrowserSurface(props: {
       ) : null}
     </div>
   );
+}
+
+export function selectMenuAnchor(
+  menu: PreviewStreamSelectMenu,
+  canvas: HTMLCanvasElement | null,
+  viewport: PreviewStreamViewport | null,
+) {
+  if (!canvas || !viewport || canvas.width < 1 || canvas.height < 1) return null;
+  return {
+    getBoundingClientRect: () => {
+      const rect = canvas.getBoundingClientRect();
+      const fit = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+      const scaleX = (canvas.width * fit) / viewport.width;
+      const scaleY = (canvas.height * fit) / viewport.height;
+      return DOMRect.fromRect({
+        x: rect.left + (rect.width - canvas.width * fit) / 2 + menu.x * scaleX,
+        y: rect.top + (rect.height - canvas.height * fit) / 2 + menu.y * scaleY,
+        width: menu.width * scaleX,
+        height: menu.height * scaleY,
+      });
+    },
+  };
 }
 
 interface AgentCursorPlacement {

@@ -19,7 +19,14 @@ export const replayTest = (fixture: "command-output" | "approval" | "showcase" |
       runPromise(
         Effect.gen(function* () {
           const client = yield* rpcClient(COOP_CODE_HOME, app.baseUrl ?? "");
-          const { settings } = yield* client["server.getConfig"]({});
+          const firstConfig = yield* Stream.runHead(client["subscribeServerConfig"]({})).pipe(
+            Effect.flatMap((event) =>
+              event._tag === "Some" && event.value.type === "snapshot"
+                ? Effect.succeed(event.value.config)
+                : Effect.die(new Error("Missing initial server config snapshot")),
+            ),
+          );
+          const { settings } = firstConfig;
           const path = yield* Path.Path;
           const agent = yield* path.fromFileUrl(
             new URL("../../apps/server/scripts/dev-replay-agent.ts", import.meta.url),

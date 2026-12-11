@@ -3,7 +3,7 @@ import type {
   OrchestrationV2Subagent,
   OrchestrationV2ThreadProjection,
 } from "@coop-code/contracts";
-import { isOrchestrationV2TurnItemVisible } from "@coop-code/shared/orchestrationV2Timeline";
+import { createOrchestrationV2TurnItemVisibility } from "@coop-code/shared/orchestrationV2Timeline";
 
 export type ThreadHistoryMeta = {
   readonly historyCursor: string | null;
@@ -131,6 +131,7 @@ export function mergeOlderHistoryIntoProjection(
   }
   const pageKeys = new Set<string>();
   const page: OrchestrationV2ProjectedTurnItem[] = [];
+  let isVisible: ReturnType<typeof createOrchestrationV2TurnItemVisibility> | undefined;
   for (const pageRow of olderItems) {
     if (
       work &&
@@ -153,17 +154,17 @@ export function mergeOlderHistoryIntoProjection(
       // pending request cards outside the visible window; their history page shows them.
       if (currentItem !== undefined) {
         if (
-          (currentItem.type !== "run_interrupt_request" &&
-            currentItem.type !== "approval_request" &&
-            currentItem.type !== "user_input_request") ||
-          !isOrchestrationV2TurnItemVisible({
-            item: currentItem,
-            runs: projection.runs,
-            attempts: projection.attempts,
-            items: projection.turnItems,
-          })
+          currentItem.type !== "run_interrupt_request" &&
+          currentItem.type !== "approval_request" &&
+          currentItem.type !== "user_input_request"
         )
           continue;
+        isVisible ??= createOrchestrationV2TurnItemVisibility({
+          runs: projection.runs,
+          attempts: projection.attempts,
+          items: projection.turnItems,
+        });
+        if (!isVisible(currentItem)) continue;
         row = { ...row, item: currentItem };
       }
     }

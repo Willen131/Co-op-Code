@@ -7264,7 +7264,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const activeRunLookups = plan.filter(
         (detail) => detail.startsWith("SEARCH r ") && detail.includes("(thread_id=?"),
       );
-      assert.lengthOf(activeRunLookups, 4);
+      assert.lengthOf(activeRunLookups, 3);
       for (const lookup of activeRunLookups) {
         assert.include(lookup, "orchestration_v2_projection_runs_thread_status_idx");
       }
@@ -12153,6 +12153,805 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         }
       }
     }),
+  );
+
+  it.effect("indexes non-streamed payload timestamps without reparsing encoded JSON", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const t1 = DateTime.makeUnsafe("2026-03-04T05:06:07.008Z");
+      const t2 = DateTime.makeUnsafe("2026-03-04T05:06:08.009Z");
+      const t3 = DateTime.makeUnsafe("2026-03-04T05:06:09.010Z");
+      const marker = "NO_REPARSE_MARKER_PERF03";
+      const nativeRef = { driver, nativeId: marker, strength: "strong" as const };
+      const threadId = ThreadId.make("thread:perf03-zero-reparse");
+      const runId = RunId.make("run:perf03-zero-reparse:1");
+      const nodeId = NodeId.make("node:perf03-zero-reparse:1");
+      const subagentId = NodeId.make("subagent:perf03-zero-reparse:1");
+      const sessionId = ProviderSessionId.make("session:perf03-zero-reparse:1");
+      const pThreadId = ProviderThreadId.make("provider-thread:perf03-zero-reparse:1");
+      const pTurnId = ProviderTurnId.make("provider-turn:perf03-zero-reparse:1");
+      const reqId = RuntimeRequestId.make("request:perf03-zero-reparse:1");
+      const scopeId = CheckpointScopeId.make("scope:perf03-zero-reparse:1");
+      const cpId = CheckpointId.make("checkpoint:perf03-zero-reparse:1");
+      const handoffId = ContextHandoffId.make("handoff:perf03-zero-reparse:1");
+      const transferId = ContextTransferId.make("transfer:perf03-zero-reparse:1");
+
+      const reparsed = yield* Effect.acquireUseRelease(
+        Effect.sync(() => vi.spyOn(JSON, "parse")),
+        (parse) =>
+          Effect.gen(function* () {
+            yield* store.apply({
+              id: EventId.make("event:perf03:thread"),
+              type: "thread.created",
+              threadId,
+              occurredAt: t1,
+              payload: {
+                createdBy: "user",
+                creationSource: "web",
+                id: threadId,
+                projectId: ProjectId.make("project:perf03"),
+                title: "Initial",
+                providerInstanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: null,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                forkedFrom: null,
+                createdAt: t1,
+                updatedAt: t1,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:run"),
+              type: "run.created",
+              threadId,
+              runId,
+              occurredAt: t1,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: pThreadId,
+                userMessageId: MessageId.make("msg:perf03:1"),
+                rootNodeId: nodeId,
+                activeAttemptId: null,
+                status: "running",
+                requestedAt: t1,
+                startedAt: t1,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:node"),
+              type: "node.updated",
+              threadId,
+              runId,
+              nodeId,
+              occurredAt: t2,
+              payload: {
+                id: nodeId,
+                threadId,
+                runId,
+                parentNodeId: null,
+                rootNodeId: nodeId,
+                kind: "root_turn",
+                status: "running",
+                countsForRun: true,
+                providerThreadId: pThreadId,
+                providerTurnId: pTurnId,
+                nativeItemRef: nativeRef,
+                runtimeRequestId: null,
+                checkpointScopeId: null,
+                startedAt: t1,
+                completedAt: null,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:subagent"),
+              type: "subagent.updated",
+              threadId,
+              runId,
+              nodeId: subagentId,
+              occurredAt: t2,
+              payload: {
+                id: subagentId,
+                threadId,
+                runId,
+                parentNodeId: nodeId,
+                providerInstanceId,
+                driver,
+                providerThreadId: pThreadId,
+                childThreadId: null,
+                origin: "provider_native",
+                createdBy: "agent",
+                nativeTaskRef: null,
+                prompt: marker,
+                title: marker,
+                model: null,
+                result: null,
+                status: "running",
+                startedAt: t1,
+                completedAt: null,
+                updatedAt: t2,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:session"),
+              type: "provider-session.attached",
+              threadId,
+              occurredAt: t2,
+              payload: {
+                id: sessionId,
+                providerInstanceId,
+                driver,
+                status: "running",
+                cwd: "/workspace",
+                model: modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                lastError: marker,
+                createdAt: t1,
+                updatedAt: t2,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:pthread"),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: t3,
+              payload: {
+                id: pThreadId,
+                appThreadId: threadId,
+                ownerNodeId: nodeId,
+                providerInstanceId,
+                driver,
+                providerSessionId: sessionId,
+                nativeThreadRef: nativeRef,
+                nativeConversationHeadRef: null,
+                status: "active",
+                firstRunOrdinal: 1,
+                lastRunOrdinal: 1,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: t1,
+                updatedAt: t3,
+              },
+            });
+            assert.deepStrictEqual(
+              yield* sql`SELECT updated_at FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`,
+              [{ updated_at: DateTime.formatIso(t3) }],
+            );
+            yield* store.apply({
+              id: EventId.make("event:perf03:pturn"),
+              type: "provider-turn.updated",
+              threadId,
+              occurredAt: t2,
+              payload: {
+                id: pTurnId,
+                providerThreadId: pThreadId,
+                nodeId,
+                runAttemptId: RunAttemptId.make("attempt:perf03:1"),
+                nativeTurnRef: nativeRef,
+                ordinal: 1,
+                status: "completed",
+                startedAt: t1,
+                completedAt: t2,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:req"),
+              type: "runtime-request.updated",
+              threadId,
+              occurredAt: t2,
+              payload: {
+                id: reqId,
+                nodeId,
+                providerTurnId: pTurnId,
+                nativeRequestRef: nativeRef,
+                kind: "user_input",
+                status: "resolved",
+                responseCapability: { type: "message" },
+                createdAt: t1,
+                resolvedAt: t2,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:scope"),
+              type: "checkpoint-scope.created",
+              threadId,
+              occurredAt: t1,
+              payload: {
+                id: scopeId,
+                threadId,
+                runId,
+                nodeId,
+                parentScopeId: null,
+                providerThreadId: pThreadId,
+                kind: "root_run",
+                ordinalWithinParent: 0,
+                advancesAppRunCount: true,
+                cwd: `/${marker}`,
+                createdAt: t1,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:cp"),
+              type: "checkpoint.captured",
+              threadId,
+              occurredAt: t2,
+              payload: {
+                id: cpId,
+                threadId,
+                scopeId,
+                runId,
+                nodeId,
+                parentCheckpointId: null,
+                ordinalWithinScope: 0,
+                appRunOrdinal: 1,
+                ref: CheckpointRef.make(`refs/coop/${marker}`),
+                status: "ready",
+                files: [],
+                capturedAt: t2,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:handoff"),
+              type: "context-handoff.updated",
+              threadId,
+              occurredAt: t2,
+              payload: {
+                id: handoffId,
+                transferId: null,
+                threadId,
+                targetRunId: runId,
+                fromProviderThreadIds: [],
+                toProviderThreadId: pThreadId,
+                coveredRunOrdinals: { from: 1, to: 1 },
+                strategy: "full_thread_summary",
+                status: "ready",
+                summaryMessageId: null,
+                summaryText: marker,
+                createdByProviderInstanceId: providerInstanceId,
+                createdAt: t1,
+                updatedAt: t2,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make("event:perf03:transfer"),
+              type: "context-transfer.created",
+              threadId,
+              occurredAt: t2,
+              payload: {
+                id: transferId,
+                type: "fork",
+                sourceThreadId: threadId,
+                targetThreadId: threadId,
+                sourcePoint: { threadId },
+                basePoint: null,
+                sourceProviderInstanceId: providerInstanceId,
+                targetProviderInstanceId: providerInstanceId,
+                targetRunId: runId,
+                status: "failed",
+                resolution: null,
+                createdBy: "user",
+                error: marker,
+                createdAt: t1,
+                updatedAt: t2,
+                consumedAt: null,
+              },
+            });
+            return parse.mock.calls.filter(
+              ([json]) => typeof json === "string" && json.includes(marker),
+            );
+          }),
+        (parse) => Effect.sync(() => parse.mockRestore()),
+      );
+
+      assert.isArray(reparsed);
+      assert.deepStrictEqual(
+        yield* sql`SELECT created_at, updated_at, archived_at, deleted_at FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}`,
+        [
+          {
+            created_at: DateTime.formatIso(t1),
+            updated_at: DateTime.formatIso(t2),
+            archived_at: null,
+            deleted_at: null,
+          },
+        ],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT requested_at, completed_at FROM orchestration_v2_projection_runs WHERE run_id = ${runId}`,
+        [{ requested_at: DateTime.formatIso(t1), completed_at: null }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT started_at, completed_at FROM orchestration_v2_projection_nodes WHERE node_id = ${nodeId}`,
+        [{ started_at: DateTime.formatIso(t1), completed_at: null }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT started_at, completed_at, updated_at FROM orchestration_v2_projection_subagents WHERE subagent_id = ${subagentId}`,
+        [
+          {
+            started_at: DateTime.formatIso(t1),
+            completed_at: null,
+            updated_at: DateTime.formatIso(t2),
+          },
+        ],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT updated_at FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id = ${sessionId}`,
+        [{ updated_at: DateTime.formatIso(t2) }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT updated_at FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id = ${pThreadId}`,
+        [{ updated_at: DateTime.formatIso(t3) }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT started_at, completed_at FROM orchestration_v2_projection_provider_turns WHERE provider_turn_id = ${pTurnId}`,
+        [{ started_at: DateTime.formatIso(t1), completed_at: DateTime.formatIso(t2) }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT created_at, resolved_at FROM orchestration_v2_projection_runtime_requests WHERE runtime_request_id = ${reqId}`,
+        [{ created_at: DateTime.formatIso(t1), resolved_at: DateTime.formatIso(t2) }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT created_at FROM orchestration_v2_projection_checkpoint_scopes WHERE scope_id = ${scopeId}`,
+        [{ created_at: DateTime.formatIso(t1) }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT captured_at FROM orchestration_v2_projection_checkpoints WHERE checkpoint_id = ${cpId}`,
+        [{ captured_at: DateTime.formatIso(t2) }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT updated_at FROM orchestration_v2_projection_context_handoffs WHERE context_handoff_id = ${handoffId}`,
+        [{ updated_at: DateTime.formatIso(t2) }],
+      );
+      assert.deepStrictEqual(
+        yield* sql`SELECT updated_at FROM orchestration_v2_projection_context_transfers WHERE context_transfer_id = ${transferId}`,
+        [{ updated_at: DateTime.formatIso(t2) }],
+      );
+    }),
+  );
+
+  it.effect(
+    "batches deleted and archived multi-hop fork ancestors without leaking them into shells",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const projectId = ProjectId.make("project:perf04-multihop");
+        const t1 = DateTime.makeUnsafe("2026-04-01T00:00:00Z");
+        const t2 = DateTime.makeUnsafe("2026-04-01T00:01:00Z");
+        const t3 = DateTime.makeUnsafe("2026-04-01T00:02:00Z");
+        const threadA = ThreadId.make("thread:perf04-multihop:a");
+        const threadB = ThreadId.make("thread:perf04-multihop:b");
+        const threadC = ThreadId.make("thread:perf04-multihop:c");
+        const runA = RunId.make("run:perf04-multihop:a");
+        const runB = RunId.make("run:perf04-multihop:b");
+        const runC = RunId.make("run:perf04-multihop:c");
+        const mkThread = (
+          id: ThreadId,
+          createdAt: DateTime.Utc,
+          opts: {
+            readonly forkedFrom: {
+              readonly type: "run";
+              readonly threadId: ThreadId;
+              readonly runId: RunId;
+            } | null;
+            readonly archivedAt?: DateTime.Utc | null;
+            readonly deletedAt?: DateTime.Utc | null;
+          },
+        ) =>
+          store.apply({
+            id: EventId.make(`event:perf04-multihop:thread:${id}`),
+            type: "thread.created",
+            threadId: id,
+            occurredAt: createdAt,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id,
+              projectId,
+              title: id,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: opts.forkedFrom?.threadId ?? null,
+                relationshipToParent: opts.forkedFrom ? "fork" : null,
+                rootThreadId: threadA,
+              },
+              forkedFrom: opts.forkedFrom,
+              createdAt,
+              updatedAt: createdAt,
+              archivedAt: opts.archivedAt ?? null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: opts.deletedAt ?? null,
+            },
+          });
+        const mkRunAndItem = (id: ThreadId, runId: RunId, at: DateTime.Utc, count: number) =>
+          Effect.gen(function* () {
+            yield* store.apply({
+              id: EventId.make(`event:perf04-multihop:run:${runId}`),
+              type: "run.created",
+              threadId: id,
+              runId,
+              occurredAt: at,
+              payload: {
+                id: runId,
+                threadId: id,
+                ordinal: 1,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: MessageId.make(`msg:${runId}`),
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: "completed",
+                requestedAt: at,
+                startedAt: at,
+                completedAt: at,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            });
+            for (let i = 1; i <= count; i++) {
+              yield* store.apply({
+                id: EventId.make(`event:perf04-multihop:item:${runId}:${i}`),
+                type: "turn-item.updated",
+                threadId: id,
+                runId,
+                occurredAt: at,
+                payload: {
+                  id: TurnItemId.make(`item:${runId}:${i}`),
+                  threadId: id,
+                  runId,
+                  nodeId: null,
+                  providerThreadId: null,
+                  providerTurnId: null,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: i,
+                  type: "command_execution",
+                  status: "completed",
+                  title: `cmd ${i}`,
+                  input: "echo ok",
+                  output: "ok",
+                  exitCode: 0,
+                  startedAt: at,
+                  completedAt: at,
+                  updatedAt: at,
+                },
+              });
+            }
+          });
+
+        yield* mkThread(threadA, t1, { forkedFrom: null, deletedAt: t3 });
+        yield* mkThread(threadB, t2, {
+          forkedFrom: { type: "run", threadId: threadA, runId: runA },
+          archivedAt: t3,
+        });
+        yield* mkThread(threadC, t3, {
+          forkedFrom: { type: "run", threadId: threadB, runId: runB },
+        });
+        yield* mkRunAndItem(threadA, runA, t1, 2);
+        yield* mkRunAndItem(threadB, runB, t2, 3);
+        yield* mkRunAndItem(threadC, runC, t3, 1);
+
+        const { statements, tracer } = traceSqlStatements();
+        const snapshot = yield* store
+          .getShellSnapshot({ projectId, location: "active" })
+          .pipe(Effect.withTracer(tracer));
+        assert.deepStrictEqual(
+          snapshot.threads.map((t) => t.id),
+          [threadC],
+        );
+        assert.deepStrictEqual(snapshot.archivedThreads, []);
+        const expected = (yield* store.getThreadProjection(threadC)).visibleTurnItems.length;
+        assert.strictEqual(expected, 2 + 1 + 3 + 1 + 1);
+        assert.strictEqual(snapshot.threads[0]?.visibleItemCount, expected);
+        assert.strictEqual((yield* store.getThreadShell(threadC))?.visibleItemCount, expected);
+        assert.lengthOf(
+          statements.filter((s) => s.includes("AS latest_run_stop_requested")),
+          1,
+        );
+      }),
+  );
+
+  it.effect(
+    "terminates on cyclic or corrupt fork chains and does not traverse sideChat forks",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const projectId = ProjectId.make("project:perf04-cycle-sidechat");
+        const now = DateTime.makeUnsafe("2026-04-02T00:00:00Z");
+        const cycA = ThreadId.make("thread:perf04-cycle:a");
+        const cycB = ThreadId.make("thread:perf04-cycle:b");
+        const corruptParent = ThreadId.make("thread:perf04-corrupt:parent");
+        const corruptChild = ThreadId.make("thread:perf04-corrupt:child");
+        const sideSource = ThreadId.make("thread:perf04-sidechat:source");
+        const sideChild = ThreadId.make("thread:perf04-sidechat:child");
+        const runRef = RunId.make("run:perf04-cycle:1");
+        const mkThread = (
+          id: ThreadId,
+          opts: {
+            readonly forkedFrom: {
+              readonly type: "run";
+              readonly threadId: ThreadId;
+              readonly runId: RunId;
+            } | null;
+            readonly sideChat?: boolean;
+            readonly deletedAt?: DateTime.Utc | null;
+          },
+        ) =>
+          store.apply({
+            id: EventId.make(`event:perf04-cycle:thread:${id}`),
+            type: "thread.created",
+            threadId: id,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id,
+              projectId,
+              title: id,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: opts.forkedFrom?.threadId ?? null,
+                relationshipToParent: opts.forkedFrom ? "fork" : null,
+                rootThreadId: id,
+                ...(opts.sideChat === undefined ? {} : { sideChat: opts.sideChat }),
+              },
+              forkedFrom: opts.forkedFrom,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: opts.deletedAt ?? null,
+            },
+          });
+
+        yield* mkThread(cycA, {
+          forkedFrom: { type: "run", threadId: cycB, runId: runRef },
+          deletedAt: now,
+        });
+        yield* mkThread(cycB, { forkedFrom: { type: "run", threadId: cycA, runId: runRef } });
+        yield* mkThread(corruptParent, { forkedFrom: null, deletedAt: now });
+        yield* mkThread(corruptChild, {
+          forkedFrom: { type: "run", threadId: corruptParent, runId: runRef },
+        });
+        yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = '{not-valid-json'
+        WHERE thread_id = ${corruptParent}
+      `;
+        yield* mkThread(sideSource, { forkedFrom: null, deletedAt: now });
+        yield* mkThread(sideChild, {
+          forkedFrom: { type: "run", threadId: sideSource, runId: runRef },
+          sideChat: true,
+        });
+
+        const snapshot = yield* store.getShellSnapshot({ projectId, location: "active" });
+        assert.deepStrictEqual(
+          snapshot.threads.map((t) => t.id).toSorted(),
+          [corruptChild, cycB, sideChild].toSorted(),
+        );
+        assert.strictEqual((yield* store.getThreadShell(cycB))?.id, cycB);
+        assert.strictEqual((yield* store.getThreadShell(corruptChild))?.id, corruptChild);
+
+        const { statements, tracer } = traceSqlStatements();
+        const sideShell = yield* store.getThreadShell(sideChild).pipe(Effect.withTracer(tracer));
+        assert.strictEqual(sideShell?.visibleItemCount, 0);
+        assert.isFalse(statements.some((s) => s.includes("AS forked_from_run_id")));
+      }),
+  );
+
+  it.effect(
+    "projects activityRunStatus and activityRunStartedAt identically alongside silent runs",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const projectId = ProjectId.make("project:perf04-activity-join");
+        const tReq = DateTime.makeUnsafe("2026-04-03T00:00:00Z");
+        const tStart = DateTime.makeUnsafe("2026-04-03T00:01:00Z");
+        const tWork = DateTime.makeUnsafe("2026-04-03T00:02:00Z");
+        const tSilent = DateTime.makeUnsafe("2026-04-03T00:03:00Z");
+
+        const setup = (
+          key: string,
+          nonSilent: {
+            readonly status: "waiting" | "running";
+            readonly workStartedAt?: DateTime.Utc;
+          } | null,
+        ) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(`thread:perf04-activity:${key}`);
+            yield* store.apply({
+              id: EventId.make(`event:perf04-activity:${key}:thread`),
+              type: "thread.created",
+              threadId,
+              occurredAt: tReq,
+              payload: {
+                createdBy: "user",
+                creationSource: "web",
+                id: threadId,
+                projectId,
+                title: key,
+                providerInstanceId,
+                modelSelection,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                branch: null,
+                worktreePath: null,
+                activeProviderThreadId: null,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                forkedFrom: null,
+                createdAt: tReq,
+                updatedAt: tReq,
+                archivedAt: null,
+                settledOverride: null,
+                settledAt: null,
+                lastVisitedAt: null,
+                deletedAt: null,
+              },
+            });
+            if (nonSilent !== null) {
+              const runId = RunId.make(`run:perf04-activity:${key}:active`);
+              const msgId = MessageId.make(`msg:perf04-activity:${key}:active`);
+              yield* store.apply({
+                id: EventId.make(`event:perf04-activity:${key}:msg-active`),
+                type: "message.updated",
+                threadId,
+                occurredAt: tReq,
+                payload: {
+                  createdBy: "user",
+                  creationSource: "web",
+                  id: msgId,
+                  threadId,
+                  runId,
+                  nodeId: null,
+                  role: "user",
+                  text: "Run real work",
+                  attachments: [],
+                  streaming: false,
+                  createdAt: tReq,
+                  updatedAt: tReq,
+                },
+              });
+              yield* store.apply({
+                id: EventId.make(`event:perf04-activity:${key}:run-active`),
+                type: "run.created",
+                threadId,
+                runId,
+                occurredAt: tStart,
+                payload: {
+                  id: runId,
+                  threadId,
+                  ordinal: 1,
+                  providerInstanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: msgId,
+                  rootNodeId: null,
+                  activeAttemptId: null,
+                  status: nonSilent.status,
+                  requestedAt: tReq,
+                  startedAt: tStart,
+                  ...(nonSilent.workStartedAt === undefined
+                    ? {}
+                    : { workStartedAt: nonSilent.workStartedAt }),
+                  completedAt: null,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                },
+              });
+            }
+            const silentRunId = RunId.make(`run:perf04-activity:${key}:silent`);
+            const silentMsgId = MessageId.make(`msg:perf04-activity:${key}:silent`);
+            yield* store.apply({
+              id: EventId.make(`event:perf04-activity:${key}:msg-silent`),
+              type: "message.updated",
+              threadId,
+              occurredAt: tSilent,
+              payload: {
+                createdBy: "agent",
+                creationSource: "server",
+                id: silentMsgId,
+                threadId,
+                runId: silentRunId,
+                nodeId: null,
+                role: "user",
+                text: "/compact",
+                attachments: [],
+                streaming: false,
+                createdAt: tSilent,
+                updatedAt: tSilent,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make(`event:perf04-activity:${key}:run-silent`),
+              type: "run.created",
+              threadId,
+              runId: silentRunId,
+              occurredAt: tSilent,
+              payload: {
+                id: silentRunId,
+                threadId,
+                ordinal: 2,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: silentMsgId,
+                rootNodeId: null,
+                activeAttemptId: null,
+                status: "running",
+                requestedAt: tSilent,
+                startedAt: tSilent,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            });
+            return threadId;
+          });
+
+        const waitingId = yield* setup("waiting-work", { status: "waiting", workStartedAt: tWork });
+        const runningId = yield* setup("running-start", { status: "running" });
+        const silentOnlyId = yield* setup("silent-only", null);
+
+        const snapshot = yield* store.getShellSnapshot({ projectId, location: "active" });
+        for (const id of [waitingId, runningId, silentOnlyId]) {
+          const snapShell = snapshot.threads.find((t) => t.id === id);
+          const singleShell = yield* store.getThreadShell(id);
+          const memShell = ProjectionStore.threadShellFromProjection(
+            yield* store.getThreadProjection(id),
+          );
+          const pick = (s: typeof snapShell) => ({
+            activeRunId: s?.activeRunId ?? null,
+            activityRunStatus: s?.activityRunStatus ?? null,
+            activityRunStartedAt: s?.activityRunStartedAt ?? null,
+          });
+          assert.deepStrictEqual(pick(snapShell), pick(memShell));
+          assert.deepStrictEqual(pick(singleShell ?? undefined), pick(memShell));
+        }
+        const waitingShell = snapshot.threads.find((t) => t.id === waitingId);
+        assert.strictEqual(waitingShell?.activeRunId, null);
+        assert.strictEqual(waitingShell?.activityRunStatus, "waiting");
+        assert.deepStrictEqual(waitingShell?.activityRunStartedAt, tWork);
+      }),
   );
 
   it("applyEventsToProjection matches sequential applyToProjection across mixed events", () => {

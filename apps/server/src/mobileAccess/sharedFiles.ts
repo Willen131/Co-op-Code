@@ -36,6 +36,7 @@ const deny = () => {
 };
 const maxBytes = 16 * 1024 * 1024;
 const maxListEntries = 10_000;
+const maxListScanEntries = 50_000;
 
 type SharedFileResult = {
   readonly entries?: Array<{ readonly name: string; readonly directory: boolean }>;
@@ -174,7 +175,17 @@ async function readVerifiedFile(
       ".",
     );
     await verify();
-    if (input.action === "stat") return { size, revision };
+    if (input.action === "stat") {
+      const after = await NodeFSP.lstat(candidate, { bigint: true });
+      if (
+        after.dev !== opened.dev ||
+        after.ino !== opened.ino ||
+        after.nlink !== 1n ||
+        after.ctimeNs !== opened.ctimeNs
+      )
+        return deny();
+      return { size, revision };
+    }
     const start = input.action === "chunk" ? input.offset : 0;
     if (input.action === "chunk" && (input.revision !== revision || start > size)) return deny();
     const bytes = Buffer.allocUnsafe(
@@ -224,20 +235,28 @@ export const browseSharedFiles = Effect.fn("MobileAccess.browseSharedFiles")(fun
         };
       }
       if (input.action === "list") {
-        const children = await NodeFSP.readdir(target.candidate, { withFileTypes: true });
         const mayContainInternal = within(target.candidate, target.internal);
         const entries: Array<{ readonly name: string; readonly directory: boolean }> = [];
-        for (const entry of children) {
-          const isDirectory = entry.isDirectory();
-          if (!isDirectory && !entry.isFile()) continue;
-          if (!safePart(entry.name)) continue;
-          if (
-            mayContainInternal &&
-            within(target.internal, NodePath.join(target.candidate, entry.name))
-          ) {
-            continue;
+        const dir = await NodeFSP.opendir(target.candidate);
+        try {
+          let scanned = 0;
+          while (scanned < maxListScanEntries) {
+            const entry = await dir.read();
+            if (entry === null) break;
+            scanned += 1;
+            const isDirectory = entry.isDirectory();
+            if (!isDirectory && !entry.isFile()) continue;
+            if (!safePart(entry.name)) continue;
+            if (
+              mayContainInternal &&
+              within(target.internal, NodePath.join(target.candidate, entry.name))
+            ) {
+              continue;
+            }
+            entries.push({ name: entry.name, directory: isDirectory });
           }
-          entries.push({ name: entry.name, directory: isDirectory });
+        } finally {
+          await dir.close();
         }
         entries.sort(
           (a, b) =>
@@ -306,7 +325,18 @@ export const isMobileProjectMutationAllowed = Effect.fnUntraced(function* <E>(
       return target !== null && (yield* isAllowedMobileSharedTarget(target, "directory"));
     }
     case "project.update": {
-      let baseWorkspaceRoot: string | undefined;
+      const existing = yield* getProjectById(mutation.projectId).pipe(
+        Effect.orElseSucceed(() => Option.none()),
+      );
+      if (Option.isNone(existing)) return false;
+      const existingRoot = resolveTarget(existing.value.workspaceRoot);
+      if (
+        existingRoot === null ||
+        !(yield* isAllowedMobileSharedTarget(existingRoot, "directory"))
+      ) {
+        return false;
+      }
+      let baseWorkspaceRoot = existingRoot;
       if (mutation.workspaceRoot !== undefined) {
         const target = resolveTarget(mutation.workspaceRoot);
         if (target === null || !(yield* isAllowedMobileSharedTarget(target, "directory"))) {
@@ -319,14 +349,6 @@ export const isMobileProjectMutationAllowed = Effect.fnUntraced(function* <E>(
         mutation.faviconPath !== null &&
         mutation.faviconPath.trim().length > 0
       ) {
-        if (baseWorkspaceRoot === undefined) {
-          const existing = yield* getProjectById(mutation.projectId).pipe(
-            Effect.orElseSucceed(() => Option.none()),
-          );
-          if (Option.isSome(existing)) {
-            baseWorkspaceRoot = existing.value.workspaceRoot;
-          }
-        }
         const faviconTarget = resolveTarget(mutation.faviconPath, baseWorkspaceRoot);
         if (
           faviconTarget === null ||

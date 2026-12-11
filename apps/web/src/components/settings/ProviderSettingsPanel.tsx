@@ -1073,7 +1073,7 @@ export function EnvironmentProviderSettings({
                 render={
                   <Button
                     size="icon-xs"
-                    variant="ghost-muted"
+                    variant="secondary"
                     onClick={() => setIsAddInstanceDialogOpen(true)}
                     aria-label={gt("Add provider")}
                   >
@@ -1123,16 +1123,18 @@ export function EnvironmentProviderSettings({
         }
       >
         {!projectIds?.length && (
-          <DetectedLocalAgents
-            environmentId={environmentId}
-            readOnly={!canAddProvider || !canWriteSettings}
-          />
+          <div className="mb-3">
+            <DetectedLocalAgents
+              environmentId={environmentId}
+              readOnly={!canAddProvider || !canWriteSettings}
+            />
+          </div>
         )}
         {deviceTabs ? (
           <div className="flex min-h-11 min-w-0 items-center gap-2 px-3 sm:px-4">{deviceTabs}</div>
         ) : null}
         {readOnly ? (
-          <SettingsGroup divided={false} className="overflow-hidden">
+          <SettingsGroup variant="subcard" divided={false} className="overflow-hidden">
             <SettingsRow
               title={gt("Limited permissions")}
               description={gt(
@@ -1142,25 +1144,24 @@ export function EnvironmentProviderSettings({
             />
           </SettingsGroup>
         ) : null}
-        <SettingsGroup
-          divided={false}
+        <div
           className={cn(
             providerCardHeightClassName,
-            "overflow-hidden @min-[48rem]/providers:grid @min-[48rem]/providers:grid-cols-[17rem_minmax(0,1fr)]",
+            "flex flex-col gap-4 @min-[48rem]/providers:grid @min-[48rem]/providers:grid-cols-[17rem_minmax(0,1fr)] @min-[48rem]/providers:gap-0 @min-[48rem]/providers:overflow-hidden @min-[48rem]/providers:rounded-2xl @min-[48rem]/providers:border @min-[48rem]/providers:border-hairline @min-[48rem]/providers:bg-card",
           )}
         >
-          <div className="border-b border-border/60 bg-muted/10 @min-[48rem]/providers:flex @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-col @min-[48rem]/providers:border-r @min-[48rem]/providers:border-b-0">
+          <div className="rounded-xl bg-subcard @min-[48rem]/providers:flex @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-col @min-[48rem]/providers:rounded-none @min-[48rem]/providers:border-r @min-[48rem]/providers:border-hairline">
             <ScrollArea
               scrollFade
               chainVerticalScroll
               className="@min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-1"
             >
-              <div className="divide-y divide-border/50">
+              <div className="space-y-1.5 p-2 pb-3">
                 {rows.map((row) => renderProviderInstance(row, "list"))}
                 {canAddProvider ? (
                   <button
                     type="button"
-                    className="flex w-full cursor-pointer items-center gap-3 px-3 py-3 text-left text-sm text-muted-foreground transition-colors outline-none hover:bg-muted/25 hover:text-foreground focus-visible:bg-muted/25 focus-visible:text-foreground sm:px-4"
+                    className="flex w-full cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 text-left text-sm text-text-muted transition-colors outline-none hover:bg-track hover:text-text-primary focus-visible:bg-track focus-visible:text-text-primary"
                     onClick={() => setIsAddInstanceDialogOpen(true)}
                   >
                     <PlusIcon className="size-4 shrink-0" />
@@ -1171,23 +1172,26 @@ export function EnvironmentProviderSettings({
             </ScrollArea>
           </div>
 
-          <div data-provider-detail className="min-w-0 @min-[48rem]/providers:min-h-0">
+          <div
+            data-provider-detail
+            className="min-w-0 rounded-2xl border border-hairline bg-card @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:rounded-none @min-[48rem]/providers:border-0 @min-[48rem]/providers:bg-canvas"
+          >
             {selectedRow ? (
               <ScrollArea scrollFade chainVerticalScroll className="@min-[48rem]/providers:h-full">
                 {/* Flat sections run dividers edge to edge and inset text like the list beside them. */}
-                <div className="space-y-6 py-4">
+                <div className="space-y-6 px-4 pt-4 pb-6 sm:px-5">
                   {renderProviderInstance(selectedRow, "editor")}
                 </div>
               </ScrollArea>
             ) : (
-              <div className="p-6 text-sm text-muted-foreground">
+              <div className="p-6 text-sm text-text-muted">
                 {targetInstanceMissing
                   ? gt("This provider instance is no longer available on this device.")
                   : gt("No providers configured.")}
               </div>
             )}
           </div>
-        </SettingsGroup>
+        </div>
       </SettingsSection>
 
       {/* The server drops text generators under a provider allow-list. */}

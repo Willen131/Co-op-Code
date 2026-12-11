@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as Arr from "effect/Array";
 import type * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -23,6 +24,100 @@ export interface RetainedLiveItem<A> {
   readonly serializedBytes: number;
 }
 
+const MIN_STANDARD_ISO_EPOCH_MS = -62_167_219_200_000;
+const MAX_STANDARD_ISO_EPOCH_MS = 253_402_300_799_999;
+const MAX_ESTIMATE_DEPTH = 64;
+
+function integerByteLength(value: number): number {
+  let bytes = 0;
+  let n = value;
+  if (n < 0) {
+    bytes = 1;
+    n = -n;
+  }
+  if (n < 10) return bytes + 1;
+  if (n < 100) return bytes + 2;
+  if (n < 1_000) return bytes + 3;
+  if (n < 10_000) return bytes + 4;
+  if (n < 100_000) return bytes + 5;
+  if (n < 1_000_000) return bytes + 6;
+  if (n < 10_000_000) return bytes + 7;
+  if (n < 100_000_000) return bytes + 8;
+  if (n < 1_000_000_000) return bytes + 9;
+  return String(value).length;
+}
+
+function isoDateByteLength(epochMillis: number, format: () => string): number {
+  if (!Number.isFinite(epochMillis)) return 4;
+  if (epochMillis >= MIN_STANDARD_ISO_EPOCH_MS && epochMillis <= MAX_STANDARD_ISO_EPOCH_MS) {
+    return 26;
+  }
+  return 2 + Buffer.byteLength(format(), "utf8");
+}
+
+function estimateJsonBytes(value: unknown, depth = 0): number {
+  if (value === null) return 4;
+  switch (typeof value) {
+    case "string":
+      return 2 + Buffer.byteLength(value, "utf8");
+    case "number":
+      if (!Number.isFinite(value)) return 4;
+      return Number.isInteger(value) ? integerByteLength(value) : String(value).length;
+    case "boolean":
+      return value ? 4 : 5;
+    case "bigint":
+      return String(value).length;
+    case "undefined":
+    case "function":
+    case "symbol":
+      return 0;
+    case "object":
+      break;
+  }
+  if (depth >= MAX_ESTIMATE_DEPTH) {
+    return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+  }
+  if (Array.isArray(value)) {
+    let bytes = 2;
+    for (let i = 0; i < value.length; i += 1) {
+      if (i > 0) bytes += 1;
+      const item = value[i];
+      bytes +=
+        item === undefined || typeof item === "function" || typeof item === "symbol"
+          ? 4
+          : estimateJsonBytes(item, depth + 1);
+    }
+    return bytes;
+  }
+  if (DateTime.isDateTime(value) && DateTime.isUtc(value)) {
+    return isoDateByteLength(DateTime.toEpochMillis(value), () => DateTime.formatIso(value));
+  }
+  if (value instanceof Date) {
+    return isoDateByteLength(value.getTime(), () => value.toISOString());
+  }
+  const toJSON = (value as { readonly toJSON?: unknown }).toJSON;
+  if (typeof toJSON === "function") {
+    const serialized = (toJSON as () => unknown).call(value);
+    if (serialized !== value) {
+      return estimateJsonBytes(serialized, depth + 1);
+    }
+  }
+  let bytes = 2;
+  let first = true;
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) continue;
+    const prop = (value as Record<string, unknown>)[key];
+    if (prop === undefined || typeof prop === "function" || typeof prop === "symbol") continue;
+    if (first) {
+      first = false;
+    } else {
+      bytes += 1;
+    }
+    bytes += 3 + Buffer.byteLength(key, "utf8") + estimateJsonBytes(prop, depth + 1);
+  }
+  return bytes;
+}
+
 // Immutable events are shared across subscribers; cache sizes without retaining events or serialized copies.
 const serializedSizes = new WeakMap<object, number>();
 
@@ -31,7 +126,7 @@ function serializedSize(value: object): number {
   if (cached !== undefined) {
     return cached;
   }
-  const bytes = Buffer.byteLength(JSON.stringify(value));
+  const bytes = estimateJsonBytes(value);
   serializedSizes.set(value, bytes);
   return bytes;
 }

@@ -53,8 +53,8 @@ function buildStartupRecoveryHtml(input: {
     : null;
   const title = escapeHtml(m(msg("Co-op Code could not start")));
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${title}</title><style>
-:root{color-scheme:light dark;--bg:${STARTUP_CANVAS.light};--fg:#1f1e1d;--muted:#6b6963;--line:#e6e3da;--code:#f6f4ee;--ring:#c96442}
-@media (prefers-color-scheme:dark){:root{--bg:${STARTUP_CANVAS.dark};--fg:#ecebe6;--muted:#a6a39b;--line:#403f3c;--code:#1f1e1d;--ring:#d97757}}
+:root{color-scheme:light dark;--bg:${STARTUP_CANVAS.light};--fg:#18181b;--muted:#71717a;--line:#e4e3df;--code:#f7f6f3;--ring:#16a34a}
+@media (prefers-color-scheme:dark){:root{--bg:${STARTUP_CANVAS.dark};--fg:#ecece8;--muted:#85847d;--line:#2c2c28;--code:#1c1c1a;--ring:#22c55e}}
 html,body{margin:0;height:100%;background:var(--bg);color:var(--fg)}
 body{font:13px/1.5 system-ui,-apple-system,'Segoe UI',sans-serif;padding:28px;box-sizing:border-box;display:flex;flex-direction:column;gap:14px}
 h1{font-size:18px;margin:0}p{margin:0}.muted{color:var(--muted)}

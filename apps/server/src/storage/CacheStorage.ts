@@ -9,6 +9,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
+import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import { PULL_REQUEST_CACHE_ENTRY_FILE } from "../pullRequest/PullRequestReadCache.ts";
 import { USAGE_RATES_CACHE_FILE } from "../usage/usagePricing.ts";
 
@@ -25,20 +26,71 @@ const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const { baseDir, stateDir, providerStatusCacheDir } = yield* ServerConfig.ServerConfig;
   const targets = {
-    modelPrices: { directory: stateDir, matches: (name) => name === USAGE_RATES_CACHE_FILE },
+    modelPrices: {
+      directory: stateDir,
+      matches: (name: string) => name === USAGE_RATES_CACHE_FILE,
+      clearable: true,
+      recursive: false,
+    },
     pullRequests: {
       directory: path.join(providerStatusCacheDir, "pull-requests"),
-      matches: (name) => PULL_REQUEST_CACHE_ENTRY_FILE.test(name),
+      matches: (name: string) => PULL_REQUEST_CACHE_ENTRY_FILE.test(name),
+      clearable: true,
+      recursive: false,
     },
     registryIndex: {
       directory: path.join(providerStatusCacheDir, "acp-registry"),
-      matches: (name) => name === "registry.json",
+      matches: (name: string) => name === "registry.json",
+      clearable: true,
+      recursive: false,
     },
     appIcons: {
       directory: path.join(providerStatusCacheDir, "native-app-icons"),
-      matches: (name) => /^[0-9a-f]{64}-\d+\.png$/.test(name),
+      matches: (name: string) => /^[0-9a-f]{64}-\d+\.png$/.test(name),
+      clearable: true,
+      recursive: false,
     },
-  } satisfies Record<CacheStorageId, { directory: string; matches: (name: string) => boolean }>;
+    scratchSessions: {
+      directory: scratchFolderRoot(baseDir, path),
+      matches: () => true,
+      clearable: false,
+      recursive: true,
+    },
+  } satisfies Record<
+    CacheStorageId,
+    {
+      directory: string;
+      matches: (name: string) => boolean;
+      clearable: boolean;
+      recursive: boolean;
+    }
+  >;
+
+  const measureRecursiveBytes = Effect.fn("CacheStorage.measureRecursiveBytes")(function* (
+    rootDir: string,
+  ) {
+    let totalBytes = 0;
+    const pending = [rootDir];
+    while (pending.length > 0) {
+      const current = pending.pop()!;
+      const entries = yield* fs
+        .readDirectoryEntries(current)
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
+      for (const entry of entries) {
+        const entryPath = path.join(current, entry.name);
+        const info = yield* fs
+          .lstat(entryPath)
+          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(null)));
+        if (info === null || info.type === "SymbolicLink") continue;
+        if (info.type === "Directory") {
+          pending.push(entryPath);
+        } else if (info.type === "File") {
+          totalBytes += Number(info.size);
+        }
+      }
+    }
+    return totalBytes;
+  });
 
   const files = Effect.fn("CacheStorage.files")(
     function* (id: CacheStorageId) {
@@ -47,6 +99,11 @@ const make = Effect.gen(function* () {
       const directory = yield* fs.realPath(target.directory);
       const expected = path.resolve(base, path.relative(baseDir, target.directory));
       if (path.relative(expected, directory) !== "") return yield* new CacheStorageError();
+
+      if (target.recursive) {
+        const bytes = yield* measureRecursiveBytes(directory);
+        return [{ file: directory, bytes }];
+      }
 
       const entries = (yield* fs.readDirectoryEntries(directory)).filter(
         (entry) => entry.type === "File" && target.matches(entry.name),
@@ -81,6 +138,7 @@ const make = Effect.gen(function* () {
   return CacheStorage.of({
     list: Effect.forEach(Object.keys(targets) as CacheStorageId[], measure),
     clear: Effect.fn("CacheStorage.clear")(function* (id) {
+      if (!targets[id].clearable) return yield* new CacheStorageError();
       const entries = yield* files(id).pipe(Effect.mapError(() => new CacheStorageError()));
       const [, failures] = yield* Effect.partition(entries ?? [], ({ file }) =>
         fs.remove(file, { force: true }),

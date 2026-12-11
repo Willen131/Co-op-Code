@@ -12,10 +12,14 @@ vi.mock("electron", () => ({
 }));
 
 import * as ElectronApp from "../electron/ElectronApp.ts";
+import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as ElectronMenu from "../electron/ElectronMenu.ts";
+import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as DesktopApplicationMenu from "./DesktopApplicationMenu.ts";
 import * as DesktopConfig from "../app/DesktopConfig.ts";
+import * as DesktopCustomFrontend from "../app/DesktopCustomFrontend.ts";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
+import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 
 const environmentInput = {
@@ -99,6 +103,18 @@ const configureMenu = (
       DesktopApplicationMenu.layer.pipe(
         Layer.provideMerge(layerElectronMenu(applicationMenuTemplate)),
         Layer.provideMerge(layerDesktopWindow(selectedAction)),
+        Layer.provideMerge(
+          Layer.mock(DesktopCustomFrontend.DesktopCustomFrontend, {
+            current: () => undefined,
+            start: Effect.void,
+            choose: () => Effect.undefined,
+            restore: Effect.void,
+            onChange: () => Effect.void,
+          }),
+        ),
+        Layer.provideMerge(DesktopAppSettings.layerTest()),
+        Layer.provideMerge(Layer.mock(ElectronDialog.ElectronDialog, {})),
+        Layer.provideMerge(Layer.mock(ElectronWindow.ElectronWindow, {})),
         Layer.provideMerge(layerElectronApp),
         Layer.provideMerge(
           DesktopEnvironment.layer({ ...environmentInput, ...environment }).pipe(

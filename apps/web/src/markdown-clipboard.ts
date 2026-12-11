@@ -97,9 +97,10 @@ function serializeTableCell(cell: Element): string {
   return serializeChildren(cell, true).replace(/\n+/g, " ").trim();
 }
 
-function tableSeparatorFor(headerCells: Element[]): string {
+function tableSeparatorFor(headerCells: Array<Element | undefined>): string {
   const markers = headerCells.map((cell) => {
-    const align = (cell as HTMLElement).style?.textAlign ?? cell.getAttribute("align") ?? "";
+    const align =
+      (cell as HTMLElement | undefined)?.style?.textAlign ?? cell?.getAttribute("align") ?? "";
     if (align === "center") return ":---:";
     if (align === "right") return "---:";
     return "---";
@@ -108,21 +109,26 @@ function tableSeparatorFor(headerCells: Element[]): string {
 }
 
 function serializeTable(table: Element): string {
-  const rows = [...table.querySelectorAll(":scope > thead > tr, :scope > tbody > tr, :scope > tr")];
+  // Lay cells onto the rendered grid, so values after a merged cell stay under their headers.
+  const rows = tableGrid(table);
   if (rows.length === 0) return "";
-  const lines: string[] = [];
-  let emittedSeparator = false;
-  for (const row of rows) {
-    const cells = [...row.children].filter(
-      (cell) => cell.tagName === "TH" || cell.tagName === "TD",
-    );
-    if (cells.length === 0) continue;
-    lines.push(`| ${cells.map((cell) => serializeTableCell(cell)).join(" | ")} |`);
-    if (!emittedSeparator) {
-      lines.push(tableSeparatorFor(cells));
-      emittedSeparator = true;
-    }
-  }
+  const columns = Math.max(...rows.map((row) => row.length));
+  const seen = new Set<Element>();
+  const lines = rows.map((row) => {
+    const cells = Array.from({ length: columns }, (_, column) => {
+      const cell = row[column]?.cell;
+      // A merged cell's content goes in its first slot; the slots it also covers stay empty.
+      if (!cell || seen.has(cell)) return "";
+      seen.add(cell);
+      return serializeTableCell(cell);
+    });
+    return `| ${cells.join(" | ")} |`;
+  });
+  lines.splice(
+    1,
+    0,
+    tableSeparatorFor(Array.from({ length: columns }, (_, c) => rows[0]![c]?.cell)),
+  );
   return `${lines.join("\n")}\n\n`;
 }
 
@@ -436,14 +442,11 @@ export function mathWrapperOf(element: Element | null): Element | null {
   return element?.closest(MATH_SELECTOR) ?? null;
 }
 
-/** A cell's text, with each formula as its TeX. */
+/** A cell's text on one line, with each formula as its TeX. */
 function csvCellText(cell: Element): string {
-  if (!cell.querySelector(MATH_SELECTOR)) return cell.textContent ?? "";
-  const copy = cell.cloneNode(true) as Element;
-  for (const wrapper of copy.querySelectorAll(MATH_SELECTOR)) {
-    wrapper.replaceWith(wrapper.getAttribute("data-markdown-copy")?.trim() ?? "");
-  }
-  return copy.textContent ?? "";
+  const parts: string[] = [];
+  collectHtmlCellText(cell, parts, false);
+  return parts.join("").replace(/[\u0001\u0002]+/g, " ");
 }
 
 function csvCell(value: string): string {
@@ -452,16 +455,146 @@ function csvCell(value: string): string {
 }
 
 export function serializeTableElementToCsv(table: Element): string {
-  const rows = [...table.querySelectorAll(":scope > thead > tr, :scope > tbody > tr, :scope > tr")];
-  const lines: string[] = [];
-  for (const row of rows) {
-    const cells = [...row.children].filter(
-      (cell) => cell.tagName === "TH" || cell.tagName === "TD",
-    );
-    if (cells.length === 0) continue;
-    lines.push(cells.map((cell) => csvCell(csvCellText(cell))).join(","));
+  // Spanned slots stay as empty fields, so values after a span stay under their headers.
+  return tableGrid(table)
+    .map((row) => Array.from(row, (slot) => csvCell(slot?.text ?? "")).join(","))
+    .join("\n");
+}
+
+/** Each rendered row's cells by column; a spanned slot repeats its cell with empty text. */
+function tableGrid(table: Element): Array<Array<{ text: string; cell: Element }>> {
+  const groups: Element[][] = [];
+  const footers: Element[][] = [];
+  let looseRows: Element[] | undefined;
+  for (const child of table.children) {
+    if (child.tagName === "TR") {
+      if (!looseRows) groups.push((looseRows = []));
+      looseRows.push(child);
+      continue;
+    }
+    looseRows = undefined;
+    if (TABLE_SECTION_TAGS.has(child.tagName)) {
+      const rows = [...child.children].filter((row) => row.tagName === "TR");
+      (child.tagName === "TFOOT" ? footers : groups).push(rows);
+    }
   }
-  return lines.join("\n");
+  groups.push(...footers);
+  const grid: Array<{ slots: Array<{ text: string; cell: Element }>; hasCells: boolean }> = [];
+  for (const groupRows of groups) {
+    const start = grid.length;
+    for (const _ of groupRows) grid.push({ slots: [], hasCells: false });
+    groupRows.forEach((row, offset) => {
+      const gridRow = grid[start + offset]!;
+      let column = 0;
+      for (const cell of row.children) {
+        if (cell.tagName !== "TH" && cell.tagName !== "TD") continue;
+        gridRow.hasCells = true;
+        while (gridRow.slots[column]) column++;
+        const text = csvCellText(cell).replace(/\s+/g, " ").trim();
+        const colSpan = Math.max(1, tableCellSpan(cell, "colSpan", "colspan"));
+        const remaining = groupRows.length - offset;
+        // rowspan="0" runs to the end of its row group.
+        const rowSpan = Math.min(tableCellSpan(cell, "rowSpan", "rowspan") || remaining, remaining);
+        for (let down = 0; down < rowSpan; down++) {
+          for (let across = 0; across < colSpan; across++) {
+            grid[start + offset + down]!.slots[column + across] = {
+              text: down === 0 && across === 0 ? text : "",
+              cell,
+            };
+          }
+        }
+        column += colSpan;
+      }
+    });
+  }
+  return grid.filter((gridRow) => gridRow.hasCells).map((gridRow) => gridRow.slots);
+}
+
+const TABLE_SECTION_TAGS = new Set(["THEAD", "TBODY", "TFOOT"]);
+// Elements that start a new line inside a copied cell.
+const HTML_CELL_BLOCK_TAGS = new Set([
+  "ARTICLE",
+  "BLOCKQUOTE",
+  "DETAILS",
+  "DIV",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "LI",
+  "OL",
+  "P",
+  "PRE",
+  "SECTION",
+  "SUMMARY",
+  "TABLE",
+  "TR",
+  "UL",
+]);
+
+// Markers in collected cell text: a block edge is a soft line boundary, a break is a <br>.
+const CELL_BLOCK_EDGE = "\u0001";
+const CELL_LINE_BREAK = "\u0002";
+
+/** Preformatted text keeps its lines and spacing as breaks and nonbreaking spaces. */
+function preformattedCellText(text: string): string {
+  return text
+    .replace(/\r\n?|\n/g, CELL_LINE_BREAK)
+    .replaceAll("\t", "\u00a0".repeat(4))
+    .replaceAll(" ", "\u00a0");
+}
+
+/** Collects a cell's text with block edges and breaks marked, and each formula as its TeX. */
+function collectHtmlCellText(node: Node, parts: string[], preformatted: boolean): void {
+  for (const child of node.childNodes) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      const text = child.textContent ?? "";
+      parts.push(preformatted ? preformattedCellText(text) : text);
+      continue;
+    }
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const element = child as Element;
+    if (isSkippedElement(element) && !element.hasAttribute("data-markdown-copy")) continue;
+    if (element.hasAttribute("data-markdown-math")) {
+      parts.push(element.getAttribute("data-markdown-copy")?.trim() ?? "");
+      continue;
+    }
+    if (element.tagName === "BR") {
+      parts.push(CELL_LINE_BREAK);
+      continue;
+    }
+    if (element.tagName === "PRE") {
+      const code: string[] = [];
+      collectHtmlCellText(element, code, true);
+      // A code block's closing newline ends the block, not a blank line.
+      parts.push(CELL_BLOCK_EDGE, code.join("").replace(/\u0002$/, ""), CELL_BLOCK_EDGE);
+      continue;
+    }
+    // Cells of a nested table stay apart on their row's line.
+    const separator = element.tagName === "TD" || element.tagName === "TH" ? " " : "";
+    const boundary = HTML_CELL_BLOCK_TAGS.has(element.tagName) ? CELL_BLOCK_EDGE : separator;
+    parts.push(boundary);
+    collectHtmlCellText(element, parts, preformatted);
+    parts.push(boundary);
+  }
+}
+
+/** HTML's non-negative integer parsing: leading digits count, anything invalid is 1. */
+function parseTableSpan(value: string | null): number {
+  const span = Number.parseInt(value ?? "", 10);
+  return Number.isNaN(span) || span < 0 ? 1 : span;
+}
+
+// The DOM normalizes spans; the attribute fallback covers non-DOM callers.
+function tableCellSpan(
+  cell: Element,
+  property: "colSpan" | "rowSpan",
+  attribute: "colspan" | "rowspan",
+): number {
+  const span = (cell as Partial<HTMLTableCellElement>)[property];
+  return typeof span === "number" ? span : parseTableSpan(cell.getAttribute(attribute));
 }
 
 function mermaidSourceHtml(source: string) {

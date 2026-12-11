@@ -1,6 +1,6 @@
 import { Dialog as CommandDialogPrimitive } from "@base-ui/react/dialog";
 import { SearchIcon } from "lucide-react";
-import { useRef } from "react";
+import { useEffect, useRef } from "react";
 import type * as React from "react";
 import { cn } from "~/lib/utils";
 import { useNativeTitlebarHeight } from "~/lib/windowControlsOverlay";
@@ -17,6 +17,7 @@ import {
 } from "~/components/ui/autocomplete";
 import { DIALOG_BACKDROP_CLASS, DIALOG_POPUP_CLASS } from "~/components/ui/dialog-styles";
 import { Button } from "~/components/ui/button";
+import { closeOpenPopups } from "~/components/ui/open-popups";
 
 const CommandDialog = CommandDialogPrimitive.Root;
 
@@ -64,6 +65,8 @@ function CommandDialogPopup({
   onBackdropPointerDown?: React.PointerEventHandler<HTMLDivElement>;
 }) {
   const popupRef = useRef<HTMLDivElement>(null);
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- popups opened before the command palette would stay drawn above it
+  useEffect(closeOpenPopups, []);
   return (
     <CommandDialogPortal>
       <CommandDialogBackdrop onPointerDown={onBackdropPointerDown} />

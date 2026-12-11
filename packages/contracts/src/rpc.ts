@@ -30,8 +30,6 @@ import {
   McpAppUpdateModelContextInput,
 } from "./mcpApps.ts";
 import {
-  PeerLink,
-  PeerLinkCreateInput,
   PeerLinkError,
   PeerLinkRequestAnswerInput,
   PeerLinkRequestError,
@@ -188,7 +186,6 @@ import {
   IssueRef,
   IssueScopeRef,
   IssueSetStateInput,
-  IssueTemplateList,
   IssueTrackerBindProjectInput,
   IssueTrackerConnectInput,
   IssueTrackerConnection,
@@ -215,8 +212,6 @@ import {
   PullRequestReportStateInput,
   PullRequestListInput,
   PullRequestListResult,
-  PullRequestListStatsInput,
-  PullRequestListStatsResult,
   PullRequestFilterOptions,
   PullRequestFilterOptionsInput,
   PullRequestOperationError,
@@ -282,7 +277,6 @@ import {
   TerminalAttachInput,
   TerminalObserveInput,
   TerminalAttachStreamEvent,
-  TerminalClearInput,
   TerminalCloseInput,
   TerminalError,
   TerminalMetadataStreamEvent,
@@ -326,14 +320,12 @@ import {
   DeviceOpenInput,
   DeviceServiceState,
   DeviceSession,
-  DeviceShutdownInput,
 } from "./device.ts";
 import {
   ServerConfigStreamEvent,
   ServerPrepareTriageError,
   ServerPrepareTriageInput,
   ServerPrepareTriageResult,
-  ServerConfig,
   ServerProviderUpdateError,
   ServerProviderUpdateInput,
   ServerLifecycleStreamEvent,
@@ -403,7 +395,6 @@ import {
   SourceControlRepositoryLookupInput,
   SourceControlAppAccess,
   SourceControlAppAccessInput,
-  SourceControlStarredInput,
   SourceControlSignInError,
   SourceControlSignInInput,
   SourceControlSignInPrompt,
@@ -478,7 +469,6 @@ export const WS_METHODS = {
   terminalObserve: "terminal.observe",
   terminalWrite: "terminal.write",
   terminalResize: "terminal.resize",
-  terminalClear: "terminal.clear",
   terminalClose: "terminal.close",
 
   previewOpen: "preview.open",
@@ -497,12 +487,10 @@ export const WS_METHODS = {
   deviceSimlockIdentity: "device.simlockIdentity",
   deviceOpen: "device.open",
   deviceClose: "device.close",
-  deviceShutdown: "device.shutdown",
   deviceDetail: "device.detail",
   deviceAction: "device.action",
 
   serverProbe: "server.probe",
-  serverGetConfig: "server.getConfig",
   serverRefreshProviders: "server.refreshProviders",
   serverUpdateProvider: "server.updateProvider",
   serverUpsertKeybinding: "server.upsertKeybinding",
@@ -515,7 +503,6 @@ export const WS_METHODS = {
   serverGetDatabaseStorage: "server.getDatabaseStorage",
   serverReclaimDatabaseSpace: "server.reclaimDatabaseSpace",
   peerLinksList: "peerLinks.list",
-  peerLinksLink: "peerLinks.link",
   peerLinksAnswerRequest: "peerLinks.answerRequest",
   serverUpdateSettings: "server.updateSettings",
   serverDiscoverSourceControl: "server.discoverSourceControl",
@@ -557,7 +544,6 @@ export const WS_METHODS = {
   projectMemoriesExtractFromThread: "projectMemories.extractFromThread",
 
   pullRequestsList: "pullRequests.list",
-  pullRequestsListStats: "pullRequests.listStats",
   pullRequestsFilterOptions: "pullRequests.filterOptions",
   pullRequestsSummary: "pullRequests.summary",
   pullRequestsRouting: "pullRequests.routing",
@@ -596,7 +582,6 @@ export const WS_METHODS = {
   issuesList: "issues.list",
   issuesDetail: "issues.detail",
   issuesComments: "issues.comments",
-  issuesTemplates: "issues.templates",
   issuesCandidates: "issues.candidates",
   issuesComment: "issues.comment",
   issuesUpdate: "issues.update",
@@ -613,7 +598,6 @@ export const WS_METHODS = {
   sourceControlSignInWait: "sourceControl.signInWait",
   sourceControlSignInCancel: "sourceControl.signInCancel",
   sourceControlAppAccess: "sourceControl.appAccess",
-  sourceControlStarred: "sourceControl.starred",
   projectCloneStart: "projectClone.start",
   projectCloneCancel: "projectClone.cancel",
   projectCloneRetry: "projectClone.retry",
@@ -648,12 +632,6 @@ const WsServerProbeRpc = Rpc.make(WS_METHODS.serverProbe, {
   payload: Schema.Struct({}),
   success: Schema.Struct({}),
   error: EnvironmentAuthorizationError,
-});
-
-const WsServerGetConfigRpc = Rpc.make(WS_METHODS.serverGetConfig, {
-  payload: Schema.Struct({}),
-  success: ServerConfig,
-  error: Schema.Union([KeybindingsConfigError, ServerSettingsError, EnvironmentAuthorizationError]),
 });
 
 export const WsServerRefreshProvidersRpc = Rpc.make(WS_METHODS.serverRefreshProviders, {
@@ -846,12 +824,6 @@ const WsPeerLinksListRpc = Rpc.make(WS_METHODS.peerLinksList, {
   error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
 });
 
-const WsPeerLinksLinkRpc = Rpc.make(WS_METHODS.peerLinksLink, {
-  payload: PeerLinkCreateInput,
-  success: PeerLink,
-  error: Schema.Union([PeerLinkError, EnvironmentAuthorizationError]),
-});
-
 const WsPeerLinksAnswerRequestRpc = Rpc.make(WS_METHODS.peerLinksAnswerRequest, {
   payload: PeerLinkRequestAnswerInput,
   error: Schema.Union([PeerLinkRequestError, EnvironmentAuthorizationError]),
@@ -1016,13 +988,6 @@ const PullRequestRpcError = Schema.Union([
 const WsPullRequestsListRpc = Rpc.make(WS_METHODS.pullRequestsList, {
   payload: PullRequestListInput,
   success: PullRequestListResult,
-  error: PullRequestRpcError,
-});
-
-// GitHub line counts cost 40-60% of the listing read; fetch separately so rows arrive first.
-const WsPullRequestsListStatsRpc = Rpc.make(WS_METHODS.pullRequestsListStats, {
-  payload: PullRequestListStatsInput,
-  success: PullRequestListStatsResult,
   error: PullRequestRpcError,
 });
 
@@ -1263,12 +1228,6 @@ const WsIssuesCommentsRpc = Rpc.make(WS_METHODS.issuesComments, {
   error: IssueRpcError,
 });
 
-const WsIssuesTemplatesRpc = Rpc.make(WS_METHODS.issuesTemplates, {
-  payload: IssueScopeRef,
-  success: IssueTemplateList,
-  error: IssueRpcError,
-});
-
 /** Read when a label or assignee picker opens, not with every issue. */
 const WsIssuesCandidatesRpc = Rpc.make(WS_METHODS.issuesCandidates, {
   payload: IssueScopeRef,
@@ -1358,13 +1317,6 @@ const WsSourceControlSignInCancelRpc = Rpc.make(WS_METHODS.sourceControlSignInCa
 const WsSourceControlAppAccessRpc = Rpc.make(WS_METHODS.sourceControlAppAccess, {
   payload: SourceControlAppAccessInput,
   success: SourceControlAppAccess,
-  error: EnvironmentAuthorizationError,
-});
-
-// False when the server's forge account has not starred the repository or the forge cannot say.
-const WsSourceControlStarredRpc = Rpc.make(WS_METHODS.sourceControlStarred, {
-  payload: SourceControlStarredInput,
-  success: Schema.Boolean,
   error: EnvironmentAuthorizationError,
 });
 
@@ -1694,11 +1646,6 @@ const WsTerminalResizeRpc = Rpc.make(WS_METHODS.terminalResize, {
   error: Schema.Union([TerminalError, EnvironmentAuthorizationError]),
 });
 
-const WsTerminalClearRpc = Rpc.make(WS_METHODS.terminalClear, {
-  payload: TerminalClearInput,
-  error: Schema.Union([TerminalError, EnvironmentAuthorizationError]),
-});
-
 const WsTerminalCloseRpc = Rpc.make(WS_METHODS.terminalClose, {
   payload: TerminalCloseInput,
   error: Schema.Union([TerminalError, EnvironmentAuthorizationError]),
@@ -1801,11 +1748,6 @@ const WsDeviceOpenRpc = Rpc.make(WS_METHODS.deviceOpen, {
 
 const WsDeviceCloseRpc = Rpc.make(WS_METHODS.deviceClose, {
   payload: DeviceCloseInput,
-  error: Schema.Union([DeviceError, EnvironmentAuthorizationError]),
-});
-
-const WsDeviceShutdownRpc = Rpc.make(WS_METHODS.deviceShutdown, {
-  payload: DeviceShutdownInput,
   error: Schema.Union([DeviceError, EnvironmentAuthorizationError]),
 });
 
@@ -2132,7 +2074,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsIssuesListRpc,
   WsIssuesDetailRpc,
   WsIssuesCommentsRpc,
-  WsIssuesTemplatesRpc,
   WsIssuesCandidatesRpc,
   WsIssuesLinkedThreadsRpc,
   WsIssuesCommentRpc,
@@ -2143,7 +2084,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsIssueTrackersConnectRpc,
   WsIssueTrackersBindProjectRpc,
   WsServerProbeRpc,
-  WsServerGetConfigRpc,
   WsServerRefreshProvidersRpc,
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
@@ -2172,7 +2112,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerReclaimDatabaseSpaceRpc,
   WsServerUpdateSettingsRpc,
   WsPeerLinksListRpc,
-  WsPeerLinksLinkRpc,
   WsPeerLinksAnswerRequestRpc,
   WsServerDiscoverSourceControlRpc,
   WsServerCheckSecretSourceRpc,
@@ -2207,7 +2146,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsScheduledTasksGetWebhookDeliveryRpc,
   WsServerReportClientActivityRpc,
   WsPullRequestsListRpc,
-  WsPullRequestsListStatsRpc,
   WsPullRequestsFilterOptionsRpc,
   WsPullRequestsSummaryRpc,
   WsPullRequestsRoutingRpc,
@@ -2247,7 +2185,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsSourceControlSignInWaitRpc,
   WsSourceControlSignInCancelRpc,
   WsSourceControlAppAccessRpc,
-  WsSourceControlStarredRpc,
   WsProjectCloneStartRpc,
   WsProjectCloneCancelRpc,
   WsProjectCloneRetryRpc,
@@ -2303,7 +2240,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsTerminalObserveRpc,
   WsTerminalWriteRpc,
   WsTerminalResizeRpc,
-  WsTerminalClearRpc,
   WsTerminalCloseRpc,
   WsSubscribeTerminalMetadataRpc,
   WsPreviewOpenRpc,
@@ -2323,7 +2259,6 @@ export const WsRpcGroup = RpcGroup.make(
   WsDeviceSimlockIdentityRpc,
   WsDeviceOpenRpc,
   WsDeviceCloseRpc,
-  WsDeviceShutdownRpc,
   WsDeviceDetailRpc,
   WsDeviceActionRpc,
   WsSubscribeDeviceStateRpc,

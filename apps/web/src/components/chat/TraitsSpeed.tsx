@@ -65,7 +65,7 @@ export function TraitsSpeedIcon({
           size === "xs"
             ? "text-current"
             : provider === "claudeAgent"
-              ? "text-[#d97757]"
+              ? "text-emerald-accent"
               : "text-foreground",
         )}
       />

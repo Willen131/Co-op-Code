@@ -128,12 +128,6 @@ export function createTerminalEnvironmentAtoms<R, E>(
       scheduler: resizeScheduler,
       concurrency: { mode: "latest", key: terminalSessionKey },
     }),
-    clear: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:terminal:clear",
-      tag: WS_METHODS.terminalClear,
-      scheduler: lifecycleScheduler,
-      concurrency: lifecycleConcurrency,
-    }),
     close: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:terminal:close",
       tag: WS_METHODS.terminalClose,

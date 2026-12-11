@@ -1,5 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import { describe, vi } from "vite-plus/test";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeHttpPlatform from "@effect/platform-node/NodeHttpPlatform";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -45,6 +46,10 @@ import {
   ORCHESTRATION_PROTOCOL_HEADER,
   ORCHESTRATION_PROTOCOL_VERSION_TEXT,
 } from "@coop-code/contracts";
+import {
+  DESKTOP_READINESS_PROOF_PATH,
+  isValidDesktopReadinessProof,
+} from "@coop-code/shared/desktopReadinessProof";
 import { FILE_PREVIEW_SCROLL_SCRIPT } from "@coop-code/shared/htmlRender";
 
 import * as ServerConfig from "./config.ts";
@@ -1106,5 +1111,62 @@ describe("orchestration threadSnapshot production gating", () => {
       );
       expect(response.status).toBe(404);
     }).pipe(Effect.scoped),
+  );
+});
+
+describe("desktop readiness proof", () => {
+  const serveRoute = (overrides: Partial<ServerConfig.ServerConfig["Service"]>) =>
+    Effect.acquireRelease(
+      Effect.sync(() =>
+        HttpRouter.toWebHandler(
+          ServerHttp.layerDesktopReadinessProofRoute.pipe(
+            Layer.provideMerge(
+              Layer.effect(
+                ServerConfig.ServerConfig,
+                Effect.map(ServerConfig.ServerConfig, (config) => ({ ...config, ...overrides })),
+              ).pipe(
+                Layer.provide(
+                  ServerConfig.layerTest(process.cwd(), { prefix: "http-readiness-test-" }),
+                ),
+              ),
+            ),
+            Layer.provideMerge(NodeCrypto.layerMac),
+            Layer.provide(NodeServices.layer),
+          ),
+          { disableLogger: true },
+        ),
+      ),
+      ({ dispose }) => Effect.promise(() => dispose()),
+    ).pipe(
+      Effect.map(
+        ({ handler }) =>
+          (query: string) =>
+            Effect.promise(() =>
+              handler(
+                new Request(`http://172.20.84.98:3773${DESKTOP_READINESS_PROOF_PATH}${query}`),
+              ),
+            ),
+      ),
+    );
+
+  it.effect("answers a challenge with a proof bound to the launch's readiness secret", () =>
+    Effect.gen(function* () {
+      const get = yield* serveRoute({ desktopReadinessSecret: "launch-secret" });
+
+      const response = yield* get("?challenge=abc123");
+      const proof = yield* Effect.promise(() => response.text());
+
+      expect(response.status).toBe(200);
+      expect(yield* isValidDesktopReadinessProof("launch-secret", "abc123", proof)).toBe(true);
+      expect(yield* isValidDesktopReadinessProof("launch-secret", "other", proof)).toBe(false);
+      expect(yield* isValidDesktopReadinessProof("another-launch", "abc123", proof)).toBe(false);
+      expect(proof).not.toContain("launch-secret");
+
+      expect((yield* get("")).status).toBe(404);
+      expect((yield* get(`?challenge=${"a".repeat(129)}`)).status).toBe(404);
+
+      const getWithoutSecret = yield* serveRoute({ desktopReadinessSecret: undefined });
+      expect((yield* getWithoutSecret("?challenge=abc123")).status).toBe(404);
+    }).pipe(Effect.scoped, Effect.provide(NodeCrypto.layerMac)),
   );
 });

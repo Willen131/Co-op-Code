@@ -685,14 +685,43 @@ export const layerExecutor: Layer.Layer<
               ),
             );
           }
-          case "thread-title.generate":
+          case "thread-title.generate": {
+            const titleKind = effect.request.kind;
             return threadTitleRegeneration
               .execute({
                 threadId: effect.threadId,
                 requestId: effect.commandId,
-                kind: effect.request.kind,
+                kind: titleKind,
               })
               .pipe(
+                Effect.timeoutOrElse({
+                  duration: OUTBOX_EFFECT_TIMEOUTS["thread-title.generate"],
+                  orElse: () =>
+                    Effect.logWarning("Thread title generation exceeded worker hard timeout", {
+                      effectId: effect.id,
+                      threadId: effect.threadId,
+                      requestId: effect.commandId,
+                    }).pipe(
+                      Effect.andThen(
+                        threads
+                          .dispatch({
+                            type: "thread.title.regeneration.complete",
+                            commandId: CommandId.make(`${effect.commandId}:title-timeout-complete`),
+                            threadId: effect.threadId,
+                            requestId: effect.commandId,
+                            ...(titleKind.type === "regenerate"
+                              ? {
+                                  outcome: {
+                                    status: "failed" as const,
+                                    message: "Title generation timed out.",
+                                  },
+                                }
+                              : {}),
+                          })
+                          .pipe(Effect.ignore),
+                      ),
+                    ),
+                }),
                 Effect.mapError(
                   (cause) =>
                     new OrchestrationEffectExecutionError({
@@ -702,6 +731,7 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          }
           case "delegated-tasks.stop":
             return threads
               .stopDelegatedTasks({
@@ -726,27 +756,45 @@ export const layerExecutor: Layer.Layer<
 );
 
 // A running effect blocks later work on its thread and its lease is never reclaimed in-process,
-// so a stop that hangs must give up and fall through to the normal retry/fail path.
-const DELEGATED_TASKS_STOP_TIMEOUT = Duration.seconds(30);
+// so every outbox effect carries a compile-time checked execution timeout ceiling.
+export const OUTBOX_EFFECT_TIMEOUTS = {
+  "provider-runtime.continue": Duration.minutes(5),
+  "provider-session.detach": Duration.seconds(30),
+  "provider-session.apply-model-selection": Duration.seconds(30),
+  "provider-session.apply-thread-title": Duration.seconds(30),
+  "provider-turn.start": Duration.minutes(5),
+  "provider-turn.interrupt": Duration.seconds(45),
+  "provider-turn.steer": Duration.seconds(45),
+  "provider-turn.restart": Duration.minutes(2),
+  "runtime-request.respond": Duration.seconds(45),
+  "provider-thread.rollback": Duration.minutes(2),
+  "checkpoint.capture": Duration.minutes(2),
+  "scheduled-tasks.cleanup": Duration.seconds(30),
+  "terminal.cleanup": Duration.seconds(30),
+  "preview.cleanup": Duration.seconds(30),
+  "attachment.cleanup": Duration.seconds(60),
+  "thread-title.generate": Duration.seconds(45),
+  "delegated-tasks.stop": Duration.seconds(30),
+} as const satisfies Record<EffectOutbox.OrchestrationEffectRequestV2["type"], Duration.Duration>;
 
 const boundExecution =
   (effect: EffectOutbox.OrchestrationEffectV2) =>
-  (execution: Effect.Effect<void, OrchestrationEffectExecutionError>) =>
-    effect.request.type === "delegated-tasks.stop"
-      ? execution.pipe(
-          Effect.timeoutOrElse({
-            duration: DELEGATED_TASKS_STOP_TIMEOUT,
-            orElse: () =>
-              Effect.fail(
-                new OrchestrationEffectExecutionError({
-                  effectId: effect.id,
-                  effectType: effect.request.type,
-                  cause: `Timed out after ${Duration.format(DELEGATED_TASKS_STOP_TIMEOUT)}.`,
-                }),
-              ),
-          }),
-        )
-      : execution;
+  (execution: Effect.Effect<void, OrchestrationEffectExecutionError>) => {
+    const timeout = OUTBOX_EFFECT_TIMEOUTS[effect.request.type];
+    return execution.pipe(
+      Effect.timeoutOrElse({
+        duration: timeout,
+        orElse: () =>
+          Effect.fail(
+            new OrchestrationEffectExecutionError({
+              effectId: effect.id,
+              effectType: effect.request.type,
+              cause: `Timed out after ${Duration.format(timeout)}.`,
+            }),
+          ),
+      }),
+    );
+  };
 
 export class OrchestrationEffectWorkerError extends Schema.TaggedError<OrchestrationEffectWorkerError>()(
   "OrchestrationEffectWorkerError",

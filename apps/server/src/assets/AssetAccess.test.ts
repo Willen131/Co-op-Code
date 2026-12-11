@@ -820,6 +820,40 @@ describe("AssetAccess", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
+  it.effect("reuses cached server internal roots across repeated asset requests", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-asset-roots-cache-" });
+      const htmlPath = path.join(root, "page.html");
+      const cssPath = path.join(root, "style.css");
+      yield* fs.writeFileString(htmlPath, '<link rel="stylesheet" href="style.css">');
+      yield* fs.writeFileString(cssPath, "body {}");
+
+      const page = yield* issueAssetUrl({
+        resource: { _tag: "draft-workspace-file", cwd: root, path: "page.html" },
+      });
+      const token = page.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length).split("/")[0]!;
+      expect(yield* resolveAsset(token, "style.css")).not.toBeNull();
+
+      const realpathSpy = vi.mocked(NodeFSP.realpath);
+      realpathSpy.mockClear();
+      expect(yield* resolveAsset(token, "style.css")).not.toBeNull();
+
+      const resolvedArgs = realpathSpy.mock.calls.map(([arg]) => String(arg));
+      for (const staticDir of [
+        config.stateDir,
+        config.secretsDir,
+        config.logsDir,
+        config.attachmentsDir,
+        config.browserArtifactsDir,
+      ]) {
+        expect(resolvedArgs).not.toContain(staticDir);
+      }
+    }).pipe(Effect.provide(layerTest)),
+  );
+
   it.effect.skipIf(!symlinksSupported)(
     "binds media URLs to the canonical target and rejects symlink substitution",
     () =>
@@ -1826,5 +1860,69 @@ describe("AssetAccess", () => {
         expect(encoded).not.toContain(url);
       }
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "preserves mobileRestricted on file-backed asset tokens while remaining backward compatible",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "coop-asset-mobile-",
+        });
+        const htmlPath = path.join(workspace, "index.html");
+        const pngPath = path.join(workspace, "chart.png");
+        const faviconPath = path.join(workspace, "favicon.png");
+        yield* fileSystem.writeFileString(htmlPath, "<h1>Preview</h1>");
+        yield* fileSystem.writeFile(pngPath, screenshotPng);
+        yield* fileSystem.writeFile(faviconPath, screenshotPng);
+
+        const resolveIssued = (issued: { readonly relativeUrl: string }) => {
+          const suffix = issued.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
+          const separator = suffix.indexOf("/");
+          return resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1));
+        };
+
+        const cases = [
+          {
+            resource: {
+              _tag: "workspace-file" as const,
+              threadId: ThreadId.make("t1"),
+              path: "index.html",
+            },
+            workspaceRoot: workspace,
+          },
+          {
+            resource: {
+              _tag: "workspace-file" as const,
+              threadId: ThreadId.make("t1"),
+              path: "chart.png",
+            },
+            workspaceRoot: workspace,
+          },
+          {
+            resource: { _tag: "media-file" as const, threadId: ThreadId.make("t1"), path: pngPath },
+            workspaceRoot: workspace,
+          },
+          {
+            resource: { _tag: "project-favicon" as const, cwd: workspace },
+            projectFaviconPath: faviconPath,
+          },
+        ];
+
+        for (const entry of cases) {
+          const restricted = yield* resolveIssued(
+            yield* issueAssetUrl({ ...entry, mobileRestricted: true }),
+          );
+          expect(restricted).toMatchObject({ kind: "file", mobileRestricted: true });
+
+          const unrestricted = yield* resolveIssued(yield* issueAssetUrl(entry));
+          expect(unrestricted?.kind).toBe("file");
+          if (unrestricted?.kind === "file") {
+            expect(unrestricted.mobileRestricted).toBeUndefined();
+          }
+        }
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });

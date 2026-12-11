@@ -4,7 +4,8 @@ import { CheckIcon, MicIcon, XIcon } from "lucide-react";
 import { useEffect, useState, type PointerEvent, type ReactElement } from "react";
 
 import { VoiceInputErrorPill } from "./VoiceInputErrorPill";
-import { VoiceInputPill, VoiceWaveform } from "./VoiceInputPill";
+import { VoiceInputPill } from "./VoiceInputPill";
+import { VoiceLevelLine } from "./VoiceLevelLine";
 import { m, type MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import { Button } from "../ui/button";
@@ -55,10 +56,27 @@ function formatElapsed(seconds: number) {
 
 function RecordingStatus(props: {
   level: number;
+  levels?: number | undefined;
+  levelHistory?: Float32Array | undefined;
   recordingStartedAt?: number | null | undefined;
   recordingLimitSeconds?: number | undefined;
 }) {
   const { recordingStartedAt } = props;
+  const [fallbackMeter, setFallbackMeter] = useState(() => ({
+    level: props.level,
+    revision: 0,
+    history: new Float32Array(64),
+  }));
+  if (props.levelHistory === undefined && fallbackMeter.level !== props.level) {
+    const nextHistory = new Float32Array(fallbackMeter.history);
+    nextHistory.copyWithin(0, 1);
+    nextHistory[nextHistory.length - 1] = props.level;
+    setFallbackMeter({
+      level: props.level,
+      revision: fallbackMeter.revision + 1,
+      history: nextHistory,
+    });
+  }
   const [elapsedSeconds, setElapsedSeconds] = useState(() =>
     recordingStartedAt ? Math.max(0, Math.floor((Date.now() - recordingStartedAt) / 1_000)) : 0,
   );
@@ -83,7 +101,12 @@ function RecordingStatus(props: {
           : ""}
       </span>
       <div className="me-1.5 flex w-16 min-w-0 shrink grow">
-        <VoiceWaveform level={props.level} />
+        <VoiceLevelLine
+          revision={props.levelHistory ? (props.levels ?? 0) : fallbackMeter.revision}
+          history={props.levelHistory ?? fallbackMeter.history}
+          fadeEdges
+          className="h-4 w-full text-foreground"
+        />
       </div>
     </>
   );
@@ -143,6 +166,8 @@ export function ComposerSpeechRecordingPill(props: {
   finishShortcutLabel?: string | null;
   cancelShortcutLabel?: string | null;
   level: number;
+  levels?: number | undefined;
+  levelHistory?: Float32Array | undefined;
   recordingStartedAt?: number | null | undefined;
   recordingLimitSeconds?: number | undefined;
   /** Compact matches the `xs` buttons beside text-field editors. */
@@ -203,6 +228,8 @@ export function ComposerSpeechRecordingPill(props: {
         {recording ? (
           <RecordingStatus
             level={props.level}
+            levels={props.levels}
+            levelHistory={props.levelHistory}
             recordingStartedAt={props.recordingStartedAt}
             recordingLimitSeconds={props.recordingLimitSeconds}
           />

@@ -32,7 +32,7 @@ import {
 import { normalizeSearchQuery } from "@coop-code/shared/searchRanking";
 
 import { expandHomePath } from "@coop-code/provider-core/server/pathExpansion";
-import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
+import { makeServerInternalPathChecker } from "../auth/serverInternalPaths.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
@@ -165,7 +165,7 @@ export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const knownWorkspaces = yield* KnownWorkspaces.KnownWorkspaces;
-  const isServerInternalPath = yield* makeIsServerInternalPath;
+  const internalPathChecker = yield* makeServerInternalPathChecker;
   const workspaceSearchIndexes = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
   const vcsProcess = yield* VcsProcess.VcsProcess;
 
@@ -189,7 +189,7 @@ export const make = Effect.gen(function* () {
       }
       yield* knownWorkspaces.assertContains(cwd).pipe(Effect.mapError(toReadError));
       const normalizedCwd = yield* normalizeWorkspaceRoot(cwd);
-      if (yield* isServerInternalPath(normalizedCwd)) {
+      if (yield* internalPathChecker.isServerInternalPath(normalizedCwd)) {
         return yield* toReadError(new Error("Server internal directories cannot be accessed."));
       }
       return normalizedCwd;
@@ -462,7 +462,12 @@ export const make = Effect.gen(function* () {
                   relativePath: directoryPath,
                 })
                 .pipe(Effect.mapError(toError));
-        const { entries, throughSymlink, nestedGitRoots } = yield* Effect.tryPromise({
+        const internalRoots = yield* internalPathChecker.getRoots();
+        const {
+          entries: filteredEntries,
+          throughSymlink,
+          nestedGitRoots,
+        } = yield* Effect.tryPromise({
           try: async () => {
             const root = await NodeFSP.realpath(normalizedCwd);
             const directory = await NodeFSP.realpath(target.absolutePath);
@@ -476,6 +481,13 @@ export const make = Effect.gen(function* () {
             ) {
               throw new Error("Directory must be inside the workspace and outside .git.");
             }
+            if (internalPathChecker.isCanonicalPathWithRoots(directory, internalRoots)) {
+              throw new Error("Server internal directories cannot be accessed.");
+            }
+            const checkNonSymlinkChildren = internalPathChecker.canContainInternalDescendant(
+              directory,
+              internalRoots,
+            );
             const children = await NodeFSP.readdir(directory, { withFileTypes: true });
             const isSameOrInside = (parent: string, child: string) => {
               const relativeChild = path.relative(parent, child);
@@ -506,7 +518,8 @@ export const make = Effect.gen(function* () {
               if (
                 resolved === undefined ||
                 !isSameOrInside(root, resolved) ||
-                path.relative(root, resolved).split(path.sep).includes(".git")
+                path.relative(root, resolved).split(path.sep).includes(".git") ||
+                internalPathChecker.isCanonicalPathWithRoots(resolved, internalRoots)
               ) {
                 return undefined;
               }
@@ -527,8 +540,18 @@ export const make = Effect.gen(function* () {
                     .slice(offset, offset + SYMLINK_RESOLVE_BATCH_SIZE)
                     .map(async (child): Promise<ProjectEntry["kind"] | undefined> => {
                       if (child.name === ".git") return undefined;
-                      if (child.isDirectory()) return "directory";
-                      if (child.isFile()) return "file";
+                      if (child.isDirectory() || child.isFile()) {
+                        if (
+                          checkNonSymlinkChildren &&
+                          internalPathChecker.isCanonicalPathWithRoots(
+                            path.join(directory, child.name),
+                            internalRoots,
+                          )
+                        ) {
+                          return undefined;
+                        }
+                        return child.isDirectory() ? "directory" : "file";
+                      }
                       return child.isSymbolicLink() ? resolveSymlinkKind(child.name) : undefined;
                     }),
                 )),
@@ -561,19 +584,6 @@ export const make = Effect.gen(function* () {
           },
           catch: toError,
         });
-        if (
-          yield* isServerInternalPath(
-            target.relativePath ? path.join(normalizedCwd, target.relativePath) : normalizedCwd,
-          )
-        ) {
-          return yield* toError(new Error("Server internal directories cannot be accessed."));
-        }
-        const filteredEntries: Array<ProjectEntry> = [];
-        for (const entry of entries) {
-          if (!(yield* isServerInternalPath(path.join(normalizedCwd, entry.path)))) {
-            filteredEntries.push(entry);
-          }
-        }
         let gitRoot = "";
         let gitPrefix = "";
         // stdin avoids argument limits; ignore classification is optional without git/repositories.
@@ -684,12 +694,28 @@ export const make = Effect.gen(function* () {
         }),
       ),
     );
-    const allowedFiles: Array<{ readonly path: string; readonly byteLength: number }> = [];
-    for (const file of files) {
-      if (file !== null && !(yield* isServerInternalPath(path.join(normalizedCwd, file.path)))) {
-        allowedFiles.push(file);
-      }
+    const nonNullFiles = files.filter((file) => file !== null);
+    if (nonNullFiles.length === 0) {
+      return { files: [], truncated: paths.length > IGNORED_FILES_LIMIT };
     }
+    const [internalRoots, realCwd] = yield* Effect.all(
+      [
+        internalPathChecker.getRoots(),
+        Effect.promise(() =>
+          NodeFSP.realpath(normalizedCwd).catch(() => path.resolve(normalizedCwd)),
+        ),
+      ],
+      { concurrency: "unbounded" },
+    );
+    const allowedFiles = internalPathChecker.canContainInternalDescendant(realCwd, internalRoots)
+      ? nonNullFiles.filter(
+          (file) =>
+            !internalPathChecker.isCanonicalPathWithRoots(
+              path.join(realCwd, file.path),
+              internalRoots,
+            ),
+        )
+      : nonNullFiles;
     return {
       files: allowedFiles,
       truncated: paths.length > IGNORED_FILES_LIMIT,

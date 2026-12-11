@@ -7,7 +7,13 @@ import "./index.css";
 import { startAppServices } from "./appInit";
 import { AppRoot } from "./AppRoot";
 import { whenLocaleReady } from "./i18n/runtime";
+import { trackKeyboardLayout } from "./keyboardLayout";
 import { reloadOnceForChunkLoadError } from "./lib/chunkReloadGuard";
+import { guardDomAgainstPageTranslation } from "./lib/pageTranslationGuard";
+
+guardDomAgainstPageTranslation();
+const stopTrackingKeyboardLayout = trackKeyboardLayout();
+import.meta.hot?.dispose(stopTrackingKeyboardLayout);
 
 const router = startAppServices();
 

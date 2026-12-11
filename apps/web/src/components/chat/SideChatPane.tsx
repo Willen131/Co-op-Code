@@ -101,9 +101,9 @@ export default function SideChatPane(props: {
   };
 
   return (
-    <div data-side-chat-pane={threadId} className="flex h-full min-h-0 flex-col">
-      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border pr-1 pl-3">
-        <span className="min-w-0 flex-1 truncate text-xs font-medium">
+    <div data-side-chat-pane={threadId} className="flex h-full min-h-0 flex-col bg-canvas">
+      <div className="flex h-10 shrink-0 items-center gap-1 border-b border-hairline bg-canvas pr-1.5 pl-3">
+        <span className="min-w-0 flex-1 truncate text-xs font-medium text-text-primary">
           {shell?.title ?? gt("Side chat")}
         </span>
         <Tooltip>
@@ -111,7 +111,7 @@ export default function SideChatPane(props: {
             render={
               <Button
                 variant="ghost"
-                size="xs"
+                size="sm-pill"
                 aria-disabled={!canAddToChat || undefined}
                 onClick={addToChat}
               >
@@ -127,7 +127,7 @@ export default function SideChatPane(props: {
         </Tooltip>
         <Button
           variant="ghost"
-          size="icon-xs"
+          size="icon-sm-pill"
           aria-label={gt("Delete side chat")}
           disabled={!canOperate || shell === null || deleting}
           onClick={() => void deleteSideChat()}
@@ -136,7 +136,7 @@ export default function SideChatPane(props: {
         </Button>
         <Button
           variant="ghost"
-          size="icon-xs"
+          size="icon-sm-pill"
           aria-label={gt("Close side chat")}
           onClick={props.onClose}
         >
@@ -145,7 +145,7 @@ export default function SideChatPane(props: {
       </div>
       {shell === null ? (
         snapshotLoaded ? (
-          <p className="p-3 text-xs text-muted-foreground">
+          <p className="p-3 text-xs text-text-muted">
             <T>This side chat was deleted.</T>
           </p>
         ) : null

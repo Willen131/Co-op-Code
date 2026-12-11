@@ -366,3 +366,113 @@ it("adds nosniff, no-referrer, and sandbox CSP headers to proxied HTTP responses
   expect(response.headers.get("referrer-policy")).toBe("no-referrer");
   expect(response.headers.get("content-security-policy")).toBe("sandbox");
 });
+
+it.each([
+  "/vendor/serve-sim/helper/..%2fexec/config",
+  "/vendor/serve-sim/helper/%2e%2e/config",
+  "/vendor/serve-sim/helper/%2e/config",
+  "/vendor/serve-sim/helper/a%5cb/config",
+  "/vendor/serve-sim/helper/a%2fb/config",
+  "/vendor/serve-sim/helper/%ZZ/config",
+  "/vendor/serve-sim/helper/bad%20id/config",
+])("rejects encoded traversal and unsafe helper path %s without dialing upstream", async (path) => {
+  const { handler, requests } = fixture([AuthOrchestrationOperateScope]);
+  const response = await handler(new Request(`http://coop.test/api/device-hub${path}`));
+  expect(response.status).toBe(404);
+  expect(requests).toEqual([]);
+});
+
+it("rejects oversized non-GET request bodies without dialing upstream", async () => {
+  const { handler, requests } = fixture([AuthOrchestrationReadScope]);
+  const body = "a".repeat(DeviceHubProxy.MAX_DEVICE_HUB_BODY_BYTES + 1);
+  const response = await handler(
+    new Request("http://coop.test/api/device-hub/vendor/serve-sim/helper/udid-1/webrtc/offer", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    }),
+  );
+  expect(response.status).toBe(413);
+  expect(requests).toEqual([]);
+});
+
+it("caps concurrent requests and releases slots when streams close", async () => {
+  const invalidated = Promise.withResolvers<void>();
+  const makeStream = () =>
+    new ReadableStream<Uint8Array>({
+      start: (controller) => controller.enqueue(new Uint8Array([1])),
+    });
+  const controllers: Array<ReadableStreamDefaultReader<Uint8Array>> = [];
+  const limited = HttpRouter.toWebHandler(
+    DeviceHubProxy.makeLayer({ maxConcurrentRequests: 2 }).pipe(
+      Layer.provideMerge(
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+          authenticateWebSocketUpgrade: () =>
+            Effect.succeed({
+              sessionId: AuthSessionId.make("test"),
+              subject: "test",
+              method: "bearer-access-token",
+              scopes: [AuthOrchestrationReadScope],
+            }),
+        }),
+      ),
+      Layer.provideMerge(
+        Layer.mock(DeviceService.DeviceService)({
+          currentReadiness: () =>
+            Effect.succeed({
+              hostId: LOCAL_DEVICE_HOST_ID,
+              nodePath: "node",
+              hub: { origin: "http://hub.test" },
+              devices: {
+                list: Effect.die("unused"),
+                boot: () => Effect.die("unused"),
+                attach: () => Effect.die("unused"),
+                shutdown: () => Effect.die("unused"),
+                screenshot: () => Effect.die("unused"),
+              },
+              run: () => Effect.die("unused"),
+              helpers: { serveSimAxSettings: null, serveSimCli: null },
+            }),
+          screenshot: () => Effect.die("unused"),
+        }),
+      ),
+      Layer.provideMerge(
+        Layer.succeed(
+          HttpClient.HttpClient,
+          HttpClient.make((request) =>
+            Effect.succeed(HttpClientResponse.fromWeb(request, new Response(makeStream()))),
+          ),
+        ),
+      ),
+      Layer.provideMerge(
+        Layer.mock(SessionStore.SessionStore, {
+          cookieName: "test",
+          legacyCookieName: undefined,
+          awaitInvalidation: () => Effect.promise(() => invalidated.promise),
+        }),
+      ),
+    ),
+    { disableLogger: true },
+  );
+  disposers.push(limited.dispose);
+
+  const first = await limited.handler(new Request("http://coop.test/api/device-hub/api/devices"));
+  const second = await limited.handler(new Request("http://coop.test/api/device-hub/api/devices"));
+  expect(first.status).toBe(200);
+  expect(second.status).toBe(200);
+  controllers.push(first.body!.getReader(), second.body!.getReader());
+  expect((await controllers[0]!.read()).done).toBe(false);
+  expect((await controllers[1]!.read()).done).toBe(false);
+
+  const third = await limited.handler(new Request("http://coop.test/api/device-hub/api/devices"));
+  expect(third.status).toBe(429);
+
+  invalidated.resolve();
+  expect((await controllers[0]!.read()).done).toBe(true);
+  expect((await controllers[1]!.read()).done).toBe(true);
+  const recovered = await limited.handler(
+    new Request("http://coop.test/api/device-hub/api/devices"),
+  );
+  expect(recovered.status).toBe(200);
+  await recovered.text();
+});

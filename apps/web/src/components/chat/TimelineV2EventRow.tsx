@@ -104,8 +104,8 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
           aria-label={label}
           aria-description={statusSummary}
           className={cn(
-            "flex w-full min-w-0 items-center gap-2.5 rounded-md py-2 pr-3.25 text-start tabular-nums hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
-            expanded || summary.active ? "text-foreground" : "text-muted-foreground",
+            "flex w-full min-w-0 items-center gap-2.5 rounded-xl border border-hairline bg-subcard px-3 py-2 text-start tabular-nums transition-colors hover:bg-track focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none",
+            expanded || summary.active ? "text-text-primary" : "text-text-secondary",
           )}
         >
           <span className="flex shrink-0 items-center -space-x-1.5" aria-hidden>
@@ -120,33 +120,35 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
               />
             ))}
             {agents.length > 3 ? (
-              <span className="relative inline-flex size-6 items-center justify-center rounded-full bg-muted text-3xs font-medium text-muted-foreground ring-2 ring-background">
+              <span className="relative inline-flex size-6 items-center justify-center rounded-full bg-track text-3xs font-medium text-text-muted ring-2 ring-background">
                 +{agents.length - 3}
               </span>
             ) : null}
           </span>
           <span className="min-w-0 flex-1">
-            <span className="block text-(length:--activity-label-size) leading-4.5 font-semibold">
+            <span className="block text-(length:--activity-label-size) leading-4.5 font-semibold text-text-primary">
               {label}
             </span>
             <span
               className={cn(
-                "block truncate text-2xs text-muted-foreground",
+                "block truncate text-2xs",
                 summary.active
-                  ? "text-info-foreground"
-                  : summary.failed && "text-destructive-foreground",
+                  ? "text-accent-soft-fg"
+                  : summary.failed
+                    ? "text-destructive-foreground"
+                    : "text-text-muted",
               )}
             >
               {statusSummary}
             </span>
           </span>
-          <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
+          <span className="shrink-0 text-xs text-text-muted tabular-nums">
             <SubagentElapsed agent={subagentGroupTiming(agents)} />
           </span>
           <ChevronDownIcon
             aria-hidden
             className={cn(
-              "size-3.5 shrink-0 text-muted-foreground transition-transform",
+              "size-3.5 shrink-0 text-text-muted transition-transform",
               expanded && "rotate-180",
             )}
           />
@@ -154,7 +156,7 @@ const V2SubagentGroup = memo(function V2SubagentGroup({
         {/* Virtualized rows must settle before disclosure scroll anchoring resumes. */}
         <CollapsiblePanel animate={false}>
           {expanded ? (
-            <div className="mt-1 mb-1 rounded-lg border border-border/60 bg-card/30 p-1">
+            <div className="mt-1.5 mb-1 flex flex-col gap-1.5 rounded-xl border border-hairline bg-canvas p-1.5">
               {members.map((item) => (
                 <V2LifecycleRow
                   environmentId={ctx.activeThreadEnvironmentId}

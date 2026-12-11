@@ -7,7 +7,6 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
-  AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSessionId,
@@ -149,6 +148,7 @@ import * as UsageService from "./usage/UsageService.ts";
 import { UsageMonitor } from "./usage/UsageMonitor.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
 import * as VcsStatusBroadcaster from "./vcs/VcsStatusBroadcaster.ts";
+import * as KnownWorkspaces from "./workspace/KnownWorkspaces.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFileSystem from "./workspace/WorkspaceFileSystem.ts";
 import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
@@ -789,10 +789,10 @@ it.effect("shares each live event item across subscribers and dedupes bodies per
       text: "",
       textOmitted: true,
     });
-    // The live buffer sizes each shared item once, not once per subscriber.
+    // The live buffer estimates shared item bytes without invoking JSON.stringify.
     assert.lengthOf(
       stringify.mock.calls.filter(([value]) => value?.kind === "event"),
-      live.length,
+      0,
     );
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
@@ -2948,73 +2948,100 @@ it.live(
     ),
 );
 
-it.live("gates server.getConfig and peerLinks.link outside dev/test mode", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-ws-prod-gate-" });
-    const realRoot = yield* fs.realPath(root);
-    const stateDir = path.join(realRoot, "state");
-    yield* fs.makeDirectory(stateDir, { recursive: true });
+it.live(
+  "enforces mobile shared-root boundaries on draft assets, VCS RPCs, and project creation",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped({ prefix: "coop-ws-mobile-sec-" });
+      const realRoot = yield* fs.realPath(root);
+      const sharedDir = path.join(realRoot, "shared");
+      const privateRepo = path.join(realRoot, "private-repo");
+      const stateDir = path.join(realRoot, "state");
+      yield* fs.makeDirectory(sharedDir, { recursive: true });
+      yield* fs.makeDirectory(privateRepo, { recursive: true });
+      yield* fs.makeDirectory(stateDir, { recursive: true });
+      yield* fs.writeFileString(path.join(sharedDir, "index.html"), "<h1>ok</h1>");
 
-    const dependencies = Layer.mergeAll(
-      layerUnusedConfigRpcServices,
-      ServerConfigService.layerTest(realRoot, stateDir),
-      Layer.succeed(HostProcess.HomeDirectory, realRoot),
-      Layer.mock(MobileAccess.MobileAccess)({}),
-      Layer.mock(ExternalLauncher.ExternalLauncher)({}),
-      Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-      Layer.mock(UsageLimitSources.UsageLimitSources)({}),
-      Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
-      Layer.mock(DirectEndpoints.DirectEndpoints)({}),
-      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
-      Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
-      Layer.mock(ServerEnvironment.ServerEnvironment)({}),
-      Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
-      Layer.mock(PeerLinks.PeerLinks)({
-        link: () => Effect.die("peerLinks.link must not run in production"),
-      }),
-    ).pipe(Layer.provideMerge(Layer.fresh(layerConfigSources)));
+      const dependencies = Layer.mergeAll(
+        layerUnusedConfigRpcServices,
+        ServerConfigService.layerTest(realRoot, stateDir),
+        Layer.succeed(HostProcess.HomeDirectory, realRoot),
+        Layer.mock(MobileAccess.MobileAccess)({
+          fileAccess: Effect.succeed({ mode: "project" as const, roots: [sharedDir] }),
+        }),
+        Layer.mock(KnownWorkspaces.KnownWorkspaces)({
+          contains: (cwd) => Effect.succeed(path.resolve(cwd) === sharedDir),
+          assertContains: () => Effect.void,
+        }),
+        Layer.mock(ExternalLauncher.ExternalLauncher)({}),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(UsageLimitSources.UsageLimitSources)({}),
+        Layer.mock(RemoteOpenTargets.RemoteOpenTargets)({}),
+        Layer.mock(DirectEndpoints.DirectEndpoints)({}),
+        Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/unused" }),
+        Layer.mock(ScratchThreadPromotion.ScratchThreadPromotion)({}),
+        Layer.mock(ServerEnvironment.ServerEnvironment)({}),
+        Layer.mock(EnvironmentAuth.EnvironmentAuth)({}),
+      ).pipe(Layer.provideMerge(Layer.fresh(layerConfigSources)));
 
-    const scopes = [AuthOrchestrationReadScope, AuthAccessWriteScope] as const;
-    const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+      const scopes = [AuthOrchestrationReadScope, AuthOrchestrationOperateScope] as const;
+      const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+        Effect.provide(
+          layerWsRpc(
+            {
+              sessionId: AuthSessionId.make("mobile-sec-ws"),
+              subject: MOBILE_ACCESS_SUBJECT,
+              method: "browser-session-cookie",
+              scopes: [...scopes],
+            },
+            yield* ServerBrowser.ServerBrowser,
+            () => Effect.void,
+            { secretReferences: false },
+          ).pipe(
+            Layer.merge(RpcAuthorization.layer([...scopes], MOBILE_ACCESS_SUBJECT)),
+            Layer.provide(dependencies),
+          ),
+        ),
+      );
+
+      // SEC-01: draft-workspace-file with unshared parent cwd must be rejected
+      const draftErr = yield* client[WS_METHODS.assetsCreateUrl]({
+        resource: {
+          _tag: "draft-workspace-file",
+          cwd: realRoot,
+          path: "shared/index.html",
+        },
+      }).pipe(Effect.flip);
+      assert.equal(draftErr._tag, "AssetWorkspaceContextNotFoundError");
+
+      // SEC-02: unregistered/unshared repo VCS RPCs must be rejected before spawning git
+      const vcsRefsErr = yield* client[WS_METHODS.vcsListRefs]({ cwd: privateRepo }).pipe(
+        Effect.flip,
+      );
+      assert.equal(vcsRefsErr._tag, "EnvironmentAuthorizationError");
+      const vcsFetchErr = yield* client[WS_METHODS.vcsRefreshStatus]({
+        cwd: sharedDir,
+        fetch: true,
+      }).pipe(Effect.flip);
+      assert.equal(vcsFetchErr._tag, "EnvironmentAuthorizationError");
+
+      // SEC-04: mobile cannot create new/scratch projects outside shared roots
+      const scratchErr = yield* client[WS_METHODS.projectsEnsureScratch]({}).pipe(Effect.flip);
+      assert.equal(scratchErr._tag, "EnvironmentAuthorizationError");
+      const createErr = yield* client[WS_METHODS.projectsCreateNew]({
+        name: "escape",
+      }).pipe(Effect.flip);
+      assert.equal(createErr._tag, "EnvironmentAuthorizationError");
+    }).pipe(
+      Effect.scoped,
       Effect.provide(
-        layerWsRpc(
-          {
-            sessionId: AuthSessionId.make("prod-gate-ws"),
-            subject: "prod-gate",
-            method: "bearer-access-token",
-            scopes: [...scopes],
-          },
-          yield* ServerBrowser.ServerBrowser,
-          () => Effect.void,
-          { secretReferences: false },
-        ).pipe(Layer.merge(RpcAuthorization.layer([...scopes])), Layer.provide(dependencies)),
-      ),
-    );
-
-    yield* Effect.acquireRelease(
-      Effect.sync(RpcAuthorization.enterProductionModeForTest),
-      (previous) => Effect.sync(() => RpcAuthorization.restoreProductionModeForTest(previous)),
-    );
-
-    const getConfigError = yield* client[WS_METHODS.serverGetConfig]({}).pipe(Effect.flip);
-    assert.equal(getConfigError._tag, "EnvironmentAuthorizationError");
-
-    const peerLinkError = yield* client[WS_METHODS.peerLinksLink]({
-      url: "https://peer.example",
-      pairingCode: "code-1234",
-      access: "read-only",
-    }).pipe(Effect.flip);
-    assert.equal(peerLinkError._tag, "EnvironmentAuthorizationError");
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(
-      Layer.mergeAll(
-        NodeServices.layer,
-        Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
-        Layer.mock(ServerBrowser.ServerBrowser)({}),
+        Layer.mergeAll(
+          NodeServices.layer,
+          Layer.mock(PreviewAutomationBroker.PreviewAutomationBroker)({}),
+          Layer.mock(ServerBrowser.ServerBrowser)({}),
+        ),
       ),
     ),
-  ),
 );

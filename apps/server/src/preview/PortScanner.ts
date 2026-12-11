@@ -25,6 +25,7 @@ import * as Semaphore from "effect/Semaphore";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as WindowsProcessEnvironment from "../process/windowsProcessEnvironment.ts";
 import * as WindowsTcpListeners from "../process/windowsTcpListeners.ts";
 import * as ProcessRunner from "../processRunner.ts";
 
@@ -407,6 +408,21 @@ const parseProcStatParent = (raw: string): number | null => {
  * Reads macOS `ps -E -o pid=,ppid=,command=`, which appends each process's launch environment
  * to its argv with spaces, so an argument that spells the assignment out also matches.
  */
+const DEVTOOLS_PORT_ARGUMENT = /(?:^|[\s\0])--remote-debugging-port=/;
+
+const windowsAgentListeners = (
+  processes: ReadonlyMap<number, WindowsProcessEnvironment.WindowsProcessEnvironment>,
+  serverPid: number,
+): ReadonlyMap<number, AgentListener | null> =>
+  new Map(
+    [...processes].map(([pid, { parentPid, value, commandLine }]) => [
+      pid,
+      value && !DEVTOOLS_PORT_ARGUMENT.test(commandLine)
+        ? { threadId: ThreadId.make(value), isAgentCli: parentPid === serverPid }
+        : null,
+    ]),
+  );
+
 const parsePsEnvironmentThreads = (
   raw: string,
   serverPid: number,
@@ -533,7 +549,8 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const fileSystem = yield* FileSystem.FileSystem;
   const hostPlatform = yield* HostProcess.Platform;
-  const listenerDiscovery = (yield* HostProcess.Environment)[PORT_DISCOVERY_ENV] !== "0";
+  const hostEnvironment = yield* HostProcess.Environment;
+  const listenerDiscovery = hostEnvironment[PORT_DISCOVERY_ENV] !== "0";
   const httpClient = (yield* HttpClient.HttpClient).pipe(HttpClient.withScope);
   const backgroundPolicy = yield* BackgroundPolicy.BackgroundPolicy;
   const stateRef = yield* Ref.make<ScannerState>({
@@ -578,25 +595,43 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       );
       return [pid, { threadId, isAgentCli: parent === process.pid }] as const;
     });
+    const readWindowsListeners = WindowsProcessEnvironment.queryWindowsProcessEnvironments(
+      processRunner,
+      hostEnvironment,
+      unread,
+      AGENT_THREAD_ENV,
+    ).pipe(
+      Effect.map((processes) =>
+        processes === null ? null : windowsAgentListeners(processes, process.pid),
+      ),
+      Effect.orElseSucceed(() => null),
+      Effect.map((listeners) => {
+        if (listeners !== null) return listeners;
+        agentScanPending = true;
+        return new Map<number, AgentListener | null>();
+      }),
+    );
     const read: ReadonlyMap<number, AgentListener | null> =
       unread.length === 0
         ? new Map()
         : hostPlatform === "linux"
           ? new Map(yield* Effect.forEach(unread, readProcListener, { concurrency: 16 }))
-          : yield* processRunner
-              .run({
-                command: "ps",
-                args: ["-E", "-ww", "-o", "pid=,ppid=,command=", "-p", unread.join(",")],
-                timeout: Duration.millis(PS_TIMEOUT_MS),
-                maxOutputBytes: PS_MAX_OUTPUT_BYTES,
-              })
-              .pipe(
-                Effect.map((result) => parsePsEnvironmentThreads(result.stdout, process.pid)),
-                Effect.orElseSucceed(() => {
-                  agentScanPending = true;
-                  return new Map();
-                }),
-              );
+          : hostPlatform === "win32"
+            ? yield* readWindowsListeners
+            : yield* processRunner
+                .run({
+                  command: "ps",
+                  args: ["-E", "-ww", "-o", "pid=,ppid=,command=", "-p", unread.join(",")],
+                  timeout: Duration.millis(PS_TIMEOUT_MS),
+                  maxOutputBytes: PS_MAX_OUTPUT_BYTES,
+                })
+                .pipe(
+                  Effect.map((result) => parsePsEnvironmentThreads(result.stdout, process.pid)),
+                  Effect.orElseSucceed(() => {
+                    agentScanPending = true;
+                    return new Map();
+                  }),
+                );
     const next = new Map<number, AgentListener | null>();
     for (const pid of pids) {
       const listener = cached.has(pid) ? cached.get(pid) : read.get(pid);

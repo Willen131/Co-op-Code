@@ -90,8 +90,34 @@ export function removePreparingComposerImages(
 // Bumped on cancel so a send held for the cancelled images is dropped rather than released.
 const cancelGenerations = new Map<string, number>();
 
+const useHeldSendStore = create<{ readonly targetKeys: Readonly<Record<string, true>> }>(() => ({
+  targetKeys: {},
+}));
+
+function setComposerSendHeld(targetKey: string, held: boolean) {
+  useHeldSendStore.setState((state) => {
+    if (held) {
+      if (state.targetKeys[targetKey]) return state;
+      return { targetKeys: { ...state.targetKeys, [targetKey]: true } };
+    }
+    if (!state.targetKeys[targetKey]) return state;
+    const targetKeys = { ...state.targetKeys };
+    delete targetKeys[targetKey];
+    return { targetKeys };
+  });
+}
+
+export function useComposerSendHeld(targetKey: string): boolean {
+  return useHeldSendStore((state) => state.targetKeys[targetKey] === true);
+}
+
 function invalidatePendingSubmit(targetKey: string) {
   cancelGenerations.set(targetKey, (cancelGenerations.get(targetKey) ?? 0) + 1);
+  setComposerSendHeld(targetKey, false);
+}
+
+export function cancelHeldComposerSend(targetKey: string): void {
+  invalidatePendingSubmit(targetKey);
 }
 
 /** Drops every image still preparing for the target, so its compression result is discarded. */
@@ -125,13 +151,17 @@ export function useSubmitAfterPreparingImages(targetKey: string, blocked = false
       pending.cancelGeneration !== (cancelGenerations.get(targetKey) ?? 0)
     ) {
       pendingRef.current = null;
+      setComposerSendHeld(pending.targetKey, false);
       return;
     }
     if (preparing.length > 0 || blocked) return;
     pendingRef.current = null;
+    setComposerSendHeld(targetKey, false);
     // After the composer's later effects have synced its draft refs to this render.
     queueMicrotask(pending.submit);
   }, [preparing, targetKey, blocked]);
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- clears held-send banner state when the composer unmounts
+  useEffect(() => () => setComposerSendHeld(targetKey, false), [targetKey]);
   return useStableCallback((submit: () => void) => {
     if (countPreparingComposerImages(targetKey) === 0) return false;
     pendingRef.current = {
@@ -139,6 +169,7 @@ export function useSubmitAfterPreparingImages(targetKey: string, blocked = false
       cancelGeneration: cancelGenerations.get(targetKey) ?? 0,
       submit,
     };
+    setComposerSendHeld(targetKey, true);
     return true;
   });
 }

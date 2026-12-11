@@ -84,13 +84,11 @@ export class RpcSessionFactory extends Context.Service<
   }
 >()("@coop-code/client-runtime/rpc/session/RpcSessionFactory") {}
 
-type InitialConfigError = Effect.Error<
-  ReturnType<WsRpcProtocolClient[typeof WS_METHODS.serverGetConfig]>
->;
 type ProbeError = Effect.Error<ReturnType<WsRpcProtocolClient[typeof WS_METHODS.serverProbe]>>;
 type ServerConfigSubscriptionError =
   | Rpc.ErrorExit<typeof WsSubscribeServerConfigRpc>
   | RpcClientError.RpcClientError;
+type InitialConfigError = ServerConfigSubscriptionError;
 type ServerConfigSubscription = Stream.Stream<
   ServerConfigStreamEvent,
   ServerConfigSubscriptionError

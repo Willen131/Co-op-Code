@@ -15,12 +15,12 @@ export function ProjectsSettings() {
   const unavailable =
     scope.kind === "unavailable" ? (
       <SettingsPageContainer>
-        <div className="flex flex-col items-start gap-3">
+        <div className="flex flex-col items-start gap-3 rounded-2xl border border-hairline bg-card p-5">
           <p className="text-sm text-muted-foreground">{scope.message}</p>
           {value.machine || value.checkout ? (
             <Button
               variant="outline"
-              size="xs"
+              size="sm-pill"
               onClick={() => selectScope(selectEnvironmentAxis(value, ALL_ENVIRONMENTS_VALUE))}
             >
               <LayersIcon />

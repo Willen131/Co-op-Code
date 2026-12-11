@@ -1,12 +1,26 @@
+// @effect-diagnostics nodeBuiltinImport:off - test spies on native realpath call counts.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { symlinksSupported } from "@coop-code/shared/testing/symlinks";
 import { it, describe, expect } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
-import { makeIsServerInternalPath } from "./serverInternalPaths.ts";
+import {
+  INTERNAL_ROOTS_CACHE_TTL_MS,
+  makeIsServerInternalPath,
+  makeServerInternalPathChecker,
+} from "./serverInternalPaths.ts";
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeFSP>();
+  return { ...actual, realpath: vi.fn(actual.realpath) };
+});
 
 const layerTest = Layer.empty.pipe(
   Layer.provideMerge(
@@ -84,6 +98,91 @@ it.layer(layerTest)("serverInternalPaths", (it) => {
           expect(yield* isServerInternalPath(candidate), candidate).toBe(false);
         }
       }),
+    );
+
+    it.effect(
+      "caches static config dir realpaths within TTL and re-resolves newly created dirs on expiry",
+      () =>
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const path = yield* Path.Path;
+          const fs = yield* FileSystem.FileSystem;
+          const checker = yield* makeServerInternalPathChecker;
+          const realpathSpy = vi.mocked(NodeFSP.realpath);
+
+          const scratchEmpty = path.join(config.baseDir, "empty-scratch");
+          yield* fs.makeDirectory(scratchEmpty, { recursive: true });
+          const canonicalEmpty = yield* Effect.promise(() => NodeFSP.realpath(scratchEmpty));
+
+          // Warm cache before creating secretsDir / logsDir subdirs.
+          yield* checker.getRoots();
+          realpathSpy.mockClear();
+
+          expect(yield* checker.isCanonicalPath(canonicalEmpty)).toBe(false);
+          expect(realpathSpy).not.toHaveBeenCalled();
+
+          // Repeated uncanonicalized checks only resolve the candidate, never the 5 static dirs.
+          expect(yield* checker.isServerInternalPath(scratchEmpty)).toBe(false);
+          expect(realpathSpy).toHaveBeenCalledTimes(1);
+
+          // Newly created secretsDir, logsDir, and empty subdirs are blocked even before TTL expiry.
+          const emptyLogsSubdir = path.join(config.logsDir, "empty-logs");
+          const emptySecretsSubdir = path.join(config.secretsDir, "empty-secrets");
+          yield* fs.makeDirectory(emptyLogsSubdir, { recursive: true });
+          yield* fs.makeDirectory(emptySecretsSubdir, { recursive: true });
+
+          expect(yield* checker.isServerInternalPath(config.logsDir)).toBe(true);
+          expect(yield* checker.isServerInternalPath(emptyLogsSubdir)).toBe(true);
+          expect(yield* checker.isServerInternalPath(config.secretsDir)).toBe(true);
+          expect(yield* checker.isServerInternalPath(emptySecretsSubdir)).toBe(true);
+
+          // Advance past TTL: roots re-resolve cleanly.
+          realpathSpy.mockClear();
+          yield* TestClock.adjust(`${INTERNAL_ROOTS_CACHE_TTL_MS} millis`);
+          const refreshedRoots = yield* checker.getRoots();
+          expect(realpathSpy.mock.calls.length).toBeGreaterThanOrEqual(5);
+
+          expect(checker.canContainInternalDescendant(canonicalEmpty, refreshedRoots)).toBe(false);
+          const canonicalBase = yield* Effect.promise(() => NodeFSP.realpath(config.baseDir));
+          expect(checker.canContainInternalDescendant(canonicalBase, refreshedRoots)).toBe(true);
+        }).pipe(
+          Effect.provide(
+            ServerConfig.ServerConfig.layerTest(process.cwd(), {
+              prefix: "coop-server-internal-paths-ttl-",
+            }),
+          ),
+        ),
+    );
+
+    it.effect.skipIf(!symlinksSupported)(
+      "re-resolves symlinked secretsDir created after initial cache fill on TTL expiry",
+      () =>
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const path = yield* Path.Path;
+          const fs = yield* FileSystem.FileSystem;
+          const checker = yield* makeServerInternalPathChecker;
+
+          // Populate cache while secretsDir does not exist yet.
+          yield* checker.getRoots();
+
+          const realSecretsTarget = yield* fs.makeTempDirectoryScoped({
+            prefix: "coop-real-secrets-",
+          });
+          const secretFile = path.join(realSecretsTarget, "token.json");
+          yield* fs.writeFileString(secretFile, "{}");
+          yield* fs.remove(config.secretsDir, { recursive: true, force: true });
+          yield* fs.symlink(realSecretsTarget, config.secretsDir);
+
+          yield* TestClock.adjust(`${INTERNAL_ROOTS_CACHE_TTL_MS} millis`);
+          expect(yield* checker.isServerInternalPath(secretFile)).toBe(true);
+        }).pipe(
+          Effect.provide(
+            ServerConfig.ServerConfig.layerTest(process.cwd(), {
+              prefix: "coop-server-internal-paths-symlink-ttl-",
+            }),
+          ),
+        ),
     );
   });
 });

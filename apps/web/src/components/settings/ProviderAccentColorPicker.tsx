@@ -9,7 +9,7 @@ import { Button } from "../ui/button";
 import { Popover, PopoverClose, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { normalizeProviderAccentColor } from "../../providerInstances";
 
-const FALLBACK_ACCENT_COLOR = "#2563eb";
+const FALLBACK_ACCENT_COLOR = "#16a34a";
 
 function ProviderCustomColorPanel(props: {
   readonly value: string;

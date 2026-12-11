@@ -274,12 +274,6 @@ export function createIssueEnvironmentAtoms<R, E>(
           JSON.stringify([environmentId, input.projectId, input.scope, input.key, input.cursor]),
       },
     }),
-    /** Read when the composer opens: what a scope offers a new issue changes with a commit. */
-    templates: createEnvironmentRpcQueryAtomFamily(runtime, {
-      label: "environment-data:issues:templates",
-      tag: WS_METHODS.issuesTemplates,
-      staleTimeMs: 5 * 60_000,
-    }),
     /** Read when a label or assignee picker opens, not with every issue. */
     candidates: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:issues:candidates",

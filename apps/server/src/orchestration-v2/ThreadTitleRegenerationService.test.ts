@@ -16,6 +16,7 @@ import {
 } from "@coop-code/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -953,6 +954,80 @@ describe("ThreadTitleRegenerationService", () => {
           requestId,
           status: "unchanged",
         });
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("clears titleRegeneration immediately without retrying when generation times out", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness({
+        generateTitle: () => Effect.never,
+      });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const titleRegeneration = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+        const threadId = yield* createThread({
+          command: "command:title:timeout:create",
+          thread: "thread:title:timeout",
+        });
+        const messageId = MessageId.make("command:title:timeout:message:message");
+        yield* dispatchUserMessage({
+          command: "command:title:timeout:message",
+          threadId,
+          text: "Investigate hanging title generation",
+        });
+        const requestId = yield* armRegeneration({ command: "command:title:timeout:1", threadId });
+
+        const execution = yield* titleRegeneration
+          .execute({ threadId, requestId, kind: { type: "initial", messageId } })
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust("20 seconds");
+        yield* Fiber.join(execution);
+
+        assert.equal(harness.generateThreadTitle.mock.calls.length, 1);
+        const projection = yield* threads.getThreadProjection(threadId);
+        assert.equal(projection.thread.title, "Seed title");
+        assert.isNotOk(projection.thread.titleRegeneration);
+      }).pipe(Effect.provide(harness.layer));
+    }),
+  );
+
+  it.effect("retries transient rate-limit failures once and still clears titleRegeneration", () =>
+    Effect.gen(function* () {
+      const harness = makeHarness({
+        generateTitle: () =>
+          Effect.fail(
+            new TextGenerationError({
+              operation: "generateThreadTitle",
+              detail: "HTTP 429 rate limit exceeded",
+            }),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const titleRegeneration = yield* ThreadTitleRegeneration.ThreadTitleRegenerationService;
+        const threadId = yield* createThread({
+          command: "command:title:retry:create",
+          thread: "thread:title:retry",
+        });
+        const messageId = MessageId.make("command:title:retry:message:message");
+        yield* dispatchUserMessage({
+          command: "command:title:retry:message",
+          threadId,
+          text: "Investigate transient title failure",
+        });
+        const requestId = yield* armRegeneration({ command: "command:title:retry:1", threadId });
+
+        const execution = yield* titleRegeneration
+          .execute({ threadId, requestId, kind: { type: "initial", messageId } })
+          .pipe(Effect.forkChild);
+        yield* TestClock.adjust("5 seconds");
+        yield* Fiber.join(execution);
+
+        assert.equal(harness.generateThreadTitle.mock.calls.length, 2);
+        const projection = yield* threads.getThreadProjection(threadId);
+        assert.equal(projection.thread.title, "Seed title");
+        assert.isNotOk(projection.thread.titleRegeneration);
       }).pipe(Effect.provide(harness.layer));
     }),
   );

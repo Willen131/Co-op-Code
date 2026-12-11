@@ -95,7 +95,7 @@ export function PreviewChromeRow({
     <div className="relative">
       <form
         onSubmit={submit}
-        className="flex h-10 min-h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7 in-data-[preview-panel-mode=inline]:border-b-transparent"
+        className="flex h-10 min-h-10 shrink-0 items-center gap-1.5 border-b border-hairline bg-canvas px-2.5 in-data-[preview-panel-mode=inline]:mb-2 in-data-[preview-panel-mode=inline]:h-9 in-data-[preview-panel-mode=inline]:min-h-9"
         data-surface-subheader
       >
         <div className="flex items-center gap-0.5" role="group" aria-label={gt("Navigation")}>
@@ -104,7 +104,7 @@ export function PreviewChromeRow({
               render={
                 <Button
                   variant="ghost"
-                  size="icon-xs"
+                  size="icon-sm-pill"
                   onClick={canGoBack ? onBack : NOOP}
                   disabled={!canGoBack}
                   aria-label={gt("Back", { $context: "browser navigation" })}
@@ -123,7 +123,7 @@ export function PreviewChromeRow({
               render={
                 <Button
                   variant="ghost"
-                  size="icon-xs"
+                  size="icon-sm-pill"
                   onClick={canGoForward ? onForward : NOOP}
                   disabled={!canGoForward}
                   aria-label={gt("Forward", { $context: "browser navigation" })}
@@ -142,7 +142,7 @@ export function PreviewChromeRow({
               render={
                 <Button
                   variant="ghost"
-                  size="icon-xs"
+                  size="icon-sm-pill"
                   onClick={refreshDisabled ? NOOP : loading ? onStopLoading : onRefresh}
                   disabled={refreshDisabled}
                   aria-label={
@@ -162,72 +162,74 @@ export function PreviewChromeRow({
 
         {leadingActions}
 
-        <InputGroup variant="ghost" className="group/address h-7 flex-1">
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <InputGroupInput
-                  ref={inputRef}
-                  value={inputFocused ? draft : url}
-                  onChange={(event) => setDraft(event.target.value)}
-                  onFocus={() => {
-                    setDraft(url);
-                    setInputFocused(true);
-                    queueMicrotask(() => inputRef.current?.select());
-                  }}
-                  onBlur={() => {
-                    setInputFocused(false);
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.nativeEvent.isComposing || event.keyCode === 229) {
-                      // A trusted Enter would still submit the form implicitly.
-                      if (event.key === "Enter") event.preventDefault();
-                      return;
-                    }
-                    if (event.key === "Enter") submit(event);
-                    if (event.key === "Escape") {
-                      event.preventDefault();
+        <div className="group/address flex h-7 min-w-0 flex-1 items-center overflow-hidden rounded-full border border-hairline bg-track px-1 transition-colors focus-within:border-border-strong focus-within:bg-canvas">
+          <InputGroup variant="ghost" className="h-7 flex-1">
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <InputGroupInput
+                    ref={inputRef}
+                    value={inputFocused ? draft : url}
+                    onChange={(event) => setDraft(event.target.value)}
+                    onFocus={() => {
                       setDraft(url);
-                      inputRef.current?.blur();
-                    }
-                  }}
-                  placeholder={gt("Search or enter URL")}
-                  aria-label={gt("Search or enter URL")}
-                  data-workspace-focus-default
-                  spellCheck={false}
-                  disabled={inputDisabled}
-                  data-preview-url-input
-                  size="sm"
-                />
-              }
-            />
-          </Tooltip>
-          {onOpenInBrowser && !inputFocused ? (
-            <InputGroupAddon align="inline-end">
-              {}
-              <span className="pointer-events-none flex opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover/address:pointer-events-auto group-hover/address:opacity-100">
-                <Tooltip>
-                  <TooltipTrigger
-                    render={
-                      <Button
-                        variant="ghost"
-                        size="icon-xs"
-                        onClick={onOpenInBrowser}
-                        aria-label={gt("Open in system browser")}
-                        type="button"
-                      />
-                    }
-                  >
-                    <ExternalLink />
-                  </TooltipTrigger>
-                  <TooltipPopup>
-                    <T>Open in system browser</T>
-                  </TooltipPopup>
-                </Tooltip>
-              </span>
-            </InputGroupAddon>
-          ) : null}
-        </InputGroup>
+                      setInputFocused(true);
+                      queueMicrotask(() => inputRef.current?.select());
+                    }}
+                    onBlur={() => {
+                      setInputFocused(false);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                        // A trusted Enter would still submit the form implicitly.
+                        if (event.key === "Enter") event.preventDefault();
+                        return;
+                      }
+                      if (event.key === "Enter") submit(event);
+                      if (event.key === "Escape") {
+                        event.preventDefault();
+                        setDraft(url);
+                        inputRef.current?.blur();
+                      }
+                    }}
+                    placeholder={gt("Search or enter URL")}
+                    aria-label={gt("Search or enter URL")}
+                    data-workspace-focus-default
+                    spellCheck={false}
+                    disabled={inputDisabled}
+                    data-preview-url-input
+                    size="sm"
+                  />
+                }
+              />
+            </Tooltip>
+            {onOpenInBrowser && !inputFocused ? (
+              <InputGroupAddon align="inline-end">
+                {}
+                <span className="pointer-events-none flex opacity-0 transition-opacity focus-within:pointer-events-auto focus-within:opacity-100 group-hover/address:pointer-events-auto group-hover/address:opacity-100">
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <Button
+                          variant="ghost"
+                          size="icon-sm-pill"
+                          onClick={onOpenInBrowser}
+                          aria-label={gt("Open in system browser")}
+                          type="button"
+                        />
+                      }
+                    >
+                      <ExternalLink />
+                    </TooltipTrigger>
+                    <TooltipPopup>
+                      <T>Open in system browser</T>
+                    </TooltipPopup>
+                  </Tooltip>
+                </span>
+              </InputGroupAddon>
+            ) : null}
+          </InputGroup>
+        </div>
 
         {onPickElement ? (
           <Tooltip>
@@ -235,7 +237,7 @@ export function PreviewChromeRow({
               render={
                 <Button
                   variant={pickActive ? "secondary" : "ghost"}
-                  size="icon-xs"
+                  size="icon-sm-pill"
                   onClick={onPickElement}
                   disabled={pickDisabled}
                   aria-label={pickActive ? gt("Cancel annotation") : gt("Annotate preview")}
@@ -244,7 +246,7 @@ export function PreviewChromeRow({
                 />
               }
             >
-              <MousePointerClick className={cn(pickActive && "text-primary")} />
+              <MousePointerClick className={cn(pickActive && "text-emerald-accent")} />
             </TooltipTrigger>
             <TooltipPopup>
               {pickDisabled && pickDisabledReason
@@ -261,7 +263,7 @@ export function PreviewChromeRow({
               render={
                 <Button
                   variant={recording ? "secondary" : "ghost"}
-                  size="icon-xs"
+                  size="icon-sm-pill"
                   onClick={(event) => onCapture(event.shiftKey)}
                   aria-label={recording ? gt("Stop recording") : gt("Capture screenshot")}
                   type="button"
@@ -286,7 +288,7 @@ export function PreviewChromeRow({
               render={
                 <Button
                   variant={pictureInPicture ? "secondary" : "ghost"}
-                  size="icon-xs"
+                  size="icon-sm-pill"
                   onClick={onPictureInPicture}
                   aria-label={
                     pictureInPicture ? gt("Close floating preview") : gt("Float preview over chat")
@@ -297,7 +299,7 @@ export function PreviewChromeRow({
                 />
               }
             >
-              <PictureInPicture2 className={cn(pictureInPicture && "text-primary")} />
+              <PictureInPicture2 className={cn(pictureInPicture && "text-emerald-accent")} />
             </TooltipTrigger>
             <TooltipPopup>
               {pictureInPicture ? gt("Close floating preview") : gt("Float preview over chat")}
@@ -309,8 +311,7 @@ export function PreviewChromeRow({
       <div
         aria-hidden
         data-loading={loading}
-        className="preview-loading-progress pointer-events-none absolute bottom-0 left-0 z-10 h-0.5 w-full origin-left rounded-r-full bg-primary"
-        style={{ boxShadow: "0 0 6px 1px var(--color-ring)" }}
+        className="preview-loading-progress pointer-events-none absolute bottom-0 left-0 z-10 h-0.5 w-full origin-left rounded-r-full bg-emerald-accent"
       />
     </div>
   );

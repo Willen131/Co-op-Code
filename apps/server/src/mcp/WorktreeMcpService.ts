@@ -21,6 +21,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type * as PlatformError from "effect/PlatformError";
+import * as Schedule from "effect/Schedule";
 
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -266,19 +267,55 @@ const make = Effect.gen(function* () {
             }).pipe(Effect.as({ status: "failed", detail } as const));
           });
 
-        const removeCreatedWorktree = Effect.suspend(() =>
-          gitWorkflow.removeWorktree({ cwd: projectCwd, path: worktreePath, force: true }).pipe(
-            Effect.andThen(
-              Effect.suspend(() =>
-                gitWorkflow.deleteLocalBranch({
-                  cwd: projectCwd,
-                  refName: worktree.worktree.refName,
-                  force: true,
-                }),
-              ),
-            ),
-          ),
-        ).pipe(Effect.ignoreCause({ log: true }));
+        // Each step stands alone: a directory held open on Windows must not strand the branch.
+        const removeCreatedWorktree = Effect.gen(function* () {
+          const logFailure = (step: string) =>
+            Effect.catchCause((cause: Cause.Cause<unknown>) =>
+              Effect.logWarning("worktree handoff rollback step failed", {
+                threadId: scope.thread.threadId,
+                worktreePath,
+                branch: worktree.worktree.refName,
+                step,
+                detail: errorMessage(Cause.squash(cause)),
+              }),
+            );
+          yield* Effect.suspend(() =>
+            gitWorkflow.removeWorktree({ cwd: projectCwd, path: worktreePath, force: true }),
+          ).pipe(
+            Effect.retry({ times: 3, schedule: Schedule.exponential("200 millis") }),
+            logFailure("remove_worktree"),
+          );
+          yield* gitWorkflow
+            .pruneWorktrees({ cwd: projectCwd })
+            .pipe(logFailure("prune_worktrees"));
+          yield* gitWorkflow
+            .deleteLocalBranch({ cwd: projectCwd, refName: worktree.worktree.refName, force: true })
+            .pipe(logFailure("delete_branch"));
+        });
+
+        // Interruption alone does not prove the binding committed; only the thread record does.
+        let bindingCommitted = false;
+        const rollbackUnlessBound = <E>(cause: Cause.Cause<E>) =>
+          bindingCommitted
+            ? Effect.void
+            : !Cause.hasInterruptsOnly(cause)
+              ? removeCreatedWorktree
+              : loadThread(scope).pipe(
+                  Effect.matchCauseEffect({
+                    onSuccess: (current) =>
+                      current.thread.worktreePath === worktreePath
+                        ? Effect.void
+                        : removeCreatedWorktree,
+                    onFailure: () =>
+                      Effect.logWarning(
+                        "kept worktree after interrupted handoff; binding unknown",
+                        {
+                          threadId: scope.thread.threadId,
+                          worktreePath,
+                        },
+                      ),
+                  }),
+                );
 
         const recheckAndBind = Effect.gen(function* () {
           // A concurrent UI binding may have landed during git work; do not orphan a second worktree.
@@ -311,6 +348,11 @@ const make = Effect.gen(function* () {
                   }),
             })
             .pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  bindingCommitted = true;
+                }),
+              ),
               Effect.catchCause((cause) =>
                 Cause.hasInterruptsOnly(cause)
                   ? Effect.failCause(cause as Cause.Cause<never>)
@@ -322,12 +364,7 @@ const make = Effect.gen(function* () {
                     ),
               ),
             );
-        }).pipe(
-          // Do not remove on interruption alone; the thread binding may already have committed.
-          Effect.onError((cause) =>
-            Cause.hasInterruptsOnly(cause) ? Effect.void : removeCreatedWorktree,
-          ),
-        );
+        }).pipe(Effect.onError(rollbackUnlessBound));
 
         const bound = yield* recheckAndBind;
         const continuation: WorktreeMcpContinuationStatus =

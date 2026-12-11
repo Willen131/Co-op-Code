@@ -1,4 +1,5 @@
 import { it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -46,6 +47,41 @@ describe("LiveStreamBudget", () => {
       );
       expect(yield* budget.usage).toEqual({ retainedItems: 0, retainedSerializedBytes: 0 });
     }),
+  );
+
+  it.effect(
+    "enforces exact byte boundaries for ASCII, multibyte UTF-8, and DateTime payloads",
+    () =>
+      Effect.gen(function* () {
+        const ascii = { sequence: 1, text: "a".repeat(64), flags: [true, false, null] };
+        const asciiBytes = Buffer.byteLength(JSON.stringify(ascii));
+        const asciiBudget = yield* makeLiveStreamBudget({ maxSerializedBytes: asciiBytes });
+        yield* asciiBudget.retain(ascii);
+        expect((yield* asciiBudget.usage).retainedSerializedBytes).toBe(asciiBytes);
+        const asciiTight = yield* makeLiveStreamBudget({ maxSerializedBytes: asciiBytes - 1 });
+        const asciiOverflow = yield* asciiTight.retain(ascii).pipe(Effect.result);
+        expect(asciiOverflow._tag).toBe("Failure");
+
+        const utf8 = {
+          sequence: 2,
+          text: "中🚀é".repeat(12),
+          occurredAt: DateTime.makeUnsafe(Date.parse("2026-10-01T00:00:00.000Z")),
+          nested: { omitted: undefined, count: -42, items: [undefined, 0, 123456789] },
+        };
+        const utf8Bytes = Buffer.byteLength(JSON.stringify(utf8));
+        const utf8Budget = yield* makeLiveStreamBudget({ maxSerializedBytes: utf8Bytes });
+        yield* utf8Budget.retain(utf8);
+        expect((yield* utf8Budget.usage).retainedSerializedBytes).toBe(utf8Bytes);
+
+        const utf8UnderCodeUnits = yield* makeLiveStreamBudget({
+          maxSerializedBytes: utf8Bytes - 1,
+        });
+        const utf8Overflow = yield* utf8UnderCodeUnits.retain(utf8).pipe(Effect.result);
+        expect(utf8Overflow._tag).toBe("Failure");
+        if (utf8Overflow._tag === "Failure") {
+          expect(utf8Overflow.failure._tag).toBe("LiveStreamBufferError");
+        }
+      }),
   );
 });
 

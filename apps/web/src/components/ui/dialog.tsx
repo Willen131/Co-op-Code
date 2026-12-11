@@ -8,12 +8,15 @@ import {
   createContext,
   type ReactNode,
   use,
+  useEffect,
   useRef,
   useState,
 } from "react";
 import { cn } from "~/lib/utils";
 import { useNativeTitlebarHeight } from "~/lib/windowControlsOverlay";
+import { ThreadPopoutPortalContainerContext } from "~/components/threadPopoutPortalContainerContext";
 import { Button, type ButtonVariant } from "~/components/ui/button";
+import { closeOpenPopups } from "~/components/ui/open-popups";
 import {
   DIALOG_BACKDROP_CLASS,
   DIALOG_MEDIA_BACKDROP_CLASS,
@@ -143,7 +146,7 @@ function DialogPopup({
         {showCloseButton && (
           <DialogPrimitive.Close
             aria-label={gt("Close", { $context: "button, closes the dialog" })}
-            className="absolute end-2 top-2"
+            className="absolute end-3 top-3"
             render={<Button size="icon" variant="ghost" />}
           >
             <XIcon />
@@ -154,8 +157,11 @@ function DialogPopup({
   });
   // macOS has no CSS window-controls overlay, so use the platform titlebar height.
   const nativeTitlebarHeight = useNativeTitlebarHeight();
+  const portalContainer = use(ThreadPopoutPortalContainerContext) ?? undefined;
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- popups opened before a keyboard-triggered dialog would stay drawn above it
+  useEffect(closeOpenPopups, []);
   return (
-    <DialogPortal>
+    <DialogPortal container={portalContainer}>
       {/* Media opens from inside other overlays (a composer chip, a popover), so it sits above them. */}
       <DialogBackdrop className={variant === "media" ? "z-[60]" : undefined} variant={variant} />
       <DialogViewport
@@ -210,8 +216,8 @@ function DialogFooter({
   return (
     <div
       className={cn(
-        "flex flex-col-reverse gap-2 px-6 sm:flex-row sm:justify-end sm:rounded-b-[calc(var(--radius-2xl)-1px)]",
-        variant === "default" && "border-t bg-muted/72 py-4",
+        "flex flex-col-reverse gap-2 px-6 sm:flex-row sm:justify-end sm:rounded-b-[calc(var(--radius-3xl)-1px)]",
+        variant === "default" && "border-t border-hairline bg-subcard py-4",
         variant === "bare" && "py-4",
         className,
       )}

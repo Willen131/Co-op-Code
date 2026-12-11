@@ -103,7 +103,7 @@ import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { useEnvironmentQuery } from "~/state/query";
 import { useFilesystemReadAccess } from "~/state/filesystem";
 import { reviewEnvironment } from "~/state/review";
-import { revisionedQuery } from "~/state/revisionedQuery";
+import { branchChangesStatusRevision, revisionedQuery } from "~/state/revisionedQuery";
 import {
   selectThreadBranchBaseRef,
   useDiffPanelSessionStore,
@@ -1104,22 +1104,12 @@ function CheckoutGitActionsControl({
   // Same input as the Diff panel's branch query, so both read one cached result. Status
   // totals join the revision because edits, pulls and resets outside a turn leave the mutation
   // id as is.
-  const changesRevision = gitStatusForActions
-    ? JSON.stringify([
-        workspaceMutationId,
-        gitStatusForActions.refName,
-        gitStatusForActions.workingTree.insertions,
-        gitStatusForActions.workingTree.deletions,
-        gitStatusForActions.branchChanges?.baseRef,
-        gitStatusForActions.branchChanges?.insertions,
-        gitStatusForActions.branchChanges?.deletions,
-      ])
-    : null;
+  const changesDetail = branchChangesStatusRevision(gitStatusForActions);
   const changesPreview = useEnvironmentQuery(
     showChanges &&
       isRepo &&
       canReadFiles &&
-      changesRevision !== null &&
+      changesDetail !== undefined &&
       activeEnvironmentId !== null &&
       gitCwd !== null
       ? revisionedQuery(
@@ -1133,7 +1123,8 @@ function CheckoutGitActionsControl({
               sourceKind: "branch-range",
             },
           }),
-          changesRevision,
+          workspaceMutationId,
+          { detail: changesDetail },
         )
       : null,
   );

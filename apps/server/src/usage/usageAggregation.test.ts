@@ -1,6 +1,10 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { resolveModelAliases, UsageAggregator } from "./usageAggregation.ts";
+import {
+  preAggregateFileRecords,
+  resolveModelAliases,
+  UsageAggregator,
+} from "./usageAggregation.ts";
 import type { RateTable } from "./usagePricing.ts";
 import type { UsageRecord } from "@coop-code/provider-core/server/usage";
 
@@ -288,6 +292,34 @@ describe("UsageAggregator", () => {
     expect(result.buckets[0]?.records).toBe(2);
     expect(result.buckets[0]?.costUsd).toBeCloseTo(0.00925, 9);
     expect(result.buckets[0]?.unpricedRecords).toBe(0);
+  });
+
+  it("produces identical daily buckets through preAggregateFileRecords and addPreAggregated", () => {
+    const sampleRecords: readonly UsageRecord[] = [
+      record({ timestampMs: Date.parse("2026-04-10T10:00:00Z"), sessionId: "s1" }),
+      record({
+        timestampMs: Date.parse("2026-04-10T12:00:00Z"),
+        sessionId: "s2",
+        speed: "fast",
+      }),
+      record({ timestampMs: Date.parse("2026-04-11T09:00:00Z"), sessionId: "s1" }),
+    ];
+    const options = {
+      timeZone: "UTC",
+      sinceDay: "2026-04-10",
+      untilDay: "2026-04-10",
+      rates,
+    };
+
+    const direct = new UsageAggregator(options);
+    for (const item of sampleRecords) direct.add(item, "/logs/claude");
+
+    const rollup = preAggregateFileRecords(sampleRecords, options);
+    expect(rollup.rawDays.toSorted()).toEqual(["2026-04-10", "2026-04-11"]);
+    const viaRollup = new UsageAggregator(options);
+    for (const bucket of rollup.buckets) viaRollup.addPreAggregated(bucket, "/logs/claude");
+
+    expect(viaRollup.finish().buckets).toEqual(direct.finish().buckets);
   });
 });
 

@@ -26,6 +26,7 @@ import {
 } from "../orchestration-v2/AttachmentClaims.ts";
 import {
   ATTACHMENT_UPLOAD_ROUTE_PREFIX,
+  MAX_CONCURRENT_ATTACHMENT_UPLOADS,
   deletePendingAttachment,
   issueAttachmentUploadUrl,
   storeAttachmentUpload,
@@ -335,5 +336,84 @@ describe("AttachmentUpload", () => {
       expect(NodeFS.existsSync(pendingPath)).toBe(false);
       expect(NodeFS.existsSync(claimedPath)).toBe(true);
     }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("checks existing finalPath before writing .part on replayed tokens", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const bytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
+      const issued = yield* issueAttachmentUploadUrl(uploadInput);
+      const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
+      const claims = yield* validateAttachmentUploadToken(token);
+      if (!claims) throw new Error("Expected valid upload claims.");
+
+      expect(yield* storeAttachmentUpload(claims, bytes)).toEqual({ ok: true });
+
+      let sinkCalls = 0;
+      const trackingFs: FileSystem.FileSystem = {
+        ...fileSystem,
+        sink: (filePath, options) => {
+          sinkCalls += 1;
+          return fileSystem.sink(filePath, options);
+        },
+      };
+      const replay = (payload: Uint8Array) =>
+        storeAttachmentUpload(claims, payload).pipe(
+          Effect.provideService(FileSystem.FileSystem, trackingFs),
+        );
+
+      expect(yield* replay(bytes)).toEqual({ ok: true });
+      expect(yield* replay(new Uint8Array([6, 5, 4, 3, 2, 1]))).toMatchObject({
+        ok: false,
+        status: 409,
+      });
+      expect(sinkCalls).toBe(0);
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("bounds concurrent attachment uploads via semaphore", () =>
+    Effect.gen(function* () {
+      expect(MAX_CONCURRENT_ATTACHMENT_UPLOADS).toBe(8);
+      const releaseAll = yield* Deferred.make<void>();
+      const eighthStarted = yield* Deferred.make<void>();
+      let inFlight = 0;
+      let maxInFlight = 0;
+      let startedCount = 0;
+      const totalUploads = MAX_CONCURRENT_ATTACHMENT_UPLOADS + 2;
+
+      const fibers = yield* Effect.forEach(Array.from({ length: totalUploads }), () =>
+        Effect.gen(function* () {
+          const issued = yield* issueAttachmentUploadUrl(uploadInput);
+          const token = issued.relativeUrl.slice(`${ATTACHMENT_UPLOAD_ROUTE_PREFIX}/`.length);
+          const claims = yield* validateAttachmentUploadToken(token);
+          if (!claims) throw new Error("Expected valid upload claims.");
+          const body = Stream.fromEffect(
+            Effect.gen(function* () {
+              inFlight += 1;
+              startedCount += 1;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              if (startedCount === MAX_CONCURRENT_ATTACHMENT_UPLOADS) {
+                yield* Deferred.succeed(eighthStarted, undefined);
+              }
+              yield* Deferred.await(releaseAll);
+              inFlight -= 1;
+              return new Uint8Array([1, 2, 3, 4, 5, 6]);
+            }),
+          );
+          return yield* storeAttachmentUpload(claims, body).pipe(Effect.forkScoped);
+        }),
+      );
+
+      yield* Deferred.await(eighthStarted);
+      expect(maxInFlight).toBe(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
+      expect(inFlight).toBe(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
+
+      yield* Deferred.succeed(releaseAll, undefined);
+      const results = yield* Effect.forEach(fibers, (fiber) => Fiber.join(fiber));
+      for (const result of results) {
+        expect(result).toEqual({ ok: true });
+      }
+      expect(maxInFlight).toBe(MAX_CONCURRENT_ATTACHMENT_UPLOADS);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });

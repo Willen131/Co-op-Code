@@ -51,6 +51,10 @@
       "types": "./src/modelSearch.ts",
       "default": "./src/modelSearch.ts"
     },
+    "./upload-progress": {
+      "types": "./src/uploadProgress.ts",
+      "default": "./src/uploadProgress.ts"
+    },
     "./image-attachment-size": {
       "types": "./src/imageAttachmentSize.ts",
       "default": "./src/imageAttachmentSize.ts"
@@ -102,6 +106,10 @@
     "./link-request": {
       "types": "./src/linkRequest.ts",
       "default": "./src/linkRequest.ts"
+    },
+    "./unconfirmed-side-chat-fork": {
+      "types": "./src/unconfirmedSideChatFork.ts",
+      "default": "./src/unconfirmedSideChatFork.ts"
     },
     "./scheduled-task-webhook": {
       "types": "./src/scheduledTaskWebhook.ts",
@@ -190,6 +198,14 @@
     "./relay": {
       "types": "./src/relay/index.ts",
       "default": "./src/relay/index.ts"
+    },
+    "./state/same-data": {
+      "types": "./src/state/sameData.ts",
+      "default": "./src/state/sameData.ts"
+    },
+    "./state/revisionedQuery": {
+      "types": "./src/state/revisionedQuery.ts",
+      "default": "./src/state/revisionedQuery.ts"
     },
     "./state/assets": {
       "types": "./src/state/assets.ts",
@@ -394,6 +410,22 @@
     "./state/thread-inbox": {
       "types": "./src/state/threadInbox.ts",
       "default": "./src/state/threadInbox.ts"
+    },
+    "./state/thread-list-environments": {
+      "types": "./src/state/threadListEnvironments.ts",
+      "default": "./src/state/threadListEnvironments.ts"
+    },
+    "./state/steady-shells": {
+      "types": "./src/state/steadyShells.ts",
+      "default": "./src/state/steadyShells.ts"
+    },
+    "./state/thread-triage-outbox": {
+      "types": "./src/state/threadTriageOutbox.ts",
+      "default": "./src/state/threadTriageOutbox.ts"
+    },
+    "./state/thread-history-auto-load": {
+      "types": "./src/state/threadHistoryAutoLoad.ts",
+      "default": "./src/state/threadHistoryAutoLoad.ts"
     },
     "./state/thread-relationships": {
       "types": "./src/state/threadRelationships.ts",

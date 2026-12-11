@@ -97,7 +97,7 @@ const STOP_PENDING_MAX_MS = 10_000;
 const STOP_LANDED_CLICK_GUARD_MS = 500;
 
 const messageActionPillClassName =
-  "inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-message-action font-medium text-base text-message-action-foreground shadow-xs shadow-message-action/24 outline-none hover:bg-message-action-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 disabled:shadow-none sm:text-sm";
+  "inline-flex shrink-0 cursor-pointer items-center justify-center gap-1.5 whitespace-nowrap rounded-full bg-cta font-medium text-base text-cta-fg outline-none transition-opacity hover:opacity-90 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:bg-track disabled:text-text-faint sm:text-sm";
 
 const preventPointerFocus: PointerEventHandler<HTMLElement> = (event) => {
   event.preventDefault();
@@ -157,7 +157,7 @@ function StopGenerationButton({
         render={
           <button
             type="button"
-            className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive/90 text-white shadow-xs shadow-destructive/24 inset-shadow-control-highlight transition-colors enabled:hover:bg-destructive focus-visible:outline-2 focus-visible:outline-ring active:inset-shadow-control-pressed active:shadow-none disabled:cursor-default disabled:opacity-64 disabled:shadow-none motion-reduce:transition-none [&_svg]:pointer-events-none"
+            className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive text-primary-foreground transition-opacity enabled:hover:opacity-90 focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default disabled:opacity-64 motion-reduce:transition-none [&_svg]:pointer-events-none"
             onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
             disabled={!canOperateThread || isStopDisabled}
             onClick={() => {
@@ -425,10 +425,8 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     <button
       type={showResume ? "button" : "submit"}
       className={cn(
-        "relative isolate flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full shadow-xs transition-colors enabled:cursor-pointer enabled:inset-shadow-control-highlight focus-visible:outline-2 focus-visible:outline-ring active:inset-shadow-control-pressed active:shadow-none disabled:pointer-events-none disabled:shadow-none motion-reduce:transition-none [&_svg]:pointer-events-none",
-        stageBackdropVariant
-          ? "bg-transparent text-white enabled:shadow-black/24 enabled:hover:brightness-110 disabled:opacity-64"
-          : "bg-message-action text-message-action-foreground enabled:shadow-message-action/24 hover:bg-message-action-hover disabled:bg-foreground/12 disabled:text-muted-foreground",
+        "relative isolate flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-cta text-cta-fg transition-opacity enabled:cursor-pointer enabled:hover:opacity-90 focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:bg-track disabled:text-text-faint motion-reduce:transition-none [&_svg]:pointer-events-none",
+        stageBackdropVariant && "enabled:hover:brightness-110",
       )}
       {...pointerFocusProps}
       onClick={(event) => {
@@ -498,7 +496,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
           render={
             <button
               type="button"
-              className="flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 font-medium text-base text-foreground/80 tabular-nums outline-none hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64 sm:text-sm aria-pressed:bg-accent/60 aria-pressed:text-foreground [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:text-muted-foreground"
+              className="flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2.5 font-medium text-base text-text-secondary tabular-nums outline-none hover:bg-track hover:text-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:pointer-events-none disabled:opacity-64 sm:text-sm aria-pressed:bg-track aria-pressed:text-text-primary [&_svg]:pointer-events-none [&_svg]:size-4 [&_svg]:text-text-muted"
               {...pointerFocusProps}
               aria-pressed={!keepFullHistory}
               aria-label={gt("Compact {tokens} tokens of history before sending", {

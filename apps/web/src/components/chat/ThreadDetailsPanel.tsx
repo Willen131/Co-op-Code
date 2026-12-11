@@ -251,7 +251,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               (show.git && Boolean(props.gitCwd));
             return (
               <>
-                <div className="group/details-items">
+                <div className="group/details-items flex flex-col gap-2">
                   {hasEnvironmentSection ? (
                     <InspectorSection
                       id="environment"
@@ -338,7 +338,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
                   ) : null}
 
                   {showExtractLessons ? (
-                    <div className="px-2 py-1">
+                    <div className="rounded-xl bg-subcard p-2">
                       <div className={THREAD_DETAILS_PANEL_SPLIT_GROUP_CLASS}>
                         <ThreadDetailsControl
                           size="xs"
@@ -429,7 +429,7 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
 
                   {/* Shown only when no section above has content, so an emptied card can be refilled. */}
                   {!hasVisibleDirectSection ? (
-                    <div className="p-2 group-has-[>section>:last-child:not(:empty)]/details-items:hidden group-has-[[data-inspector-section]]/details-items:hidden">
+                    <div className="rounded-xl bg-subcard p-2 group-has-[>section>:last-child:not(:empty)]/details-items:hidden group-has-[[data-inspector-section]]/details-items:hidden">
                       <ThreadDetailsControl
                         size="xs"
                         variant="ghost"

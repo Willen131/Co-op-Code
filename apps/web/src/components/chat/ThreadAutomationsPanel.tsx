@@ -35,9 +35,9 @@ import {
 } from "./threadDetailsPanelStyles";
 
 const STATUS_DOT_CLASS: Record<ScheduledTask["lastRunStatus"], string> = {
-  never: "bg-muted-foreground/40",
-  running: "bg-sky-500",
-  succeeded: "bg-emerald-500",
+  never: "bg-text-faint",
+  running: "bg-emerald-accent",
+  succeeded: "bg-emerald-accent",
   failed: "bg-destructive",
 };
 

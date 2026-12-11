@@ -73,6 +73,8 @@ export interface McpSessionRegistryOptions {
  * refresh the token its subprocess still holds; MCP requests cannot.
  */
 const DEFAULT_LIVENESS_WINDOW_MS = 24 * 60 * 60 * 1_000;
+/** Expired records idle this many windows are dropped when the next token is issued. */
+const STALE_RECORD_WINDOWS = 7;
 
 const bytesToHex = (bytes: Uint8Array): string =>
   Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -111,6 +113,7 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
         ),
       });
   const livenessWindowMs = options.livenessWindowMs ?? DEFAULT_LIVENESS_WINDOW_MS;
+  const staleRecordMs = livenessWindowMs * STALE_RECORD_WINDOWS;
   const endpoint = NetAddress.isInetAddress(httpServer.address)
     ? `http://${getHttpMcpEndpointHost(httpServer.address.address)}:${httpServer.address.port}/mcp`
     : "http://127.0.0.1/mcp";
@@ -159,6 +162,12 @@ const makeWithOptions = Effect.fn("McpSessionRegistry.make")(function* (
       };
       yield* SynchronizedRef.update(state, ({ records }) => {
         const next = new Map(records);
+        // Expired tokens stay refreshable for a while; sessions that never close must not pile up.
+        for (const [hash, record] of records) {
+          if (record.expired && idleMs(record.lastAlive, issuedAlive) > staleRecordMs) {
+            next.delete(hash);
+          }
+        }
         next.set(tokenHash, { tokenHash, scope, lastAlive: issuedAlive, expired: false });
         return { records: next };
       });

@@ -212,8 +212,17 @@ import {
 import { resolveLinkTarget } from "../browser/browserLinkTarget";
 import { PullRequestLinkPreview } from "./pullRequest/PullRequestLinkPreview";
 import { IssueLinkPreview, IssueLinkPreviewFallback } from "./issue/IssueLinkPreview";
+import type { Element as HastElement } from "hast";
+import { collectComposerModelMentions } from "@coop-code/client-runtime/composer-model-mentions";
+import { matchInlineSkills } from "@coop-code/shared/inlineSkills";
+import { remarkEndAutolinksAtScriptPunctuation } from "@coop-code/shared/markdownScriptPunctuationAutolinks";
 import { MarkdownCodeBlock, SuspenseShikiCodeBlock } from "./chat/MarkdownCodeBlock";
-import { createMarkdownRenderer } from "./chat/markdownRenderer";
+import {
+  createMarkdownHastParser,
+  renderHastWithIslands,
+  withProperties,
+  type MarkdownIslandOptions,
+} from "./chat/markdownIslands";
 import { splitMarkdownBlocks } from "./chat/markdownStreamBlocks";
 import { MarkdownMermaidCodeBlock } from "./chat/MarkdownMermaidCodeBlock";
 import { MarkdownTable } from "./chat/MarkdownTable";
@@ -322,27 +331,27 @@ function CodexArtifactTemplateCard(props: {
       aria-label={gt("{name} template", { name: props.template.displayName })}
       dir={textDirection(props.template.displayName)}
       data-chat-markdown-artifact-template
-      className="my-[0.65rem] flex w-full min-w-0 items-center gap-3 rounded-xl border border-border/70 bg-card/60 px-3 py-2.5 text-foreground shadow-xs"
+      className="my-2.5 flex w-full min-w-0 items-center gap-3 rounded-xl border border-hairline bg-subcard px-3.5 py-2.5 text-text-primary"
       data-artifact-kind={props.template.artifactKind}
       data-markdown-copy={`${props.template.displayName} (${presentationLabel})\n\n`}
       data-skill-name={props.template.skillName}
     >
       <div className="flex min-w-0 flex-1 items-center gap-3">
-        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/70 bg-background text-muted-foreground shadow-xs">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-hairline bg-canvas text-text-muted">
           <Icon aria-hidden className="size-5" />
         </span>
         <div className="min-w-0">
-          <div className="truncate text-sm font-medium text-foreground">
+          <div className="truncate text-sm font-medium text-text-primary">
             {props.template.displayName}
           </div>
-          <div className="text-xs text-muted-foreground">{presentationLabel}</div>
+          <div className="text-xs text-text-muted">{presentationLabel}</div>
         </div>
       </div>
       {props.onUse ? (
         <Button
           data-thread-find-ignore
           type="button"
-          size="sm"
+          size="sm-pill"
           variant="outline"
           className="shrink-0"
           onClick={() => props.onUse?.(props.template)}
@@ -375,43 +384,43 @@ function orderedListGutterStyle(
 
 const GITHUB_ALERT_PRESENTATIONS: Record<
   string,
-  { label: string; Icon: typeof InfoIcon; borderClassName: string; titleClassName: string }
+  { label: string; Icon: typeof InfoIcon; containerClassName: string; titleClassName: string }
 > = {
   insight: {
     label: msg("Insight"),
     Icon: StarIcon,
-    borderClassName: "border-info",
-    titleClassName: "text-info",
+    containerClassName: "border-accent-border bg-accent-soft/60",
+    titleClassName: "text-accent-soft-fg",
   },
   note: {
     label: msg("Note"),
     Icon: InfoIcon,
-    borderClassName: "border-blue-500/70",
-    titleClassName: "text-blue-600 dark:text-blue-400",
+    containerClassName: "border-border-strong bg-subcard",
+    titleClassName: "text-text-primary",
   },
   tip: {
     label: msg("Tip"),
     Icon: LightbulbIcon,
-    borderClassName: "border-emerald-500/70",
-    titleClassName: "text-emerald-600 dark:text-emerald-400",
+    containerClassName: "border-emerald-accent/50 bg-subcard",
+    titleClassName: "text-accent-soft-fg",
   },
   important: {
     label: msg("Important"),
     Icon: MessageSquareWarningIcon,
-    borderClassName: "border-purple-500/70",
-    titleClassName: "text-purple-600 dark:text-purple-400",
+    containerClassName: "border-emerald-accent/50 bg-subcard",
+    titleClassName: "text-emerald-accent",
   },
   warning: {
     label: msg("Warning"),
     Icon: TriangleAlertIcon,
-    borderClassName: "border-amber-500/70",
-    titleClassName: "text-amber-600 dark:text-amber-500",
+    containerClassName: "border-warning/60 bg-warning-surface",
+    titleClassName: "text-warning-foreground",
   },
   caution: {
     label: msg("Caution"),
     Icon: OctagonAlertIcon,
-    borderClassName: "border-red-500/70",
-    titleClassName: "text-red-600 dark:text-red-400",
+    containerClassName: "border-destructive/60 bg-error-surface",
+    titleClassName: "text-destructive-foreground",
   },
 };
 
@@ -1137,12 +1146,15 @@ const CHAT_MARKDOWN_COMPONENTS = {
         role="note"
         data-markdown-alert={alertKind}
         dir={props.dir}
-        className={cn("my-1 border-s-2 ps-3", alert.borderClassName)}
+        className={cn(
+          "my-2.5 rounded-xl border px-3.5 py-2.5 text-text-secondary",
+          alert.containerClassName,
+        )}
       >
         <p
           data-thread-find-ignore="true"
           data-markdown-alert-label=""
-          className={cn("flex items-center gap-1.5 font-medium", alert.titleClassName)}
+          className={cn("mb-1 flex items-center gap-1.5 font-medium", alert.titleClassName)}
         >
           <alert.Icon aria-hidden className="size-3.5 shrink-0" />
           {m(alert.label)}
@@ -1852,11 +1864,28 @@ const CHAT_MARKDOWN_COMPONENTS = {
 
 const REMARK_MATH: Pluggable = [remarkMath, { singleDollarTextMath: true }];
 // Shared lists, so every message with the same options shares a processor and its cache.
+const withUpgradedScriptPunctuationAutolinks = (plugins: PluggableList): PluggableList => {
+  const index = plugins.findIndex(
+    (plugin) =>
+      typeof plugin === "function" && plugin.name === "remarkEndAutolinksAtScriptPunctuation",
+  );
+  return index >= 0
+    ? plugins.with(index, remarkEndAutolinksAtScriptPunctuation)
+    : [plugins[0]!, remarkEndAutolinksAtScriptPunctuation, ...plugins.slice(1)];
+};
+
+const UPGRADED_REMARK_PLUGINS = withUpgradedScriptPunctuationAutolinks(
+  CHAT_MARKDOWN_REMARK_PLUGINS,
+);
+const UPGRADED_REMARK_PLUGINS_WITH_BREAKS = withUpgradedScriptPunctuationAutolinks(
+  CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
+);
+
 const CHAT_MARKDOWN_REMARK_PLUGIN_SETS = {
-  plain: CHAT_MARKDOWN_REMARK_PLUGINS,
-  breaks: CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS,
-  math: [REMARK_MATH, ...CHAT_MARKDOWN_REMARK_PLUGINS],
-  mathBreaks: [REMARK_MATH, ...CHAT_MARKDOWN_REMARK_PLUGINS_WITH_BREAKS],
+  plain: UPGRADED_REMARK_PLUGINS,
+  breaks: UPGRADED_REMARK_PLUGINS_WITH_BREAKS,
+  math: [REMARK_MATH, ...UPGRADED_REMARK_PLUGINS],
+  mathBreaks: [REMARK_MATH, ...UPGRADED_REMARK_PLUGINS_WITH_BREAKS],
 } satisfies Record<string, PluggableList>;
 
 const combinedPlugins = new WeakMap<PluggableList, WeakMap<PluggableList, PluggableList>>();
@@ -1873,25 +1902,134 @@ function withExtraPlugins(shared: PluggableList, extra: PluggableList): Pluggabl
   return combined;
 }
 
-const markdownRenderers = new WeakMap<
+const markdownHastParsers = new WeakMap<
   PluggableList,
-  WeakMap<PluggableList, ReturnType<typeof createMarkdownRenderer>>
+  WeakMap<PluggableList, ReturnType<typeof createMarkdownHastParser>>
 >();
 
-function markdownRenderer(remarkPlugins: PluggableList, rehypePlugins: PluggableList) {
-  let byRehype = markdownRenderers.get(remarkPlugins);
-  if (!byRehype) markdownRenderers.set(remarkPlugins, (byRehype = new WeakMap()));
-  let renderer = byRehype.get(rehypePlugins);
-  if (!renderer) {
-    renderer = createMarkdownRenderer({
+function markdownHastParser(remarkPlugins: PluggableList, rehypePlugins: PluggableList) {
+  let byRehype = markdownHastParsers.get(remarkPlugins);
+  if (!byRehype) markdownHastParsers.set(remarkPlugins, (byRehype = new WeakMap()));
+  let parser = byRehype.get(rehypePlugins);
+  if (!parser) {
+    parser = createMarkdownHastParser({
       remarkPlugins,
       rehypePlugins,
-      components: CHAT_MARKDOWN_COMPONENTS,
       urlTransform: markdownUrlTransform,
     });
-    byRehype.set(rehypePlugins, renderer);
+    byRehype.set(rehypePlugins, parser);
   }
-  return renderer;
+  return parser;
+}
+
+type ChatMarkdownComponentState = ReturnType<typeof useChatMarkdownState>["componentState"];
+
+function hastClassName(node: HastElement): string | undefined {
+  const { className } = node.properties;
+  return Array.isArray(className) ? className.join(" ") : (className as string | undefined);
+}
+
+// Paragraphs and list items turn skill and model mentions in their text into chips, except in
+// code and links, as SkillInlineText does.
+function hastTextHasChip(node: HastElement, skills: ReadonlyArray<ServerProviderSkill>): boolean {
+  return node.children.some((child) =>
+    child.type === "text"
+      ? (skills.length > 0 && !matchInlineSkills(child.value, skills).next().done) ||
+        collectComposerModelMentions(child.value).length > 0
+      : child.type === "element" &&
+        child.tagName !== "code" &&
+        child.tagName !== "a" &&
+        hastTextHasChip(child, skills),
+  );
+}
+
+const HEADING_LEVELS: Record<string, number> = { h1: 1, h2: 2, h3: 3, h4: 4, h5: 5, h6: 6 };
+
+const markdownIslandOptionsByState = new WeakMap<
+  ChatMarkdownComponentState,
+  MarkdownIslandOptions
+>();
+
+/** Which elements need CHAT_MARKDOWN_COMPONENTS, and what the others' components add. */
+function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslandOptions {
+  const cached = markdownIslandOptionsByState.get(state);
+  if (cached) return cached;
+  const {
+    cwd,
+    headingLevelOffset,
+    imageBaseDir,
+    inlineCodeFileLinkMetaByText,
+    mathEnabled,
+    onTaskListChange,
+    skills,
+  } = state;
+  const options: MarkdownIslandOptions = {
+    components: CHAT_MARKDOWN_COMPONENTS,
+    variant: String(headingLevelOffset),
+    isIsland: (node) => {
+      switch (node.tagName) {
+        case "a":
+        case "img":
+        case "pre":
+        case "details":
+        case "table":
+          return true;
+        case "blockquote":
+          return GITHUB_ALERT_PRESENTATIONS[String(node.properties.dataAlert ?? "")] !== undefined;
+        case "div":
+          return artifactTemplateFromHastProperties(node.properties) !== null;
+        case "input":
+          return node.properties.type === "checkbox" && onTaskListChange !== undefined;
+        case "code": {
+          if (mathEnabled && mathKind(hastClassName(node)) !== null) return true;
+          if (node.properties.dataInlineCode == null) return false;
+          const codeText = hastPlainTextDeep(node);
+          return (
+            (inlineCodeFileLinkMetaByText.get(codeText.trim()) ??
+              resolveInlineCodeFileLinkMeta(codeText, cwd, imageBaseDir ?? cwd)) != null
+          );
+        }
+        case "p":
+        case "li":
+          return hastTextHasChip(node, skills);
+        default:
+          return false;
+      }
+    },
+    staticElement: (node) => {
+      const level = HEADING_LEVELS[node.tagName];
+      if (level !== undefined) {
+        return headingLevelOffset > 0
+          ? withProperties(node, { ariaLevel: Math.min(level + headingLevelOffset, 6) })
+          : node;
+      }
+      switch (node.tagName) {
+        case "ol": {
+          const itemValues = node.children.flatMap((child) =>
+            child.type === "element" && child.tagName === "li" ? [child.properties.value] : [],
+          );
+          const gutter = orderedListGutterStyle(itemValues, node.properties.start);
+          if (!gutter) return node;
+          const authored = typeof node.properties.style === "string" ? node.properties.style : "";
+          return withProperties(node, {
+            style: `${authored}${authored ? ";" : ""}--list-gutter:${gutter["--list-gutter"]}`,
+          });
+        }
+        case "li":
+          return hastClassName(node)?.includes("task-list-item")
+            ? withProperties(node, { dataListItemOffset: node.position?.start.offset })
+            : node;
+        case "input":
+          return node.properties.type === "checkbox"
+            ? withProperties(node, { readOnly: true })
+            : node;
+        default:
+          return node;
+      }
+    },
+  };
+  markdownIslandOptionsByState.set(state, options);
+  return options;
 }
 
 const MarkdownSource = memo(function MarkdownSource({
@@ -1910,20 +2048,24 @@ const MarkdownSource = memo(function MarkdownSource({
   cache: boolean;
 }) {
   // Per-instance plugins, such as the incremental parser, keep one frozen processor per plugin list.
-  const render = shared
-    ? markdownRenderer(remarkPlugins, rehypePlugins)
-    : createMarkdownRenderer({
+  const parser = shared
+    ? markdownHastParser(remarkPlugins, rehypePlugins)
+    : createMarkdownHastParser({
         remarkPlugins,
         rehypePlugins,
-        components: CHAT_MARKDOWN_COMPONENTS,
         urlTransform: markdownUrlTransform,
       });
-  const element = render(text);
+  const tree = parser.parse(text);
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Caching during render would make React Compiler rebuild the element when `cache` flips.
   useEffect(() => {
-    if (shared && cache) render.remember(text, element);
-  }, [render, text, element, shared, cache]);
-  return <ChatMarkdownTextContext value={text}>{element}</ChatMarkdownTextContext>;
+    if (shared && cache) parser.remember(text, tree);
+  }, [parser, text, tree, shared, cache]);
+  const islandState = use(ChatMarkdownRendererContext);
+  return (
+    <ChatMarkdownTextContext value={text}>
+      {renderHastWithIslands(tree, markdownIslandOptions(islandState))}
+    </ChatMarkdownTextContext>
+  );
 });
 
 function ChatMarkdown({

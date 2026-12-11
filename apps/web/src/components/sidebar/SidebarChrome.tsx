@@ -27,7 +27,6 @@ import { Button } from "../ui/button";
 import {
   SidebarFooter,
   SidebarMenu,
-  SidebarMenuButton,
   SidebarMenuItem,
   SidebarTrigger,
   useSidebar,
@@ -166,7 +165,7 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
     <Link
       aria-label={gt("Co-op Code home")}
       className={cn(
-        "relative z-10 ml-2 hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
+        "relative z-10 hidden h-8 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-full px-2 outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
         onBackdrop ? "text-white" : "text-foreground",
       )}
       to="/"
@@ -183,7 +182,7 @@ function SidebarBrandMark({ onBackdrop }: { onBackdrop: boolean }) {
       <span
         className={cn(
           "truncate [text-box:trim-both_cap_alphabetic] supports-[text-box:trim-both_cap_alphabetic]:py-1",
-          onBackdrop ? "text-white/70" : "text-muted-foreground",
+          onBackdrop ? "text-white/70" : "text-text-secondary",
         )}
       >
         {"Co-op Code"}
@@ -202,13 +201,20 @@ function SidebarUtilityItem({
   onClick: () => void;
 }) {
   return (
-    <SidebarMenuItem className="me-1 shrink-0">
+    <SidebarMenuItem className="shrink-0">
       <Tooltip>
         <TooltipTrigger
           render={
-            <SidebarMenuButton aria-label={label} onClick={onClick} size="icon">
+            <button
+              type="button"
+              data-sidebar="menu-button"
+              data-slot="sidebar-menu-button"
+              aria-label={label}
+              onClick={onClick}
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-text-secondary outline-hidden transition-colors hover:bg-track hover:text-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-float-pill active:shadow-float-pill [&>svg]:size-4 [&>svg]:shrink-0"
+            >
               {icon}
-            </SidebarMenuButton>
+            </button>
           }
         />
         <TooltipPopup side="top">{label}</TooltipPopup>
@@ -248,18 +254,33 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   };
 
   return (
-    <SidebarMenu className="flex-row items-center">
+    <SidebarMenu
+      className={cn(
+        "flex-row items-center",
+        isOnUtilityPage ? "min-w-0 flex-1" : "w-auto min-w-0 flex-1 justify-start md:justify-end",
+      )}
+    >
       {isOnUtilityPage ? (
-        <SidebarMenuItem className="min-w-0 flex-1">
-          <SidebarMenuButton onClick={handleBackClick}>
-            <ArrowLeftIcon />
-            <span>
-              <T>Back</T>
-            </span>
-          </SidebarMenuButton>
-        </SidebarMenuItem>
+        <>
+          <SidebarMenuItem className="min-w-0 flex-1">
+            <button
+              type="button"
+              data-sidebar="menu-button"
+              data-slot="sidebar-menu-button"
+              onClick={handleBackClick}
+              className="inline-flex h-8 w-full cursor-pointer items-center gap-2 rounded-full px-3 text-sm font-medium text-text-secondary outline-hidden transition-colors hover:bg-track hover:text-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-float-pill active:shadow-float-pill [&>svg]:size-4 [&>svg]:shrink-0"
+            >
+              <ArrowLeftIcon />
+              <span>
+                <T>Back</T>
+              </span>
+            </button>
+          </SidebarMenuItem>
+          <SidebarThreadUndoNotice />
+        </>
       ) : (
         <>
+          <SidebarThreadUndoNotice />
           <SidebarUtilityItem
             icon={<SettingsIcon />}
             label={gt("Settings")}
@@ -272,7 +293,6 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           />
         </>
       )}
-      <SidebarThreadUndoNotice />
     </SidebarMenu>
   );
 });
@@ -280,11 +300,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
 export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
   return (
     <SidebarFooter>
-      <div className="contents md:flex md:min-w-0 md:flex-col md:gap-2">
+      <SidebarProviderUpdatePill />
+      <div className="flex min-w-0 items-center justify-between gap-2 pb-1">
         <SidebarBrand onBackdrop={false} />
-        <SidebarProviderUpdatePill />
+        <SidebarUtilityMenu />
       </div>
-      <SidebarUtilityMenu />
     </SidebarFooter>
   );
 });

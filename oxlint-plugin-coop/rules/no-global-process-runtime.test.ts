@@ -32,6 +32,14 @@ describe("coop/no-global-process-runtime", () => {
     `,
   );
 
+  rule.valid(
+    "allows destructuring with a computed identifier key",
+    `
+      const platform = "version";
+      const { [platform]: version } = process;
+    `,
+  );
+
   rule.invalid(
     "reports direct platform reads",
     `
@@ -46,6 +54,30 @@ describe("coop/no-global-process-runtime", () => {
     "reports direct architecture reads",
     `
       export const isArm = process.arch === "arm64";
+    `,
+    (output) => {
+      assert.match(output, /Use HostProcess\.Architecture/);
+    },
+  );
+
+  rule.invalid(
+    "reports destructured platform reads",
+    `
+      const { platform } = process;
+
+      export const currentPlatform = platform;
+    `,
+    (output) => {
+      assert.match(output, /Use HostProcess\.Platform/);
+    },
+  );
+
+  rule.invalid(
+    "reports destructured architecture reads",
+    `
+      const { arch } = process;
+
+      export const currentArch = arch;
     `,
     (output) => {
       assert.match(output, /Use HostProcess\.Architecture/);

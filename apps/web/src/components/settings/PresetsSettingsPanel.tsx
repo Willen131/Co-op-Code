@@ -43,8 +43,8 @@ export function PresetsSettingsPanel() {
           environmentId={environment.environmentId}
         />
       ) : (
-        <SettingsSection {...setting("agent-presets")}>
-          <p className="px-4 py-3 text-sm text-muted-foreground">
+        <SettingsSection {...setting("agent-presets")} variant="subcard">
+          <p className="px-4 py-3.5 text-sm text-text-muted">
             <T>Connect an environment to manage agent presets and quota fallback chains.</T>
           </p>
         </SettingsSection>
@@ -97,7 +97,7 @@ function EnvironmentPresetsContent({ environmentId }: { readonly environmentId: 
         headerAction={
           <Button
             type="button"
-            size="xs"
+            size="sm-pill"
             variant="outline"
             disabled={!canWrite}
             onClick={() => setEditingDraft(createEmptyPresetDraft(defaultCandidate, presets))}
@@ -159,7 +159,7 @@ function EnvironmentPresetsContent({ environmentId }: { readonly environmentId: 
                   <div className="flex items-center gap-1.5">
                     <Button
                       type="button"
-                      size="xs"
+                      size="sm-pill"
                       variant="outline"
                       disabled={!canWrite}
                       onClick={() => setEditingDraft(presetToDraft(preset))}
@@ -169,7 +169,7 @@ function EnvironmentPresetsContent({ environmentId }: { readonly environmentId: 
                     </Button>
                     <Button
                       type="button"
-                      size="icon-xs"
+                      size="icon-sm-pill"
                       variant="ghost"
                       disabled={!canWrite}
                       aria-label={gt("Delete {name}", { name: preset.name })}

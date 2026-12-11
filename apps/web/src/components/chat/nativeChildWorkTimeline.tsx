@@ -1,12 +1,16 @@
 import type { OrchestrationV2NativeChildWork } from "@coop-code/contracts";
-import { T, useGT, useMessages } from "gt-react";
+import { T, Var, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 
 import ChatMarkdown from "../ChatMarkdown";
 import { ActivityNestedCard, ActivityRowTrigger } from "./ActivityPrimitives";
 import "./claudeToolCards.css";
 import type { ExpandedImagePreview } from "./ExpandedImagePreview";
-import { buildNativeChildTimeline, type NativeChildTimelineItem } from "./nativeChildWork.logic";
+import {
+  buildNativeChildTimeline,
+  buildSubagentReceiptBadges,
+  type NativeChildTimelineItem,
+} from "./nativeChildWork.logic";
 import { nativeChildWorkLabel } from "./nativeChildWorkMessages";
 import { NativeChildWorkOutputBlock } from "./nativeChildWorkOutputBlock";
 import { NativeChildWorkToolGroup } from "./nativeChildWorkToolGroup";
@@ -146,10 +150,59 @@ export function NativeChildWorkTimeline(props: {
   const messages = useMessages();
   const role = child.role || gt("Subagent");
   const timeline = buildNativeChildTimeline(child);
+  const receiptBadges = buildSubagentReceiptBadges(child.verifiedReceipt);
 
   return (
     <section aria-label={role} className="flex min-w-0 flex-col gap-3">
-      <h3 className="text-sm font-medium text-foreground">{role}</h3>
+      <div className="flex min-w-0 flex-col gap-1.5">
+        <h3 className="text-sm font-medium text-foreground">{role}</h3>
+        {receiptBadges.length > 0 ? (
+          <div
+            data-testid="subagent-receipt-badges"
+            className="flex min-w-0 flex-wrap items-center gap-1.5"
+          >
+            {receiptBadges.map((badge) => (
+              <span
+                key={badge.key}
+                className={
+                  badge.tone === "danger"
+                    ? "inline-flex items-center rounded border border-destructive/40 bg-destructive/10 px-1.5 py-0.5 text-2xs font-medium text-destructive-foreground"
+                    : badge.tone === "success"
+                      ? "inline-flex items-center rounded border border-diff-addition/40 bg-diff-addition/10 px-1.5 py-0.5 text-2xs font-medium text-diff-addition"
+                      : "inline-flex items-center rounded border border-border/70 bg-muted/60 px-1.5 py-0.5 text-2xs font-medium text-muted-foreground"
+                }
+              >
+                {badge.key === "files" ? (
+                  <T>
+                    <Var>{badge.count}</Var> files (+<Var>{badge.insertions}</Var>/-
+                    <Var>{badge.deletions}</Var>)
+                  </T>
+                ) : badge.key === "scope" ? (
+                  badge.status === "clean" ? (
+                    <T>Scope clean</T>
+                  ) : (
+                    <T>
+                      Scope violation (<Var>{badge.violationCount}</Var>)
+                    </T>
+                  )
+                ) : badge.key === "verify" ? (
+                  badge.status === "passed" ? (
+                    <T>Verify passed</T>
+                  ) : (
+                    <T>
+                      Verify failed (exit <Var>{badge.exitCode}</Var>)
+                    </T>
+                  )
+                ) : (
+                  <T>
+                    ~<Var>{badge.tokensSaved}</Var> tok saved
+                  </T>
+                )}
+              </span>
+            ))}
+          </div>
+        ) : null}
+      </div>
       <div className="rounded-md border border-border/60 bg-muted/30 px-3 py-2">
         <div className="text-2xs font-medium text-muted-foreground">
           {nativeChildWorkLabel(messages, "task")}

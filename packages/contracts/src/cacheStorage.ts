@@ -5,6 +5,7 @@ export const CacheStorageId = Schema.Literals([
   "pullRequests",
   "registryIndex",
   "appIcons",
+  "scratchSessions",
 ]);
 export type CacheStorageId = typeof CacheStorageId.Type;
 

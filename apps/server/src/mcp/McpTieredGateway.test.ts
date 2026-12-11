@@ -32,6 +32,7 @@ import { ApiDelegationToolkit } from "./toolkits/apiDelegation/tools.ts";
 import { MessageToolkit } from "./toolkits/message/tools.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
 import { ReadonlyWebFetchToolkit } from "./toolkits/readonlyWebFetch.ts";
+import { TokenDietExecToolkit, TokenDietReadOnlyToolkit } from "./toolkits/tokenDiet/tools.ts";
 import { TaskPlanToolkit } from "./toolkits/taskPlan/tools.ts";
 
 const environmentId = EnvironmentId.make("environment-tiered-test");
@@ -110,6 +111,8 @@ it.effect("keeps gateway descriptors under 900B and tiered tool budgets within c
       ...TaskPlanToolkit.tools,
       ...MessageToolkit.tools,
       ...ReadonlyWebFetchToolkit.tools,
+      ...TokenDietReadOnlyToolkit.tools,
+      ...TokenDietExecToolkit.tools,
     };
     const serialized = (names: ReadonlySet<string>) =>
       [...names].map((name) => {
@@ -123,7 +126,7 @@ it.effect("keeps gateway descriptors under 900B and tiered tool budgets within c
     const leafBytes = utf8Bytes(
       JSON.stringify(serialized(McpTieredGateway.MCP_READONLY_LEAF_TOOL_NAMES)),
     );
-    expect(leafBytes).toBeLessThanOrEqual(1_029);
+    expect(leafBytes).toBeLessThanOrEqual(1_600);
 
     const coreAndGatewayBytes = utf8Bytes(
       JSON.stringify([

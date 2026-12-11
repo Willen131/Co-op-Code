@@ -18,7 +18,11 @@ import {
 } from "@coop-code/contracts";
 import * as DateTime from "effect/DateTime";
 
-import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import {
+  applyOrchestrationV2ProjectionEvent,
+  applyOrchestrationV2ProjectionEvents,
+  getProjectionArrayReplacementIndex,
+} from "./orchestrationV2Projection.ts";
 
 const now = DateTime.makeUnsafe("2026-06-20T00:00:00.000Z");
 const threadId = ThreadId.make("thread-reducer");
@@ -891,5 +895,327 @@ describe("provider-thread.updated", () => {
     expect(foreign?.providerThreads.map((thread) => thread.id)).toEqual([
       ProviderThreadId.make("provider-thread-foreign"),
     ]);
+  });
+});
+
+describe("visibility guards and batched projection events", () => {
+  it("skips visibleTurnItems scans on steady-state run and attempt updates but recomputes on visibility transitions", () => {
+    let visibilityReads = 0;
+    const baseItems = Array.from({ length: 50 }, (_, index) =>
+      commandItem(`steady-item-${index}`, "ok", index),
+    );
+    const activeRunId = RunId.make("run-steady");
+    const activeRun: OrchestrationV2Run = {
+      ...run,
+      id: activeRunId,
+      ordinal: 2,
+      status: "starting",
+    };
+    const activeItem = { ...commandItem("active-item", "ok", 50), runId: activeRunId };
+    const rows = [...baseItems, activeItem].map((item, position) => ({
+      item,
+      position,
+      get visibility() {
+        visibilityReads += 1;
+        return "local" as const;
+      },
+      sourceThreadId: threadId,
+      sourceItemId: item.id,
+    }));
+    const startProjection: OrchestrationV2ThreadProjection = {
+      ...emptyProjection,
+      runs: [run, activeRun],
+      turnItems: [...baseItems, activeItem],
+      visibleTurnItems: rows,
+    };
+
+    const running = applyOrchestrationV2ProjectionEvent(startProjection, {
+      id: "ev-run-running",
+      type: "run.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...activeRun, status: "running" },
+    } as OrchestrationV2DomainEvent);
+    const completed = applyOrchestrationV2ProjectionEvent(running, {
+      id: "ev-run-completed",
+      type: "run.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...activeRun, status: "completed" },
+    } as OrchestrationV2DomainEvent);
+    const attemptCompleted = applyOrchestrationV2ProjectionEvent(completed, {
+      id: "ev-attempt-completed",
+      type: "run-attempt.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: "attempt-steady" as never,
+        runId: activeRunId,
+        attemptOrdinal: 1,
+        rootNodeId: NodeId.make("node-steady"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerThreadId: null,
+        providerTurnId: null,
+        reason: "initial",
+        status: "completed",
+        startedAt: now,
+        completedAt: now,
+      },
+    } as unknown as OrchestrationV2DomainEvent);
+    expect(visibilityReads).toBe(0);
+    expect(attemptCompleted?.visibleTurnItems).toBe(rows);
+
+    const rolledBack = applyOrchestrationV2ProjectionEvent(attemptCompleted, {
+      id: "ev-run-rolled-back",
+      type: "run.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...activeRun, status: "rolled_back" },
+    } as OrchestrationV2DomainEvent);
+    expect(visibilityReads).toBeGreaterThan(0);
+    expect(rolledBack?.visibleTurnItems.some((entry) => entry.sourceItemId === activeItem.id)).toBe(
+      false,
+    );
+  });
+
+  it("handles queued->starting restore and running->superseded hiding", () => {
+    const queuedRunId = RunId.make("run-queued-transition");
+    const queuedRun: OrchestrationV2Run = { ...run, id: queuedRunId, ordinal: 2, status: "queued" };
+    const queuedUserItem = {
+      id: TurnItemId.make("item-queued-user"),
+      threadId,
+      runId: queuedRunId,
+      nodeId: null,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 10,
+      status: "completed" as const,
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "user_message" as const,
+      messageId: MessageId.make("msg-queued-user"),
+      text: "Queued prompt",
+      attachments: [],
+      inputIntent: "queued_turn" as const,
+    } as unknown as OrchestrationV2TurnItem;
+    const interruptNodeId = NodeId.make("node-superseded");
+    const interruptResult = {
+      id: TurnItemId.make("item-interrupt-result"),
+      threadId,
+      runId,
+      nodeId: interruptNodeId,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 5,
+      status: "completed" as const,
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "run_interrupt_result" as const,
+      outcome: "interrupted" as const,
+      summary: "Interrupted",
+    } as unknown as OrchestrationV2TurnItem;
+    const initial: OrchestrationV2ThreadProjection = {
+      ...emptyProjection,
+      runs: [run, queuedRun],
+      turnItems: [interruptResult, queuedUserItem],
+      visibleTurnItems: [
+        {
+          item: interruptResult,
+          position: 0,
+          visibility: "local",
+          sourceThreadId: threadId,
+          sourceItemId: interruptResult.id,
+        },
+      ],
+    };
+    const started = applyOrchestrationV2ProjectionEvent(initial, {
+      id: "ev-queued-to-starting",
+      type: "run.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...queuedRun, status: "starting" },
+    } as OrchestrationV2DomainEvent);
+    expect(started?.visibleTurnItems.map((entry) => entry.sourceItemId)).toEqual([
+      interruptResult.id,
+      queuedUserItem.id,
+    ]);
+
+    const superseded = applyOrchestrationV2ProjectionEvent(started, {
+      id: "ev-attempt-superseded",
+      type: "run-attempt.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: "attempt-1" as never,
+        runId,
+        attemptOrdinal: 1,
+        rootNodeId: interruptNodeId,
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        providerThreadId: null,
+        providerTurnId: null,
+        reason: "initial",
+        status: "superseded",
+        startedAt: now,
+        completedAt: now,
+      },
+    } as unknown as OrchestrationV2DomainEvent);
+    expect(superseded?.visibleTurnItems.map((entry) => entry.sourceItemId)).toEqual([
+      queuedUserItem.id,
+    ]);
+  });
+
+  it("hits the tail run in O(1) when checking streaming item visibility", () => {
+    let runReads = 0;
+    const runs = Array.from({ length: 100 }, (_, index) => ({
+      ...run,
+      get id() {
+        runReads += 1;
+        return RunId.make(`run-tail-${index}`);
+      },
+    }));
+    const tailRunId = RunId.make("run-tail-99");
+    const tailItem = { ...commandItem("tail-item", "before", 1), runId: tailRunId };
+    const initial: OrchestrationV2ThreadProjection = {
+      ...emptyProjection,
+      runs,
+      turnItems: [tailItem],
+      visibleTurnItems: [
+        {
+          item: tailItem,
+          position: 0,
+          visibility: "local",
+          sourceThreadId: threadId,
+          sourceItemId: tailItem.id,
+        },
+      ],
+    };
+    const next = applyOrchestrationV2ProjectionEvent(initial, {
+      id: "ev-tail-item",
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...tailItem, output: "after" },
+    } as OrchestrationV2DomainEvent);
+    expect(next?.visibleTurnItems[0]?.item).toMatchObject({ output: "after" });
+    expect(runReads).toBe(1);
+  });
+
+  it("handles empty, single-event, and large batches equivalently while preserving replacement hints", () => {
+    const items = Array.from({ length: 30 }, (_, index) =>
+      commandItem(`batch-item-${index}`, "init", index),
+    );
+    const initial: OrchestrationV2ThreadProjection = {
+      ...emptyProjection,
+      runs: [run],
+      turnItems: items,
+      visibleTurnItems: items.map((item, position) => ({
+        item,
+        position,
+        visibility: "local",
+        sourceThreadId: threadId,
+        sourceItemId: item.id,
+      })),
+    };
+    expect(applyOrchestrationV2ProjectionEvents(initial, [])).toBe(initial);
+
+    const singleEvent = {
+      id: "ev-single",
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: commandItem("batch-item-29", "single-delta", 29),
+    } as OrchestrationV2DomainEvent;
+    const singleNext = applyOrchestrationV2ProjectionEvents(initial, [singleEvent]);
+    expect(
+      getProjectionArrayReplacementIndex(initial.visibleTurnItems, singleNext!.visibleTurnItems),
+    ).toBe(29);
+
+    const sameIndexEvents = Array.from(
+      { length: 40 },
+      (_, index) =>
+        ({
+          id: `ev-delta-${index}`,
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: commandItem("batch-item-29", `delta-${index}`, 29),
+        }) as OrchestrationV2DomainEvent,
+    );
+    const batchedSameIndex = applyOrchestrationV2ProjectionEvents(initial, sameIndexEvents);
+    const sequentialSameIndex = sameIndexEvents.reduce<OrchestrationV2ThreadProjection | null>(
+      (acc, event) => applyOrchestrationV2ProjectionEvent(acc, event),
+      initial,
+    );
+    expect(batchedSameIndex).toEqual(sequentialSameIndex);
+    expect(
+      getProjectionArrayReplacementIndex(
+        initial.visibleTurnItems,
+        batchedSameIndex!.visibleTurnItems,
+      ),
+    ).toBe(29);
+
+    const mixedEvents: OrchestrationV2DomainEvent[] = [
+      {
+        id: "ev-append-1",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: commandItem("batch-item-30", "new-30", 30),
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-stale-drop",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...commandItem("batch-item-stale", "stale", 15), runId: null },
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-append-2",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: commandItem("batch-item-31", "new-31", 31),
+      } as OrchestrationV2DomainEvent,
+    ];
+    let batchWatermark = 29;
+    const batchedMixed = applyOrchestrationV2ProjectionEvents(initial, mixedEvents, {
+      partialTimeline: true,
+      latestLocalTurnOrdinal: batchWatermark,
+      onLatestLocalTurnOrdinal: (ordinal) => {
+        batchWatermark = ordinal;
+      },
+    });
+    let seqWatermark = 29;
+    const sequentialMixed = mixedEvents.reduce<OrchestrationV2ThreadProjection | null>(
+      (acc, event) => {
+        const updated = applyOrchestrationV2ProjectionEvent(acc, event, {
+          partialTimeline: true,
+          latestLocalTurnOrdinal: seqWatermark,
+        });
+        if (updated !== acc && event.type === "turn-item.updated") {
+          seqWatermark = Math.max(seqWatermark, event.payload.ordinal);
+        }
+        return updated;
+      },
+      initial,
+    );
+    expect(batchedMixed).toEqual(sequentialMixed);
+    expect(batchWatermark).toBe(seqWatermark);
+    expect(
+      batchedMixed?.visibleTurnItems.some(
+        (entry) => entry.sourceItemId === TurnItemId.make("batch-item-stale"),
+      ),
+    ).toBe(false);
+    expect(
+      getProjectionArrayReplacementIndex(initial.visibleTurnItems, batchedMixed!.visibleTurnItems),
+    ).toBeUndefined();
   });
 });

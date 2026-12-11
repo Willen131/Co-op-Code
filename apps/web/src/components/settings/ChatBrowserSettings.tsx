@@ -169,7 +169,7 @@ function ChatBrowserProxySettings() {
               />
               <Button
                 type="submit"
-                size="sm"
+                size="sm-pill"
                 variant="outline"
                 disabled={!hydrated || !valid || busy || proxy === savedProxy}
               >
@@ -185,7 +185,7 @@ function ChatBrowserProxySettings() {
               {detectProxy && (
                 <Button
                   type="button"
-                  size="sm"
+                  size="sm-pill"
                   variant="outline"
                   disabled={!hydrated || busy}
                   onClick={() => void detect()}
@@ -199,7 +199,7 @@ function ChatBrowserProxySettings() {
       >
         {testConnection && (
           <form
-            className="space-y-2 py-2"
+            className="mt-2 space-y-2 rounded-xl bg-subcard p-3"
             onSubmit={(event) => {
               event.preventDefault();
               void test();
@@ -227,7 +227,7 @@ function ChatBrowserProxySettings() {
                 />
                 <Button
                   type="button"
-                  size="sm"
+                  size="sm-pill"
                   variant="outline"
                   disabled={busy}
                   onClick={() => {
@@ -250,7 +250,7 @@ function ChatBrowserProxySettings() {
             <div className="flex flex-wrap justify-end gap-2">
               <Button
                 type="button"
-                size="sm"
+                size="sm-pill"
                 variant="outline"
                 disabled={busy || urls.length >= MAX_CHAT_BROWSER_PROXY_TEST_URLS}
                 onClick={() => {
@@ -264,7 +264,7 @@ function ChatBrowserProxySettings() {
               </Button>
               <Button
                 type="submit"
-                size="sm"
+                size="sm-pill"
                 variant="outline"
                 disabled={!hydrated || !valid || busy}
               >
@@ -274,17 +274,28 @@ function ChatBrowserProxySettings() {
           </form>
         )}
         {results && (
-          <div className="space-y-2 py-2" aria-live="polite">
-            <ul className="divide-y divide-border rounded-lg border border-border">
+          <div className="mt-2 space-y-2" aria-live="polite">
+            <ul className="divide-y divide-hairline rounded-xl bg-subcard">
               {results.map(({ url, route, outcome, httpStatus }) => (
                 <li
                   key={url}
-                  className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3 py-2 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-3.5 py-2.5 text-xs"
                 >
-                  <span className="min-w-0 break-all font-medium">{url}</span>
-                  <span className="text-muted-foreground">
-                    {outcomeLabels[outcome]} · {routeLabels[route]}
-                    {httpStatus !== null && " · " + gt("HTTP {status}", { status: httpStatus })}
+                  <span className="min-w-0 break-all font-medium text-foreground">{url}</span>
+                  <span className="inline-flex flex-wrap items-center gap-1.5 text-muted-foreground tabular-nums">
+                    <span
+                      className={
+                        outcome === "reachable"
+                          ? "rounded-full border border-accent-border bg-accent-soft px-2 py-0.5 font-medium text-accent-soft-fg"
+                          : "rounded-full bg-track px-2 py-0.5 text-text-secondary"
+                      }
+                    >
+                      {outcomeLabels[outcome]}
+                    </span>
+                    <span>
+                      · {routeLabels[route]}
+                      {httpStatus !== null && " · " + gt("HTTP {status}", { status: httpStatus })}
+                    </span>
                   </span>
                 </li>
               ))}
@@ -329,7 +340,7 @@ export function ChatBrowserSettings() {
       <SettingsSection
         {...setting("chat-ai-sites")}
         headerAction={
-          <Button size="sm" variant="outline" onClick={() => setEditing(NEW_CHAT_SITE)}>
+          <Button size="sm-pill" variant="outline" onClick={() => setEditing(NEW_CHAT_SITE)}>
             {gt("Add AI site")}
           </Button>
         }
@@ -341,7 +352,7 @@ export function ChatBrowserSettings() {
             description={<span className="break-all">{site.url}</span>}
             control={
               <Button
-                size="sm"
+                size="sm-pill"
                 variant="outline"
                 aria-label={gt("Edit") + " " + site.name}
                 onClick={() => setEditing(site)}
@@ -356,7 +367,7 @@ export function ChatBrowserSettings() {
           description={gt("Add missing presets and keep your saved sites.")}
           control={
             <Button
-              size="sm"
+              size="sm-pill"
               variant="outline"
               disabled={!hasMissingPresets}
               onClick={restorePresets}
@@ -373,7 +384,7 @@ export function ChatBrowserSettings() {
             {...setting("chat-site-data")}
             description={gt("Sign-ins are saved in the desktop Chat browser across restarts.")}
             control={
-              <Button size="sm" variant="outline" onClick={() => setConfirmClear(true)}>
+              <Button size="sm-pill" variant="outline" onClick={() => setConfirmClear(true)}>
                 {gt("Clear site data")}
               </Button>
             }
@@ -404,10 +415,17 @@ export function ChatBrowserSettings() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogClose render={<Button variant="outline" disabled={clearing} />}>
+            <AlertDialogClose
+              render={<Button size="sm-pill" variant="outline" disabled={clearing} />}
+            >
               {gt("Cancel")}
             </AlertDialogClose>
-            <Button variant="destructive" disabled={clearing} onClick={() => void clear()}>
+            <Button
+              size="sm-pill"
+              variant="destructive"
+              disabled={clearing}
+              onClick={() => void clear()}
+            >
               {gt("Clear site data")}
             </Button>
           </AlertDialogFooter>

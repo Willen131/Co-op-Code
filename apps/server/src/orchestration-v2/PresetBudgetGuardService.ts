@@ -144,6 +144,57 @@ function countCompletedSubstantiveTools(
   return completedKeys.size;
 }
 
+const toMillis = (value: unknown): number | undefined => {
+  if (DateTime.isDateTime(value)) return DateTime.toEpochMillis(value);
+  if (typeof value === "string") {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
+};
+
+/**
+ * Model rounds, not tool calls: calls that start before any call of the current round
+ * finishes were issued in parallel by one model response. Untimed calls count alone.
+ */
+export function countToolRounds(
+  runId: string,
+  turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
+): number {
+  const calls = turnItems
+    .filter(
+      (item) =>
+        item.runId === runId &&
+        SUBSTANTIVE_TOOL_ITEM_TYPES.has(item.type) &&
+        (item.status === "completed" || item.status === "failed"),
+    )
+    .map((item) => ({
+      ordinal: item.ordinal,
+      startedAt: toMillis(item.startedAt),
+      completedAt: toMillis(item.completedAt),
+    }))
+    .toSorted(
+      (left, right) =>
+        (left.startedAt ?? Number.POSITIVE_INFINITY) -
+          (right.startedAt ?? Number.POSITIVE_INFINITY) || left.ordinal - right.ordinal,
+    );
+  let rounds = 0;
+  let roundEnd: number | undefined;
+  for (const call of calls) {
+    if (call.startedAt === undefined || roundEnd === undefined || call.startedAt >= roundEnd) {
+      rounds += 1;
+      roundEnd = call.startedAt === undefined ? undefined : (call.completedAt ?? call.startedAt);
+      continue;
+    }
+    if (call.completedAt !== undefined) roundEnd = Math.min(roundEnd, call.completedAt);
+  }
+  return rounds;
+}
+
+/** A soft threshold equal to its hard cap would never fire before the interrupt. */
+const softThresholdBelow = (hard: number | undefined, soft: number): number | undefined =>
+  hard === undefined || soft >= hard ? undefined : soft;
+
 function normalizeSummaryText(text: string): string {
   return text.replace(/\s+/g, " ").trim().slice(0, 240);
 }
@@ -239,7 +290,8 @@ const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
 
-  const softSteeredRuns = new Set<string>();
+  const softContextSteeredRuns = new Set<string>();
+  const softToolSteeredRuns = new Set<string>();
   const hardInterruptedRuns = new Set<string>();
   const latestHandoffs = new Map<ThreadId, OrchestrationV2ContextHandoff>();
   const threadBudgetCache = new Map<
@@ -358,29 +410,33 @@ const make = Effect.gen(function* () {
       const providerThread = projection.providerThreads.find(
         (candidate) => candidate.id === activeRun.providerThreadId,
       );
-      const activeProviderTurn =
-        latestProviderTurnForAttempt(projection.providerTurns, activeRun.activeAttemptId) ??
-        projection.providerTurns
-          .filter((turn) => turn.providerThreadId === activeRun.providerThreadId)
-          .toSorted((left, right) => right.ordinal - left.ordinal)[0];
-      const usedTokens =
-        activeProviderTurn?.tokenUsage?.usedTokens ?? providerThread?.contextUsage?.usedTokens;
+      // Only the active attempt's own report counts: the provider thread's usage and older
+      // turns carry the previous run's context and would trip a run that just started.
+      const activeProviderTurn = latestProviderTurnForAttempt(
+        projection.providerTurns,
+        activeRun.activeAttemptId,
+      );
+      const usedTokens = activeProviderTurn?.tokenUsage?.usedTokens;
 
       const activeRunTurnItems = projection.turnItems.filter((item) => item.runId === activeRun.id);
       const repeatedLoop = detectRepeatedToolCallLoop(activeRunTurnItems, 3);
       const softToolThreshold =
-        maxToolCalls !== undefined ? Math.max(1, Math.ceil(0.85 * maxToolCalls)) : undefined;
+        maxToolCalls !== undefined
+          ? softThresholdBelow(maxToolCalls, Math.max(1, Math.ceil(0.85 * maxToolCalls)))
+          : undefined;
       const hitToolStepHardCap =
         (maxToolCalls !== undefined && completedToolCount >= maxToolCalls) || repeatedLoop;
 
+      const toolRounds =
+        activeRunTurnItems.length > 0
+          ? countToolRounds(activeRun.id, activeRunTurnItems)
+          : completedToolCount;
       const useTurnsFallback = maxContextTokens === undefined || usedTokens === undefined;
       const hitContextHardCap =
         (maxContextTokens !== undefined &&
           usedTokens !== undefined &&
           usedTokens >= maxContextTokens) ||
-        (useTurnsFallback &&
-          maxTurnsFallback !== undefined &&
-          completedToolCount >= maxTurnsFallback);
+        (useTurnsFallback && maxTurnsFallback !== undefined && toolRounds >= maxTurnsFallback);
       const hitHardCap = hitContextHardCap || hitToolStepHardCap;
 
       if (hitHardCap) {
@@ -431,37 +487,50 @@ const make = Effect.gen(function* () {
       }
 
       const softTurnsThreshold =
-        maxTurnsFallback === undefined ? undefined : Math.max(1, maxTurnsFallback - 2);
+        maxTurnsFallback === undefined
+          ? undefined
+          : softThresholdBelow(maxTurnsFallback, Math.max(1, maxTurnsFallback - 2));
       const hitContextSoftCap =
         (maxContextTokens !== undefined &&
           usedTokens !== undefined &&
           usedTokens >= 0.85 * maxContextTokens) ||
-        (useTurnsFallback &&
-          softTurnsThreshold !== undefined &&
-          completedToolCount >= softTurnsThreshold);
+        (useTurnsFallback && softTurnsThreshold !== undefined && toolRounds >= softTurnsThreshold);
       const hitToolStepSoftCap =
         softToolThreshold !== undefined && completedToolCount >= softToolThreshold;
-      const hitSoftCap = hitContextSoftCap || hitToolStepSoftCap;
 
-      if (hitSoftCap && !softSteeredRuns.has(runKey)) {
-        addBoundedSet(softSteeredRuns, runKey, MAX_TRACKED_RUNS);
-        if (hitToolStepSoftCap) {
-          yield* tagToolBudgetWrap(thread.id, runKey);
+      // Context and tool-step wrap-ups dedupe separately so one never swallows the other.
+      // Untraced like `handle`, which runs per domain event.
+      const steer = Effect.fnUntraced(function* (kind: "context" | "tool") {
+        if (kind === "tool") yield* tagToolBudgetWrap(thread.id, runKey);
+        if (!softToolSteeredRuns.has(runKey) && !softContextSteeredRuns.has(runKey)) {
+          yield* tagRelayNeeded(thread.id, runKey, "soft");
         }
-        yield* tagRelayNeeded(thread.id, runKey, "soft");
+        addBoundedSet(
+          kind === "tool" ? softToolSteeredRuns : softContextSteeredRuns,
+          runKey,
+          MAX_TRACKED_RUNS,
+        );
+        const key = kind === "tool" ? `tool:${runKey}` : runKey;
         yield* orchestrator.dispatch({
           type: "message.dispatch",
-          commandId: CommandId.make(`preset-budget:steer:${runKey}`),
-          messageId: MessageId.make(`message:preset-budget-steer:${runKey}`),
+          commandId: CommandId.make(`preset-budget:steer:${key}`),
+          messageId: MessageId.make(`message:preset-budget-steer:${key}`),
           threadId: thread.id,
-          text: hitToolStepSoftCap
-            ? PRESET_TOOL_STEP_WRAP_UP_STEER_MESSAGE
-            : PRESET_SOFT_WRAP_UP_STEER_MESSAGE,
+          text:
+            kind === "tool"
+              ? PRESET_TOOL_STEP_WRAP_UP_STEER_MESSAGE
+              : PRESET_SOFT_WRAP_UP_STEER_MESSAGE,
           attachments: [],
           dispatchMode: { type: "steer_active", targetRunId: activeRun.id },
           createdBy: "agent",
           creationSource: "server",
         });
+      });
+      if (hitToolStepSoftCap && !softToolSteeredRuns.has(runKey)) {
+        yield* steer("tool");
+      }
+      if (hitContextSoftCap && !softContextSteeredRuns.has(runKey)) {
+        yield* steer("context");
       }
     },
     (effect, event) =>

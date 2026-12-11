@@ -59,7 +59,9 @@ import { visibleThreadPullRequests } from "@coop-code/shared/threadPullRequests"
 import type { UsageLimitSourceSnapshots } from "@coop-code/contracts";
 import { feedbackBannerItem } from "./chat/ComposerFeedback";
 import { freshSessionBannerItem } from "./chat/ComposerFreshSession";
+import { heldComposerSendBannerItem } from "./chat/ComposerHeldSendBanner";
 import { armFreshSession, disarmFreshSession, useFreshSessionArmed } from "./chat/freshSessionArms";
+import { cancelHeldComposerSend, useComposerSendHeld } from "./chat/preparingComposerImages";
 import { useUsageLimitsPanel } from "./chat/useUsageLimitsPanel";
 import { useWorktreeSetup } from "./chat/useWorktreeSetup";
 import { useChatShortcuts } from "./chat/useChatShortcuts";
@@ -171,6 +173,7 @@ import {
 } from "../session-logic";
 import { type LegendListRef } from "@legendapp/list/react";
 import { useWorkspaceMutationRefresh } from "../hooks/useWorkspaceMutationRefresh";
+import { useWorkspaceRevision } from "../hooks/useWorkspaceRevision";
 import { DEFAULT_INTERACTION_MODE, type ChatMessage } from "../types";
 import { buildThreadRouteParams } from "../threadRoutes";
 import { useTheme } from "../hooks/useTheme";
@@ -250,6 +253,7 @@ import {
 } from "../sidebarPendingFileDropStore";
 import {
   composerDraftHasUserContent,
+  composerTargetKey,
   type ComposerFileAttachment,
   type ComposerImageAttachment,
   type DraftThreadEnvMode,
@@ -1712,6 +1716,11 @@ export default function ChatView(props: ChatViewProps) {
     serverVisibleTurnItems,
     turnDiffSummaries.at(-1)?.completedAt ?? null,
   );
+  const workspaceRevision = useWorkspaceRevision({
+    threadKey: activeThreadKey,
+    unloaded: routeThreadDetailRef !== null && threadStatus !== "live" && serverProjection === null,
+    mutationId: workspaceMutationId,
+  });
 
   const gitStatusCwd = activeThread?.worktreePath ?? gitCwd;
   const gitStatusAtom =
@@ -1726,8 +1735,8 @@ export default function ChatView(props: ChatViewProps) {
     refresh: useEnvironmentQueryRefresh(gitStatusAtom).refresh,
   };
   useWorkspaceMutationRefresh({
-    enabled: gitStatusCwd !== null,
-    mutationId: workspaceMutationId,
+    enabled: gitStatusCwd !== null && !workspaceRevision.pending,
+    mutationId: workspaceRevision.revision,
     refresh: gitStatusQuery.refresh,
     resourceKey: `git-status:${activeThreadKey ?? ""}:${gitStatusCwd ?? ""}`,
   });
@@ -2717,6 +2726,8 @@ export default function ChatView(props: ChatViewProps) {
           messages,
         )
       : null;
+  const composerTargetKeyValue = composerTargetKey(composerDraftTarget);
+  const composerSendHeld = useComposerSendHeld(composerTargetKeyValue);
   const composerBannerItems = (() => {
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
@@ -2778,6 +2789,17 @@ export default function ChatView(props: ChatViewProps) {
       freshSessionPending && activePendingApproval === null
         ? [freshSessionBannerItem(() => disarmFreshSession(routeThreadKey), messages)]
         : [];
+    const heldSendItems = composerSendHeld
+      ? [
+          heldComposerSendBannerItem(
+            {
+              draftTarget: composerDraftTarget,
+              onCancel: () => cancelHeldComposerSend(composerTargetKeyValue),
+            },
+            messages,
+          ),
+        ]
+      : [];
     if (!localCheckoutBranchMismatch || !showBranchMismatchBanner || !activeBranchMismatchKey) {
       return [
         ...feedbackBannerItems,
@@ -2787,6 +2809,7 @@ export default function ChatView(props: ChatViewProps) {
         ...usageLimitsItems,
         ...projectCloneItems,
         ...freshSessionItems,
+        ...heldSendItems,
         ...systemComposerBannerItems,
       ];
     }
@@ -2798,6 +2821,7 @@ export default function ChatView(props: ChatViewProps) {
       ...usageLimitsItems,
       ...projectCloneItems,
       ...freshSessionItems,
+      ...heldSendItems,
       ...systemComposerBannerItems,
       branchMismatchBannerItem(
         {
@@ -3494,7 +3518,10 @@ export default function ChatView(props: ChatViewProps) {
   const content = (
     <div
       ref={setWorkspaceLayoutElement}
-      className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden bg-background"
+      className={cn(
+        "relative flex min-h-0 min-w-0 flex-1 overflow-hidden",
+        embedded ? "bg-canvas" : "bg-chassis",
+      )}
     >
       {embedded ? null : (
         <DeviceSetupDialogHost
@@ -3506,8 +3533,12 @@ export default function ChatView(props: ChatViewProps) {
       {rightPanelControlsAtRoot && !embedded ? panelLayoutControls : null}
       <div
         className={cn(
-          "flex min-h-0 min-w-0 flex-col overflow-clip",
-          rightPanelMaximized ? "w-0 flex-none" : "flex-1",
+          "flex min-h-0 min-w-0 flex-col",
+          embedded
+            ? "flex-1 overflow-clip"
+            : rightPanelMaximized
+              ? "w-0 flex-none overflow-clip border-0"
+              : "flex-1 overflow-clip rounded-2xl border border-hairline bg-canvas",
         )}
         data-chat-column-maximized-away={rightPanelMaximized ? "true" : "false"}
         data-chat-column
@@ -3519,7 +3550,7 @@ export default function ChatView(props: ChatViewProps) {
             ref={threadPanelPopoverAnchorRef}
             data-chat-header
             className={cn(
-              "relative bg-background [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
+              "relative bg-canvas [[data-panel-animations=true]_&]:motion-safe:transition-[padding-left] [[data-panel-animations=true]_&]:motion-safe:duration-(--panel-animation-duration) [[data-panel-animations=true]_&]:motion-safe:ease-out",
               isElectron
                 ? cn(
                     "drag-region flex h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] shrink-0 items-center px-3 sm:px-5",
@@ -3722,7 +3753,11 @@ export default function ChatView(props: ChatViewProps) {
               {...workspaceAreaProps(
                 "composer",
                 2,
-                showProviderSubagentBar ? "Subagent" : undefined,
+                showProviderSubagentBar
+                  ? "Subagent"
+                  : isDraftHeroState
+                    ? gt("New thread")
+                    : undefined,
               )}
               ref={(overlay: HTMLDivElement | null) => {
                 setComposerOverlayElement(overlay);
@@ -3730,17 +3765,19 @@ export default function ChatView(props: ChatViewProps) {
               }}
               inert={isRevertingCheckpoint}
               data-chat-composer-overlay="true"
-              className={
+              data-draft-hero-overlay={isDraftHeroState ? "true" : undefined}
+              className={cn(
+                "pointer-events-none absolute z-20 scrollbar-gutter-both",
                 isDraftHeroState
-                  ? "pointer-events-none absolute inset-0 z-20 flex flex-col"
-                  : "pointer-events-none absolute inset-x-0 bottom-0 z-20 pt-1.5 sm:pt-2"
-              }
+                  ? "draft-hero-overlay inset-0 flex flex-col overflow-y-auto"
+                  : "inset-x-0 bottom-0 pt-1.5 sm:pt-2",
+              )}
             >
               {isDraftHeroState ? (
-                <div className="chat-composer-lane flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scrollbar-gutter-both">
+                <div className="chat-composer-lane w-full shrink-0">
                   <div
                     data-draft-start-actions=""
-                    className="pointer-events-auto m-auto flex w-full max-w-md flex-col gap-2.5 px-2 py-3 sm:px-5"
+                    className="pointer-events-auto mx-auto flex w-full max-w-(--chat-content-max-width) flex-col items-center gap-3 pb-6 sm:pb-7"
                     style={
                       forceExpandedMobileComposer
                         ? { viewTransitionName: MOBILE_DRAFT_HEADLINE_VIEW_TRANSITION_NAME }
@@ -3751,8 +3788,12 @@ export default function ChatView(props: ChatViewProps) {
                       draftId={draftId}
                       activeProjectRef={activeProjectRef}
                       activeProjectTitle={activeProject?.title ?? null}
+                      hideInlinePickers={showComposerContextStrip && editableDraft}
+                      regionOwnedByParent={!showProviderSubagentBar}
                       environmentControl={
-                        <DraftEnvironmentPicker picker={draftEnvironmentPicker} card />
+                        showComposerContextStrip && editableDraft ? undefined : (
+                          <DraftEnvironmentPicker picker={draftEnvironmentPicker} card />
+                        )
                       }
                       onEnableAutoMode={
                         canOperateThread &&
@@ -3767,11 +3808,10 @@ export default function ChatView(props: ChatViewProps) {
                           : undefined
                       }
                     />
-                    {!embedded && <LocalImportNotice />}
                   </div>
                 </div>
               ) : null}
-              <div ref={draftHeroTransitionGroupRef} className="chat-composer-lane w-full">
+              <div ref={draftHeroTransitionGroupRef} className="chat-composer-lane w-full shrink-0">
                 <div
                   data-chat-composer-stack="true"
                   className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-(--chat-content-max-width)"
@@ -4065,6 +4105,13 @@ export default function ChatView(props: ChatViewProps) {
                   </div>
                 </div>
               </div>
+              {isDraftHeroState && !embedded ? (
+                <div className="chat-composer-lane w-full shrink-0">
+                  <div className="pointer-events-auto mx-auto w-full max-w-(--chat-content-max-width)">
+                    <LocalImportNotice />
+                  </div>
+                </div>
+              ) : null}
             </div>
 
             {canOperatePreview && activeThreadRef && activeEnvironmentServerBrowser && !embedded ? (
