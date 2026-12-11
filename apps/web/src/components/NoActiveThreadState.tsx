@@ -7,8 +7,8 @@ import { WorkspacePageHeader } from "./WorkspacePageHeader";
 export function NoActiveThreadState() {
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background">
-        <WorkspacePageHeader electron={isElectron} className="border-b border-border">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-2xl border border-hairline bg-canvas">
+        <WorkspacePageHeader electron={isElectron} className="border-b border-hairline">
           {isElectron ? (
             <span className="text-xs text-muted-foreground/50">
               <T>No active thread</T>

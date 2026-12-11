@@ -569,7 +569,7 @@ function ChatBrowser({ chat }: { chat: boolean }) {
           </div>
         ))}
       </aside>
-      <div className="coop-pages">
+      <div className="coop-stage">
         {desktop && (
           <div className="coop-tabs">
             {tabs.map((t) => (
@@ -585,43 +585,45 @@ function ChatBrowser({ chat }: { chat: boolean }) {
             </button>
           </div>
         )}
-        {(!desktop || active === null) && (
-          <div className="coop-home">
-            <Globe />
-            <h1>{gt("Open an AI site")}</h1>
-            {!desktop && (
-              <p>
-                {gt(
-                  "Sites open in a new tab. Use the desktop window for the built-in browser and saved logins.",
-                )}
-              </p>
-            )}
-            <div>
-              {sites.map((s) => (
-                <button key={s.id} onClick={() => open(s, true)}>
-                  {s.name}
+        <div className="coop-pages">
+          {(!desktop || active === null) && (
+            <div className="coop-home">
+              <Globe />
+              <h1>{gt("Open an AI site")}</h1>
+              {!desktop && (
+                <p>
+                  {gt(
+                    "Sites open in a new tab. Use the desktop window for the built-in browser and saved logins.",
+                  )}
+                </p>
+              )}
+              <div>
+                {sites.map((s) => (
+                  <button key={s.id} onClick={() => open(s, true)}>
+                    {s.name}
+                  </button>
+                ))}
+                <button onClick={newSite}>
+                  <Plus />
+                  {gt("Add")}
                 </button>
-              ))}
-              <button onClick={newSite}>
-                <Plus />
-                {gt("Add")}
-              </button>
+              </div>
             </div>
-          </div>
-        )}
-        {desktop &&
-          tabs.map((tab) => (
-            <RetainedGuestTab
-              key={tab.id}
-              popupOpen={popupOpen}
-              tab={tab}
-              active={tab.id === active}
-              foreground={chat && tab.id === active}
-              onNavigate={scheduleNavigation}
-              onZoomChange={saveZoom}
-              setGuestControls={setGuestControls}
-            />
-          ))}
+          )}
+          {desktop &&
+            tabs.map((tab) => (
+              <RetainedGuestTab
+                key={tab.id}
+                popupOpen={popupOpen}
+                tab={tab}
+                active={tab.id === active}
+                foreground={chat && tab.id === active}
+                onNavigate={scheduleNavigation}
+                onZoomChange={saveZoom}
+                setGuestControls={setGuestControls}
+              />
+            ))}
+        </div>
       </div>
       {editing && (
         <ChatSiteDialog

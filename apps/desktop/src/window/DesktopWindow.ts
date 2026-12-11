@@ -63,7 +63,7 @@ import { installMainWindowRemoteRequestHeaderPolicy } from "./RemoteRequestHeade
 import { resolveSpellCheckerLanguages } from "./SpellCheckerLanguages.ts";
 import { STARTUP_CANVAS } from "./startupCanvas.ts";
 
-const TITLEBAR_HEIGHT = 40;
+const TITLEBAR_HEIGHT = 38;
 
 class ContextMenuImageCopyError extends Schema.TaggedError<ContextMenuImageCopyError>()(
   "ContextMenuImageCopyError",
@@ -367,7 +367,7 @@ function getTitleBarOverlay(shouldUseDarkColors: boolean, platform: NodeJS.Platf
         ? getInitialWindowBackgroundColor(shouldUseDarkColors)
         : TITLEBAR_TRANSPARENT_COLOR,
     height: TITLEBAR_HEIGHT,
-    symbolColor: shouldUseDarkColors ? "#f8fafc" : "#1f2937",
+    symbolColor: shouldUseDarkColors ? "#ecece8" : "#18181b",
   };
 }
 
@@ -378,7 +378,7 @@ function getWindowControlsSymbolColor(background: string): string {
   };
   const luminance =
     0.2126 * linearChannel(1) + 0.7152 * linearChannel(3) + 0.0722 * linearChannel(5);
-  return luminance < 0.179 ? "#ffffff" : "#000000";
+  return luminance < 0.179 ? "#ecece8" : "#18181b";
 }
 
 function syncWindowAppearance(

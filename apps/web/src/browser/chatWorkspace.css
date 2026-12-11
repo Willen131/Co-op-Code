@@ -210,6 +210,9 @@
   margin-bottom: 4px;
   -webkit-app-region: drag;
 }
+.wco .coop-rail header {
+  margin-bottom: 0;
+}
 .coop-rail header img {
   width: 22px;
   height: 22px;
@@ -300,6 +303,7 @@
 }
 
 /* Tab strip and address bar */
+.coop-stage,
 .coop-pages,
 .coop-guest-tab {
   display: flex;
@@ -316,26 +320,25 @@
   border: 1px solid var(--border-hairline);
   overflow: hidden;
 }
+.coop-tabs + .coop-pages {
+  margin-top: 0;
+}
 .coop-guest-tab[data-active="false"] {
   position: absolute;
-  inset: var(--workspace-topbar-height, 52px) 0 0;
+  inset: 0;
   transform: translateX(-200vw);
   pointer-events: none;
-}
-.coop-tabs,
-.coop-nav {
-  padding: 0 10px;
-  background: var(--bg-canvas);
 }
 .coop-tabs {
   flex: none;
   height: var(--workspace-topbar-height, 52px);
+  padding: 0 max(10px, var(--workspace-native-controls-inset)) 0 4px;
   gap: 4px;
   overflow-x: auto;
   overflow-y: hidden;
   scrollbar-width: none;
-  padding-right: max(10px, var(--workspace-native-controls-inset));
-  border-bottom: 1px solid var(--border-hairline);
+  background: var(--bg-chassis);
+  border-bottom: 0;
   -webkit-app-region: drag;
 }
 .coop-tabs::-webkit-scrollbar {
@@ -416,6 +419,8 @@
 .coop-nav {
   flex: none;
   height: 40px;
+  padding: 0 10px;
+  background: var(--bg-canvas);
   border-bottom: 1px solid var(--border-hairline);
 }
 .coop-nav button {
@@ -590,7 +595,7 @@
     display: none;
   }
   .coop-tabs {
-    padding-right: 6px;
+    padding-right: max(6px, var(--workspace-native-controls-inset));
   }
   .coop-site span {
     display: none;

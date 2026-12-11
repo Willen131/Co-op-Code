@@ -152,6 +152,50 @@ it("rejects ambiguous bundled server entries before importing them", async () =>
   }
 });
 
+it("disambiguates the bundled server entry referenced by binCli", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "coop-cache-disambiguate-"));
+  try {
+    const dist = NodePath.join(root, "app.asar/apps/server/dist");
+    NodeFS.mkdirSync(dist, { recursive: true });
+    NodeFS.writeFileSync(
+      NodePath.join(dist, "binCli-fixture.mjs"),
+      'export const loadServer = () => import("./server-main.mjs");\n',
+    );
+    NodeFS.writeFileSync(NodePath.join(dist, "server-main.mjs"), "export const main = 1;\n");
+    NodeFS.writeFileSync(
+      NodePath.join(dist, "server-provider.mjs"),
+      "throw Error('Unexpected provider import');\n",
+    );
+    const result = spawnSync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import {generatePreparedServerCache} from ${JSON.stringify(new URL("./server-compile-cache.ts", import.meta.url).href)}; await generatePreparedServerCache(${JSON.stringify(root)});`,
+      ],
+      {
+        encoding: "utf8",
+        env: {
+          ...process.env,
+          NODE_COMPILE_CACHE: undefined,
+          NODE_DISABLE_COMPILE_CACHE: undefined,
+        },
+      },
+    );
+    expect(result.status, result.stderr).toBe(0);
+    const manifest = JSON.parse(
+      NodeFS.readFileSync(NodePath.join(root, "server-compile-cache/manifest.json"), "utf8"),
+    ) as { entries: ReadonlyArray<{ module: string }> };
+    expect(manifest.entries.some((entry) => entry.module.endsWith("/server-main.mjs"))).toBe(true);
+    expect(manifest.entries.some((entry) => entry.module.endsWith("/server-provider.mjs"))).toBe(
+      false,
+    );
+  } finally {
+    NodeFS.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("reclaims only AppImage cache directories linked to gone mounts", async () => {
   const { spawnSync } = await import("node:child_process");
   const root = NodeFS.realpathSync(

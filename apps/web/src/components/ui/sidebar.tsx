@@ -643,17 +643,24 @@ function SidebarInput({ className, ...props }: Omit<InputProps, "unstyled" | "va
   );
 }
 
-function SidebarInset({ className, ...props }: React.ComponentProps<"main">) {
+function SidebarInset({ className, children, ...props }: React.ComponentProps<"main">) {
   return (
     <main
       className={cn(
-        "relative flex min-w-0 w-full flex-1 flex-col bg-chassis p-2 md:peer-data-[side=left]:peer-data-[state=expanded]:pl-0",
+        "relative flex min-w-0 w-full flex-1 flex-col bg-chassis px-2 pb-2 pt-2 wco:pt-0 md:peer-data-[side=left]:peer-data-[state=expanded]:pl-0",
         "md:peer-data-[variant=inset]:peer-data-[state=collapsed]:ms-2 md:peer-data-[variant=inset]:m-2 md:peer-data-[variant=inset]:ms-0 md:peer-data-[variant=inset]:rounded-2xl",
         className,
       )}
       data-slot="sidebar-inset"
       {...props}
-    />
+    >
+      <div
+        aria-hidden="true"
+        data-wco-titlebar-strip=""
+        className="hidden h-[var(--workspace-topbar-height)] min-h-[var(--workspace-topbar-height)] w-full shrink-0 bg-chassis drag-region wco:block"
+      />
+      {children}
+    </main>
   );
 }
 
@@ -691,7 +698,11 @@ function SidebarContent({
 }) {
   return (
     <>
-      {fixedHeader ? <div className="w-full shrink-0">{fixedHeader}</div> : null}
+      {fixedHeader ? (
+        <div className="w-full shrink-0 wco:[&>[data-sidebar=group]:first-child]:pt-0">
+          {fixedHeader}
+        </div>
+      ) : null}
       <ScrollArea
         hideScrollbars
         scrollFade
