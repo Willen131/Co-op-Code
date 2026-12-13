@@ -3205,6 +3205,44 @@ describe("OpenCodeAdapterV2", () => {
         ],
       );
       assert.equal(plan.status, "completed");
+
+      const nextReceived = yield* harness.runtime.events.pipe(
+        Stream.filter((event) => event.type === "plan.updated"),
+        Stream.take(2),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* Effect.promise(() =>
+        nativeEvents.push({
+          type: "todo.updated",
+          properties: {
+            sessionID: nativeSessionId,
+            todos: [
+              { content: "Skip me", status: "skipped", priority: "low" },
+              { content: "Broken", status: "failed", priority: "high" },
+            ],
+          },
+        }),
+      );
+      yield* Effect.promise(() =>
+        nativeEvents.push({
+          type: "todo.updated",
+          properties: {
+            sessionID: nativeSessionId,
+            todos: [{ content: "All cancelled", status: "cancelled", priority: "low" }],
+          },
+        }),
+      );
+      const nextPlans = (yield* Fiber.join(nextReceived)).flatMap((event) =>
+        event.type === "plan.updated" && event.plan.kind === "todo_list" ? [event.plan] : [],
+      );
+      assert.deepEqual(
+        nextPlans[0]?.steps.map((step) => ({ text: step.text, status: step.status })),
+        [{ text: "Broken", status: "failed" }],
+      );
+      assert.equal(nextPlans[0]?.status, "active");
+      assert.deepEqual(nextPlans[1]?.steps, []);
+      assert.equal(nextPlans[1]?.status, "active");
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 

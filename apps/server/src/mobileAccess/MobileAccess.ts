@@ -253,10 +253,17 @@ const make = Effect.gen(function* () {
           if (input.action === "addFolder") {
             if (!path.isAbsolute(input.path) || /^(?:\\\\|\/\/)/u.test(input.path))
               return yield* view(undefined, "requestFailed");
-            const stat = yield* fs.stat(input.path);
-            if (stat.type !== "Directory") return yield* view(undefined, "requestFailed");
+            const stat = yield* fs.stat(input.path).pipe(Effect.orElseSucceed(() => null));
+            if (stat?.type !== "Directory") return yield* view(undefined, "requestFailed");
             folders.add(path.resolve(input.path));
-          } else folders.delete(input.path);
+          } else {
+            const resolved = path.resolve(input.path);
+            folders.delete(input.path);
+            folders.delete(resolved);
+            for (const folder of folders) {
+              if (path.resolve(folder) === resolved) folders.delete(folder);
+            }
+          }
           yield* save({ ...value, folders: [...folders] });
           return yield* view();
         }

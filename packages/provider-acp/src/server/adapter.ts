@@ -77,6 +77,7 @@ import type * as EffectAcpSchema from "effect-acp/compat";
 import { formatReadToolLabel, formatSearchToolLabel } from "@coop-code/shared/toolActivity";
 import { isWorkspaceImagePreviewPath } from "@coop-code/shared/mediaPreview";
 import * as ProviderHost from "@coop-code/provider-core/server/ProviderHost";
+import { OutputSpeedTracker } from "@coop-code/provider-core/server/OutputSpeedTracker";
 import { makeAcpMcpOverAcpBridge, type AcpMcpOverAcpBridge } from "./mcpOverAcpBridge.ts";
 import { mcpToolPresentation } from "@coop-code/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@coop-code/provider-core/server/McpProviderSessions";
@@ -338,6 +339,7 @@ export function acpPerTurnPromptUsage(
   hasSubagents: boolean,
   terminalStatus: OrchestrationV2ProviderTurn["status"],
   geminiUsage = false,
+  outputDurationMs?: number,
 ): TurnTokenUsage {
   if (usage == null) {
     return { usageScope: "main_agent", usageStatus: "unavailable", hasSubagents };
@@ -360,6 +362,10 @@ export function acpPerTurnPromptUsage(
     inputTokens - (cachedInputTokens ?? 0),
   );
   const reasoningTokens = clampSubset(usage.thoughtTokens, outputTokens);
+  const durationMs =
+    outputDurationMs !== undefined && Number.isFinite(outputDurationMs) && outputDurationMs > 0
+      ? Math.floor(outputDurationMs)
+      : undefined;
   return {
     usageScope: "main_agent",
     usageStatus: terminalStatus === "completed" ? "complete" : "partial",
@@ -369,6 +375,7 @@ export function acpPerTurnPromptUsage(
     ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
     ...(cacheCreationTokens === undefined ? {} : { cacheCreationTokens }),
     ...(reasoningTokens === undefined ? {} : { reasoningTokens }),
+    ...(outputTokens > 0 && durationMs !== undefined ? { outputDurationMs: durationMs } : {}),
   };
 }
 
@@ -944,12 +951,12 @@ function forkFromTurnMetaFor(input: {
 }
 
 function isCompactionMessage(message: ProviderAdapter.ProviderAdapterV2TurnMessage): boolean {
-  return message.text.trim() === "/compact" && message.attachments.length === 0;
+  return message.text.trim().toLowerCase() === "/compact" && message.attachments.length === 0;
 }
 
 /** `/compact`, optionally followed by preservation instructions that some agents accept. */
 function isCompactCommand(message: ProviderAdapter.ProviderAdapterV2TurnMessage): boolean {
-  return /^\/compact(?:\s|$)/.test(message.text.trim()) && message.attachments.length === 0;
+  return /^\/compact(?:\s|$)/i.test(message.text.trim()) && message.attachments.length === 0;
 }
 
 function negotiatedCapabilities(
@@ -1636,7 +1643,12 @@ interface ActiveAcpTurn {
         readonly itemOrdinal: number;
       }
     | undefined;
+  readonly initialContextUsage: ThreadTokenUsageSnapshot | null;
   contextUsage: ThreadTokenUsageSnapshot | null;
+  postCompactionUsage: ThreadTokenUsageSnapshot | null;
+  compactionCompletedInTurn: boolean;
+  turnReceivedUsageUpdate: boolean;
+  completedCompactionId?: string;
   nativeMetadata: OrchestrationV2ProviderThreadNativeMetadata | null;
   readonly tools: Map<string, AcpToolCallState & { readonly backgroundCommandTaskId?: string }>;
   /** Tools the agent failed after Stop; later updates keep them interrupted. */
@@ -1663,7 +1675,7 @@ interface ActiveAcpTurn {
     {
       readonly id: OrchestrationV2PlanArtifact["id"];
       readonly startedAt: DateTime.Utc;
-      /** The turn that first reported the plan; later turns update its rows. */
+      /** The turn that currently owns the plan; cross-run session updates rebind it. */
       readonly origin: {
         readonly runId: ActiveAcpTurn["input"]["runId"];
         readonly rootNodeId: ActiveAcpTurn["input"]["rootNodeId"];
@@ -1694,6 +1706,7 @@ interface ActiveAcpTurn {
   /** Completed when an update after dispatch matches `cancelAfterPromptStarts.isStart`. */
   readonly promptStarted: Deferred.Deferred<void, never>;
   promptUsage: EffectAcpSchema.Usage | undefined;
+  readonly outputSpeed: OutputSpeedTracker;
   backgroundFinalizeGeneration: number;
   /** `replyEndsWithUsageUpdate`: output arrived and its closing `usage_update` has not. */
   replyOpen: boolean;
@@ -2233,6 +2246,22 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const contextUsageBySessionId = yield* Ref.make(
           new Map<string, ThreadTokenUsageSnapshot>(),
         );
+        const compactionBeforeTokensByKey = new Map<string, number>();
+        const pendingCompactionAfterTokensBySessionId = yield* Ref.make(
+          new Map<string, Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>>(),
+        );
+        const settleCompactionUsage = Effect.fn("AcpAdapterV2.settleCompactionUsage")(function* (
+          context: ActiveAcpTurn,
+          usage: ThreadTokenUsageSnapshot | null,
+        ) {
+          context.contextUsage = usage;
+          yield* Ref.update(contextUsageBySessionId, (current) => {
+            const updated = new Map(current);
+            if (usage === null) updated.delete(context.nativeThreadId);
+            else updated.set(context.nativeThreadId, usage);
+            return updated;
+          });
+        });
         const nativeMetadataBySessionId = yield* Ref.make(
           new Map<string, OrchestrationV2ProviderThreadNativeMetadata>(),
         );
@@ -3289,6 +3318,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         });
 
         const closeTextStreams = Effect.fnUntraced(function* (context: ActiveAcpTurn) {
+          context.outputSpeed.endSegment();
           yield* closeTextStream(context, "user");
           yield* closeTextStream(context, "reasoning");
           yield* closeTextStream(context, "assistant");
@@ -4377,6 +4407,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (context.reasoning.current?.sourceMessageId == null)
             yield* closeTextStream(context, "reasoning");
           yield* closeTextStream(context, "user");
+          context.outputSpeed.endSegment();
           const previous = context.tools.get(incoming.toolCallId);
           const merged = mergeToolCallState(previous, incoming);
           const normalized = flavor.normalizeToolCall?.(merged) ?? merged;
@@ -4429,6 +4460,28 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             (toolCall.status === "failed" && context.stoppedToolCallIds.has(toolCall.toolCallId)
               ? "interrupted"
               : undefined);
+          const effectiveToolStatus =
+            stoppedStatus ??
+            (flavor.isCancelledToolCall === undefined
+              ? stoppedToolStatus(context, toolCall)
+              : undefined) ??
+            toolStatus(toolCall.status);
+          if (
+            effectiveToolStatus === "pending" ||
+            effectiveToolStatus === "running" ||
+            effectiveToolStatus === "waiting"
+          ) {
+            context.outputSpeed.completeInferenceStep(yield* Clock.currentTimeMillis);
+          } else if (
+            !context.finalized &&
+            !context.interrupted &&
+            (previousStatus === undefined ||
+              previousStatus === "pending" ||
+              previousStatus === "running" ||
+              previousStatus === "waiting")
+          ) {
+            context.outputSpeed.beginInferenceStep(yield* Clock.currentTimeMillis);
+          }
           if (
             followsAgentWorkState &&
             projectedStatus === undefined &&
@@ -4656,20 +4709,83 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const summary =
               (status === "failed" ? textFromUnknown(toolCall.data.compactionError) : undefined) ||
               textFromUnknown(rawOutput);
-            turnItem = {
+            const beforeKey = `${context.nativeThreadId}\u0000${toolCall.toolCallId}`;
+            const protocolBefore =
+              typeof toolCall.data.compactionBeforeTokens === "number" &&
+              Number.isSafeInteger(toolCall.data.compactionBeforeTokens) &&
+              toolCall.data.compactionBeforeTokens >= 0
+                ? toolCall.data.compactionBeforeTokens
+                : undefined;
+            const protocolAfter =
+              typeof toolCall.data.compactionAfterTokens === "number" &&
+              toolCall.data.compactionAfterTokens >= 0
+                ? toolCall.data.compactionAfterTokens
+                : undefined;
+            const fallbackUsedTokens =
+              context.contextUsage?.usedTokens ??
+              (context.compactionCompletedInTurn
+                ? undefined
+                : context.initialContextUsage?.usedTokens);
+            const beforeTokenCount =
+              protocolBefore ??
+              compactionBeforeTokensByKey.get(beforeKey) ??
+              (fallbackUsedTokens !== undefined &&
+              Number.isSafeInteger(fallbackUsedTokens) &&
+              fallbackUsedTokens >= 0
+                ? fallbackUsedTokens
+                : undefined);
+            if (beforeTokenCount !== undefined) {
+              if (
+                !compactionBeforeTokensByKey.has(beforeKey) &&
+                compactionBeforeTokensByKey.size >= 128
+              ) {
+                const oldest = compactionBeforeTokensByKey.keys().next().value;
+                if (oldest !== undefined) compactionBeforeTokensByKey.delete(oldest);
+              }
+              compactionBeforeTokensByKey.set(beforeKey, beforeTokenCount);
+            }
+            const protocolTrigger =
+              toolCall.data.compactionTrigger === "auto" ||
+              toolCall.data.compactionTrigger === "manual"
+                ? toolCall.data.compactionTrigger
+                : undefined;
+            const trigger =
+              protocolTrigger ?? (isCompactCommand(context.input.message) ? "manual" : "auto");
+            if (status === "completed") {
+              if (
+                context.completedCompactionId !== undefined &&
+                context.completedCompactionId !== toolCall.toolCallId
+              ) {
+                context.postCompactionUsage = null;
+              }
+              context.completedCompactionId = toolCall.toolCallId;
+              context.compactionCompletedInTurn = true;
+              yield* settleCompactionUsage(context, context.postCompactionUsage);
+            }
+            const afterTokenCount =
+              protocolAfter ??
+              (status === "completed" ? context.postCompactionUsage?.usedTokens : undefined);
+            const compactionItem: Extract<
+              OrchestrationV2TurnItem,
+              { readonly type: "compaction" }
+            > = {
               ...base,
               type: "compaction",
               driver,
+              trigger,
               ...(summary === undefined ? {} : { summary }),
-              ...(context.contextUsage?.usedTokens === undefined
-                ? {}
-                : { beforeTokenCount: context.contextUsage.usedTokens }),
+              ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
+              ...(afterTokenCount === undefined ? {} : { afterTokenCount }),
             };
+            turnItem = compactionItem;
             if (status === "completed") {
-              context.contextUsage = null;
-              yield* Ref.update(contextUsageBySessionId, (current) => {
+              yield* Ref.update(pendingCompactionAfterTokensBySessionId, (current) => {
                 const updated = new Map(current);
-                updated.delete(context.nativeThreadId);
+                if (afterTokenCount === undefined) {
+                  updated.set(context.nativeThreadId, compactionItem);
+                } else {
+                  updated.delete(context.nativeThreadId);
+                }
                 return updated;
               });
               // A completion projected at turn end must not swallow the agent's later real one.
@@ -4691,9 +4807,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 ? parsed
                 : null;
             })();
-            const planMergedInput = isPlanManagementToolName(toolName)
-              ? mergePlanInputPayloads(planContentRecord, rawInput, mcpIdentity.input)
-              : null;
+            const planMergedInput =
+              isPlanManagementToolName(toolName) ||
+              (typeof toolCall.data.title === "string" &&
+                isPlanManagementToolName(toolCall.data.title))
+                ? mergePlanInputPayloads(planContentRecord, rawInput, mcpIdentity.input)
+                : null;
             const input =
               (planMergedInput !== null && Object.keys(planMergedInput).length > 0
                 ? planMergedInput
@@ -4910,11 +5029,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     ...(inputVariant === "monitor" ? { monitor: true } : {}),
                   };
                 } else {
+                  const rawToolName =
+                    (typeof toolCall.data.name === "string" && toolCall.data.name.trim().length > 0
+                      ? toolCall.data.name.trim()
+                      : null) ??
+                    (typeof toolCall.data.title === "string" &&
+                    toolCall.data.title.trim().length > 0
+                      ? toolCall.data.title.trim()
+                      : null);
                   const fallbackToolName = toolCall.title ?? toolCall.kind ?? null;
-                  const planFallbackInput = isPlanManagementToolName(
-                    fallbackToolName ??
-                      (typeof toolCall.data.title === "string" ? toolCall.data.title : null),
-                  )
+                  const isPlanTool =
+                    isPlanManagementToolName(rawToolName) ||
+                    isPlanManagementToolName(fallbackToolName);
+                  const resolvedToolName = isPlanTool
+                    ? isPlanManagementToolName(rawToolName)
+                      ? rawToolName
+                      : fallbackToolName
+                    : fallbackToolName;
+                  const planFallbackInput = isPlanTool
                     ? mergePlanInputPayloads(
                         (() => {
                           const parsed = parsePlanRecord(toolCall.data.content);
@@ -4931,7 +5063,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   turnItem = {
                     ...base,
                     type: "dynamic_tool",
-                    toolName: fallbackToolName,
+                    toolName: resolvedToolName,
                     input:
                       (planFallbackInput !== null && Object.keys(planFallbackInput).length > 0
                         ? planFallbackInput
@@ -4984,10 +5116,60 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           });
         });
 
+        const mapAcpPlanStepStatus = (
+          status: unknown,
+        ): OrchestrationV2PlanStep["status"] | null => {
+          const normalized = typeof status === "string" ? status.trim().toLowerCase() : "";
+          if (normalized === "cancelled" || normalized === "canceled" || normalized === "skipped") {
+            return null;
+          }
+          if (normalized === "failed" || normalized === "error" || normalized === "interrupted") {
+            return "failed";
+          }
+          if (normalized === "completed" || normalized === "done" || normalized === "finished") {
+            return "completed";
+          }
+          if (
+            normalized === "inprogress" ||
+            normalized === "in_progress" ||
+            normalized === "in-progress" ||
+            normalized === "running"
+          ) {
+            return "running";
+          }
+          return "pending";
+        };
+
+        const rawAcpPlanEntryStatuses = (
+          sessionUpdate: EffectAcpSchema.SessionUpdate,
+        ): ReadonlyArray<unknown> | undefined => {
+          if (sessionUpdate.sessionUpdate === "plan") {
+            return sessionUpdate.entries.map((entry) => entry.status);
+          }
+          if (
+            sessionUpdate.sessionUpdate === "plan_update" &&
+            sessionUpdate.plan.type === "items" &&
+            "entries" in sessionUpdate.plan &&
+            Array.isArray(sessionUpdate.plan.entries)
+          ) {
+            const entries: ReadonlyArray<unknown> = sessionUpdate.plan.entries;
+            return entries.flatMap((entry) => {
+              const record = unknownRecord(entry);
+              if (record === undefined) return [];
+              const hasText = (["content", "title", "text", "step"] as const).some(
+                (key) => typeof record[key] === "string",
+              );
+              return hasText ? [record.status] : [];
+            });
+          }
+          return undefined;
+        };
+
         const emitPlan = Effect.fnUntraced(function* (
           context: ActiveAcpTurn,
           update: AcpPlanUpdate,
           sessionScoped: boolean,
+          rawStatuses?: ReadonlyArray<unknown>,
         ) {
           yield* closeTextStreams(context);
           let plans = sessionScoped ? plansBySessionId.get(context.nativeThreadId) : context.plans;
@@ -5018,6 +5200,24 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               },
               latest: null,
             };
+          } else if (
+            sessionScoped &&
+            update.kind !== "removed" &&
+            planState.origin.runId !== context.input.runId
+          ) {
+            const nativeItemId = `${context.nativeTurnId}:plan:${encodeURIComponent(update.nativePlanId)}`;
+            planState = {
+              ...planState,
+              startedAt: now,
+              origin: {
+                runId: context.input.runId,
+                rootNodeId: context.input.rootNodeId,
+                providerThreadId: context.input.providerThread.id,
+                providerTurnId: context.providerTurnId,
+                nativeItemId,
+                ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+              },
+            };
           }
           const { origin } = planState;
           const nodeId = providerNodeId(origin.nativeItemId);
@@ -5039,30 +5239,32 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             if (planState.latest === null) return;
             plan = { ...planState.latest, status: "superseded" };
           } else if (update.kind === "items") {
-            // A cancelled entry is not outstanding work, and plan steps have no
-            // cancelled status, so drop it rather than show it as pending.
+            // Drop cancelled/skipped entries since plan steps have no such status.
+            const alignedRawStatuses =
+              rawStatuses?.length === update.plan.length ? rawStatuses : undefined;
             const steps: ReadonlyArray<OrchestrationV2PlanStep> = update.plan.flatMap(
-              (step, index) =>
-                step.status === "cancelled"
+              (step, index) => {
+                const mappedStatus = mapAcpPlanStepStatus(
+                  alignedRawStatuses?.[index] ?? step.status,
+                );
+                return mappedStatus === null
                   ? []
                   : [
                       {
                         id: `acp-step-${index + 1}`,
                         text: nonEmptyText(step.step, `Step ${index + 1}`),
-                        status:
-                          step.status === "inProgress"
-                            ? "running"
-                            : step.status === "completed"
-                              ? "completed"
-                              : "pending",
+                        status: mappedStatus,
                       },
-                    ],
+                    ];
+              },
             );
-            const completed = steps.every((step) => step.status === "completed");
+            const completed =
+              steps.length > 0 && steps.every((step) => step.status === "completed");
             const nextStatus = completed ? "completed" : "active";
             const nextExplanation = update.explanation ?? undefined;
             if (
               planState.latest?.kind === "todo_list" &&
+              planState.latest.runId === origin.runId &&
               planState.latest.status === nextStatus &&
               planState.latest.explanation === nextExplanation &&
               planState.latest.steps.length === steps.length &&
@@ -5727,7 +5929,42 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 new Map(current).set(notification.sessionId, stateEvent.usage),
               );
               if (context?.nativeThreadId === notification.sessionId) {
+                context.outputSpeed.endSegment();
+                context.turnReceivedUsageUpdate = true;
                 context.contextUsage = stateEvent.usage;
+                if (context.compactionCompletedInTurn) {
+                  context.postCompactionUsage = stateEvent.usage;
+                }
+              }
+              const pendingCompaction = yield* Ref.modify(
+                pendingCompactionAfterTokensBySessionId,
+                (current) => {
+                  const found = current.get(notification.sessionId);
+                  if (found === undefined) return [undefined, current] as const;
+                  const updated = new Map(current);
+                  updated.delete(notification.sessionId);
+                  return [found, updated] as const;
+                },
+              );
+              if (
+                pendingCompaction !== undefined &&
+                stateEvent.usage.usedTokens >= 0 &&
+                (context?.nativeThreadId === notification.sessionId
+                  ? pendingCompaction.providerTurnId === context.providerTurnId &&
+                    context.compactionCompletedInTurn
+                  : pendingCompaction.beforeTokenCount !== undefined &&
+                    stateEvent.usage.usedTokens < pendingCompaction.beforeTokenCount)
+              ) {
+                const patchedAt = yield* DateTime.now;
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver,
+                  turnItem: {
+                    ...pendingCompaction,
+                    afterTokenCount: stateEvent.usage.usedTokens,
+                    updatedAt: patchedAt,
+                  },
+                });
               }
             } else {
               const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
@@ -5749,9 +5986,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               const providerThread: OrchestrationV2ProviderThread = {
                 ...knownProviderThread,
                 contextUsage:
-                  (yield* Ref.get(contextUsageBySessionId)).get(notification.sessionId) ??
-                  knownProviderThread.contextUsage ??
-                  null,
+                  context?.nativeThreadId === notification.sessionId
+                    ? context.contextUsage
+                    : ((yield* Ref.get(contextUsageBySessionId)).get(notification.sessionId) ??
+                      knownProviderThread.contextUsage ??
+                      null),
                 nativeMetadata:
                   (yield* Ref.get(nativeMetadataBySessionId)).get(notification.sessionId) ??
                   knownProviderThread.nativeMetadata ??
@@ -6127,6 +6366,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             case "agent_message_chunk": {
               const text = acpContentBlockDisplayText(update.content);
               if (text !== undefined) {
+                if (text.length > 0) {
+                  context.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+                }
                 const startsNewAssistantSegment = context.assistant.current === null;
                 if (context.pendingInjectedReport.size > 0) {
                   const reportedTaskIds = [...context.pendingInjectedReport];
@@ -6146,6 +6388,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             case "agent_thought_chunk": {
               const text = acpContentBlockDisplayText(update.content);
               if (text !== undefined) {
+                if (text.length > 0) {
+                  context.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+                }
                 yield* appendText(context, "reasoning", text, update.messageId);
               }
               break;
@@ -6296,7 +6541,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 if (event._tag === "ToolCallUpdated") {
                   yield* emitTool(context, event.toolCall, undefined, event.rawPayload);
                 } else if (event._tag === "PlanUpdated") {
-                  yield* emitPlan(context, event.payload, update.sessionUpdate !== "plan");
+                  yield* emitPlan(
+                    context,
+                    event.payload,
+                    update.sessionUpdate !== "plan",
+                    rawAcpPlanEntryStatuses(update),
+                  );
                 } else if (event._tag === "NoticeReceived") {
                   yield* emitNotice(context, event);
                 } else if (event._tag === "UnknownUpdate") {
@@ -8482,6 +8732,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           context: ActiveAcpTurn,
           status: OrchestrationV2ProviderTurn["status"],
           completedAt: DateTime.Utc | null,
+          nowMs?: number,
         ): OrchestrationV2ProviderTurn => ({
           id: context.providerTurnId,
           providerThreadId: context.input.providerThread.id,
@@ -8497,16 +8748,23 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           completedAt,
           ...(status === "running" || status === "pending"
             ? {}
-            : {
+            : (() => {
+                context.outputSpeed.endSegment();
                 // The prompt tap only captures usage for flavors that declared
                 // per-turn counters, so undeclared agents stay unavailable here.
-                turnTokenUsage: acpPerTurnPromptUsage(
-                  context.promptUsage,
-                  context.subagents.size > 0,
-                  status,
-                  flavor.geminiPromptUsage,
-                ),
-              }),
+                return {
+                  turnTokenUsage: acpPerTurnPromptUsage(
+                    context.promptUsage,
+                    context.subagents.size > 0,
+                    status,
+                    flavor.geminiPromptUsage,
+                    context.outputSpeed.effectiveDurationMs(
+                      nowMs ??
+                        (completedAt === null ? undefined : DateTime.toEpochMillis(completedAt)),
+                    ),
+                  ),
+                };
+              })()),
         });
 
         const terminalizeOpenRunOwnedItems = Effect.fnUntraced(function* (
@@ -8657,37 +8915,62 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             settledStatus === "completed" &&
             !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
           ) {
-            context.contextUsage = null;
-            yield* Ref.update(contextUsageBySessionId, (current) => {
-              const updated = new Map(current);
-              updated.delete(context.nativeThreadId);
-              return updated;
-            });
+            const initialUsed = context.initialContextUsage?.usedTokens;
+            const beforeTokenCount =
+              initialUsed !== undefined && Number.isSafeInteger(initialUsed) && initialUsed >= 0
+                ? initialUsed
+                : undefined;
+            const validUsage =
+              context.postCompactionUsage ??
+              (context.turnReceivedUsageUpdate &&
+              context.contextUsage !== null &&
+              (context.initialContextUsage === null ||
+                context.contextUsage.usedTokens < context.initialContextUsage.usedTokens)
+                ? context.contextUsage
+                : null);
+            yield* settleCompactionUsage(context, validUsage);
             const nativeItemId = `${context.nativeTurnId}:compaction`;
+            const compactionItem: Extract<
+              OrchestrationV2TurnItem,
+              { readonly type: "compaction" }
+            > = {
+              id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+              threadId: context.input.threadId,
+              runId: context.input.runId,
+              nodeId: context.input.rootNodeId,
+              providerThreadId: context.input.providerThread.id,
+              providerTurnId: context.providerTurnId,
+              nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
+              parentItemId: null,
+              ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+              type: "compaction",
+              driver,
+              trigger: "manual",
+              status: "completed",
+              title: "Context compacted",
+              ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
+              ...(validUsage === null ? {} : { afterTokenCount: validUsage.usedTokens }),
+              startedAt: context.startedAt,
+              completedAt: now,
+              updatedAt: now,
+            };
+            if (validUsage === null && beforeTokenCount !== undefined && beforeTokenCount > 0) {
+              yield* Ref.update(pendingCompactionAfterTokensBySessionId, (current) =>
+                new Map(current).set(context.nativeThreadId, compactionItem),
+              );
+            }
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver,
-              turnItem: {
-                id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
-                threadId: context.input.threadId,
-                runId: context.input.runId,
-                nodeId: context.input.rootNodeId,
-                providerThreadId: context.input.providerThread.id,
-                providerTurnId: context.providerTurnId,
-                nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
-                parentItemId: null,
-                ordinal: yield* resolveItemOrdinal(context, nativeItemId),
-                type: "compaction",
-                driver,
-                status: "completed",
-                title: "Context compacted",
-                startedAt: context.startedAt,
-                completedAt: now,
-                updatedAt: now,
-              },
+              turnItem: compactionItem,
             });
           }
-          const turn = providerTurnPayload(context, settledStatus, now);
+          const turn = providerTurnPayload(
+            context,
+            settledStatus,
+            now,
+            yield* Clock.currentTimeMillis,
+          );
           yield* Ref.update(providerTurns, (current) => {
             const updated = new Map(current);
             updated.set(String(turn.id), turn);
@@ -9435,6 +9718,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 new Map(current).set(requestedSessionId, initialNativeMetadata),
               );
             }
+            const initialContextUsage =
+              rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null;
             const context: ActiveAcpTurn = {
               input: turnInput,
               providerTurnId,
@@ -9450,7 +9735,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               user: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
               assistant: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
               reasoning: { current: null, nextSegment: 0, closedNamedSegments: new Map() },
-              contextUsage: rememberedContextUsage ?? turnInput.providerThread.contextUsage ?? null,
+              initialContextUsage,
+              contextUsage: initialContextUsage,
+              postCompactionUsage: null,
+              compactionCompletedInTurn: false,
+              turnReceivedUsageUpdate: false,
               nativeMetadata: initialNativeMetadata,
               tools: new Map(),
               stoppedToolCallIds: new Set(),
@@ -9479,6 +9768,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               promptSentAt: null,
               promptStarted,
               promptUsage: undefined,
+              outputSpeed: new OutputSpeedTracker(),
               backgroundFinalizeGeneration: 0,
               replyOpen: false,
               nativePromptId: undefined,
@@ -9641,6 +9931,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               released: context.foregroundIdle,
             };
             context.promptSentAt = yield* Clock.currentTimeMillis;
+            context.outputSpeed.beginInferenceStep(context.promptSentAt);
             if (promptInactivityTimeoutMillis !== undefined) {
               context.inactivityWatchdog = yield* watchPromptInactivity(
                 context,
@@ -9751,6 +10042,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   context.promptSettledStatus = null;
                   context.backgroundFinalizeGeneration += 1;
                   context.promptSentAt = yield* Clock.currentTimeMillis;
+                  context.outputSpeed.beginInferenceStep(context.promptSentAt);
                   context.lastProgressAt = context.promptSentAt;
                   const watchdog = context.inactivityWatchdog;
                   context.inactivityWatchdog = undefined;

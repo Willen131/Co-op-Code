@@ -179,4 +179,44 @@ describe("customModelEditor.logic", () => {
     ).toBe('Option 1: choice "a" is used twice.');
     expect(validateDraft(draft({ descriptors: [select("effort", [{ id: "a" }])] }))).toBeNull();
   });
+
+  it("validates, round-trips, and clears custom context window and auto-compact overrides", () => {
+    expect(validateDraft(draft({ maxContextTokensInput: "0" }))).toBe(
+      "Context limit must be a positive integer.",
+    );
+    expect(validateDraft(draft({ autoCompactThresholdInput: "-5" }))).toBe(
+      "Auto-compact threshold must be a positive integer.",
+    );
+    expect(
+      validateDraft(
+        draft({ maxContextTokensInput: "200,000", autoCompactThresholdInput: "200,000" }),
+      ),
+    ).toBe("Auto-compact threshold must be smaller than the context limit.");
+    expect(
+      validateDraft(
+        draft({ maxContextTokensInput: "1_000_000", autoCompactThresholdInput: "512_000" }),
+      ),
+    ).toBeNull();
+
+    const saved = definitionFromDraft(
+      draft({ maxContextTokensInput: "1,000,000", autoCompactThresholdInput: "512,000" }),
+    );
+    expect(saved.maxContextTokens).toBe(1_000_000);
+    expect(saved.autoCompactThreshold).toBe(512_000);
+
+    const reopened = draftFromDefinition(saved);
+    expect(reopened.maxContextTokensInput).toBe("1000000");
+    expect(reopened.autoCompactThresholdInput).toBe("512000");
+
+    const cleared = definitionFromDraft({
+      ...reopened,
+      maxContextTokensInput: "",
+      autoCompactThresholdInput: "  ",
+    });
+    expect(cleared).toEqual({
+      slug: "my-model",
+      name: "my-model",
+      capabilities: null,
+    });
+  });
 });

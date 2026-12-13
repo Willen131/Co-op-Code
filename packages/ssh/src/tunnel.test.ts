@@ -97,7 +97,12 @@ function commandArgs(command: ChildProcess.Command): ReadonlyArray<string> {
   return command._tag === "StandardCommand" ? command.args.map(String) : [];
 }
 
-const ARCHIVE = { archiveVersion: "1.2.3-preview.20260911.4" } as const;
+const windowsHost = HostProcess.Platform.defaultValue() === "win32";
+
+const ARCHIVE = {
+  archiveVersion: "1.2.3-preview.20260911.4",
+  releaseBaseUrl: "https://github.com/example/coop/releases/download",
+} as const;
 
 // Emulates `coop-code serve`: it takes the home owner lock at startup, then binds
 // once a second server has tried the same home (or after 2s), so a concurrent
@@ -172,39 +177,106 @@ const localRemoteShellLayer = (home: string) =>
   );
 
 describe("ssh tunnel scripts", () => {
-  it.live("distinguishes an incompatible remote Node from a missing executable", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const home = yield* fs.makeTempDirectoryScoped({ prefix: "coop-ssh-node-" });
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      for (const missing of [false, true]) {
-        const nodeFixture = missing
-          ? "command() { return 1; }; "
-          : 'node() { cat >/dev/null; printf "Remote node 18.20.8 does not satisfy required range >=999.0.0.\\n" >&2; return 1; }; ';
+  it.live.skipIf(windowsHost)(
+    "distinguishes an incompatible remote Node from a missing executable",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "coop-ssh-node-" });
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        for (const missing of [false, true]) {
+          const nodeFixture = missing
+            ? "command() { return 1; }; "
+            : 'node() { cat >/dev/null; printf "Remote node 18.20.8 does not satisfy required range >=999.0.0.\\n" >&2; return 1; }; ';
+          const remoteShell = ChildProcessSpawner.make((command) => {
+            if (command._tag !== "StandardCommand") return spawner.spawn(command);
+            return spawner.spawn(
+              ChildProcess.make(
+                "sh",
+                ["-c", `${nodeFixture}eval "$(cat)"`, "sh", ...commandArgs(command).slice(-1)],
+                {
+                  ...command.options,
+                  env: {
+                    ...command.options.env,
+                    HOME: home,
+                    NVM_DIR: NodePath.join(home, ".nvm"),
+                    FNM_DIR: NodePath.join(home, ".fnm"),
+                    VOLTA_HOME: NodePath.join(home, ".volta"),
+                  },
+                },
+              ),
+            );
+          });
+          const result = yield* SshTunnel.launchOrReuseRemoteServer(
+            { alias: "devbox", hostname: "devbox", username: null, port: null },
+            undefined,
+            { nodeScriptPath: "/unused/server.ts", nodeEngineRange: ">=999.0.0" },
+          ).pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, remoteShell),
+            Effect.result,
+          );
+          assert.isTrue(Result.isFailure(result));
+          if (!Result.isFailure(result)) return;
+          assert.isTrue(isSshCommandError(result.failure));
+          if (!isSshCommandError(result.failure)) return;
+          assert.equal(result.failure.exitCode, 1);
+          assert.equal(result.failure.stderr.includes("missing node on PATH"), missing);
+          assert.equal(
+            result.failure.stderr.includes("does not satisfy required range >=999.0.0"),
+            !missing,
+          );
+        }
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.live.skipIf(windowsHost)(
+    "reports only the failed launch's own output, not an earlier launch's log",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const home = yield* fs.makeTempDirectoryScoped({ prefix: "coop-ssh-launch-log-" });
+        const target = { alias: "devbox", hostname: "devbox", username: null, port: null };
+        const stateDir = NodePath.join(
+          home,
+          ".coop-code",
+          "ssh-launch",
+          yield* remoteStateKey(target),
+        );
+        const bin = NodePath.join(home, "bin");
+        yield* fs.makeDirectory(stateDir, { recursive: true });
+        yield* fs.makeDirectory(bin);
+        yield* fs.writeFileString(NodePath.join(stateDir, "server.log"), "EARLIER_LAUNCH\n");
+        // The new server exits without output. Readiness then fails after a process from the
+        // earlier launch writes through the log descriptor it still holds (fd 3).
+        yield* fs.writeFileString(
+          NodePath.join(bin, "node"),
+          '#!/bin/sh\n[ "$1" = - ] || exit 0\ncat >/dev/null\ncase "$2" in\n  */port) echo 37731 ;;\n  37731) { printf "EARLIER_PROCESS\\n" >&3; } 2>/dev/null; exit 1 ;;\n  *) exit 1 ;;\nesac\n',
+          { mode: 0o755 },
+        );
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const remoteShell = ChildProcessSpawner.make((command) => {
           if (command._tag !== "StandardCommand") return spawner.spawn(command);
           return spawner.spawn(
             ChildProcess.make(
               "sh",
-              ["-c", `${nodeFixture}eval "$(cat)"`, "sh", ...commandArgs(command).slice(-1)],
+              [
+                "-c",
+                'exec 3>>"$1/server.log"; exec sh -s -- "$2"',
+                "sh",
+                stateDir,
+                launchStateKey(command) ?? "",
+              ],
               {
                 ...command.options,
-                env: {
-                  ...command.options.env,
-                  HOME: home,
-                  NVM_DIR: NodePath.join(home, ".nvm"),
-                  FNM_DIR: NodePath.join(home, ".fnm"),
-                  VOLTA_HOME: NodePath.join(home, ".volta"),
-                },
+                env: { HOME: home, PATH: `${bin}:${process.env.PATH ?? ""}` },
+                extendEnv: false,
               },
             ),
           );
         });
-        const result = yield* SshTunnel.launchOrReuseRemoteServer(
-          { alias: "devbox", hostname: "devbox", username: null, port: null },
-          undefined,
-          { nodeScriptPath: "/unused/server.ts", nodeEngineRange: ">=999.0.0" },
-        ).pipe(
+        const result = yield* SshTunnel.launchOrReuseRemoteServer(target, undefined, {
+          nodeScriptPath: "/unused/server.ts",
+        }).pipe(
           Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, remoteShell),
           Effect.result,
         );
@@ -212,73 +284,10 @@ describe("ssh tunnel scripts", () => {
         if (!Result.isFailure(result)) return;
         assert.isTrue(isSshCommandError(result.failure));
         if (!isSshCommandError(result.failure)) return;
-        assert.equal(result.failure.exitCode, 1);
-        assert.equal(result.failure.stderr.includes("missing node on PATH"), missing);
-        assert.equal(
-          result.failure.stderr.includes("does not satisfy required range >=999.0.0"),
-          !missing,
-        );
-      }
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
-  );
-
-  it.live("reports only the failed launch's own output, not an earlier launch's log", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const home = yield* fs.makeTempDirectoryScoped({ prefix: "coop-ssh-launch-log-" });
-      const target = { alias: "devbox", hostname: "devbox", username: null, port: null };
-      const stateDir = NodePath.join(
-        home,
-        ".coop-code",
-        "ssh-launch",
-        yield* remoteStateKey(target),
-      );
-      const bin = NodePath.join(home, "bin");
-      yield* fs.makeDirectory(stateDir, { recursive: true });
-      yield* fs.makeDirectory(bin);
-      yield* fs.writeFileString(NodePath.join(stateDir, "server.log"), "EARLIER_LAUNCH\n");
-      // The new server exits without output. Readiness then fails after a process from the
-      // earlier launch writes through the log descriptor it still holds (fd 3).
-      yield* fs.writeFileString(
-        NodePath.join(bin, "node"),
-        '#!/bin/sh\n[ "$1" = - ] || exit 0\ncat >/dev/null\ncase "$2" in\n  */port) echo 37731 ;;\n  37731) { printf "EARLIER_PROCESS\\n" >&3; } 2>/dev/null; exit 1 ;;\n  *) exit 1 ;;\nesac\n',
-        { mode: 0o755 },
-      );
-      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-      const remoteShell = ChildProcessSpawner.make((command) => {
-        if (command._tag !== "StandardCommand") return spawner.spawn(command);
-        return spawner.spawn(
-          ChildProcess.make(
-            "sh",
-            [
-              "-c",
-              'exec 3>>"$1/server.log"; exec sh -s -- "$2"',
-              "sh",
-              stateDir,
-              launchStateKey(command) ?? "",
-            ],
-            {
-              ...command.options,
-              env: { HOME: home, PATH: `${bin}:${process.env.PATH ?? ""}` },
-              extendEnv: false,
-            },
-          ),
-        );
-      });
-      const result = yield* SshTunnel.launchOrReuseRemoteServer(target, undefined, {
-        nodeScriptPath: "/unused/server.ts",
-      }).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, remoteShell),
-        Effect.result,
-      );
-      assert.isTrue(Result.isFailure(result));
-      if (!Result.isFailure(result)) return;
-      assert.isTrue(isSshCommandError(result.failure));
-      if (!isSshCommandError(result.failure)) return;
-      assert.include(result.failure.stderr, "It wrote nothing to");
-      assert.notInclude(result.failure.stderr, "EARLIER_LAUNCH");
-      assert.notInclude(result.failure.stderr, "EARLIER_PROCESS");
-    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+        assert.include(result.failure.stderr, "It wrote nothing to");
+        assert.notInclude(result.failure.stderr, "EARLIER_LAUNCH");
+        assert.notInclude(result.failure.stderr, "EARLIER_PROCESS");
+      }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it("rejects archive versions that are not a single exact version segment", () => {
@@ -303,7 +312,7 @@ describe("ssh tunnel scripts", () => {
     );
   });
 
-  it.each([
+  it.skipIf(windowsHost).each([
     { host: "Darwin x86_64", system: "Darwin", machine: "x86_64", downloads: false },
     { host: "Darwin arm64", system: "Darwin", machine: "arm64", downloads: true },
   ])(
@@ -346,7 +355,7 @@ describe("ssh tunnel scripts", () => {
     },
   );
 
-  it.each([
+  it.skipIf(windowsHost).each([
     { installed: ARCHIVE.archiveVersion, status: 0, reuses: true },
     { installed: ARCHIVE.archiveVersion, status: 1, reuses: false },
     { installed: "9.9.9", status: 0, reuses: false },
@@ -390,74 +399,78 @@ describe("ssh tunnel scripts", () => {
 
   // sha256sum and shasum escape a newline in a file name they print, so the home path has one.
   const checksumTools =
+    !windowsHost &&
     NodeChildProcess.spawnSync("sh", ["-c", 'command -v "$1"', "sh", "shasum"]).status === 0
       ? ["sha256sum", "shasum"]
       : ["sha256sum"];
-  it.each(checksumTools)("names missing gzip after verifying with %s", (checksum) => {
-    const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "coop-ssh-runner-"));
-    try {
-      const bin = NodePath.join(root, "bin");
-      const release = NodePath.join(root, "release");
-      const home = NodePath.join(root, "home\ncache");
-      const archive = `coop-code-${ARCHIVE.archiveVersion}-linux-x64.tar.gz`;
-      NodeFS.mkdirSync(bin);
-      NodeFS.mkdirSync(home);
-      NodeFS.mkdirSync(NodePath.join(release, "coop-code"), { recursive: true });
-      NodeFS.writeFileSync(
-        NodePath.join(release, "coop-code", "coop-code"),
-        "#!/bin/sh\necho ok\n",
-        {
-          mode: 0o755,
-        },
-      );
-      NodeChildProcess.execFileSync("tar", ["-czf", archive, "coop-code"], { cwd: release });
-      NodeChildProcess.execFileSync("sh", ["-c", `sha256sum ${archive} > SHA256SUMS`], {
-        cwd: release,
-      });
-      for (const tool of [
-        "sh",
-        "mkdir",
-        "mktemp",
-        "cat",
-        "rm",
-        "grep",
-        "cut",
-        checksum,
-        "tar",
-        "mv",
-      ]) {
-        NodeFS.symlinkSync(
-          NodeChildProcess.execFileSync("sh", ["-c", `command -v ${tool}`], {
-            encoding: "utf8",
-          }).trim(),
-          NodePath.join(bin, tool),
+  it.skipIf(windowsHost).each(checksumTools)(
+    "names missing gzip after verifying with %s",
+    (checksum) => {
+      const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "coop-ssh-runner-"));
+      try {
+        const bin = NodePath.join(root, "bin");
+        const release = NodePath.join(root, "release");
+        const home = NodePath.join(root, "home\ncache");
+        const archive = `coop-code-${ARCHIVE.archiveVersion}-linux-x64.tar.gz`;
+        NodeFS.mkdirSync(bin);
+        NodeFS.mkdirSync(home);
+        NodeFS.mkdirSync(NodePath.join(release, "coop-code"), { recursive: true });
+        NodeFS.writeFileSync(
+          NodePath.join(release, "coop-code", "coop-code"),
+          "#!/bin/sh\necho ok\n",
+          {
+            mode: 0o755,
+          },
         );
+        NodeChildProcess.execFileSync("tar", ["-czf", archive, "coop-code"], { cwd: release });
+        NodeChildProcess.execFileSync("sh", ["-c", `sha256sum ${archive} > SHA256SUMS`], {
+          cwd: release,
+        });
+        for (const tool of [
+          "sh",
+          "mkdir",
+          "mktemp",
+          "cat",
+          "rm",
+          "grep",
+          "cut",
+          checksum,
+          "tar",
+          "mv",
+        ]) {
+          NodeFS.symlinkSync(
+            NodeChildProcess.execFileSync("sh", ["-c", `command -v ${tool}`], {
+              encoding: "utf8",
+            }).trim(),
+            NodePath.join(bin, tool),
+          );
+        }
+        NodeFS.writeFileSync(
+          NodePath.join(bin, "uname"),
+          '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n',
+          { mode: 0o755 },
+        );
+        NodeFS.writeFileSync(
+          NodePath.join(bin, "curl"),
+          `#!/bin/sh\nfor last; do :; done\nfor a; do case "$a" in http*) src="${release}/\${a##*/}" ;; esac; done\nexec cat "$src" > "$last"\n`,
+          { mode: 0o755 },
+        );
+        const runner = NodePath.join(root, "run-coop.sh");
+        NodeFS.writeFileSync(runner, SshTunnel.buildRemoteCoopRunnerScript(ARCHIVE));
+        const result = NodeChildProcess.spawnSync(NodePath.join(bin, "sh"), [runner, "--version"], {
+          encoding: "utf8",
+          env: { HOME: home, PATH: bin },
+        });
+        assert.notEqual(result.status, 0);
+        assert.match(result.stderr, /(missing|needs) gzip/);
+        assert.notInclude(result.stderr, "Cannot exec");
+      } finally {
+        NodeFS.rmSync(root, { recursive: true, force: true });
       }
-      NodeFS.writeFileSync(
-        NodePath.join(bin, "uname"),
-        '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n',
-        { mode: 0o755 },
-      );
-      NodeFS.writeFileSync(
-        NodePath.join(bin, "curl"),
-        `#!/bin/sh\nfor last; do :; done\nfor a; do case "$a" in http*) src="${release}/\${a##*/}" ;; esac; done\nexec cat "$src" > "$last"\n`,
-        { mode: 0o755 },
-      );
-      const runner = NodePath.join(root, "run-coop.sh");
-      NodeFS.writeFileSync(runner, SshTunnel.buildRemoteCoopRunnerScript(ARCHIVE));
-      const result = NodeChildProcess.spawnSync(NodePath.join(bin, "sh"), [runner, "--version"], {
-        encoding: "utf8",
-        env: { HOME: home, PATH: bin },
-      });
-      assert.notEqual(result.status, 0);
-      assert.match(result.stderr, /(missing|needs) gzip/);
-      assert.notInclude(result.stderr, "Cannot exec");
-    } finally {
-      NodeFS.rmSync(root, { recursive: true, force: true });
-    }
-  });
+    },
+  );
 
-  it("names missing tar before downloading the release archive", () => {
+  it.skipIf(windowsHost)("names missing tar before downloading the release archive", () => {
     const root = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "coop-ssh-runner-"));
     try {
       const bin = NodePath.join(root, "bin");
@@ -518,7 +531,7 @@ describe("ssh tunnel scripts", () => {
     }).pipe(Effect.provide(layerProcess));
   });
 
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  it.effect.skipIf(windowsHost)(
     "loads login settings without changing the POSIX bootstrap or its state key",
     () =>
       Effect.gen(function* () {
@@ -1275,79 +1288,81 @@ describe("ssh tunnel scripts", () => {
     }),
   );
 
-  it.live("concurrent launches on one remote home record the server that owns it", () =>
-    // The second row's server never publishes server-runtime.json.
-    Effect.forEach([1_500, null, "wrapper"] as const, (variant) =>
-      Effect.gen(function* () {
-        const publishDelayMs = variant === "wrapper" ? 0 : variant;
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const home = yield* fs.makeTempDirectoryScoped({ prefix: "coop-ssh-launch-" });
-        const serversFile = path.join(home, "servers");
-        yield* Effect.addFinalizer(() =>
-          fs.readFileString(serversFile).pipe(
-            Effect.map((pids) => {
-              for (const pid of pids.split("\n").filter(Boolean)) {
-                try {
-                  process.kill(Number(pid), "SIGKILL");
-                } catch {}
-              }
-            }),
-            Effect.ignore,
-          ),
-        );
-        const serverScript = path.join(home, "fake-coop.cjs");
-        yield* fs.writeFileString(serverScript, fakeCoopServe(publishDelayMs));
-        const wrapperScript = path.join(home, "wrapper.cjs");
-        yield* fs.writeFileString(
-          wrapperScript,
-          `const child = require("node:child_process").spawn(process.execPath, [${JSON.stringify(serverScript)}, ...process.argv.slice(2)], { stdio: "inherit" });
+  it.live.skipIf(windowsHost)(
+    "concurrent launches on one remote home record the server that owns it",
+    () =>
+      // The second row's server never publishes server-runtime.json.
+      Effect.forEach([1_500, null, "wrapper"] as const, (variant) =>
+        Effect.gen(function* () {
+          const publishDelayMs = variant === "wrapper" ? 0 : variant;
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const home = yield* fs.makeTempDirectoryScoped({ prefix: "coop-ssh-launch-" });
+          const serversFile = path.join(home, "servers");
+          yield* Effect.addFinalizer(() =>
+            fs.readFileString(serversFile).pipe(
+              Effect.map((pids) => {
+                for (const pid of pids.split("\n").filter(Boolean)) {
+                  try {
+                    process.kill(Number(pid), "SIGKILL");
+                  } catch {}
+                }
+              }),
+              Effect.ignore,
+            ),
+          );
+          const serverScript = path.join(home, "fake-coop.cjs");
+          yield* fs.writeFileString(serverScript, fakeCoopServe(publishDelayMs));
+          const wrapperScript = path.join(home, "wrapper.cjs");
+          yield* fs.writeFileString(
+            wrapperScript,
+            `const child = require("node:child_process").spawn(process.execPath, [${JSON.stringify(serverScript)}, ...process.argv.slice(2)], { stdio: "inherit" });
 child.on("exit", (code) => process.exit(code ?? 1));`,
-        );
-        // A launch that died holding the lock must not block or double-admit later ones.
-        const launchLock = path.join(home, ".coop-code", "ssh-launch", ".launch.lock");
-        yield* fs.makeDirectory(path.dirname(launchLock), { recursive: true });
-        yield* fs.writeFileString(launchLock, "999999999\n");
-        const targets = [
-          { alias: "devbox", hostname: "devbox", username: null, port: null },
-          { alias: "devbox-tailnet", hostname: "devbox-tailnet", username: null, port: null },
-        ];
-
-        const launches = yield* Effect.forEach(
-          targets,
-          (target) =>
-            SshTunnel.launchOrReuseRemoteServer(target, undefined, {
-              nodeScriptPath: variant === "wrapper" ? wrapperScript : serverScript,
-            }),
-          { concurrency: "unbounded" },
-        ).pipe(Effect.provide(localRemoteShellLayer(home)));
-
-        const ownerPid = Number(
-          yield* fs.readFileString(path.join(home, ".coop-code", "userdata", "server.lock")),
-        );
-        assert.sameMembers(
-          launches.map((launch) => launch.remoteServerKind),
-          ["managed", "external"],
-        );
-        assert.equal(launches[0]!.remotePort, launches[1]!.remotePort);
-        assert.deepEqual((yield* fs.readFileString(serversFile)).trim().split("\n"), [
-          String(ownerPid),
-        ]);
-        for (const [index, launch] of launches.entries()) {
-          if (launch.remoteServerKind !== "managed") continue;
-          const stateKey = yield* remoteStateKey(targets[index]!);
-          const recordedPid = yield* fs.readFileString(
-            path.join(home, ".coop-code", "ssh-launch", stateKey, "pid"),
           );
-          assert.equal(
-            Number(recordedPid.trim()),
-            ownerPid,
-            `${targets[index]!.alias} reported a managed server, but its recorded PID is not the server that owns the remote home`,
+          // A launch that died holding the lock must not block or double-admit later ones.
+          const launchLock = path.join(home, ".coop-code", "ssh-launch", ".launch.lock");
+          yield* fs.makeDirectory(path.dirname(launchLock), { recursive: true });
+          yield* fs.writeFileString(launchLock, "999999999\n");
+          const targets = [
+            { alias: "devbox", hostname: "devbox", username: null, port: null },
+            { alias: "devbox-tailnet", hostname: "devbox-tailnet", username: null, port: null },
+          ];
+
+          const launches = yield* Effect.forEach(
+            targets,
+            (target) =>
+              SshTunnel.launchOrReuseRemoteServer(target, undefined, {
+                nodeScriptPath: variant === "wrapper" ? wrapperScript : serverScript,
+              }),
+            { concurrency: "unbounded" },
+          ).pipe(Effect.provide(localRemoteShellLayer(home)));
+
+          const ownerPid = Number(
+            yield* fs.readFileString(path.join(home, ".coop-code", "userdata", "server.lock")),
           );
-        }
-        assert.isFalse(yield* fs.exists(launchLock));
-      }).pipe(Effect.scoped),
-    ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+          assert.sameMembers(
+            launches.map((launch) => launch.remoteServerKind),
+            ["managed", "external"],
+          );
+          assert.equal(launches[0]!.remotePort, launches[1]!.remotePort);
+          assert.deepEqual((yield* fs.readFileString(serversFile)).trim().split("\n"), [
+            String(ownerPid),
+          ]);
+          for (const [index, launch] of launches.entries()) {
+            if (launch.remoteServerKind !== "managed") continue;
+            const stateKey = yield* remoteStateKey(targets[index]!);
+            const recordedPid = yield* fs.readFileString(
+              path.join(home, ".coop-code", "ssh-launch", stateKey, "pid"),
+            );
+            assert.equal(
+              Number(recordedPid.trim()),
+              ownerPid,
+              `${targets[index]!.alias} reported a managed server, but its recorded PID is not the server that owns the remote home`,
+            );
+          }
+          assert.isFalse(yield* fs.exists(launchLock));
+        }).pipe(Effect.scoped),
+      ).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 });
 
@@ -1596,7 +1611,6 @@ server.listen(Number(flag("--port") ?? 0), "127.0.0.1", () => {
 // a temporary HOME. Each archive version gets a pre-installed fake runtime
 // whose server writes the default runtime file the way `coop-code serve` does.
 describe("archive launch script", () => {
-  const windowsHost = HostProcess.Platform.defaultValue() === "win32";
   const FAKE_COOP = `const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
@@ -1812,7 +1826,7 @@ const canBind = (port) =>
   );
 });
 
-describe("SSH launch during desktop update", () => {
+describe.skipIf(windowsHost)("SSH launch during desktop update", () => {
   it.effect.each(["managed", "external"] as const)(
     "reuses recorded %s server without runtime metadata or an update wait",
     (recordedKind) =>

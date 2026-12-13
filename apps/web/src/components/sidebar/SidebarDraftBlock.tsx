@@ -102,10 +102,8 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
         aria-current={accessibility.current}
         data-testid="sidebar-draft-row"
         className={cn(
-          "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-xl text-left text-text-primary outline-none select-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
-          props.isActive
-            ? "bg-float-pill shadow-float-pill text-text-primary"
-            : draftSurfaceClassName,
+          "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-xl text-left text-text-primary outline-none select-none transition-[background-color,color,scale] duration-100 ease-snappy active:scale-99 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
+          props.isActive ? "bg-sidebar-row-active text-text-primary" : draftSurfaceClassName,
         )}
         onClick={handleActivate}
         onContextMenu={handleContextMenu}

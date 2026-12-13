@@ -25,6 +25,7 @@ import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import { APP_BASE_NAME } from "../../branding";
 import { AboutVersionTitle } from "./AboutVersionTitle";
+import { SettingsGroup } from "./SettingsGroup";
 import { CliCommandSettingsRow } from "./CliCommandSettingsRow";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
 import { TraitsPicker } from "../chat/TraitsPicker";
@@ -1797,55 +1798,62 @@ export function AboutSettingsPanel() {
   const gt = useGT();
   return (
     <SettingsPageContainer>
-      <SettingsSection id="about" title={APP_BASE_NAME}>
+      <SettingsSection id="about" title={APP_BASE_NAME} variant="plain">
         <SettingsRow
           id={setting("app-version").id}
           title={<AboutVersionTitle />}
           description={gt("The version installed on this device.")}
-        />
-        <SettingsRow
-          {...setting("settings-licenses")}
-          description={gt("View the licenses and notices for bundled software.")}
-          control={
-            <Button
-              size="sm-pill"
-              variant="outline"
-              render={<Link to="/settings/open-source-licenses" />}
-            >
-              <T context="verb, opens a page">Open</T>
-            </Button>
-          }
-        />
-        <SettingsRow
-          {...setting("check-for-updates")}
-          description={
-            <a
-              href={UPDATES_REPOSITORY_URL}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="underline-offset-2 hover:text-foreground hover:underline"
-              onClick={(event) => {
-                if (window.desktopBridge) {
-                  event.preventDefault();
-                  void ensureLocalApi().shell.openExternal(UPDATES_REPOSITORY_URL);
-                }
-              }}
-            >
-              {UPDATES_REPOSITORY_URL}
-            </a>
-          }
-          control={
-            <Button
-              type="button"
-              size="sm-pill"
-              variant="outline"
-              onClick={() => void ensureLocalApi().shell.openExternal(UPDATES_REPOSITORY_URL)}
-            >
-              <T context="verb, opens a page">Open</T>
-            </Button>
-          }
+          className="rounded-none border-b border-hairline px-1 sm:px-1.5"
         />
       </SettingsSection>
+      <div className="flex flex-col gap-3">
+        <SettingsGroup>
+          <SettingsRow
+            {...setting("settings-licenses")}
+            description={gt("View the licenses and notices for bundled software.")}
+            control={
+              <Button
+                size="sm"
+                variant="outline"
+                render={<Link to="/settings/open-source-licenses" />}
+              >
+                <T context="verb, opens a page">Open</T>
+              </Button>
+            }
+          />
+        </SettingsGroup>
+        <SettingsGroup>
+          <SettingsRow
+            {...setting("check-for-updates")}
+            description={
+              <a
+                href={UPDATES_REPOSITORY_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline-offset-2 hover:text-foreground hover:underline"
+                onClick={(event) => {
+                  if (window.desktopBridge) {
+                    event.preventDefault();
+                    void ensureLocalApi().shell.openExternal(UPDATES_REPOSITORY_URL);
+                  }
+                }}
+              >
+                {UPDATES_REPOSITORY_URL}
+              </a>
+            }
+            control={
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void ensureLocalApi().shell.openExternal(UPDATES_REPOSITORY_URL)}
+              >
+                <T context="verb, opens a page">Open</T>
+              </Button>
+            }
+          />
+        </SettingsGroup>
+      </div>
     </SettingsPageContainer>
   );
 }

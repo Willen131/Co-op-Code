@@ -85,7 +85,7 @@ ipcRenderer.on(
             }
           : DEFAULT_RECORDING_INPUT_OPTIONS;
       recordingCursor ??= installRecordingCursor(document, window, options, (input) =>
-        ipcRenderer.send(RECORDING_INPUT_CHANNEL, input),
+        sendGuestIpc(RECORDING_INPUT_CHANNEL, input),
       );
       recordingCursor.setTheme(annotationTheme);
       if (controller === "agent" || controller === "human" || controller === "none")
@@ -179,7 +179,46 @@ const applyAnnotationTheme = (
   }
 };
 
-// Capture intrinsics before guest page scripts can monkey-patch globals in contextIsolation:false.
+const listenWindow = window.addEventListener.bind(window);
+const unlistenWindow = window.removeEventListener.bind(window);
+const createElement = Document.prototype.createElement.bind(document);
+const createElementNS = Document.prototype.createElementNS.bind(document);
+const attachShadow: (host: Element, init: ShadowRootInit) => ShadowRoot =
+  Function.prototype.call.bind(Element.prototype.attachShadow);
+const appendChild: <Child extends Node>(parent: Node, child: Child) => Child =
+  Function.prototype.call.bind(Node.prototype.appendChild);
+const append = (parent: Node, ...children: Node[]) => {
+  for (const child of children) appendChild(parent, child);
+};
+const insertBefore: (parent: Node, child: Node, reference: Node | null) => void =
+  Function.prototype.call.bind(Node.prototype.insertBefore);
+const removeElement: (element: Element) => void = Function.prototype.call.bind(
+  Element.prototype.remove,
+);
+type GuestEventListener<Options> = <Type extends keyof WindowEventMap>(
+  target: EventTarget,
+  type: Type,
+  listener: (event: WindowEventMap[Type]) => void,
+  options?: boolean | Options,
+) => void;
+const listen: GuestEventListener<AddEventListenerOptions> = Function.prototype.call.bind(
+  EventTarget.prototype.addEventListener,
+);
+const unlisten: GuestEventListener<EventListenerOptions> = Function.prototype.call.bind(
+  EventTarget.prototype.removeEventListener,
+);
+const trustedGetter =
+  Object.getOwnPropertyDescriptor(Event.prototype, "isTrusted")?.get ??
+  Object.getOwnPropertyDescriptor(new Event("click"), "isTrusted")?.get;
+const apply = Reflect.apply;
+const isTrustedEvent = (event: Event): boolean => {
+  try {
+    return trustedGetter !== undefined && apply(trustedGetter, event, []) === true;
+  } catch {
+    return false;
+  }
+};
+
 const sendGuestIpc =
   typeof ipcRenderer?.send === "function"
     ? ipcRenderer.send.bind(ipcRenderer)
@@ -193,7 +232,7 @@ const scheduleGuestTimeout =
 const isGuestFunctionKey = RegExp.prototype.test.bind(/^F(?:[1-9]|1[0-2])$/u);
 
 const reportHumanPointerInput = (event: PointerEvent): void => {
-  if (!event.isTrusted) return;
+  if (!isTrustedEvent(event)) return;
   // The guest does not always take focus on a click, so the host's webview
   // `focus` event can't be relied on to dismiss open menus and popovers.
   sendGuestHostIpc(POINTER_DOWN_HOST_CHANNEL);
@@ -206,7 +245,7 @@ const reportHumanPointerInput = (event: PointerEvent): void => {
 };
 
 const reportHumanKeyInput = (event: KeyboardEvent): void => {
-  if (!event.isTrusted) return;
+  if (!isTrustedEvent(event)) return;
   sendGuestIpc(HUMAN_INPUT_CHANNEL, {
     kind: "key",
     key: event.key,
@@ -214,13 +253,13 @@ const reportHumanKeyInput = (event: KeyboardEvent): void => {
   });
 };
 
-window.addEventListener("pointerdown", reportHumanPointerInput, true);
-window.addEventListener("keydown", reportHumanKeyInput, true);
+listenWindow("pointerdown", reportHumanPointerInput, true);
+listenWindow("keydown", reportHumanKeyInput, true);
 
 // Capture runs before a page can stop the event; the task delay lets every page
 // listener call preventDefault before the host is told the key went unhandled.
 const reportUnhandledShortcut = (event: KeyboardEvent): void => {
-  if (!event.isTrusted || event.repeat || event.isComposing) return;
+  if (!isTrustedEvent(event) || event.repeat || event.isComposing) return;
   if (!event.metaKey && !event.ctrlKey && !event.altKey && !isGuestFunctionKey(event.key)) return;
   scheduleGuestTimeout(() => {
     if (event.defaultPrevented) return;
@@ -235,7 +274,7 @@ const reportUnhandledShortcut = (event: KeyboardEvent): void => {
   }, 0);
 };
 
-window.addEventListener("keydown", reportUnhandledShortcut, true);
+listenWindow("keydown", reportUnhandledShortcut, true);
 
 // Registered before page scripts so their capture listeners never see keys typed into the
 // overlay; the closed shadow root retargets those to the host, hiding that they edit text.
@@ -247,7 +286,7 @@ const isolateOverlayKey = (event: KeyboardEvent): void => {
 };
 
 for (const type of ["keydown", "keypress", "keyup"] as const)
-  window.addEventListener(type, isolateOverlayKey, true);
+  listenWindow(type, isolateOverlayKey, true);
 
 let replayedThumbPress: { readonly x: number; readonly y: number } | null = null;
 ipcRenderer.on(
@@ -266,8 +305,8 @@ ipcRenderer.on(
     }
     if (inFrame) return;
     replayedThumbPress = { x, y };
-    ipcRenderer.sendToHost(POINTER_DOWN_HOST_CHANNEL);
-    ipcRenderer.send(HUMAN_INPUT_CHANNEL, { kind: "pointer", x, y, button });
+    sendGuestHostIpc(POINTER_DOWN_HOST_CHANNEL);
+    sendGuestIpc(HUMAN_INPUT_CHANNEL, { kind: "pointer", x, y, button });
     recordingCursor?.press({ x, y }, "down");
   },
 );
@@ -348,7 +387,7 @@ function describeRawElement(element: Element): string {
 }
 
 function createBox(color: string, fill: string): HTMLDivElement {
-  const node = document.createElement("div");
+  const node = createElement("div");
   node.setAttribute(OVERLAY_ATTRIBUTE, "");
   node.style.cssText = [
     "position:fixed",
@@ -401,7 +440,7 @@ function visibleElementRect(element: Element): PreviewAnnotationRect {
 }
 
 function createLabel(): HTMLDivElement {
-  const label = document.createElement("div");
+  const label = createElement("div");
   label.setAttribute(OVERLAY_ATTRIBUTE, "");
   label.className =
     "fixed z-1 max-w-70 overflow-hidden rounded-md bg-primary px-2 py-1 font-sans text-xs font-semibold text-primary-foreground shadow-md";
@@ -515,7 +554,7 @@ async function captureElement(element: Element): Promise<PickedElementPayload> {
 }
 
 function createButton(label: string, title: string): HTMLButtonElement {
-  const button = document.createElement("button");
+  const button = createElement("button");
   button.type = "button";
   button.textContent = label;
   button.title = title;
@@ -531,13 +570,13 @@ function styleControl(input: HTMLInputElement | HTMLSelectElement): void {
 }
 
 function createUnitControl(input: HTMLInputElement): HTMLElement {
-  const wrapper = document.createElement("div");
+  const wrapper = createElement("div");
   wrapper.style.cssText = "position:relative;min-width:0";
-  const unit = document.createElement("span");
+  const unit = createElement("span");
   unit.textContent = input.dataset.unit ?? "";
   unit.className =
     "pointer-events-none absolute top-1/2 right-2 -translate-y-1/2 font-mono text-xs text-muted-foreground";
-  wrapper.append(input, unit);
+  append(wrapper, input, unit);
   return wrapper;
 }
 
@@ -545,13 +584,14 @@ function createField(
   labelText: string,
   input: HTMLInputElement | HTMLSelectElement,
 ): HTMLLabelElement {
-  const label = document.createElement("label");
+  const label = createElement("label");
   label.className =
     "grid min-h-7 grid-cols-[82px_minmax(0,1fr)] items-center gap-2 font-sans text-xs font-medium text-muted-foreground";
-  const text = document.createElement("span");
+  const text = createElement("span");
   text.textContent = labelText;
   styleControl(input);
-  label.append(
+  append(
+    label,
     text,
     input instanceof HTMLInputElement && input.dataset.unit ? createUnitControl(input) : input,
   );
@@ -559,13 +599,13 @@ function createField(
 }
 
 function createStyleSection(): HTMLElement {
-  const section = document.createElement("section");
+  const section = createElement("section");
   section.className = "grid gap-1 border-t border-border py-2";
   return section;
 }
 
 function createUnitInput(unit: string, placeholder = "0"): HTMLInputElement {
-  const input = document.createElement("input");
+  const input = createElement("input");
   input.type = "number";
   input.placeholder = placeholder;
   input.style.paddingRight = "30px";
@@ -579,57 +619,57 @@ function startAnnotation(
 ): void {
   activeSession?.teardown(false);
   let finished = false;
-  const host = document.createElement("div");
+  const host = createElement("div");
   host.setAttribute(OVERLAY_ATTRIBUTE, "");
   host.setAttribute("dir", "ltr");
   host.popover = "manual";
   // Resets the UA popover box (fit-content size, auto margin, border, padding, Canvas background).
   host.style.cssText = `position:fixed;inset:0;width:auto;height:auto;margin:0;border:0;padding:0;overflow:visible;background:transparent;color:inherit;z-index:${Z_INDEX_OVERLAY};pointer-events:none`;
   applyAnnotationTheme(host, annotationTheme);
-  const shadowRoot = host.attachShadow({ mode: "closed" });
-  const themeStyle = document.createElement("style");
+  const shadowRoot = attachShadow(host, { mode: "closed" });
+  const themeStyle = createElement("style");
   themeStyle.textContent = previewAnnotationStyles;
-  shadowRoot.appendChild(themeStyle);
+  appendChild(shadowRoot, themeStyle);
 
-  const root = document.createElement("div");
+  const root = createElement("div");
   root.setAttribute(OVERLAY_ATTRIBUTE, "");
   root.setAttribute("dir", "ltr");
   root.className = "fixed inset-0 font-sans text-foreground";
   root.style.cssText = "pointer-events:none";
-  const cursorStyle = document.createElement("style");
+  const cursorStyle = createElement("style");
   cursorStyle.setAttribute(OVERLAY_ATTRIBUTE, "");
   cursorStyle.textContent = `[${OVERLAY_ATTRIBUTE}]::backdrop { display:none !important; } html[data-coop-annotation-tool] body, html[data-coop-annotation-tool] body * { cursor: crosshair !important; } [${OVERLAY_ATTRIBUTE}], [${OVERLAY_ATTRIBUTE}] * { cursor: default !important; } [${OVERLAY_ATTRIBUTE}] input[type=number]::-webkit-inner-spin-button, [${OVERLAY_ATTRIBUTE}] input[type=number]::-webkit-outer-spin-button { appearance:none; margin:0; }`;
-  document.documentElement.appendChild(cursorStyle);
-  shadowRoot.appendChild(root);
+  appendChild(document.documentElement, cursorStyle);
+  appendChild(shadowRoot, root);
 
   const hoverOutline = createBox(PRIMARY, PRIMARY_FILL);
   const marqueeBox = createBox(PRIMARY, PRIMARY_FILL);
-  root.append(hoverOutline, marqueeBox);
+  append(root, hoverOutline, marqueeBox);
 
-  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  const svg = createElementNS("http://www.w3.org/2000/svg", "svg");
   svg.setAttribute(OVERLAY_ATTRIBUTE, "");
   svg.setAttribute("width", "100%");
   svg.setAttribute("height", "100%");
   svg.setAttribute("viewBox", `0 0 ${window.innerWidth} ${window.innerHeight}`);
   svg.style.cssText = "position:fixed;inset:0;overflow:visible;pointer-events:none";
   svg.style.zIndex = String(CONTENT_LAYER_Z_INDEX);
-  root.appendChild(svg);
+  appendChild(root, svg);
 
-  const toolbar = document.createElement("div");
+  const toolbar = createElement("div");
   toolbar.setAttribute(OVERLAY_ATTRIBUTE, "");
   toolbar.className =
     "pointer-events-auto fixed top-2.5 left-1/2 flex -translate-x-1/2 gap-0.5 rounded-lg border border-border bg-popover/95 p-1 text-popover-foreground shadow-lg backdrop-blur-xl";
   toolbar.style.zIndex = String(CHROME_LAYER_Z_INDEX);
-  root.appendChild(toolbar);
+  appendChild(root, toolbar);
 
-  const editor = document.createElement("div");
+  const editor = createElement("div");
   editor.setAttribute(OVERLAY_ATTRIBUTE, "");
   editor.className =
     "pointer-events-auto fixed hidden max-h-[calc(100vh-16px)] w-[min(360px,calc(100vw-16px))] flex-col overflow-hidden rounded-xl border border-border bg-popover/96 text-popover-foreground shadow-2xl backdrop-blur-xl";
   editor.style.zIndex = String(CHROME_LAYER_Z_INDEX);
-  root.appendChild(editor);
+  appendChild(root, editor);
 
-  const composerRow = document.createElement("div");
+  const composerRow = createElement("div");
   composerRow.className = "flex items-start gap-2 p-2";
 
   const adjust = createButton("", "Expand annotation editor");
@@ -639,15 +679,15 @@ function startAnnotation(
     " h-8 w-8 shrink-0 bg-muted p-0 text-muted-foreground hover:bg-accent hover:text-accent-foreground";
   adjust.innerHTML =
     '<svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true"><path d="M4 5h12M4 10h12M4 15h12M7 3v4M13 8v4M9 13v4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>';
-  composerRow.appendChild(adjust);
+  appendChild(composerRow, adjust);
 
-  const comment = document.createElement("textarea");
+  const comment = createElement("textarea");
   comment.placeholder = "Describe the change…";
   comment.setAttribute("dir", "auto");
   comment.rows = 1;
   comment.className =
     "min-h-8 max-h-24 min-w-0 flex-1 resize-none overflow-y-hidden border-0 border-b border-b-transparent bg-transparent px-0 py-1.5 font-sans text-sm leading-5 text-foreground outline-none ring-0 placeholder:text-muted-foreground focus:border-b-primary focus:outline-none focus:ring-0";
-  composerRow.appendChild(comment);
+  appendChild(composerRow, comment);
 
   // Recording happens in the application renderer, which owns the microphone consent.
   // This guest only draws the controls, forwards trusted gestures, and mirrors state.
@@ -664,11 +704,11 @@ function startAnnotation(
   voiceButton.className += " h-8 w-8 shrink-0 p-0 text-muted-foreground";
   voiceButton.hidden = true;
   voiceButton.setAttribute("aria-label", "Start voice input");
-  composerRow.appendChild(voiceButton);
-  const voiceRow = document.createElement("div");
+  appendChild(composerRow, voiceButton);
+  const voiceRow = createElement("div");
   voiceRow.className = "flex min-w-0 items-center justify-end gap-1 px-2 pb-2";
   voiceRow.hidden = true;
-  const voicePill = document.createElement("div");
+  const voicePill = createElement("div");
   const voiceCancel = createButton("", "Cancel voice input");
   voiceCancel.innerHTML =
     '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m18 6-12 12M6 6l12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
@@ -680,25 +720,25 @@ function startAnnotation(
   voiceSkip.className += " h-7 shrink-0 rounded-full px-2.5";
   // createButton's rounded-md sorts after rounded-full in the generated CSS, so it would win.
   for (const button of [voiceCancel, voiceFinish, voiceSkip]) button.classList.remove("rounded-md");
-  const voiceStatus = document.createElement("div");
+  const voiceStatus = createElement("div");
   voiceStatus.className = "flex h-7 min-w-0 flex-1 items-center gap-2";
   voiceStatus.setAttribute("role", "status");
-  const voiceStatusText = document.createElement("span");
+  const voiceStatusText = createElement("span");
   voiceStatusText.className = "min-w-0 flex-1 truncate text-right text-sm text-muted-foreground";
-  const waveform = document.createElement("div");
+  const waveform = createElement("div");
   waveform.className =
     "flex h-5 min-w-0 flex-1 items-center justify-between gap-px overflow-hidden";
   waveform.setAttribute("aria-hidden", "true");
   const waveformLevels = Array<number>(24).fill(0);
   const waveformBars = waveformLevels.map(() => {
-    const bar = document.createElement("span");
+    const bar = createElement("span");
     bar.className = "h-full w-0.5 shrink-0 origin-center rounded-full bg-primary";
     bar.style.transform = "scaleY(0.08)";
     bar.style.opacity = "0.25";
-    waveform.appendChild(bar);
+    appendChild(waveform, bar);
     return bar;
   });
-  const voiceElapsed = document.createElement("span");
+  const voiceElapsed = createElement("span");
   voiceElapsed.className = "shrink-0 text-xs tabular-nums text-muted-foreground";
   let recordingStartedAt = 0;
   let elapsedTimer: ReturnType<typeof setInterval> | null = null;
@@ -706,10 +746,10 @@ function startAnnotation(
     const seconds = Math.floor((Date.now() - recordingStartedAt) / 1_000);
     voiceElapsed.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
   };
-  voiceStatus.append(voiceStatusText, waveform, voiceElapsed);
-  voicePill.append(voiceCancel, voiceStatus, voiceSkip, voiceFinish);
-  voiceRow.appendChild(voicePill);
-  const voicePreview = document.createElement("p");
+  append(voiceStatus, voiceStatusText, waveform, voiceElapsed);
+  append(voicePill, voiceCancel, voiceStatus, voiceSkip, voiceFinish);
+  appendChild(voiceRow, voicePill);
+  const voicePreview = createElement("p");
   voicePreview.className = "px-2 pb-2 text-sm text-muted-foreground";
   voicePreview.setAttribute("role", "status");
   voicePreview.hidden = true;
@@ -739,7 +779,7 @@ function startAnnotation(
           }
         : {}),
     };
-    ipcRenderer.send(ANNOTATION_VOICE_EVENT_CHANNEL, event);
+    sendGuestIpc(ANNOTATION_VOICE_EVENT_CHANNEL, event);
   };
   const isDictationChord = (event: KeyboardEvent) =>
     voice !== undefined &&
@@ -747,11 +787,11 @@ function startAnnotation(
       matchesKeybindingShortcut(event, shortcut, navigator.platform),
     );
   for (const button of [voiceButton, voiceFinish, voiceCancel, voiceSkip]) {
-    button.addEventListener("pointerdown", (event) => event.preventDefault());
+    listen(button, "pointerdown", (event) => event.preventDefault());
   }
   // Page scripts cannot reach the closed shadow root, and a synthetic click never counts.
-  voiceButton.addEventListener("click", (event) => {
-    if (!event.isTrusted) return;
+  listen(voiceButton, "click", (event) => {
+    if (!isTrustedEvent(event)) return;
     if (voiceSettings) {
       sendVoice("settings");
       return;
@@ -759,16 +799,16 @@ function startAnnotation(
     if (!voiceAvailable || (voiceBusy && voicePhase !== "recording")) return;
     sendVoice(voicePhase === "recording" ? "stop" : "start");
   });
-  voiceFinish.addEventListener("click", (event) => {
-    if (event.isTrusted) sendVoice("stop");
+  listen(voiceFinish, "click", (event) => {
+    if (isTrustedEvent(event)) sendVoice("stop");
   });
-  voiceCancel.addEventListener("click", (event) => {
-    if (!event.isTrusted) return;
+  listen(voiceCancel, "click", (event) => {
+    if (!isTrustedEvent(event)) return;
     pendingVoiceSubmission = null;
     sendVoice("cancel");
   });
-  voiceSkip.addEventListener("click", (event) => {
-    if (event.isTrusted) sendVoice("skip");
+  listen(voiceSkip, "click", (event) => {
+    if (isTrustedEvent(event)) sendVoice("skip");
   });
   const onVoiceState = (
     _event: Electron.IpcRendererEvent,
@@ -804,8 +844,9 @@ function startAnnotation(
     if (active && !wasActive) comment.focus({ preventScroll: true });
     submit.hidden = active;
     // Re-inserting on every level update would blur a focused Finish or Cancel.
-    if (active && voicePill.parentElement !== composerRow) comment.after(voicePill);
-    else if (!active && voicePill.parentElement !== voiceRow) voiceRow.appendChild(voicePill);
+    if (active && voicePill.parentElement !== composerRow)
+      insertBefore(composerRow, voicePill, comment.nextSibling);
+    else if (!active && voicePill.parentElement !== voiceRow) appendChild(voiceRow, voicePill);
     voicePill.className = active
       ? "flex h-8 min-w-0 flex-1 items-center gap-2"
       : "flex min-w-0 items-center gap-1";
@@ -851,8 +892,8 @@ function startAnnotation(
       voiceFinish.innerHTML = recording
         ? '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="m5 12 4 4L19 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>'
         : '<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>';
-    if (!active) voicePill.append(voiceStatus, voiceCancel);
-    else if (phaseChanged) voicePill.append(voiceCancel, voiceStatus, voiceSkip, voiceFinish);
+    if (!active) append(voicePill, voiceStatus, voiceCancel);
+    else if (phaseChanged) append(voicePill, voiceCancel, voiceStatus, voiceSkip, voiceFinish);
     voicePreview.textContent = state.preview;
     voicePreview.hidden = !state.preview;
     if (phaseChanged || submissionChanged || previewChanged || state.draft) updateStatus();
@@ -868,13 +909,13 @@ function startAnnotation(
     }
   };
 
-  const dragHandle = document.createElement("button");
+  const dragHandle = createElement("button");
   dragHandle.type = "button";
   dragHandle.textContent = "⠿";
   dragHandle.title = "Drag annotation editor";
   dragHandle.className =
     "hidden h-8 w-6 shrink-0 cursor-grab select-none border-0 bg-transparent p-0 font-sans text-lg font-bold leading-5 text-muted-foreground";
-  composerRow.appendChild(dragHandle);
+  appendChild(composerRow, dragHandle);
 
   const submit = createButton("Attach", "Attach annotation and screenshot (Enter)");
   const updateSendHint = () => {
@@ -885,13 +926,13 @@ function startAnnotation(
   updateSendHint();
   submit.className +=
     " h-8 shrink-0 border-primary bg-primary px-3 text-primary-foreground shadow-sm hover:bg-primary/90";
-  composerRow.appendChild(submit);
-  editor.append(composerRow, voicePreview, voiceRow);
+  appendChild(composerRow, submit);
+  append(editor, composerRow, voicePreview, voiceRow);
 
-  const stylePanel = document.createElement("div");
+  const stylePanel = createElement("div");
   stylePanel.className =
     "hidden max-h-[min(176px,calc(100vh-180px))] overflow-auto border-t border-border bg-muted/40 px-3";
-  editor.appendChild(stylePanel);
+  appendChild(editor, stylePanel);
 
   const selected = new Map<Element, SelectedElement>();
   const regions: PreviewAnnotationRegionTarget[] = [];
@@ -903,7 +944,7 @@ function startAnnotation(
   // pointer and takes focus for Escape and the tool keys. A PDF has no elements to
   // select, so it starts on Region.
   const isPdf = document.contentType === "application/pdf";
-  const inputLayer = isPdf ? document.createElement("div") : null;
+  const inputLayer = isPdf ? createElement("div") : null;
   if (inputLayer) {
     inputLayer.setAttribute(INPUT_LAYER_ATTRIBUTE, "");
     inputLayer.tabIndex = -1;
@@ -932,7 +973,8 @@ function startAnnotation(
     comment.style.overflowY = comment.scrollHeight > maxHeight ? "auto" : "hidden";
     queueEditorLayout();
   };
-  comment.addEventListener("input", () => {
+  listen(comment, "input", (event) => {
+    if (!isTrustedEvent(event)) return;
     resizeComment();
     sendVoice("sync");
   });
@@ -975,8 +1017,8 @@ function startAnnotation(
       }
     }
     selected.delete(target.element);
-    target.outline.remove();
-    target.label.remove();
+    removeElement(target.outline);
+    removeElement(target.label);
     for (const [key, change] of styleChanges) {
       if (change.targetId === target.id) styleChanges.delete(key);
     }
@@ -993,7 +1035,7 @@ function startAnnotation(
       rect: rectFromDomRect(element.getBoundingClientRect()),
     };
     selected.set(element, target);
-    root.append(target.outline, target.label);
+    append(root, target.outline, target.label);
     updateSelectedVisual(target);
     if (editorExpanded) {
       stylePanel.style.display = "grid";
@@ -1041,124 +1083,124 @@ function startAnnotation(
   const colorsSection = createStyleSection();
   const bordersSection = createStyleSection();
   const sizingSection = createStyleSection();
-  stylePanel.append(textSection, colorsSection, bordersSection, sizingSection);
+  append(stylePanel, textSection, colorsSection, bordersSection, sizingSection);
 
-  const fontFamily = document.createElement("select");
+  const fontFamily = createElement("select");
   for (const value of ["inherit", "system-ui", "sans-serif", "serif", "monospace"]) {
-    const option = document.createElement("option");
+    const option = createElement("option");
     option.value = value;
     option.textContent = value;
-    fontFamily.appendChild(option);
+    appendChild(fontFamily, option);
   }
-  fontFamily.addEventListener("change", () => setStyleForSelected("font-family", fontFamily.value));
-  textSection.appendChild(createField("Font", fontFamily));
+  listen(fontFamily, "change", () => setStyleForSelected("font-family", fontFamily.value));
+  appendChild(textSection, createField("Font", fontFamily));
 
   const fontSize = createUnitInput("px", "16");
   fontSize.min = "1";
   fontSize.max = "300";
-  fontSize.addEventListener("input", () => {
+  listen(fontSize, "input", () => {
     if (fontSize.value) setStyleForSelected("font-size", `${fontSize.value}px`);
   });
-  textSection.appendChild(createField("Font size", fontSize));
+  appendChild(textSection, createField("Font size", fontSize));
 
-  const fontWeight = document.createElement("select");
+  const fontWeight = createElement("select");
   for (const value of ["300", "400", "500", "600", "700", "800", "900"]) {
-    const option = document.createElement("option");
+    const option = createElement("option");
     option.value = value;
     option.textContent = value;
-    fontWeight.appendChild(option);
+    appendChild(fontWeight, option);
   }
-  fontWeight.addEventListener("change", () => setStyleForSelected("font-weight", fontWeight.value));
-  textSection.appendChild(createField("Font weight", fontWeight));
+  listen(fontWeight, "change", () => setStyleForSelected("font-weight", fontWeight.value));
+  appendChild(textSection, createField("Font weight", fontWeight));
 
-  const lineHeight = document.createElement("input");
+  const lineHeight = createElement("input");
   lineHeight.type = "text";
   lineHeight.placeholder = "normal / 1.4";
-  lineHeight.addEventListener("change", () => {
+  listen(lineHeight, "change", () => {
     if (lineHeight.value.trim()) setStyleForSelected("line-height", lineHeight.value.trim());
   });
-  textSection.appendChild(createField("Line height", lineHeight));
+  appendChild(textSection, createField("Line height", lineHeight));
 
   const createColorRow = (
     labelText: string,
     property: string,
     section: HTMLElement,
   ): { row: HTMLLabelElement; color: HTMLInputElement; text: HTMLInputElement } => {
-    const row = document.createElement("label");
+    const row = createElement("label");
     row.className =
       "grid min-h-7 grid-cols-[82px_minmax(0,1fr)] items-center gap-2 font-sans text-xs font-medium text-muted-foreground";
-    const label = document.createElement("span");
+    const label = createElement("span");
     label.textContent = labelText;
-    const control = document.createElement("div");
+    const control = createElement("div");
     control.className =
       "grid h-7 grid-cols-[22px_minmax(0,1fr)] items-center gap-1 rounded-md border border-input bg-background px-1 shadow-xs";
-    const color = document.createElement("input");
+    const color = createElement("input");
     color.type = "color";
     color.setAttribute("aria-label", labelText);
     color.style.cssText =
       "width:20px;height:20px;padding:0;border:0;border-radius:5px;overflow:hidden;background:transparent;cursor:pointer";
-    const text = document.createElement("input");
+    const text = createElement("input");
     text.type = "text";
     text.setAttribute("aria-label", `${labelText} value`);
     text.className =
       "min-w-0 w-full border-0 bg-transparent font-mono text-xs text-foreground outline-none";
-    color.addEventListener("input", () => {
+    listen(color, "input", () => {
       text.value = color.value;
       setStyleForSelected(property, color.value);
     });
-    text.addEventListener("change", () => {
+    listen(text, "change", () => {
       const value = text.value.trim();
       if (!value) return;
       setStyleForSelected(property, value);
       if (/^#[0-9a-f]{6}$/i.test(value)) color.value = value;
     });
-    control.append(color, text);
-    row.append(label, control);
-    section.appendChild(row);
+    append(control, color, text);
+    append(row, label, control);
+    appendChild(section, row);
     return { row, color, text };
   };
 
   const textColor = createColorRow("Text color", "color", colorsSection);
   const backgroundColor = createColorRow("Background", "background-color", colorsSection);
 
-  const opacity = document.createElement("input");
+  const opacity = createElement("input");
   opacity.type = "range";
   opacity.min = "0";
   opacity.max = "1";
   opacity.step = "0.05";
   opacity.value = "1";
   opacity.style.accentColor = PRIMARY;
-  opacity.addEventListener("input", () => setStyleForSelected("opacity", opacity.value));
-  colorsSection.appendChild(createField("Opacity", opacity));
+  listen(opacity, "input", () => setStyleForSelected("opacity", opacity.value));
+  appendChild(colorsSection, createField("Opacity", opacity));
 
   const radius = createUnitInput("px", "0");
   radius.min = "0";
   radius.max = "300";
-  radius.addEventListener("input", () => {
+  listen(radius, "input", () => {
     if (radius.value) setStyleForSelected("border-radius", `${radius.value}px`);
   });
-  bordersSection.appendChild(createField("Radius", radius));
+  appendChild(bordersSection, createField("Radius", radius));
 
   const borderColor = createColorRow("Border color", "border-color", bordersSection);
 
   const borderWidth = createUnitInput("px", "0");
   borderWidth.min = "0";
   borderWidth.max = "100";
-  borderWidth.addEventListener("input", () => {
+  listen(borderWidth, "input", () => {
     if (borderWidth.value) {
       setStyleForSelected("border-style", "solid");
       setStyleForSelected("border-width", `${borderWidth.value}px`);
     }
   });
-  bordersSection.appendChild(createField("Border width", borderWidth));
+  appendChild(bordersSection, createField("Border width", borderWidth));
 
-  const dimensions = document.createElement("div");
+  const dimensions = createElement("div");
   dimensions.style.cssText =
     "display:grid;grid-template-columns:82px minmax(0,1fr);gap:8px;align-items:center";
-  const dimensionLabel = document.createElement("div");
+  const dimensionLabel = createElement("div");
   dimensionLabel.className = "grid gap-2 font-sans text-xs font-medium text-muted-foreground";
   dimensionLabel.innerHTML = "<span>Width</span><span>Height</span>";
-  const dimensionControls = document.createElement("div");
+  const dimensionControls = createElement("div");
   dimensionControls.style.cssText = "position:relative;display:grid;gap:3px;padding-left:22px";
   const widthInput = createUnitInput("px", "auto");
   const heightInput = createUnitInput("px", "auto");
@@ -1169,13 +1211,14 @@ function startAnnotation(
   aspectLock.style.cssText +=
     ";position:absolute;left:0;top:50%;transform:translateY(-50%);width:18px;height:38px;padding:0";
   aspectLock.className += " bg-primary/10 text-primary";
-  dimensionControls.append(
+  append(
+    dimensionControls,
     createUnitControl(widthInput),
     createUnitControl(heightInput),
     aspectLock,
   );
-  dimensions.append(dimensionLabel, dimensionControls);
-  sizingSection.appendChild(dimensions);
+  append(dimensions, dimensionLabel, dimensionControls);
+  appendChild(sizingSection, dimensions);
 
   let aspectLocked = true;
   let aspectRatio = 1;
@@ -1189,11 +1232,11 @@ function startAnnotation(
     aspectLock.classList.toggle("bg-muted", !aspectLocked);
     aspectLock.classList.toggle("text-muted-foreground", !aspectLocked);
   };
-  aspectLock.addEventListener("click", () => {
+  listen(aspectLock, "click", () => {
     aspectLocked = !aspectLocked;
     refreshAspectButton();
   });
-  widthInput.addEventListener("input", () => {
+  listen(widthInput, "input", () => {
     const width = Number(widthInput.value);
     if (!Number.isFinite(width) || width <= 0) return;
     setStyleForSelected("width", `${width}px`);
@@ -1203,7 +1246,7 @@ function startAnnotation(
       setStyleForSelected("height", `${height}px`);
     }
   });
-  heightInput.addEventListener("input", () => {
+  listen(heightInput, "input", () => {
     const height = Number(heightInput.value);
     if (!Number.isFinite(height) || height <= 0) return;
     setStyleForSelected("height", `${height}px`);
@@ -1220,13 +1263,13 @@ function startAnnotation(
     property: string,
     placeholder: string,
   ): HTMLInputElement => {
-    const input = document.createElement("input");
+    const input = createElement("input");
     input.type = "text";
     input.placeholder = placeholder;
-    input.addEventListener("change", () => {
+    listen(input, "change", () => {
       if (input.value.trim()) setStyleForSelected(property, input.value.trim());
     });
-    sizingSection.appendChild(createField(label, input));
+    appendChild(sizingSection, createField(label, input));
     return input;
   };
   const padding = addSpacingField("Padding", "padding", "0 0 0 0");
@@ -1269,12 +1312,12 @@ function startAnnotation(
   for (const [candidate, label, title] of tools) {
     const button = createButton(label, title);
     button.className += " h-8 px-2.5 text-sm";
-    button.addEventListener("click", () => {
+    listen(button, "click", () => {
       tool = candidate;
       refreshToolButtons();
     });
     toolButtons.set(candidate, button);
-    toolbar.appendChild(button);
+    appendChild(toolbar, button);
   }
 
   const clampEditorPosition = (left: number, top: number): { left: number; top: number } => {
@@ -1351,7 +1394,7 @@ function startAnnotation(
     });
   }
 
-  adjust.addEventListener("click", () => {
+  listen(adjust, "click", () => {
     if (selected.size === 0) return;
     if (!editorExpanded) {
       const rect = editor.getBoundingClientRect();
@@ -1408,10 +1451,10 @@ function startAnnotation(
     event.preventDefault();
     event.stopPropagation();
   };
-  dragHandle.addEventListener("pointerdown", onEditorPointerDown);
-  dragHandle.addEventListener("pointermove", onEditorPointerMove);
-  dragHandle.addEventListener("pointerup", onEditorPointerUp);
-  dragHandle.addEventListener("pointercancel", onEditorPointerUp);
+  listen(dragHandle, "pointerdown", onEditorPointerDown);
+  listen(dragHandle, "pointermove", onEditorPointerMove);
+  listen(dragHandle, "pointerup", onEditorPointerUp);
+  listen(dragHandle, "pointercancel", onEditorPointerUp);
 
   const repaint = (): void => {
     for (const target of selected.values()) updateSelectedVisual(target);
@@ -1445,7 +1488,8 @@ function startAnnotation(
     );
     if (regionIndex >= 0) {
       const [removed] = regions.splice(regionIndex, 1);
-      root.querySelector(`[data-region-id="${removed?.id}"]`)?.remove();
+      const box = root.querySelector(`[data-region-id="${removed?.id}"]`);
+      if (box) removeElement(box);
       updateStatus();
       return true;
     }
@@ -1458,7 +1502,8 @@ function startAnnotation(
     );
     if (strokeIndex >= 0) {
       const [removed] = strokes.splice(strokeIndex, 1);
-      svg.querySelector(`[data-stroke-id="${removed?.id}"]`)?.remove();
+      const group = svg.querySelector(`[data-stroke-id="${removed?.id}"]`);
+      if (group) removeElement(group);
       updateStatus();
       return true;
     }
@@ -1505,6 +1550,7 @@ function startAnnotation(
   };
 
   const onPointerMove = (event: PointerEvent): void => {
+    if (!isTrustedEvent(event)) return;
     if (isAnnotationNode(event.target as Element)) {
       clearHoverOutline();
       return;
@@ -1531,8 +1577,9 @@ function startAnnotation(
       activeStroke.target.bounds = strokeBounds(activeStroke.geometry, activeStroke.target.width);
       if (closedPath !== null) {
         activeStroke.path.setAttribute("d", closedPath);
-        activeStroke.path = activeStroke.group.appendChild(
-          document.createElementNS("http://www.w3.org/2000/svg", "path"),
+        activeStroke.path = appendChild(
+          activeStroke.group,
+          createElementNS("http://www.w3.org/2000/svg", "path"),
         );
       }
       activeStroke.path.setAttribute("d", openStrokePath(activeStroke.geometry));
@@ -1540,6 +1587,7 @@ function startAnnotation(
   };
 
   const onPointerDown = (event: PointerEvent): void => {
+    if (!isTrustedEvent(event)) return;
     if (event.button !== 0 || isAnnotationNode(event.target as Element)) return;
     event.preventDefault();
     event.stopPropagation();
@@ -1562,7 +1610,7 @@ function startAnnotation(
         points: geometry.points,
         bounds: { x: dragStart.x, y: dragStart.y, width: 1, height: 1 },
       };
-      const group = document.createElementNS("http://www.w3.org/2000/svg", "g");
+      const group = createElementNS("http://www.w3.org/2000/svg", "g");
       group.setAttribute(OVERLAY_ATTRIBUTE, "");
       group.setAttribute("data-stroke-id", stroke.id);
       group.setAttribute("fill", "none");
@@ -1570,16 +1618,14 @@ function startAnnotation(
       group.setAttribute("stroke-width", String(stroke.width));
       group.setAttribute("stroke-linecap", "round");
       group.setAttribute("stroke-linejoin", "round");
-      const path = group.appendChild(
-        document.createElementNS("http://www.w3.org/2000/svg", "path"),
-      );
-      svg.appendChild(group);
+      const path = appendChild(group, createElementNS("http://www.w3.org/2000/svg", "path"));
+      appendChild(svg, group);
       activeStroke = { target: stroke, geometry, group, path };
     }
   };
 
   const onPointerUp = (event: PointerEvent): void => {
-    if (!dragStart) return;
+    if (!dragStart || !isTrustedEvent(event)) return;
     event.preventDefault();
     event.stopPropagation();
     if (tool === "marquee") {
@@ -1596,12 +1642,12 @@ function startAnnotation(
           );
           regionBox.setAttribute("data-region-id", region.id);
           positionBox(regionBox, rect);
-          root.appendChild(regionBox);
+          appendChild(root, regionBox);
         }
       }
     } else if (tool === "draw" && activeStroke) {
       if (activeStroke.target.points.length > 1) strokes.push(activeStroke.target);
-      else activeStroke.group.remove();
+      else removeElement(activeStroke.group);
       activeStroke = null;
     }
     dragStart = null;
@@ -1632,7 +1678,7 @@ function startAnnotation(
       openedModals.findLast((dialog) => dialog.matches(":modal")) ??
       Array.from(document.querySelectorAll("dialog:modal")).at(-1) ??
       document.documentElement;
-    if (host.parentElement !== parent) parent.appendChild(host);
+    if (host.parentElement !== parent) appendChild(parent, host);
     if (host.matches(":popover-open")) host.hidePopover();
     host.showPopover();
     if (focused instanceof HTMLElement && !focused.matches(":focus"))
@@ -1657,10 +1703,12 @@ function startAnnotation(
     if (event.relatedTarget === null) clearHoverOutline();
   };
 
-  const onWindowFocus = (): void => {
+  const onWindowFocus = (event: FocusEvent): void => {
+    if (!isTrustedEvent(event)) return;
     if (editor.style.display !== "none") sendVoice("focus");
   };
-  const onWindowBlur = (): void => {
+  const onWindowBlur = (event: FocusEvent): void => {
+    if (!isTrustedEvent(event)) return;
     sendVoice("blur");
     clearHoverOutline();
   };
@@ -1681,50 +1729,51 @@ function startAnnotation(
     finished = true;
     rootResizeObserver.disconnect();
     restoreStyles();
-    window.removeEventListener("pointermove", onPointerMove, true);
-    window.removeEventListener("pointerdown", onPointerDown, true);
-    window.removeEventListener("pointerup", onPointerUp, true);
-    window.removeEventListener("pointerout", onPointerOut, true);
-    window.removeEventListener("click", onClick, true);
-    window.removeEventListener("blur", onWindowBlur);
-    window.removeEventListener("focus", onWindowFocus);
-    window.removeEventListener("keydown", onKeyDown, true);
-    window.removeEventListener("keyup", onVoiceKeyUp, true);
-    window.removeEventListener("scroll", onScroll, true);
-    window.removeEventListener("resize", repaint);
-    dragHandle.removeEventListener("pointerdown", onEditorPointerDown);
-    dragHandle.removeEventListener("pointermove", onEditorPointerMove);
-    dragHandle.removeEventListener("pointerup", onEditorPointerUp);
-    dragHandle.removeEventListener("pointercancel", onEditorPointerUp);
-    for (const type of PAGE_ISOLATED_EVENTS) host.removeEventListener(type, stopAtOverlay);
-    window.removeEventListener("toggle", onPageToggle, true);
+    unlistenWindow("pointermove", onPointerMove, true);
+    unlistenWindow("pointerdown", onPointerDown, true);
+    unlistenWindow("pointerup", onPointerUp, true);
+    unlistenWindow("pointerout", onPointerOut, true);
+    unlistenWindow("click", onClick, true);
+    unlistenWindow("blur", onWindowBlur);
+    unlistenWindow("focus", onWindowFocus);
+    unlistenWindow("keydown", onKeyDown, true);
+    unlistenWindow("keyup", onVoiceKeyUp, true);
+    unlistenWindow("scroll", onScroll, true);
+    unlistenWindow("resize", repaint);
+    unlisten(dragHandle, "pointerdown", onEditorPointerDown);
+    unlisten(dragHandle, "pointermove", onEditorPointerMove);
+    unlisten(dragHandle, "pointerup", onEditorPointerUp);
+    unlisten(dragHandle, "pointercancel", onEditorPointerUp);
+    for (const type of PAGE_ISOLATED_EVENTS) unlisten(host, type, stopAtOverlay);
+    unlistenWindow("toggle", onPageToggle, true);
     detachObserver.disconnect();
-    document.documentElement.removeEventListener("focusout", onFocusOutToOverlay);
+    unlisten(document.documentElement, "focusout", onFocusOutToOverlay);
     if (editorLayoutFrame !== null) window.cancelAnimationFrame(editorLayoutFrame);
     ipcRenderer.off(CANCEL_PICK_CHANNEL, onCancel);
     ipcRenderer.off(ANNOTATION_CAPTURED_CHANNEL, onCaptured);
     ipcRenderer.off(ANNOTATION_VOICE_STATE_CHANNEL, onVoiceState);
     if (elapsedTimer !== null) clearInterval(elapsedTimer);
     document.documentElement.removeAttribute("data-coop-annotation-tool");
-    cursorStyle.remove();
-    inputLayer?.remove();
-    host.remove();
+    removeElement(cursorStyle);
+    if (inputLayer) removeElement(inputLayer);
+    removeElement(host);
     activeSession = null;
-    if (notifyMain) ipcRenderer.send(ELEMENT_PICKED_CHANNEL, null);
+    if (notifyMain) sendGuestIpc(ELEMENT_PICKED_CHANNEL, null);
   };
 
   const onCancel = (): void => teardown(false);
   const onCaptured = (): void => teardown(false);
   const onVoiceKeyUp = (event: KeyboardEvent): void => {
-    if (!event.isTrusted || (event.code || event.key) !== voiceKeyCode) return;
+    if (!isTrustedEvent(event) || (event.code || event.key) !== voiceKeyCode) return;
     voiceKeyCode = null;
     event.preventDefault();
     event.stopImmediatePropagation();
     sendVoice("key", event);
   };
   const onKeyDown = (event: KeyboardEvent): void => {
+    if (!isTrustedEvent(event)) return;
     // Only the keyboard drives dictation; a page cannot synthesize the chord or Escape.
-    if (voice && event.isTrusted && !event.isComposing && event.keyCode !== 229) {
+    if (voice && !event.isComposing && event.keyCode !== 229) {
       if (event.key === "Escape" && voiceBusy) {
         event.preventDefault();
         event.stopImmediatePropagation();
@@ -1818,7 +1867,7 @@ function startAnnotation(
           ...submittedRegions.map((region) => region.rect),
           ...submittedStrokes.map((stroke) => stroke.bounds),
         ]);
-        ipcRenderer.send(
+        sendGuestIpc(
           ELEMENT_PICKED_CHANNEL,
           annotation,
           screenshotRect,
@@ -1831,10 +1880,11 @@ function startAnnotation(
         teardown(true);
       });
   };
-  submit.addEventListener("click", (event) => {
-    if (event.isTrusted) submitAnnotation("attach");
+  listen(submit, "click", (event) => {
+    if (isTrustedEvent(event)) submitAnnotation("attach");
   });
   const handleOverlayKey = (event: KeyboardEvent): void => {
+    if (!isTrustedEvent(event)) return;
     if (event.type === "keyup") onVoiceKeyUp(event);
     if (event.type !== "keydown") return;
     onKeyDown(event);
@@ -1846,30 +1896,29 @@ function startAnnotation(
     submitAnnotation(submission);
   };
 
-  window.addEventListener("pointermove", onPointerMove, { capture: true, passive: false });
-  window.addEventListener("pointerdown", onPointerDown, { capture: true, passive: false });
-  window.addEventListener("pointerup", onPointerUp, { capture: true, passive: false });
-  window.addEventListener("pointerout", onPointerOut, { capture: true, passive: true });
-  window.addEventListener("click", onClick, { capture: true, passive: false });
-  window.addEventListener("blur", onWindowBlur);
-  window.addEventListener("focus", onWindowFocus);
-  window.addEventListener("keydown", onKeyDown, { capture: true });
-  window.addEventListener("keyup", onVoiceKeyUp, { capture: true });
-  window.addEventListener("scroll", onScroll, { capture: true, passive: true });
-  window.addEventListener("resize", repaint, { passive: true });
+  listenWindow("pointermove", onPointerMove, { capture: true, passive: false });
+  listenWindow("pointerdown", onPointerDown, { capture: true, passive: false });
+  listenWindow("pointerup", onPointerUp, { capture: true, passive: false });
+  listenWindow("pointerout", onPointerOut, { capture: true, passive: true });
+  listenWindow("click", onClick, { capture: true, passive: false });
+  listenWindow("blur", onWindowBlur);
+  listenWindow("focus", onWindowFocus);
+  listenWindow("keydown", onKeyDown, { capture: true });
+  listenWindow("keyup", onVoiceKeyUp, { capture: true });
+  listenWindow("scroll", onScroll, { capture: true, passive: true });
+  listenWindow("resize", repaint, { passive: true });
   // Bubble phase, so the overlay's own handlers still see these events.
-  for (const type of PAGE_ISOLATED_EVENTS)
-    host.addEventListener(type, stopAtOverlay, { passive: true });
-  document.documentElement.addEventListener("focusout", onFocusOutToOverlay);
+  for (const type of PAGE_ISOLATED_EVENTS) listen(host, type, stopAtOverlay, { passive: true });
+  listen(document.documentElement, "focusout", onFocusOutToOverlay);
   ipcRenderer.on(CANCEL_PICK_CHANNEL, onCancel);
   ipcRenderer.on(ANNOTATION_CAPTURED_CHANNEL, onCaptured);
   if (voice) ipcRenderer.on(ANNOTATION_VOICE_STATE_CHANNEL, onVoiceState);
   if (inputLayer) {
-    document.documentElement.appendChild(inputLayer);
+    appendChild(document.documentElement, inputLayer);
     inputLayer.focus({ preventScroll: true });
   }
   raiseOverlay();
-  window.addEventListener("toggle", onPageToggle, true);
+  listenWindow("toggle", onPageToggle, true);
   detachObserver.observe(document.documentElement, { childList: true, subtree: true });
   rootResizeObserver.observe(document.documentElement);
   refreshToolButtons();

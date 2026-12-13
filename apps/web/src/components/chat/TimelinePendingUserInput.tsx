@@ -44,7 +44,7 @@ export function TimelinePendingUserInput({
 
   return (
     <div className="chat-content-lane" data-timeline-pending-user-input>
-      <div className="my-2 min-w-0 rounded-2xl border border-border bg-card py-2 text-card-foreground shadow-sm">
+      <div className="my-2 min-w-0 rounded-xl border border-hairline bg-card py-2 text-card-foreground">
         <ComposerPendingUserInputPanel
           pendingUserInputs={[prompt]}
           cwd={cwd}

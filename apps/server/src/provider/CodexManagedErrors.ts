@@ -114,3 +114,125 @@ export function classifyCodexManagedError(value: unknown) {
   }
   return failure;
 }
+
+export const CODEX_MANAGED_BARE_400_DIAGNOSTIC_MESSAGE =
+  "OpenAI Token Sharing returned HTTP 400 after credential verification/refresh. This may be caused by high account concurrency or model channel restrictions; try lowering concurrency or signing in with the local Codex CLI.";
+
+const HTTP_400_HINT_PATTERN =
+  /\b(?:http(?:\s+status)?|status(?:\s+code)?)\s*[:=]?\s*400\b|\b400\s+bad\s+request\b/i;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function extractFirstJsonObject(text: string, start: number): string | undefined {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let index = start; index < text.length; index++) {
+    const ch = text[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return text.slice(start, index + 1);
+    }
+  }
+  return undefined;
+}
+
+function parseJsonWithStatusHint(
+  text: string,
+): { readonly value: unknown; readonly statusHint: number | null } | undefined {
+  const trimmed = text.trim();
+  if (trimmed.length === 0) return undefined;
+  try {
+    return { value: JSON.parse(trimmed), statusHint: null };
+  } catch {
+    const start = trimmed.indexOf("{");
+    if (start < 0) return undefined;
+    const slice = extractFirstJsonObject(trimmed, start);
+    if (slice === undefined) return undefined;
+    try {
+      return {
+        value: JSON.parse(slice),
+        statusHint: HTTP_400_HINT_PATTERN.test(trimmed.slice(0, start)) ? 400 : null,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function isBare400JsonObject(value: unknown, statusHint: number | null): boolean {
+  if (!isRecord(value)) return false;
+  const nestedError = isRecord(value.error) ? value.error : undefined;
+  const explicitStatus =
+    typeof value.status === "number"
+      ? value.status
+      : typeof value.status_code === "number"
+        ? value.status_code
+        : nestedError !== undefined && typeof nestedError.status === "number"
+          ? nestedError.status
+          : nestedError !== undefined && typeof nestedError.status_code === "number"
+            ? nestedError.status_code
+            : null;
+  if ((explicitStatus ?? statusHint) !== 400) return false;
+  if ("error" in value) {
+    if (nestedError === undefined) return false;
+    if (value.code != null || value.param != null) return false;
+    if (value.type != null && value.type !== "error") return false;
+    return nestedError.type == null && nestedError.code == null && nestedError.param == null;
+  }
+  if (explicitStatus !== 400 || !("type" in value || "code" in value || "param" in value)) {
+    return false;
+  }
+  return value.type == null && value.code == null && value.param == null;
+}
+
+export function isCodexManagedBare400Payload(value: unknown): boolean {
+  if (value == null || classifyCodexManagedError(value) !== undefined) return false;
+  if (typeof value === "string") {
+    const parsed = parseJsonWithStatusHint(value);
+    return parsed !== undefined && isBare400JsonObject(parsed.value, parsed.statusHint);
+  }
+  if (!isRecord(value)) return false;
+  if (isBare400JsonObject(value, null)) return true;
+  if (isRecord(value.error) && isBare400JsonObject(value.error, null)) return true;
+  const candidates = [value, ...(isRecord(value.error) ? [value.error] : [])];
+  const texts: Array<string> = [];
+  for (const candidate of candidates) {
+    if (typeof candidate.message === "string") texts.push(candidate.message);
+    if (typeof candidate.additionalDetails === "string") texts.push(candidate.additionalDetails);
+  }
+  const sharedHint = texts.some((text) => HTTP_400_HINT_PATTERN.test(text)) ? 400 : null;
+  return texts.some((text) => {
+    const parsed = parseJsonWithStatusHint(text);
+    return (
+      parsed !== undefined && isBare400JsonObject(parsed.value, parsed.statusHint ?? sharedHint)
+    );
+  });
+}
+
+export function isCodexManagedBare400Error(input: {
+  readonly setupMode?: string | undefined;
+  readonly willRetry?: boolean | undefined;
+  readonly codexErrorInfo?: unknown;
+  readonly error?: unknown;
+}): boolean {
+  if (input.setupMode !== "managed" || input.willRetry !== false) return false;
+  const infoCode =
+    typeof input.codexErrorInfo === "string"
+      ? input.codexErrorInfo
+      : isRecord(input.codexErrorInfo)
+        ? Object.keys(input.codexErrorInfo)[0]
+        : undefined;
+  if (infoCode !== "other") return false;
+  return isCodexManagedBare400Payload(input.error);
+}

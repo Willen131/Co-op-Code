@@ -42,12 +42,12 @@ function Notice({ id }: { id: EnvironmentId }) {
   return (
     <aside
       data-local-import-notice
-      className="mx-auto mt-3 flex w-full max-w-80 items-center rounded-xl border border-border bg-card text-foreground"
+      className="mx-auto mt-3 flex w-full max-w-80 items-center rounded-xl border border-hairline bg-subcard text-text-primary"
     >
       <Link
         to="/welcome"
         hash="import"
-        className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-3 py-2.5 text-start text-sm hover:bg-accent focus-visible:outline-ring"
+        className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-3 py-2.5 text-start text-sm transition-colors duration-120 hover:bg-track focus-visible:outline-ring"
       >
         <TerminalIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
         <span className="flex-1">{label}</span>

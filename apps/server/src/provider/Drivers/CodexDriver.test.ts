@@ -656,7 +656,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
         const codexHome = NodePath.join(tempDir, "custom-codex");
         const shadowHome = NodePath.join(tempDir, "shadow");
         yield* fs.makeDirectory(codexHome, { recursive: true });
-        yield* fs.writeFileString(NodePath.join(codexHome, "config.toml"), 'model = "custom"\n');
+        yield* fs.writeFileString(
+          NodePath.join(codexHome, "config.toml"),
+          'model = "custom"\nopenai_base_url = "https://proxy.example/v1"\n',
+        );
         const instance = yield* CodexDriver.create({
           instanceId: ProviderInstanceId.make("env-shadow"),
           displayName: "env-shadow",
@@ -665,9 +668,9 @@ it.layer(layerTest)("CodexDriver", (it) => {
           config: { ...CodexDriver.defaultConfig(), shadowHomePath: shadowHome },
         }).pipe(Effect.provideService(HostProcess.HomeDirectory, NodePath.join(tempDir, "user")));
         expect(instance.continuationIdentity.continuationKey).toBe(`codex:home:${codexHome}`);
-        expect(yield* fs.readLink(NodePath.join(shadowHome, "config.toml"))).toBe(
-          NodePath.join(codexHome, "config.toml"),
-        );
+        const shadowConfigPath = NodePath.join(shadowHome, "config.toml");
+        expect((yield* fs.readLink(shadowConfigPath).pipe(Effect.result))._tag).toBe("Failure");
+        expect(yield* fs.readFileString(shadowConfigPath)).toBe('model = "custom"\n');
         expect(yield* fs.readLink(NodePath.join(shadowHome, "sessions"))).toBe(
           NodePath.join(codexHome, "sessions"),
         );

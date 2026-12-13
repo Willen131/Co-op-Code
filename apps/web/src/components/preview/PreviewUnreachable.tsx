@@ -26,15 +26,15 @@ export function PreviewFileNotShown({
 }) {
   const host = safeHost(url) ?? url;
   return (
-    <div className="scrollbar-gutter-both relative flex h-full min-h-0 w-full overflow-y-auto bg-background">
-      <div className="mx-auto flex w-full max-w-xl flex-1 flex-col px-8 py-12 sm:py-16">
-        <ErrorIcon className="mb-6 size-12 text-muted-foreground/70" />
-        <h1 className="mb-3 text-2xl font-semibold leading-tight text-foreground">
+    <div className="scrollbar-gutter-both relative flex h-full min-h-0 w-full overflow-y-auto bg-canvas">
+      <div className="mx-auto flex w-full max-w-xl flex-1 animate-surface-in flex-col px-8 py-12 sm:py-16">
+        <ErrorIcon className="mb-5 size-10 text-text-faint" />
+        <h1 className="mb-2 text-lg font-semibold leading-tight text-balance text-text-primary">
           <T>This file can&rsquo;t be shown here</T>
         </h1>
-        <p className="text-sm leading-relaxed text-muted-foreground">
+        <p className="text-sm leading-relaxed text-text-secondary">
           <T>
-            <span className="font-semibold text-foreground">
+            <span className="font-medium text-text-primary">
               <Var>{fileName}</Var>
             </span>{" "}
             from <Var>{host}</Var> was downloaded instead.
@@ -46,7 +46,12 @@ export function PreviewFileNotShown({
             <T>Open in browser</T>
           </Button>
           {downloadUrl ? (
-            <Button type="button" size="sm" render={<a href={downloadUrl} download={fileName} />}>
+            <Button
+              type="button"
+              variant="cta"
+              size="sm"
+              render={<a href={downloadUrl} download={fileName} />}
+            >
               <T context="verb">Download</T>
             </Button>
           ) : null}
@@ -65,15 +70,15 @@ export function PreviewUnreachable({ url, code, description, onReload, move }: P
   const errorLabel = description.length > 0 ? description : `ERR_${Math.abs(code) || "FAILED"}`;
 
   return (
-    <div className="scrollbar-gutter-both relative flex h-full min-h-0 w-full overflow-y-auto bg-background">
-      <div className="mx-auto flex w-full max-w-xl flex-1 flex-col px-8 py-12 sm:py-16">
-        <ErrorIcon className="mb-6 size-12 text-muted-foreground/70" />
-        <h1 className="mb-3 text-2xl font-semibold leading-tight text-foreground">
+    <div className="scrollbar-gutter-both relative flex h-full min-h-0 w-full overflow-y-auto bg-canvas">
+      <div className="mx-auto flex w-full max-w-xl flex-1 animate-surface-in flex-col px-8 py-12 sm:py-16">
+        <ErrorIcon className="mb-5 size-10 text-text-faint" />
+        <h1 className="mb-2 text-lg font-semibold leading-tight text-balance text-text-primary">
           <T>This site can&rsquo;t be reached</T>
         </h1>
-        <p className="text-sm leading-relaxed text-muted-foreground">
+        <p className="text-sm leading-relaxed text-text-secondary">
           <T>
-            <span className="font-semibold text-foreground">
+            <span className="font-medium text-text-primary">
               <Var>{host}</Var>
             </span>
             : <Var>{friendly}</Var>.
@@ -81,11 +86,11 @@ export function PreviewUnreachable({ url, code, description, onReload, move }: P
         </p>
 
         {showDetails ? (
-          <div className="mt-6 rounded-lg border border-border bg-muted/40 p-4 text-sm">
-            <p className="mb-2 font-medium text-foreground">
+          <div className="mt-6 rounded-xl bg-tray p-4 text-sm">
+            <p className="mb-2 font-medium text-text-primary">
               <T>Try:</T>
             </p>
-            <ul className="list-disc space-y-1 pl-5 text-muted-foreground">
+            <ul className="list-disc space-y-1 pl-5 text-text-secondary">
               <li>
                 <T>Checking your connection</T>
               </li>
@@ -104,9 +109,7 @@ export function PreviewUnreachable({ url, code, description, onReload, move }: P
           </div>
         ) : null}
 
-        <div className="mt-8 text-xs uppercase tracking-wide text-muted-foreground/70">
-          {errorLabel}
-        </div>
+        <div className="mt-6 font-mono text-xs text-text-muted">{errorLabel}</div>
 
         <div className="mt-auto flex items-center gap-2 pt-8">
           <Button
@@ -123,7 +126,7 @@ export function PreviewUnreachable({ url, code, description, onReload, move }: P
               {move.label}
             </Button>
           ) : null}
-          <Button type="button" size="sm" onClick={onReload}>
+          <Button type="button" variant="cta" size="sm" onClick={onReload}>
             <T>Reload</T>
           </Button>
         </div>

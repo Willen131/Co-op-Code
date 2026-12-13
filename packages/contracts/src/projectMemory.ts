@@ -38,6 +38,21 @@ export function resolveMemoryScope(input: {
   return undefined;
 }
 
+export function isMemoryScopeEnabled(
+  settings:
+    | {
+        readonly globalMemoryEnabled?: boolean | undefined;
+        readonly projectMemoryEnabled?: Readonly<Record<string, boolean>> | undefined;
+      }
+    | undefined,
+  scope: MemoryScope,
+): boolean {
+  if (scope.kind === "global") {
+    return settings?.globalMemoryEnabled ?? true;
+  }
+  return settings?.projectMemoryEnabled?.[scope.projectId] ?? true;
+}
+
 export function nearMemoryLimitBytes(maxBytes: number): number {
   return Math.floor(maxBytes * 0.875);
 }

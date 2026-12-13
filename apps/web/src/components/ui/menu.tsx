@@ -67,7 +67,8 @@ function MenuPopup({
       >
         <MenuPrimitive.Popup
           className={cn(
-            "relative flex origin-(--transform-origin) rounded-2xl border border-border-strong bg-card text-foreground shadow-modal outline-none focus:outline-none",
+            "relative flex origin-(--transform-origin) rounded-2xl border border-border-strong bg-popover text-foreground shadow-modal outline-none focus:outline-none",
+            "transition-[opacity,scale,translate] duration-150 ease-snappy data-ending-style:duration-100 data-starting-style:-translate-y-1 data-starting-style:scale-95 data-starting-style:opacity-0 data-ending-style:scale-97 data-ending-style:opacity-0 motion-reduce:transition-none",
             // Electron drag hit-testing ignores z-index; opt portaled menus out to keep overlapping rows
             // hoverable.
             "[-webkit-app-region:no-drag]",
@@ -93,7 +94,7 @@ function MenuSearchInput({
 }: Omit<InputProps, "className" | "size" | "unstyled" | "nativeInput"> & { busy?: boolean }) {
   return (
     <div className="min-w-0 shrink-0 px-2 pt-1.5 pb-1">
-      <div className="relative -translate-y-px border-b border-hairline pb-1.5 transition-colors focus-within:border-emerald-accent/60">
+      <div className="relative -translate-y-px border-b border-hairline pb-1.5 transition-colors focus-within:border-foreground/30">
         {busy ? (
           <Spinner
             aria-hidden="true"

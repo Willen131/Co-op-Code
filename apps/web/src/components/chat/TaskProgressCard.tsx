@@ -946,8 +946,12 @@ export const TaskProgressCard = memo(function TaskProgressCard({
   const activeStep =
     planSteps.find((step) => step.status === "in_progress") ??
     (isLiveTurn ? planSteps.find((step) => step.status === "pending") : undefined);
+  const failedStep = planSteps.find((step) => step.status === "failed");
   const headlineStep =
-    activeStep ?? planSteps.find((step) => step.status === "pending") ?? planSteps.at(-1);
+    activeStep ??
+    failedStep ??
+    planSteps.find((step) => step.status === "pending") ??
+    planSteps.at(-1);
   const activeStepStatus = progress.previousPlan
     ? "idle"
     : waitingForApproval
@@ -1002,6 +1006,8 @@ export const TaskProgressCard = memo(function TaskProgressCard({
     <>
       {!open && activeStep ? (
         <TaskStepIcon status={activeStepStatus} />
+      ) : !open && failedStep ? (
+        <TaskStepIcon status="failed" />
       ) : (
         <ListChecksIcon aria-hidden className="size-4 shrink-0" />
       )}
@@ -1022,9 +1028,11 @@ export const TaskProgressCard = memo(function TaskProgressCard({
         !containsActivityCredential(delegation.title) && (
           <span className="min-w-0 truncate">{formatSubagentDisplayTitle(delegation.title)}</span>
         )}
-      {showStatus && (
+      {showStatus ? (
         <ProgressStatus status={effectiveStatus} waitingForApproval={waitingForApproval} />
-      )}
+      ) : !open && failedStep && !activeStep ? (
+        <ProgressStatus status="failed" />
+      ) : null}
     </>
   );
   return (

@@ -65,7 +65,7 @@ export function FirstRunLanguageStep() {
                 <label
                   key={locale}
                   lang={locale}
-                  className="flex min-w-0 cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5 text-sm has-aria-checked:border-primary/50 has-aria-checked:bg-primary/5"
+                  className="flex min-w-0 cursor-pointer items-center gap-3 rounded-xl border border-hairline bg-subcard px-3.5 py-2.5 text-sm text-text-primary transition-[border-color,background-color,scale] duration-150 ease-snappy hover:bg-track not-has-aria-checked:hover:border-border-strong active:scale-99 motion-reduce:transition-none has-aria-checked:border-accent-border has-aria-checked:bg-accent-soft"
                 >
                   <Radio value={locale} />
                   <span>{nativeLanguageName(locale)}</span>
@@ -78,7 +78,7 @@ export function FirstRunLanguageStep() {
                   {gt("Your settings could not be saved. Try again.")}
                 </p>
               ) : null}
-              <Button type="submit" disabled={saving}>
+              <Button type="submit" variant="cta" disabled={saving}>
                 {saving ? gt("Saving…") : gt("Continue")}
                 <ArrowRightIcon />
               </Button>

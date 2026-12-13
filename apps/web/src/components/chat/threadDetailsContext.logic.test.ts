@@ -1,10 +1,13 @@
 import { ProviderInstanceId, type AgentPreset } from "@coop-code/contracts";
+import * as DateTime from "effect/DateTime";
 import { expect, it } from "vite-plus/test";
 import {
   outputPath,
   contextConnectors,
   contextOutputs,
   contextSpace,
+  deriveContextOutputGroups,
+  formatAutoCompactThresholdSourceLabel,
   resolveThreadContextBudget,
   resolveThreadPresetMaxContextTokens,
 } from "./threadDetailsContext.logic";
@@ -91,6 +94,10 @@ it("computes context budget with preset cap, overflow clamping, and model window
     presetCap: 128_000,
     usesPresetCap: true,
     effectiveCompactAt: null,
+    autoCompactThresholdSource: null,
+    compactBudgetTokens: 128_000,
+    compactUsedPercent: 39,
+    rawUsedPercent: 39,
     usedPercent: 39,
     space: { free: 78_400, buffer: 0 },
   });
@@ -108,6 +115,10 @@ it("computes context budget with preset cap, overflow clamping, and model window
     presetCap: 128_000,
     usesPresetCap: true,
     effectiveCompactAt: 110_000,
+    autoCompactThresholdSource: null,
+    compactBudgetTokens: 110_000,
+    compactUsedPercent: 100,
+    rawUsedPercent: 100,
     usedPercent: 100,
     space: { free: 0, buffer: 0 },
   });
@@ -125,6 +136,10 @@ it("computes context budget with preset cap, overflow clamping, and model window
     presetCap: 128_000,
     usesPresetCap: true,
     effectiveCompactAt: null,
+    autoCompactThresholdSource: null,
+    compactBudgetTokens: 128_000,
+    compactUsedPercent: 39,
+    rawUsedPercent: 39,
     usedPercent: 39,
     space: { free: 78_400, buffer: 0 },
   });
@@ -142,6 +157,10 @@ it("computes context budget with preset cap, overflow clamping, and model window
     presetCap: null,
     usesPresetCap: false,
     effectiveCompactAt: 110_000,
+    autoCompactThresholdSource: null,
+    compactBudgetTokens: 110_000,
+    compactUsedPercent: 45,
+    rawUsedPercent: 39,
     usedPercent: 39,
     space: { free: 60_400, buffer: 18_000 },
   });
@@ -159,7 +178,302 @@ it("computes context budget with preset cap, overflow clamping, and model window
     presetCap: null,
     usesPresetCap: false,
     effectiveCompactAt: 900_000,
+    autoCompactThresholdSource: null,
+    compactBudgetTokens: 900_000,
+    compactUsedPercent: 6,
+    rawUsedPercent: 5,
     usedPercent: 5,
     space: { free: 850_400, buffer: 100_000 },
   });
+});
+
+it("separates physical max window from effective auto-compact budget and leaves unknown windows blank", () => {
+  const antigravity = resolveThreadContextBudget({
+    usedTokens: 473_000,
+    modelMaxTokens: 1_048_576,
+    autoCompactThreshold: 524_288,
+    autoCompactThresholdSource: "observed",
+  });
+  expect(antigravity.effectiveMaxTokens).toBe(1_048_576);
+  expect(antigravity.effectiveCompactAt).toBe(524_288);
+  expect(antigravity.compactBudgetTokens).toBe(524_288);
+  expect(antigravity.compactUsedPercent).toBe(90);
+  expect(antigravity.rawUsedPercent).toBe(45);
+  expect(antigravity.autoCompactThresholdSource).toBe("observed");
+
+  const unknownWindow = resolveThreadContextBudget({
+    usedTokens: 42_000,
+    modelMaxTokens: 0,
+    autoCompactThreshold: null,
+  });
+  expect(unknownWindow.effectiveMaxTokens).toBe(0);
+  expect(unknownWindow.effectiveCompactAt).toBeNull();
+  expect(unknownWindow.compactBudgetTokens).toBe(0);
+  expect(unknownWindow.compactUsedPercent).toBe(0);
+  expect(unknownWindow.rawUsedPercent).toBe(0);
+
+  expect(formatAutoCompactThresholdSourceLabel("override")).toBe("Manual override");
+  expect(formatAutoCompactThresholdSourceLabel("protocol")).toBe("Protocol reported");
+  expect(formatAutoCompactThresholdSourceLabel("config")).toBe("Local config");
+  expect(formatAutoCompactThresholdSourceLabel("observed")).toBe("Observed calibration");
+  expect(formatAutoCompactThresholdSourceLabel(null)).toBeNull();
+});
+
+it("parses expanded extensions, markdown angle/title destinations, and rejects schemes and noise segments", () => {
+  expect(outputPath('<path/a b.md> "title"')).toBe("path/a b.md");
+  expect(outputPath("path/a.md 'title'")).toBe("path/a.md");
+  expect(outputPath("path/a.md (title)")).toBe("path/a.md");
+  expect(outputPath("assets/preview.png")).toBe("assets/preview.png");
+  expect(outputPath("src/App.vue")).toBe("src/App.vue");
+  expect(outputPath("scripts/build.mjs")).toBe("scripts/build.mjs");
+  expect(outputPath(".env.example")).toBe(".env.example");
+  expect(outputPath("apps/web/.env.example")).toBe("apps/web/.env.example");
+  expect(outputPath("deploy/prod.env.example")).toBe("deploy/prod.env.example");
+  expect(outputPath("src/tmpDir.ts")).toBe("src/tmpDir.ts");
+
+  expect(outputPath("mailto:test@example.com")).toBeNull();
+  expect(outputPath("data:text/plain,a.md")).toBeNull();
+  expect(outputPath("conversation://abc/notes.md")).toBeNull();
+  expect(outputPath(".coop-code/tasks/stage0.md")).toBeNull();
+  expect(outputPath(".tmp/a.md")).toBeNull();
+  expect(outputPath("work/.plans/plan.md")).toBeNull();
+  expect(outputPath(".gemini/brain/report.md")).toBeNull();
+  expect(outputPath("node_modules/pkg/index.js")).toBeNull();
+});
+
+it("aggregates checkpoint stats in reverse recency order, handles deletion, and preserves checkpoint metadata over file_change", () => {
+  const result = deriveContextOutputGroups({
+    workspaceRoot: "F:\\repo\\",
+    checkpoints: [
+      {
+        status: "ready",
+        runId: "run-2",
+        capturedAt: DateTime.makeUnsafe("2026-06-01T00:02:00Z"),
+        ordinalWithinScope: 2,
+        files: [
+          { path: "src/a.ts", kind: "modified", additions: 5, deletions: 2 },
+          { path: "src/old.ts", kind: "deleted", additions: 0, deletions: 10 },
+        ],
+      },
+      {
+        status: "ready",
+        runId: "run-1",
+        capturedAt: DateTime.makeUnsafe("2026-06-01T00:01:00Z"),
+        ordinalWithinScope: 1,
+        files: [
+          { path: "src/a.ts", kind: "added", additions: 12, deletions: 0 },
+          { path: "src/old.ts", kind: "added", additions: 10, deletions: 0 },
+        ],
+      },
+    ],
+    turnItems: [
+      {
+        item: {
+          type: "file_change",
+          runId: "run-3",
+          fileName: "F:/repo/src/a.ts",
+          changes: [{ path: "src/live.ts" }],
+        },
+      },
+    ],
+  });
+
+  expect(result.changed.map((entry) => entry.displayPath)).toEqual([
+    "src/live.ts",
+    "src/a.ts",
+    "src/old.ts",
+  ]);
+  const live = result.changed[0]!;
+  expect(live).toMatchObject({
+    source: "file_change",
+    additions: null,
+    deletions: null,
+    kind: null,
+    deleted: false,
+  });
+  const a = result.changed[1]!;
+  expect(a).toMatchObject({
+    source: "checkpoint",
+    additions: 17,
+    deletions: 2,
+    kind: "modified",
+    deleted: false,
+  });
+  const oldFile = result.changed[2]!;
+  expect(oldFile).toMatchObject({
+    source: "checkpoint",
+    additions: 10,
+    deletions: 10,
+    kind: "deleted",
+    deleted: true,
+  });
+
+  const orderPreserved = deriveContextOutputGroups({
+    checkpoints: [
+      {
+        status: "ready",
+        runId: "run-1",
+        capturedAt: DateTime.makeUnsafe("2026-06-01T00:01:00Z"),
+        ordinalWithinScope: 1,
+        files: [{ path: "src/older.ts", kind: "modified", additions: 2, deletions: 0 }],
+      },
+      {
+        status: "ready",
+        runId: "run-2",
+        capturedAt: DateTime.makeUnsafe("2026-06-01T00:02:00Z"),
+        ordinalWithinScope: 2,
+        files: [{ path: "src/newer.ts", kind: "modified", additions: 3, deletions: 0 }],
+      },
+    ],
+    turnItems: [
+      { item: { type: "file_change", runId: "run-1", fileName: "src/older.ts" } },
+      { item: { type: "file_change", runId: "run-1", fileName: "src/truncated-extra.ts" } },
+    ],
+  });
+  expect(orderPreserved.changed.map((entry) => entry.displayPath)).toEqual([
+    "src/truncated-extra.ts",
+    "src/newer.ts",
+    "src/older.ts",
+  ]);
+});
+
+it("filters rolled_back runs and non-ready checkpoints and tracks truncated checkpoint totals", () => {
+  const at = DateTime.makeUnsafe("2026-06-01T00:00:00Z");
+  const result = deriveContextOutputGroups({
+    runs: [
+      { id: "run-ok", status: "completed" },
+      { id: "run-rb", status: "rolled_back" },
+    ],
+    checkpoints: [
+      {
+        status: "ready",
+        runId: "run-rb",
+        capturedAt: at,
+        ordinalWithinScope: 1,
+        files: [{ path: "src/reverted.ts", kind: "added", additions: 5, deletions: 0 }],
+      },
+      {
+        status: "missing",
+        runId: "run-ok",
+        capturedAt: at,
+        ordinalWithinScope: 2,
+        files: [{ path: "src/missing.ts", kind: "added", additions: 1, deletions: 0 }],
+      },
+      {
+        status: "error",
+        runId: "run-ok",
+        capturedAt: at,
+        ordinalWithinScope: 3,
+        files: [{ path: "src/errored.ts", kind: "added", additions: 1, deletions: 0 }],
+      },
+      {
+        status: "stale",
+        runId: "run-ok",
+        capturedAt: at,
+        ordinalWithinScope: 4,
+        files: [{ path: "src/stale.ts", kind: "added", additions: 1, deletions: 0 }],
+      },
+      {
+        status: "ready",
+        runId: "run-ok",
+        capturedAt: at,
+        ordinalWithinScope: 5,
+        files: [{ path: "src/kept.ts", kind: "modified", additions: 3, deletions: 1 }],
+        filesTotal: { count: 12, additions: 40, deletions: 5 },
+      },
+    ],
+    turnItems: [
+      { item: { type: "file_change", runId: "run-rb", fileName: "src/rb-turn.ts" } },
+      { item: { type: "file_change", runId: "run-ok", fileName: "src/ok-turn.ts" } },
+    ],
+  });
+
+  expect(result.changed.map((entry) => entry.displayPath)).toEqual([
+    "src/ok-turn.ts",
+    "src/kept.ts",
+  ]);
+  expect(result.hasTruncatedCheckpoints).toBe(true);
+  expect(result.truncatedFilesCount).toBe(11);
+  expect(result.totalCount).toBe(2);
+});
+
+it("deduplicates Windows workspace paths, omits changed files from referenced, formats directory labels, and parses markdown fences", () => {
+  const at = DateTime.makeUnsafe("2026-06-01T00:00:00Z");
+  const result = deriveContextOutputGroups({
+    workspaceRoot: "F:/repo/",
+    checkpoints: [
+      {
+        status: "ready",
+        runId: null,
+        capturedAt: at,
+        ordinalWithinScope: 1,
+        files: [
+          { path: "F:/repo/src/a.ts", kind: "modified", additions: 2, deletions: 0 },
+          { path: "f:\\repo\\src\\A.ts", kind: "modified", additions: 3, deletions: 1 },
+          { path: "./src/a.ts", kind: "modified", additions: 1, deletions: 0 },
+          { path: "README.md", kind: "modified", additions: 1, deletions: 0 },
+          {
+            path: "packages/provider-acp/src/server/adapter.ts",
+            kind: "modified",
+            additions: 4,
+            deletions: 0,
+          },
+          { path: "apps/web/src/index.ts", kind: "modified", additions: 2, deletions: 0 },
+        ],
+      },
+    ],
+    messages: [
+      {
+        role: "assistant",
+        streaming: false,
+        text: [
+          "Already changed: [a](src/a.ts) and [win](F:/repo/src/a.ts).",
+          "```md",
+          "[fake-backtick](src/fake1.ts)",
+          "```",
+          "~~~",
+          "[fake-tilde](src/fake2.ts)",
+          "~~~",
+          "````md",
+          "```",
+          "[fake-nested](src/fake3.ts)",
+          "```",
+          "[still-inside](src/fake4.ts)",
+          "````",
+          'Valid: [doc](<docs/my doc.md> "Doc Title"), [`inline.ts`](src/inline.ts), [ext](D:/outside/ref.md), [ext2](d:\\outside\\REF.md), [esc](../outside/escaped.ts).',
+          "```ts",
+          "[fake-unclosed](src/fake5.ts)",
+        ].join("\n"),
+      },
+      {
+        role: "assistant",
+        streaming: true,
+        text: "[streaming-skip](src/streaming.ts)",
+      },
+    ],
+  });
+
+  expect(result.changed).toHaveLength(4);
+  const changedA = result.changed.find((entry) => entry.key === "rel:src/a.ts");
+  expect(changedA).toMatchObject({
+    relativePath: "src/a.ts",
+    displayPath: "src/a.ts",
+    directoryLabel: "src",
+    additions: 6,
+    deletions: 1,
+  });
+  expect(result.changed.find((entry) => entry.name === "README.md")?.directoryLabel).toBe("");
+  expect(result.changed.find((entry) => entry.name === "adapter.ts")?.directoryLabel).toBe(
+    "provider-acp/…/server",
+  );
+  expect(result.changed.find((entry) => entry.name === "index.ts")?.directoryLabel).toBe("web/src");
+
+  expect(result.referenced.map((entry) => entry.displayPath)).toEqual([
+    "F:/outside/escaped.ts",
+    "D:/outside/ref.md",
+    "src/inline.ts",
+    "docs/my doc.md",
+  ]);
+  expect(result.referenced.find((entry) => entry.name === "escaped.ts")?.relativePath).toBeNull();
+  expect(result.totalCount).toBe(8);
 });

@@ -45,6 +45,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 import { projectThreadAwarenessV2 } from "@coop-code/shared/agentAwareness";
 import { MCP_APP_OUTPUT_KEY } from "@coop-code/shared/mcpApp";
+import { createOrchestrationV2TurnItemVisibility } from "@coop-code/shared/orchestrationV2Timeline";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
@@ -13044,4 +13045,1171 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     const batched = ProjectionStore.applyEventsToProjection(base, events);
     assert.deepEqual(batched, sequential);
   });
+
+  const recomputeLocalVisible = (
+    projection: ReturnType<typeof ProjectionStore.emptyProjection>,
+  ) => {
+    const isVisible = createOrchestrationV2TurnItemVisibility({
+      runs: projection.runs,
+      attempts: projection.attempts,
+      items: projection.turnItems,
+    });
+    return projection.turnItems.filter(isVisible).map((item, position) => ({
+      position,
+      visibility: "local" as const,
+      sourceThreadId: item.threadId,
+      sourceItemId: item.id,
+      item,
+    }));
+  };
+
+  it("incremental turn-item.updated matches full visibility recomputation across edge cases", () => {
+    const t0 = DateTime.makeUnsafe("2026-12-08T00:00:00Z");
+    const t1 = DateTime.makeUnsafe("2026-12-08T00:01:00Z");
+    const threadId = ThreadId.make("thread:inc-vis-edge");
+    const run1 = RunId.make("run:inc:1");
+    const run2 = RunId.make("run:inc:2");
+    const run3 = RunId.make("run:inc:3");
+    const node1 = NodeId.make("node:inc:1");
+    const node2 = NodeId.make("node:inc:2");
+    const node3 = NodeId.make("node:inc:3");
+    const msg1 = MessageId.make("msg:inc:1");
+    const pturn1 = ProviderTurnId.make("pturn:inc:1");
+    const base = ProjectionStore.emptyProjection({
+      id: EventId.make("ev:inc:created"),
+      type: "thread.created",
+      threadId,
+      occurredAt: t0,
+      payload: {
+        id: threadId,
+        projectId: ProjectId.make("project:inc"),
+        title: "Inc Edge",
+        providerInstanceId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { parentThreadId: null, rootThreadId: threadId, relationshipToParent: null },
+        forkedFrom: null,
+        createdAt: t0,
+        updatedAt: t0,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      },
+    } as never);
+
+    const mkRun = (id: RunId, ordinal: number, rootNodeId: NodeId, status: string) => ({
+      id,
+      threadId,
+      ordinal,
+      providerInstanceId,
+      modelSelection,
+      providerThreadId: null,
+      userMessageId: msg1,
+      rootNodeId,
+      activeAttemptId: null,
+      status,
+      requestedAt: t0,
+      startedAt: t0,
+      completedAt: status === "running" || status === "queued" ? null : t1,
+      checkpointId: null,
+      contextHandoffId: null,
+    });
+    const mkItem = (
+      id: string,
+      runId: RunId,
+      nodeId: NodeId,
+      ordinal: number,
+      extra: Record<string, unknown>,
+    ) => ({
+      id: TurnItemId.make(id),
+      threadId,
+      runId,
+      nodeId,
+      providerThreadId: null,
+      providerTurnId: pturn1,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal,
+      status: "in_progress",
+      title: id,
+      startedAt: t0,
+      completedAt: null,
+      updatedAt: t1,
+      ...extra,
+    });
+
+    const events = [
+      {
+        id: EventId.make("ev:e:1"),
+        type: "run.created",
+        threadId,
+        runId: run1,
+        occurredAt: t0,
+        payload: mkRun(run1, 1, node1, "running"),
+      },
+      {
+        id: EventId.make("ev:e:2"),
+        type: "run.created",
+        threadId,
+        runId: run2,
+        occurredAt: t0,
+        payload: mkRun(run2, 2, node2, "queued"),
+      },
+      {
+        id: EventId.make("ev:e:3"),
+        type: "run.created",
+        threadId,
+        runId: run3,
+        occurredAt: t0,
+        payload: mkRun(run3, 3, node3, "running"),
+      },
+      {
+        id: EventId.make("ev:e:4"),
+        type: "run-attempt.created",
+        threadId,
+        runId: run3,
+        occurredAt: t0,
+        payload: {
+          id: RunAttemptId.make("att:3"),
+          threadId,
+          runId: run3,
+          rootNodeId: node3,
+          attemptNumber: 1,
+          status: "superseded",
+          startedAt: t0,
+          completedAt: t1,
+        },
+      },
+      {
+        id: EventId.make("ev:e:5"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run1,
+        occurredAt: t0,
+        payload: mkItem("it:a", run1, node1, 50, {
+          type: "command_execution",
+          input: "ls",
+          output: "a",
+          exitCode: null,
+        }),
+      },
+      {
+        id: EventId.make("ev:e:6"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run2,
+        occurredAt: t0,
+        payload: mkItem("it:q", run2, node2, 10, {
+          type: "user_message",
+          messageId: msg1,
+          text: "queued",
+          inputIntent: "queued_turn",
+        }),
+      },
+      {
+        id: EventId.make("ev:e:7"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run3,
+        occurredAt: t0,
+        payload: mkItem("it:ir", run3, node3, 2, {
+          type: "run_interrupt_result",
+          status: "completed",
+          completedAt: t1,
+        }),
+      },
+      {
+        id: EventId.make("ev:e:8"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run1,
+        occurredAt: t1,
+        payload: mkItem("it:a", run1, node1, 50, {
+          type: "command_execution",
+          input: "ls",
+          output: "ab",
+          status: "completed",
+          exitCode: 0,
+          completedAt: t1,
+          parentItemId: TurnItemId.make("it:q"),
+        }),
+      },
+      {
+        id: EventId.make("ev:e:9"),
+        type: "subagent.updated",
+        threadId,
+        runId: run1,
+        occurredAt: t1,
+        payload: {
+          id: "sub:1",
+          threadId,
+          runId: run1,
+          status: "running",
+          completionDelivery: { state: "pending", observedByRunId: null },
+        },
+      },
+      {
+        id: EventId.make("ev:e:10"),
+        type: "subagent.updated",
+        threadId,
+        runId: run1,
+        occurredAt: t1,
+        payload: { id: "sub:1", threadId, runId: run1, status: "completed" },
+      },
+      {
+        id: EventId.make("ev:e:11"),
+        type: "provider-turn.updated",
+        threadId,
+        runId: run1,
+        occurredAt: t1,
+        payload: {
+          id: pturn1,
+          threadId,
+          runId: run1,
+          providerThreadId: null,
+          status: "running",
+          tokenUsage: {
+            usedTokens: 15,
+            inputTokens: 10,
+            outputTokens: 5,
+            updatedAt: "2026-12-08T00:01:00Z",
+          },
+          startedAt: t0,
+          completedAt: null,
+          updatedAt: t1,
+        },
+      },
+      {
+        id: EventId.make("ev:e:12"),
+        type: "provider-turn.updated",
+        threadId,
+        runId: run1,
+        occurredAt: t1,
+        payload: {
+          id: pturn1,
+          threadId,
+          runId: run1,
+          providerThreadId: null,
+          status: "completed",
+          startedAt: t0,
+          completedAt: t1,
+          updatedAt: t1,
+        },
+      },
+      {
+        id: EventId.make("ev:e:13"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run2,
+        occurredAt: t1,
+        payload: mkItem("it:q", run2, node2, 10, {
+          type: "user_message",
+          messageId: msg1,
+          text: "now immediate",
+          inputIntent: "immediate",
+        }),
+      },
+      {
+        id: EventId.make("ev:e:14"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run2,
+        occurredAt: t1,
+        payload: mkItem("it:q", run2, node2, 10, {
+          type: "user_message",
+          messageId: msg1,
+          text: "back to queued",
+          inputIntent: "queued_turn",
+        }),
+      },
+      {
+        id: EventId.make("ev:e:15"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run3,
+        occurredAt: t1,
+        payload: mkItem("it:ir", run3, node1, 2, {
+          type: "run_interrupt_result",
+          status: "completed",
+          completedAt: t1,
+        }),
+      },
+      {
+        id: EventId.make("ev:e:16"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run3,
+        occurredAt: t1,
+        payload: mkItem("it:ir", run3, node3, 2, {
+          type: "run_interrupt_result",
+          status: "completed",
+          completedAt: t1,
+        }),
+      },
+      {
+        id: EventId.make("ev:e:17"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run3,
+        occurredAt: t1,
+        payload: mkItem("it:req", run3, node3, 3, {
+          type: "command_execution",
+          input: "noop",
+          output: "",
+          exitCode: 0,
+        }),
+      },
+      {
+        id: EventId.make("ev:e:18"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run3,
+        occurredAt: t1,
+        payload: mkItem("it:req", run3, node3, 3, {
+          type: "run_interrupt_request",
+          status: "completed",
+          completedAt: t1,
+        }),
+      },
+      {
+        id: EventId.make("ev:e:19"),
+        type: "run.updated",
+        threadId,
+        runId: run1,
+        occurredAt: t1,
+        payload: mkRun(run1, 1, node1, "rolled_back"),
+      },
+      {
+        id: EventId.make("ev:e:20"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run1,
+        occurredAt: t1,
+        payload: mkItem("it:a", run1, node1, 50, {
+          type: "command_execution",
+          input: "ls",
+          output: "abc-hidden",
+          status: "failed",
+          exitCode: 1,
+          completedAt: t1,
+        }),
+      },
+      {
+        id: EventId.make("ev:e:21"),
+        type: "run.background-work-cancelled",
+        threadId,
+        runId: run3,
+        occurredAt: t1,
+        payload: { runId: run3, restartCancelledBackgroundWork: { taskCount: 1 } },
+      },
+      {
+        id: EventId.make("ev:e:22"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run3,
+        occurredAt: t1,
+        payload: mkItem("it:req", run3, node3, 3, {
+          type: "run_interrupt_request",
+          title: "after bg cancel",
+          status: "completed",
+          completedAt: t1,
+        }),
+      },
+    ] as unknown as ReadonlyArray<Parameters<typeof ProjectionStore.applyToProjection>[1]>;
+
+    let current = base;
+    for (const event of events) {
+      current = ProjectionStore.applyToProjection(current, event);
+      assert.deepEqual(current.visibleTurnItems, recomputeLocalVisible(current));
+    }
+    assert.deepEqual(ProjectionStore.applyEventsToProjection(base, events), current);
+    assert.deepEqual(current.providerTurns[0]?.tokenUsage, {
+      usedTokens: 15,
+      inputTokens: 10,
+      outputTokens: 5,
+      updatedAt: "2026-12-08T00:01:00Z",
+    });
+    assert.deepEqual(current.subagents[0]?.completionDelivery, {
+      state: "pending",
+      observedByRunId: null,
+    });
+
+    // Stale/empty and forked visibleTurnItems must fall back to full local recomputation.
+    const updateEvent = events[events.length - 1]!;
+    const fromCanonicalEmpty = ProjectionStore.applyToProjection(
+      { ...current, visibleTurnItems: [] },
+      updateEvent,
+    );
+    assert.deepEqual(
+      fromCanonicalEmpty.visibleTurnItems,
+      recomputeLocalVisible(fromCanonicalEmpty),
+    );
+    const fromForked = ProjectionStore.applyToProjection(
+      {
+        ...current,
+        visibleTurnItems: [
+          {
+            position: 0,
+            visibility: "inherited",
+            sourceThreadId: ThreadId.make("thread:parent"),
+            sourceItemId: TurnItemId.make("it:parent"),
+            item: current.turnItems[0]!,
+          },
+          ...current.visibleTurnItems.map((row) => ({ ...row, position: row.position + 1 })),
+        ],
+      },
+      updateEvent,
+    );
+    assert.deepEqual(fromForked.visibleTurnItems, recomputeLocalVisible(fromForked));
+  });
+
+  it("incremental turn-item.updated matches full visibility recomputation on randomized streams", () => {
+    const t0 = DateTime.makeUnsafe("2026-12-08T01:00:00Z");
+    const threadId = ThreadId.make("thread:inc-vis-rand");
+    const base = ProjectionStore.emptyProjection({
+      id: EventId.make("ev:rand:created"),
+      type: "thread.created",
+      threadId,
+      occurredAt: t0,
+      payload: {
+        id: threadId,
+        projectId: ProjectId.make("project:rand"),
+        title: "Inc Rand",
+        providerInstanceId,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        activeProviderThreadId: null,
+        lineage: { parentThreadId: null, rootThreadId: threadId, relationshipToParent: null },
+        forkedFrom: null,
+        createdAt: t0,
+        updatedAt: t0,
+        archivedAt: null,
+        settledOverride: null,
+        settledAt: null,
+        lastVisitedAt: null,
+        deletedAt: null,
+      },
+    } as never);
+
+    let seed = 0x5eed1234;
+    const nextInt = (bound: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed % bound;
+    };
+
+    const runIds = Array.from({ length: 6 }, (_, i) => RunId.make(`run:rand:${i}`));
+    const nodeIds = Array.from({ length: 6 }, (_, i) => NodeId.make(`node:rand:${i}`));
+    const runStatuses = ["running", "completed", "queued", "cancelled", "rolled_back"] as const;
+    const itemStatuses = ["in_progress", "completed", "failed"] as const;
+    const events: Array<unknown> = [];
+    const itemPool: Array<string> = [];
+
+    for (let i = 0; i < runIds.length; i += 1) {
+      events.push({
+        id: EventId.make(`ev:rand:run:${i}`),
+        type: "run.created",
+        threadId,
+        runId: runIds[i],
+        occurredAt: t0,
+        payload: {
+          id: runIds[i],
+          threadId,
+          ordinal: i + 1,
+          providerInstanceId,
+          modelSelection,
+          providerThreadId: null,
+          userMessageId: MessageId.make(`msg:rand:${i}`),
+          rootNodeId: nodeIds[i],
+          activeAttemptId: null,
+          status: runStatuses[i % runStatuses.length],
+          requestedAt: t0,
+          startedAt: t0,
+          completedAt: null,
+          checkpointId: null,
+          contextHandoffId: null,
+        },
+      });
+    }
+
+    for (let step = 0; step < 160; step += 1) {
+      const ts = DateTime.makeUnsafe(DateTime.toEpochMillis(t0) + (step + 1) * 100);
+      const rIdx = nextInt(runIds.length);
+      const runId = runIds[rIdx]!;
+      const nodeId = nodeIds[nextInt(nodeIds.length)]!;
+      const roll = nextInt(10);
+      if (roll === 0) {
+        events.push({
+          id: EventId.make(`ev:rand:s:${step}`),
+          type: "run.updated",
+          threadId,
+          runId,
+          occurredAt: ts,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal: rIdx + 1,
+            providerInstanceId,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make(`msg:rand:${rIdx}`),
+            rootNodeId: nodeIds[rIdx],
+            activeAttemptId: null,
+            status: runStatuses[nextInt(runStatuses.length)],
+            requestedAt: t0,
+            startedAt: t0,
+            completedAt: ts,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+      } else if (roll === 1) {
+        events.push({
+          id: EventId.make(`ev:rand:s:${step}`),
+          type: "run-attempt.updated",
+          threadId,
+          runId,
+          occurredAt: ts,
+          payload: {
+            id: RunAttemptId.make(`att:rand:${rIdx}`),
+            threadId,
+            runId,
+            rootNodeId: nodeIds[rIdx],
+            attemptNumber: 1,
+            status: nextInt(2) === 0 ? "superseded" : "completed",
+            startedAt: t0,
+            completedAt: ts,
+          },
+        });
+      } else {
+        const isInsert = itemPool.length === 0 || (roll <= 3 && itemPool.length < 28);
+        const itemId = isInsert
+          ? `it:rand:${itemPool.length}`
+          : itemPool[nextInt(itemPool.length)]!;
+        if (isInsert) itemPool.push(itemId);
+        const kind = nextInt(4);
+        const typeFields =
+          kind === 0
+            ? {
+                type: "command_execution",
+                input: `cmd ${step}`,
+                output: `out ${step}`,
+                exitCode: 0,
+              }
+            : kind === 1
+              ? {
+                  type: "user_message",
+                  messageId: MessageId.make(`msg:rand:${rIdx}`),
+                  text: `u ${step}`,
+                  inputIntent: nextInt(2) === 0 ? "queued_turn" : "immediate",
+                }
+              : kind === 2
+                ? { type: "run_interrupt_result" }
+                : { type: "run_interrupt_request" };
+        events.push({
+          id: EventId.make(`ev:rand:s:${step}`),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          occurredAt: ts,
+          payload: {
+            id: TurnItemId.make(itemId),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: nextInt(500),
+            status: itemStatuses[nextInt(itemStatuses.length)],
+            title: `t:${step}`,
+            startedAt: t0,
+            completedAt: null,
+            updatedAt: ts,
+            ...typeFields,
+          },
+        });
+      }
+    }
+
+    const typed = events as unknown as ReadonlyArray<
+      Parameters<typeof ProjectionStore.applyToProjection>[1]
+    >;
+    let current = base;
+    for (const event of typed) {
+      current = ProjectionStore.applyToProjection(current, event);
+      assert.deepEqual(current.visibleTurnItems, recomputeLocalVisible(current));
+    }
+    assert.deepEqual(ProjectionStore.applyEventsToProjection(base, typed), current);
+  });
+
+  it.effect(
+    "aggregates thread telemetry for empty, legacy, and windowed multi-turn histories",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const emptyThreadId = ThreadId.make("thread:telemetry-empty");
+        const createThread = (threadId: ThreadId, title: string) =>
+          store.apply({
+            id: EventId.make(`event:${threadId}:created`),
+            type: "thread.created",
+            threadId,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id: threadId,
+              projectId: ProjectId.make("project:telemetry"),
+              title,
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: threadId,
+              },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+
+        // 1. Empty thread returns zeroed telemetry with no NULL decode error, and respects fields filtering.
+        yield* createThread(emptyThreadId, "Empty telemetry");
+        const emptyProjection = yield* store.getThreadProjection(emptyThreadId);
+        assert.deepEqual(emptyProjection.telemetry, {
+          turnCount: 0,
+          stepCount: 0,
+          totalInputTokens: 0,
+          totalCachedInputTokens: 0,
+          totalOutputTokens: 0,
+          totalOutputDurationMs: 0,
+          timedOutputTokens: 0,
+          compactionCount: 0,
+          subagentInputTokens: 0,
+          subagentCachedInputTokens: 0,
+          subagentOutputTokens: 0,
+          subagentCount: 0,
+        });
+        const withoutTelemetry = yield* store.getThreadRecords(emptyThreadId, ["runs"]);
+        assert.isFalse("telemetry" in withoutTelemetry);
+        const onlyTelemetry = yield* store.getThreadRecords(emptyThreadId, ["telemetry"]);
+        assert.deepEqual(onlyTelemetry.telemetry, emptyProjection.telemetry);
+
+        // 2. Multi-turn thread mixing legacy tokenUsage, completed turnTokenUsage, and an active running turn.
+        const threadId = ThreadId.make("thread:telemetry-history");
+        const providerThreadId = ProviderThreadId.make("pt:telemetry");
+        yield* createThread(threadId, "Multi-turn telemetry");
+        const addTurn = (input: {
+          readonly ordinal: number;
+          readonly status: "completed" | "running";
+          readonly tokenUsage?: {
+            readonly usedTokens: number;
+            readonly inputTokens?: number;
+            readonly cachedInputTokens?: number;
+            readonly outputTokens?: number;
+            readonly outputDurationMs?: number;
+          };
+          readonly turnTokenUsage?: {
+            readonly inputTokens: number;
+            readonly cachedInputTokens?: number;
+            readonly outputTokens: number;
+            readonly outputDurationMs?: number;
+          };
+        }) =>
+          Effect.gen(function* () {
+            const runId = RunId.make(`run:telemetry:${input.ordinal}`);
+            const attemptId = RunAttemptId.make(`attempt:telemetry:${input.ordinal}`);
+            const nodeId = NodeId.make(`node:telemetry:${input.ordinal}`);
+            const providerTurnId = ProviderTurnId.make(`turn:telemetry:${input.ordinal}`);
+            const completedAt = input.status === "completed" ? now : null;
+            yield* store.apply({
+              id: EventId.make(`event:telemetry:turn:${input.ordinal}`),
+              type: "provider-turn.updated",
+              threadId,
+              runId,
+              nodeId,
+              driver,
+              providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id: providerTurnId,
+                providerThreadId,
+                nodeId,
+                runAttemptId: attemptId,
+                nativeTurnRef: null,
+                ordinal: input.ordinal,
+                status: input.status,
+                startedAt: now,
+                completedAt,
+                ...(input.tokenUsage === undefined
+                  ? {}
+                  : { tokenUsage: { ...input.tokenUsage, updatedAt: DateTime.formatIso(now) } }),
+                ...(input.turnTokenUsage === undefined
+                  ? {}
+                  : {
+                      turnTokenUsage: {
+                        usageScope: "main_agent" as const,
+                        usageStatus: "complete" as const,
+                        hasSubagents: false,
+                        ...input.turnTokenUsage,
+                      },
+                    }),
+              },
+            });
+            // Add 1 user_message (excluded from stepCount) and 2 non-user items per turn.
+            const itemBase = (suffix: string, ordinal: number) => ({
+              id: TurnItemId.make(`item:telemetry:${input.ordinal}:${suffix}`),
+              threadId,
+              runId,
+              nodeId,
+              providerThreadId,
+              providerTurnId,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal,
+              status: input.status,
+              title: null,
+              startedAt: now,
+              completedAt,
+              updatedAt: now,
+            });
+            yield* store.apply({
+              id: EventId.make(`event:telemetry:user:${input.ordinal}`),
+              type: "turn-item.updated",
+              threadId,
+              runId,
+              nodeId,
+              driver,
+              occurredAt: now,
+              payload: {
+                createdBy: "user",
+                creationSource: "web",
+                ...itemBase("user", input.ordinal * 10 + 1),
+                type: "user_message",
+                messageId: MessageId.make(`msg:telemetry:u:${input.ordinal}`),
+                inputIntent: "turn_start",
+                text: `prompt ${input.ordinal}`,
+                attachments: [],
+              },
+            });
+            yield* store.apply({
+              id: EventId.make(`event:telemetry:cmd:${input.ordinal}`),
+              type: "turn-item.updated",
+              threadId,
+              runId,
+              nodeId,
+              driver,
+              occurredAt: now,
+              payload: {
+                ...itemBase("cmd", input.ordinal * 10 + 2),
+                type: "command_execution",
+                title: "run",
+                input: "echo ok",
+                output: "ok",
+                exitCode: 0,
+              },
+            });
+            yield* store.apply({
+              id: EventId.make(`event:telemetry:asst:${input.ordinal}`),
+              type: "turn-item.updated",
+              threadId,
+              runId,
+              nodeId,
+              driver,
+              occurredAt: now,
+              payload: {
+                ...itemBase("asst", input.ordinal * 10 + 3),
+                type: "assistant_message",
+                messageId: MessageId.make(`msg:telemetry:a:${input.ordinal}`),
+                text: `reply ${input.ordinal}`,
+                streaming: false,
+              },
+            });
+          });
+
+        // Turn 1: legacy tokenUsage only, no turnTokenUsage, no outputDurationMs.
+        yield* addTurn({
+          ordinal: 1,
+          status: "completed",
+          tokenUsage: {
+            usedTokens: 150,
+            inputTokens: 100,
+            cachedInputTokens: 20,
+            outputTokens: 50,
+          },
+        });
+        // Turn 2: completed turnTokenUsage with outputDurationMs (takes precedence over tokenUsage).
+        yield* addTurn({
+          ordinal: 2,
+          status: "completed",
+          tokenUsage: {
+            usedTokens: 999,
+            inputTokens: 999,
+            cachedInputTokens: 999,
+            outputTokens: 999,
+          },
+          turnTokenUsage: {
+            inputTokens: 200,
+            cachedInputTokens: 40,
+            outputTokens: 80,
+            outputDurationMs: 1600,
+          },
+        });
+        // Turn 3: active running turn MUST be excluded from telemetry to prevent double counting.
+        yield* addTurn({
+          ordinal: 3,
+          status: "running",
+          tokenUsage: {
+            usedTokens: 500,
+            inputTokens: 400,
+            cachedInputTokens: 100,
+            outputTokens: 60,
+            outputDurationMs: 1200,
+          },
+        });
+
+        const expectedTelemetry = {
+          turnCount: 2,
+          stepCount: 4,
+          totalInputTokens: 300,
+          totalCachedInputTokens: 60,
+          totalOutputTokens: 130,
+          totalOutputDurationMs: 1600,
+          timedOutputTokens: 80,
+          compactionCount: 0,
+          subagentInputTokens: 0,
+          subagentCachedInputTokens: 0,
+          subagentOutputTokens: 0,
+          subagentCount: 0,
+        };
+        const full = yield* store.getThreadProjection(threadId);
+        assert.deepEqual(full.telemetry, expectedTelemetry);
+
+        // Windowed read truncating older items still returns full settled thread telemetry.
+        const windowed = (yield* store.getThreadSnapshotWindow(threadId, { rowLimit: 2 }))
+          .projection;
+        assert.isBelow(windowed.turnItems.length, full.turnItems.length);
+        assert.deepEqual(windowed.telemetry, expectedTelemetry);
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "aggregates telemetry fallback duration, compaction count, and recursive subagent usage",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const rootId = ThreadId.make("thread:telemetry-root");
+        const childId = ThreadId.make("thread:telemetry-child");
+        const grandchildId = ThreadId.make("thread:telemetry-grandchild");
+
+        const createThread = (
+          id: ThreadId,
+          parentThreadId: ThreadId | null,
+          relationshipToParent: "subagent" | null,
+        ) =>
+          store.apply({
+            id: EventId.make(`event:${id}:created`),
+            type: "thread.created",
+            threadId: id,
+            occurredAt: now,
+            payload: {
+              createdBy: "user",
+              creationSource: "web",
+              id,
+              projectId: ProjectId.make("project:telemetry-tree"),
+              title: String(id),
+              providerInstanceId,
+              modelSelection,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: { parentThreadId, relationshipToParent, rootThreadId: rootId },
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          });
+
+        const addSettledTurn = (input: {
+          readonly threadId: ThreadId;
+          readonly ordinal: number;
+          readonly startedAt?: DateTime.Utc;
+          readonly completedAt?: DateTime.Utc;
+          readonly inputTokens: number;
+          readonly cachedInputTokens?: number;
+          readonly outputTokens: number;
+          readonly outputDurationMs?: number;
+          readonly otherUsage?: { readonly inputTokens: number; readonly outputTokens: number };
+        }) => {
+          const turnId = ProviderTurnId.make(`turn:${input.threadId}:${input.ordinal}`);
+          const nodeId = NodeId.make(`node:${input.threadId}:${input.ordinal}`);
+          return store.apply({
+            id: EventId.make(`event:${turnId}`),
+            type: "provider-turn.updated",
+            threadId: input.threadId,
+            nodeId,
+            driver,
+            providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: turnId,
+              providerThreadId: ProviderThreadId.make(`pt:${input.threadId}`),
+              nodeId,
+              runAttemptId: null,
+              nativeTurnRef: null,
+              ordinal: input.ordinal,
+              status: "completed",
+              startedAt: input.startedAt ?? now,
+              completedAt: input.completedAt ?? now,
+              turnTokenUsage: {
+                usageScope: "main_agent",
+                usageStatus: "complete",
+                hasSubagents: input.otherUsage !== undefined,
+                inputTokens: input.inputTokens,
+                ...(input.cachedInputTokens === undefined
+                  ? {}
+                  : { cachedInputTokens: input.cachedInputTokens }),
+                outputTokens: input.outputTokens,
+                ...(input.outputDurationMs === undefined
+                  ? {}
+                  : { outputDurationMs: input.outputDurationMs }),
+                ...(input.otherUsage === undefined ? {} : { otherUsage: input.otherUsage }),
+              },
+            },
+          });
+        };
+
+        yield* createThread(rootId, null, null);
+        yield* createThread(childId, rootId, "subagent");
+        yield* createThread(grandchildId, childId, "subagent");
+        // Turn 1: pure Q&A without outputDurationMs -> falls back to 1500ms and counts timedOutputTokens + otherUsage.
+        yield* addSettledTurn({
+          threadId: rootId,
+          ordinal: 1,
+          startedAt: now,
+          completedAt: DateTime.add(now, { milliseconds: 1_500 }),
+          inputTokens: 100,
+          cachedInputTokens: 10,
+          outputTokens: 60,
+          otherUsage: { inputTokens: 70, outputTokens: 20 },
+        });
+        // Turn 2: spawns app_owned child -> otherUsage ignored on Turn 2, child & grandchild summed instead.
+        yield* addSettledTurn({
+          threadId: rootId,
+          ordinal: 2,
+          startedAt: now,
+          completedAt: DateTime.add(now, { milliseconds: 5_000 }),
+          inputTokens: 200,
+          cachedInputTokens: 20,
+          outputTokens: 40,
+          otherUsage: { inputTokens: 999, outputTokens: 999 },
+        });
+        const rootTurn2Node = NodeId.make(`node:${rootId}:2`);
+        const rootTurn2Id = ProviderTurnId.make(`turn:${rootId}:2`);
+        yield* store.apply({
+          id: EventId.make("event:telemetry-root:turn2-cmd"),
+          type: "turn-item.updated",
+          threadId: rootId,
+          nodeId: rootTurn2Node,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make("item:telemetry-root:turn2-cmd"),
+            threadId: rootId,
+            runId: null,
+            nodeId: rootTurn2Node,
+            providerThreadId: ProviderThreadId.make(`pt:${rootId}`),
+            providerTurnId: rootTurn2Id,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "completed",
+            title: "cmd",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            type: "command_execution",
+            input: "ls",
+            output: "ok",
+            exitCode: 0,
+          },
+        });
+        const addCompaction = (
+          suffix: string,
+          ordinal: number,
+          status: "completed" | "running",
+          runStatus: "completed" | "rolled_back",
+        ) => {
+          const runId = RunId.make(`run:telemetry-compact:${suffix}`);
+          const nodeId = NodeId.make(`node:telemetry-compact:${suffix}`);
+          return store
+            .apply({
+              id: EventId.make(`event:telemetry-compact:run:${suffix}`),
+              type: "run.created",
+              threadId: rootId,
+              runId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId: rootId,
+                ordinal,
+                providerInstanceId,
+                modelSelection,
+                providerThreadId: null,
+                userMessageId: MessageId.make(`msg:telemetry-compact:${suffix}`),
+                rootNodeId: nodeId,
+                activeAttemptId: null,
+                status: runStatus,
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            })
+            .pipe(
+              Effect.andThen(
+                store.apply({
+                  id: EventId.make(`event:telemetry-compact:item:${suffix}`),
+                  type: "turn-item.updated",
+                  threadId: rootId,
+                  runId,
+                  nodeId,
+                  driver,
+                  occurredAt: now,
+                  payload: {
+                    id: TurnItemId.make(`item:telemetry-compact:${suffix}`),
+                    threadId: rootId,
+                    runId,
+                    nodeId,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 10 + ordinal,
+                    status,
+                    title: "Compact",
+                    startedAt: now,
+                    completedAt: status === "completed" ? now : null,
+                    updatedAt: now,
+                    type: "compaction",
+                    driver,
+                  },
+                }),
+              ),
+            );
+        };
+        yield* addCompaction("ok", 1, "completed", "completed");
+        yield* addCompaction("running", 2, "running", "completed");
+        yield* addCompaction("rolled", 3, "completed", "rolled_back");
+        yield* store.apply({
+          id: EventId.make("event:telemetry-root:subagent-child"),
+          type: "subagent.updated",
+          threadId: rootId,
+          nodeId: NodeId.make("subagent:telemetry-child"),
+          driver,
+          providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id: NodeId.make("subagent:telemetry-child"),
+            threadId: rootId,
+            runId: null,
+            parentNodeId: rootTurn2Node,
+            origin: "app_owned",
+            createdBy: "agent",
+            driver,
+            providerInstanceId,
+            providerThreadId: ProviderThreadId.make(`pt:${childId}`),
+            childThreadId: childId,
+            nativeTaskRef: null,
+            prompt: "child",
+            title: "child",
+            model: null,
+            status: "completed",
+            result: null,
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          },
+        });
+        yield* addSettledTurn({
+          threadId: childId,
+          ordinal: 1,
+          inputTokens: 300,
+          cachedInputTokens: 50,
+          outputTokens: 100,
+          outputDurationMs: 500,
+        });
+        yield* addSettledTurn({
+          threadId: grandchildId,
+          ordinal: 1,
+          inputTokens: 120,
+          cachedInputTokens: 30,
+          outputTokens: 40,
+          outputDurationMs: 200,
+        });
+
+        const rootProjection = yield* store.getThreadProjection(rootId);
+        assert.deepEqual(rootProjection.telemetry, {
+          turnCount: 2,
+          stepCount: 3,
+          totalInputTokens: 300,
+          totalCachedInputTokens: 30,
+          totalOutputTokens: 100,
+          totalOutputDurationMs: 1_500,
+          timedOutputTokens: 60,
+          compactionCount: 1,
+          subagentInputTokens: 490,
+          subagentCachedInputTokens: 80,
+          subagentOutputTokens: 160,
+          subagentCount: 2,
+        });
+
+        // Querying a child subagent thread directly reports only its own stats and zeroes all subagent* fields.
+        const childProjection = yield* store.getThreadProjection(childId);
+        assert.deepEqual(childProjection.telemetry, {
+          turnCount: 1,
+          stepCount: 0,
+          totalInputTokens: 300,
+          totalCachedInputTokens: 50,
+          totalOutputTokens: 100,
+          totalOutputDurationMs: 500,
+          timedOutputTokens: 100,
+          compactionCount: 0,
+          subagentInputTokens: 0,
+          subagentCachedInputTokens: 0,
+          subagentOutputTokens: 0,
+          subagentCount: 0,
+        });
+      }).pipe(Effect.provide(layerTest)),
+  );
 });

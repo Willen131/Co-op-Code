@@ -29,12 +29,14 @@ import {
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2PlanArtifact,
+  type OrchestrationV2PlanStep,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
   isCompactionCommandMessage,
+  isMemoryScopeEnabled,
   parseGoalCommand,
   RunId,
   RunAttemptId,
@@ -162,6 +164,17 @@ function truncateUtf8(value: string, maxBytes: number): string {
   return `${result.trimEnd()}${ellipsis}`;
 }
 
+function isActionablePlanStep(step: OrchestrationV2PlanStep): boolean {
+  switch (step.status) {
+    case "running":
+    case "pending":
+      return true;
+    case "completed":
+    case "failed":
+      return false;
+  }
+}
+
 export function formatActivePlanTurnReminder(input: {
   readonly plans: ReadonlyArray<OrchestrationV2PlanArtifact>;
   readonly runs: ReadonlyArray<OrchestrationV2Run>;
@@ -218,15 +231,18 @@ export function formatActivePlanTurnReminder(input: {
     latestPlan = plan;
     latestPlanOrdinal = runOrdinal;
   }
-  if (latestPlan === undefined || latestPlan.steps.length === 0) {
+  if (
+    latestPlan === undefined ||
+    latestPlan.status === "completed" ||
+    latestPlan.steps.length === 0
+  ) {
     return "";
   }
   const completedCount = latestPlan.steps.filter((step) => step.status === "completed").length;
-  const unfinished = latestPlan.steps.filter((step) => step.status !== "completed");
+  const actionable = latestPlan.steps.filter(isActionablePlanStep);
   const nextStep =
-    unfinished.find((step) => step.status === "running") ??
-    unfinished.find((step) => step.status === "pending") ??
-    unfinished[0];
+    actionable.find((step) => step.status === "running") ??
+    actionable.find((step) => step.status === "pending");
   if (nextStep === undefined) {
     return "";
   }
@@ -2408,15 +2424,24 @@ export const layer: Layer.Layer<
                   ),
                   Effect.orElseSucceed(() => undefined),
                 );
+              const loadGlobalMemory = isMemoryScopeEnabled(serverSettings, { kind: "global" });
+              const loadProjectMemory = isMemoryScopeEnabled(serverSettings, {
+                kind: "project",
+                projectId: projection.thread.projectId,
+              });
               const [globalMemoryMarkdown, projectMemoryMarkdown] =
                 memoriesDir === undefined
                   ? [undefined, undefined]
                   : yield* Effect.all([
-                      readContainedMemoryFile({ kind: "global" }),
-                      readContainedMemoryFile({
-                        kind: "project",
-                        projectId: projection.thread.projectId,
-                      }),
+                      loadGlobalMemory
+                        ? readContainedMemoryFile({ kind: "global" })
+                        : Effect.undefined,
+                      loadProjectMemory
+                        ? readContainedMemoryFile({
+                            kind: "project",
+                            projectId: projection.thread.projectId,
+                          })
+                        : Effect.undefined,
                     ]);
               return [
                 ...(isReadOnlyThread ? [COOP_CODE_READ_ONLY_THREAD_INSTRUCTIONS] : []),

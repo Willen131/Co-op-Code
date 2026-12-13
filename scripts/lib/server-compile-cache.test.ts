@@ -343,8 +343,13 @@ it.each(["app", "server"])(
         "export const answer = 43;",
       );
       run(
-        `import {generatePreparedServerCache} from ${JSON.stringify(helper)}; await generatePreparedServerCache(${JSON.stringify(producer)});`,
+        `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module"; const rmSync = fs.rmSync; fs.rmSync = (target, options) => { if (String(target).includes("coop-server-compile-cache-")) { const err = Object.assign(new Error("ENOTEMPTY"), { code: "ENOTEMPTY" }); rmSync(target, options); throw err; } return rmSync(target, options); }; syncBuiltinESMExports(); const { generatePreparedServerCache } = await import(${JSON.stringify(helper)}); await generatePreparedServerCache(${JSON.stringify(producer)});`,
       );
+      expect(
+        NodeFS.readdirSync(NodePath.join(producer, "server-compile-cache")).every(
+          (entry) => entry === "manifest.json" || /^[a-f0-9]{8}$/.test(entry),
+        ),
+      ).toBe(true);
       NodeFS.cpSync(producer, consumer, { recursive: true });
       const consume = (home: string, appImage = false) =>
         run(

@@ -4,9 +4,10 @@ import {
   CHATGPT_WORKSPACE_ADMIN_REQUEST,
   CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
 } from "@coop-code/shared/usageLimits";
-import { msg, T, useGT } from "gt-react";
+import { msg, T, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 import { m } from "../../i18n/messages";
+import { localizeProviderErrorMessage } from "../../session-logic";
 import { writeTextToClipboard } from "../../hooks/useCopyToClipboard";
 import { Alert, AlertAction, AlertDescription } from "../ui/alert";
 import { Button } from "../ui/button";
@@ -91,12 +92,18 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
   onDismiss?: () => void;
 }) {
   const gt = useGT();
+  const messages = useMessages();
   if (!error) return null;
+  const localizedError = localizeProviderErrorMessage(error, messages);
+  const localizedCollapsedError = localizeProviderErrorMessage(
+    getThreadErrorBannerMessage(error),
+    messages,
+  );
   const workspaceLimit = errorCode === CHATGPT_WORKSPACE_USAGE_LIMIT_CODE;
   const chatGptLimit = workspaceLimit || errorCode === CHATGPT_USAGE_LIMIT_CODE;
   const variant = errorClass === "usage_limit" || chatGptLimit ? "warning" : "error";
   return (
-    <div className="pointer-events-auto mx-auto w-fit max-w-[min(48rem,calc(100%-2rem))] pt-3">
+    <div className="pointer-events-auto mx-auto w-fit max-w-[min(48rem,calc(100%-2rem))] animate-banner-in pt-3">
       <Alert variant={variant} surface="glass" controlAlignment="first-line" data-variant={variant}>
         {chatGptLimit ? (
           <OpenAI className="size-4 text-foreground!" aria-hidden="true" />
@@ -118,7 +125,7 @@ export const ThreadErrorBanner = memo(function ThreadErrorBanner({
               ) : null}
             </div>
           ) : (
-            <ExpandableText text={error} collapsedText={getThreadErrorBannerMessage(error)} />
+            <ExpandableText text={localizedError} collapsedText={localizedCollapsedError} />
           )}
         </AlertDescription>
         {(chatGptLimit || onDismiss) && (

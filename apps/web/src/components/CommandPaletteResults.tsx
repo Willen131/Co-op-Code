@@ -39,7 +39,7 @@ interface CommandPaletteResultsProps {
 
 function CommandPaletteEmptyState(props: { emptyStateMessage?: string; isActionsOnly: boolean }) {
   return (
-    <div className="py-10 text-center text-sm text-muted-foreground">
+    <div className="mx-2 my-2 rounded-xl bg-tray px-4 py-8 text-center text-sm text-text-muted">
       {props.emptyStateMessage ??
         (props.isActionsOnly ? (
           <T>No matching actions.</T>
@@ -197,9 +197,7 @@ function ThreadRowContext({
     .filter((part) => part && part !== item.matchHint?.text)
     .join(" · ");
   return context ? (
-    <span className="max-w-[45%] shrink-0 truncate text-muted-foreground/70 text-xs">
-      {context}
-    </span>
+    <span className="max-w-[45%] shrink-0 truncate text-text-muted text-xs">{context}</span>
   ) : null;
 }
 
@@ -211,7 +209,7 @@ function DisabledCommandPaletteResultRow(props: {
       <CommandPaletteTitleIcon>{props.item.icon}</CommandPaletteTitleIcon>
       {props.item.description || props.item.threadContentMatch ? (
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex min-w-0 items-center gap-1.5 text-sm text-foreground">
+          <span className="flex min-w-0 items-center gap-1.5 text-sm text-text-primary">
             {props.item.titleLeadingContent}
             <CommandPaletteTitle item={props.item} />
             <ThreadRowContext item={props.item} />
@@ -221,13 +219,11 @@ function DisabledCommandPaletteResultRow(props: {
           ) : props.item.matchHint ? (
             <SearchMatchHintLine hint={props.item.matchHint} />
           ) : props.item.description ? (
-            <span className="min-w-0 text-muted-foreground/70 text-xs">
-              {props.item.description}
-            </span>
+            <span className="min-w-0 text-text-muted text-xs">{props.item.description}</span>
           ) : null}
         </span>
       ) : (
-        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-foreground">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-text-primary">
           {props.item.titleLeadingContent}
           <CommandPaletteTitle item={props.item} />
         </span>
@@ -276,7 +272,7 @@ function CommandPaletteResultRow(props: {
       <CommandPaletteTitleIcon>{props.item.icon}</CommandPaletteTitleIcon>
       {props.item.description || props.item.threadContentMatch ? (
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="flex min-w-0 items-center gap-1.5 text-sm text-foreground">
+          <span className="flex min-w-0 items-center gap-1.5 text-sm text-text-primary">
             {props.item.titleLeadingContent}
             <CommandPaletteTitle item={props.item} />
             <ThreadRowContext item={props.item} />
@@ -286,13 +282,11 @@ function CommandPaletteResultRow(props: {
           ) : props.item.matchHint ? (
             <SearchMatchHintLine hint={props.item.matchHint} />
           ) : props.item.description ? (
-            <span className="min-w-0 text-muted-foreground/70 text-xs">
-              {props.item.description}
-            </span>
+            <span className="min-w-0 text-text-muted text-xs">{props.item.description}</span>
           ) : null}
         </span>
       ) : (
-        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-foreground">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5 text-sm text-text-primary">
           {props.item.titleLeadingContent}
           <CommandPaletteTitle item={props.item} />
         </span>
@@ -307,13 +301,13 @@ function CommandPaletteResultRow(props: {
         />
       ) : null}
       {props.item.timestamp ? (
-        <span className="min-w-12 shrink-0 text-right text-xs tabular-nums text-muted-foreground/70">
+        <span className="min-w-12 shrink-0 text-right text-xs tabular-nums text-text-muted">
           {props.item.timestamp}
         </span>
       ) : null}
       {shortcutLabel ? <CommandShortcut>{shortcutLabel}</CommandShortcut> : null}
       {props.item.kind === "submenu" ? (
-        <ChevronRightIcon className="-me-0.5 ms-auto size-4 shrink-0 text-muted-foreground/70" />
+        <ChevronRightIcon className="-me-0.5 ms-auto size-4 shrink-0 text-text-muted" />
       ) : null}
     </CommandItem>
   );

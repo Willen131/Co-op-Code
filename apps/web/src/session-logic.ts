@@ -314,17 +314,36 @@ export function connectionRetryLabel(
       );
 }
 
+const MANAGED_CODEX_BARE_400_CANONICAL =
+  "OpenAI Token Sharing returned HTTP 400 after credential verification/refresh. This may be caused by high account concurrency or model channel restrictions; try lowering concurrency or signing in with the local Codex CLI.";
+
+const MANAGED_CODEX_BARE_400_MESSAGE = msg(
+  "OpenAI Token Sharing returned HTTP 400 after credential verification/refresh. This may be caused by high account concurrency or model channel restrictions; try lowering concurrency or signing in with the local Codex CLI.",
+);
+
+export function localizeProviderErrorMessage(
+  message: string,
+  resolve: MessageResolver = m,
+): string {
+  if (!message.includes(MANAGED_CODEX_BARE_400_CANONICAL)) return message;
+  const localized = resolve(MANAGED_CODEX_BARE_400_MESSAGE);
+  return message.trim() === MANAGED_CODEX_BARE_400_CANONICAL
+    ? localized
+    : message.replace(MANAGED_CODEX_BARE_400_CANONICAL, localized);
+}
+
 export function providerErrorPresentation(
   item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
   resolve: MessageResolver = m,
 ): { readonly label: string; readonly detail: string } {
+  const localizedFailureMessage = localizeProviderErrorMessage(item.failure.message, resolve);
   if (item.retry === undefined) {
     return {
       label:
         item.failure.class === "usage_limit"
           ? resolve(msg("Usage limit reached"))
           : item.title?.trim() || resolve(msg("Provider error")),
-      detail: item.failure.message,
+      detail: localizedFailureMessage,
     };
   }
   if (item.status === "running" && item.failure.code === "CONNECTION_INTERRUPTED") {
@@ -372,7 +391,7 @@ export function providerErrorPresentation(
       : "";
   return {
     label,
-    detail: `${item.failure.message}${retryDelay}`,
+    detail: `${localizedFailureMessage}${retryDelay}`,
   };
 }
 
@@ -509,6 +528,7 @@ function projectedWorkEntry(
       const done = item.steps.filter((step) => step.status === "completed").length;
       const current =
         item.steps.find((step) => step.status === "running") ??
+        item.steps.find((step) => step.status === "failed") ??
         item.steps.find((step) => step.status === "pending");
       return {
         ...common,

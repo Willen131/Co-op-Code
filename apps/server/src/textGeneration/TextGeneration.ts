@@ -113,7 +113,12 @@ export const make = Effect.gen(function* () {
             ?.supportsTextGeneration === false ||
           (selected.status === "error" &&
             (!selected.installed || selected.auth.status === "unauthenticated"))));
-    if (unusable || exhaustedUsageWindow(selected, now, selection.model)) {
+    if (
+      unusable ||
+      selected === undefined ||
+      selected.enabled === false ||
+      exhaustedUsageWindow(selected, now, selection.model)
+    ) {
       const settings = yield* serverSettings.getSettings.pipe(
         Effect.mapError(
           (cause) =>
@@ -124,26 +129,36 @@ export const make = Effect.gen(function* () {
             }),
         ),
       );
-      selection =
-        fallbackTextGenerationModelSelection(
-          settings.providerInstances,
-          (instanceId, driver, model) => {
-            const provider = snapshots.find((candidate) => candidate.instanceId === instanceId);
-            return (
-              instanceId !== selection.instanceId &&
-              provider?.enabled === true &&
-              resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
-              provider.installed &&
-              provider.auth.status !== "unauthenticated" &&
-              provider.status !== "error" &&
-              isProviderAvailable(provider) &&
-              isProviderTextGenerationCapable(provider) &&
-              (operation !== "generateReviewGuide" || INVESTIGATING_DRIVERS.has(driver)) &&
-              !exhaustedUsageWindow(provider, now, model)
-            );
-          },
-          { defaultModelSelection: settings.defaultModelSelection },
-        ) ?? selection;
+      const disabledForProject =
+        (selected === undefined || selected.enabled === false) &&
+        !resolveProjectProviderInstanceEnabled(settings, projectId ?? null, selection.instanceId);
+      if (unusable || disabledForProject || exhaustedUsageWindow(selected, now, selection.model)) {
+        selection =
+          fallbackTextGenerationModelSelection(
+            settings.providerInstances,
+            (instanceId, driver, model) => {
+              const provider = snapshots.find((candidate) => candidate.instanceId === instanceId);
+              return (
+                instanceId !== selection.instanceId &&
+                provider?.enabled === true &&
+                resolveProjectProviderInstanceEnabled(settings, projectId ?? null, instanceId) &&
+                provider.installed &&
+                provider.auth.status !== "unauthenticated" &&
+                provider.status !== "error" &&
+                isProviderAvailable(provider) &&
+                isProviderTextGenerationCapable(provider) &&
+                (operation !== "generateReviewGuide" || INVESTIGATING_DRIVERS.has(driver)) &&
+                !exhaustedUsageWindow(provider, now, model)
+              );
+            },
+            {
+              defaultModelSelection: settings.defaultModelSelection,
+              textGenerators: settings.textGenerators,
+              allowTextGenerators: operation !== "generateReviewGuide",
+              isTextGeneratorEnabled: (instanceId) => instanceId !== selection.instanceId,
+            },
+          ) ?? selection;
+      }
     }
     if (textGeneratorCannotRun && selection.instanceId === textGeneratorId) {
       return yield* new TextGenerationError({
@@ -151,6 +166,15 @@ export const make = Effect.gen(function* () {
         detail:
           "Review guides need a coding agent that can read the checkout. None is ready. Pick Codex or Claude as the review guide model in Settings → Source control & issues.",
       });
+    }
+    if (operation !== "generateReviewGuide") {
+      const fallbackTextGenerator = yield* textGenerators.runner(selection.instanceId);
+      if (fallbackTextGenerator !== undefined) {
+        return yield* invoke(
+          TextGenerationOperations.fromRunner("TextGenerator", fallbackTextGenerator),
+          selection,
+        );
+      }
     }
     return yield* installationGate.execute(
       selection.instanceId,

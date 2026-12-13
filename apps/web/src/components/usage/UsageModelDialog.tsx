@@ -95,11 +95,14 @@ export function UsageModelDialog({
         </DialogHeader>
         <DialogPanel>
           <div className="flex flex-col gap-8">
-            <dl className="grid grid-cols-2 gap-x-6 gap-y-4 sm:grid-cols-4">
+            <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               {stats.map((stat) => (
-                <div key={stat.label} className="flex min-w-0 flex-col gap-0.5">
+                <div
+                  key={stat.label}
+                  className="flex min-w-0 flex-col gap-1 rounded-xl bg-tray px-4 py-3"
+                >
                   <dt className="text-xs text-muted-foreground">{stat.label}</dt>
-                  <dd className="text-xl font-semibold wrap-anywhere text-foreground tabular-nums sm:text-2xl">
+                  <dd className="text-lg font-semibold wrap-anywhere text-foreground tabular-nums sm:text-xl">
                     {stat.value}
                   </dd>
                 </div>
@@ -146,12 +149,12 @@ export function UsageModelDialog({
         </DialogPanel>
         {model.unpricedTokens > 0 ? (
           <DialogFooter variant="bare" className="items-center sm:justify-between">
-            <span className="text-xs text-muted-foreground">
+            <span className="text-xs text-muted-foreground tabular-nums">
               {gt("{tokens} tokens have no known price", {
                 tokens: formatTokens(model.unpricedTokens),
               })}
             </span>
-            <Button onClick={onSetPrice}>
+            <Button variant="cta" onClick={onSetPrice}>
               <T>Set price</T>
             </Button>
           </DialogFooter>

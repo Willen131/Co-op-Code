@@ -200,7 +200,7 @@ export function CustomModelEditor({
   const renderDescriptor = (descriptor: EditorDescriptor, index: number) => (
     <div
       key={descriptor.key}
-      className="flex flex-col gap-2 rounded-md border border-border/60 bg-background/40 p-2.5"
+      className="flex flex-col gap-2 rounded-md border border-hairline bg-background/40 p-2.5"
     >
       <div className="flex flex-wrap items-center gap-2">
         <span className="w-14 shrink-0 text-2xs text-muted-foreground">
@@ -328,6 +328,91 @@ export function CustomModelEditor({
           className="sm:w-72"
           spellCheck={false}
         />
+      </div>
+
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="flex flex-col gap-1">
+          <label htmlFor={domId("max-context-tokens")} className="text-xs text-muted-foreground">
+            {gt("Context limit (tokens)")}
+          </label>
+          <div className="flex items-center gap-1.5">
+            <div className="min-w-0 flex-1">
+              <Input
+                id={domId("max-context-tokens")}
+                size="sm"
+                inputMode="numeric"
+                font="mono"
+                value={draft.maxContextTokensInput ?? ""}
+                onChange={(event) => {
+                  setError(null);
+                  updateDraft((current) => ({
+                    ...current,
+                    maxContextTokensInput: event.target.value,
+                  }));
+                }}
+                placeholder={gt("Auto-detect")}
+                spellCheck={false}
+              />
+            </div>
+            {(draft.maxContextTokensInput ?? "").length > 0 ? (
+              <Button
+                type="button"
+                size="icon-micro"
+                variant="ghost-muted"
+                aria-label={gt("Clear context limit")}
+                onClick={() => {
+                  setError(null);
+                  updateDraft((current) => ({ ...current, maxContextTokensInput: "" }));
+                }}
+              >
+                <XIcon className="size-3" />
+              </Button>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-1">
+          <label
+            htmlFor={domId("auto-compact-threshold")}
+            className="text-xs text-muted-foreground"
+          >
+            {gt("Auto-compact threshold (tokens)")}
+          </label>
+          <div className="flex items-center gap-1.5">
+            <div className="min-w-0 flex-1">
+              <Input
+                id={domId("auto-compact-threshold")}
+                size="sm"
+                inputMode="numeric"
+                font="mono"
+                value={draft.autoCompactThresholdInput ?? ""}
+                onChange={(event) => {
+                  setError(null);
+                  updateDraft((current) => ({
+                    ...current,
+                    autoCompactThresholdInput: event.target.value,
+                  }));
+                }}
+                placeholder={gt("Auto-calibrate")}
+                spellCheck={false}
+              />
+            </div>
+            {(draft.autoCompactThresholdInput ?? "").length > 0 ? (
+              <Button
+                type="button"
+                size="icon-micro"
+                variant="ghost-muted"
+                aria-label={gt("Clear auto-compact threshold")}
+                onClick={() => {
+                  setError(null);
+                  updateDraft((current) => ({ ...current, autoCompactThresholdInput: "" }));
+                }}
+              >
+                <XIcon className="size-3" />
+              </Button>
+            ) : null}
+          </div>
+        </div>
       </div>
 
       <div className="flex flex-col gap-2">

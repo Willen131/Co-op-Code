@@ -67,6 +67,62 @@ const manifestEntryNames = Effect.fn("CodexShadowHomeHardening.test.manifestEntr
 const sqliteSidecars = ["goals_1.sqlite-shm", "goals_1.sqlite-wal"];
 
 it.layer(NodeServices.layer)("CodexShadowHomeHardening", (it) => {
+  it.effect("syncs a sanitized private config only when the shared input changes", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { sharedHome, shadowHome } = yield* makeHomes();
+      const layout = yield* layoutFor(sharedHome, shadowHome);
+      const source = path.join(sharedHome, "config.toml");
+      const copy = path.join(shadowHome, "config.toml");
+      const settings = [
+        'openai_base_url = "proxy"',
+        'model_provider = "bridge"',
+        'model_catalog_json = "catalog"',
+        "model_context_window = 1024",
+        'experimental_realtime_webrtc_call_base_url = "bridge"',
+      ];
+      const keep =
+        [
+          "[projects.demo]",
+          'trust_level = "trusted"',
+          "[mcp_servers.demo]",
+          'command = "demo"',
+          "[[skills.config]]",
+          "enabled = true",
+          "[plugins.demo]",
+          "enabled = true",
+          "[marketplaces.demo]",
+          'source = "local"',
+        ].join("\n") + "\n";
+      const original = [
+        ...settings,
+        "[[hooks.Interrupt]]",
+        'command = "interrupt"',
+        '[hooks.state."bridge"]',
+        "enabled = true",
+        keep,
+      ].join("\n");
+      yield* writeTextFile(source, original);
+      yield* fs.makeDirectory(shadowHome, { recursive: true });
+      if (symlinksSupported) yield* fs.symlink(source, copy);
+      yield* materializeCodexShadowHome(layout);
+      expect(yield* fs.readFileString(copy)).toBe(keep);
+      expect(yield* isLink(copy)).toBe(false);
+      expect(yield* fs.readFileString(source)).toBe(original);
+      yield* fs.utimes(copy, 1, 1);
+      const mtime = (yield* fs.stat(copy)).mtime;
+      yield* materializeCodexShadowHome(layout);
+      expect((yield* fs.stat(copy)).mtime).toEqual(mtime);
+      yield* writeTextFile(source, keep + "# changed\n");
+      yield* materializeCodexShadowHome(layout);
+      expect(yield* fs.readFileString(copy)).toBe(keep + "# changed\n");
+      yield* fs.remove(source);
+      yield* materializeCodexShadowHome(layout);
+      expect(yield* fs.exists(copy)).toBe(false);
+    }),
+  );
+
   describe("local sqlite databases", () => {
     it.effect.skipIf(!symlinksSupported)(
       "keeps an existing real sqlite sidecar in the shadow home instead of linking it",

@@ -390,9 +390,9 @@ export function showContextMenuFallback<T extends string>(
 
       const menu = document.createElement("div");
       menu.className =
-        "dropdown-glass fixed z-[10000] min-w-32 max-w-sm overflow-hidden rounded-xl border border-border-strong bg-card bg-clip-padding text-popover-foreground shadow-modal outline-none";
+        "dropdown-glass animate-popover-in origin-top-left fixed z-[10000] min-w-32 max-w-sm overflow-hidden rounded-xl border border-border-strong bg-popover bg-clip-padding text-popover-foreground shadow-modal outline-none";
       menu.style.cssText =
-        "position:fixed;z-index:10000;min-width:8rem;max-width:24rem;overflow:hidden;border-radius:14px;background:var(--bg-card);border:1px solid var(--border-strong);box-shadow:var(--od-shadow-modal);backdrop-filter:none;background-clip:padding-box;color:var(--contrast-popover-foreground);outline:none;pointer-events:auto;";
+        "position:fixed;z-index:10000;min-width:8rem;max-width:24rem;overflow:hidden;border-radius:12px;background:var(--bg-popover);border:1px solid var(--border-strong);box-shadow:var(--od-shadow-modal);backdrop-filter:none;background-clip:padding-box;color:var(--contrast-popover-foreground);outline:none;pointer-events:auto;";
       menu.style.left = `${preferredLeft}px`;
       menu.style.top = `${preferredTop}px`;
       menu.dataset.level = String(level);

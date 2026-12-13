@@ -38,7 +38,9 @@ import {
   settingsSecretLiteral,
 } from "@coop-code/contracts";
 import { OpenCodeSettings } from "../settings.ts";
+import { OutputSpeedTracker } from "@coop-code/provider-core/server/OutputSpeedTracker";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -269,6 +271,7 @@ function openCodeContextUsage(
   lastStep: OpenCodeStepUsage | null,
   contextWindow: number | undefined,
   completedAt: DateTime.Utc,
+  outputDurationMs?: number,
 ): Pick<OrchestrationV2ProviderTurn, "tokenUsage"> {
   if (lastStep === null) return {};
   const { tokens } = lastStep;
@@ -281,6 +284,9 @@ function openCodeContextUsage(
       cachedInputTokens: tokens.cache.read,
       outputTokens: tokens.output,
       reasoningOutputTokens: tokens.reasoning,
+      ...(tokens.output > 0 && outputDurationMs !== undefined && outputDurationMs > 0
+        ? { outputDurationMs }
+        : {}),
       updatedAt: DateTime.formatIso(completedAt),
     },
   };
@@ -288,7 +294,9 @@ function openCodeContextUsage(
 
 interface ActiveOpenCodeTurn {
   readonly usage: OpenCodeTurnTokenUsageAccumulator;
+  readonly outputSpeed: OutputSpeedTracker;
   readonly isRoot: boolean;
+  readonly manualCompaction?: boolean;
   readonly threadId: ThreadId;
   readonly runId: ProviderAdapter.ProviderAdapterV2TurnInput["runId"] | null;
   readonly rootNodeId: ProviderAdapter.ProviderAdapterV2TurnInput["rootNodeId"];
@@ -1300,35 +1308,43 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             completedAt,
             ...(completedAt === null
               ? {}
-              : {
-                  turnTokenUsage:
-                    turn.usage.partIds.size === 0
-                      ? {
-                          usageScope: "main_agent" as const,
-                          usageStatus: "unavailable" as const,
-                          hasSubagents: turn.usage.hasSubagents,
-                        }
-                      : {
-                          usageScope: "main_agent" as const,
-                          usageStatus:
-                            status === "completed" &&
-                            turn.usage.complete &&
-                            turn.usage.unresolvedStepsByMessageId.size === 0
-                              ? ("complete" as const)
-                              : ("partial" as const),
-                          inputTokens: turn.usage.inputTokens,
-                          cachedInputTokens: turn.usage.cachedInputTokens,
-                          cacheCreationTokens: turn.usage.cacheCreationTokens,
-                          outputTokens: turn.usage.outputTokens,
-                          reasoningTokens: turn.usage.reasoningTokens,
-                          hasSubagents: turn.usage.hasSubagents,
-                        },
-                  ...openCodeContextUsage(
-                    turn.usage.lastStep,
-                    variantCache.get(turn.modelSelection.model.trim())?.contextWindow,
-                    completedAt,
-                  ),
-                }),
+              : (() => {
+                  turn.outputSpeed.endSegment();
+                  const outputDurationMs = turn.outputSpeed.currentDurationMs();
+                  return {
+                    turnTokenUsage:
+                      turn.usage.partIds.size === 0
+                        ? {
+                            usageScope: "main_agent" as const,
+                            usageStatus: "unavailable" as const,
+                            hasSubagents: turn.usage.hasSubagents,
+                          }
+                        : {
+                            usageScope: "main_agent" as const,
+                            usageStatus:
+                              status === "completed" &&
+                              turn.usage.complete &&
+                              turn.usage.unresolvedStepsByMessageId.size === 0
+                                ? ("complete" as const)
+                                : ("partial" as const),
+                            inputTokens: turn.usage.inputTokens,
+                            cachedInputTokens: turn.usage.cachedInputTokens,
+                            cacheCreationTokens: turn.usage.cacheCreationTokens,
+                            outputTokens: turn.usage.outputTokens,
+                            reasoningTokens: turn.usage.reasoningTokens,
+                            ...(turn.usage.outputTokens > 0 && outputDurationMs > 0
+                              ? { outputDurationMs }
+                              : {}),
+                            hasSubagents: turn.usage.hasSubagents,
+                          },
+                    ...openCodeContextUsage(
+                      turn.usage.lastStep,
+                      variantCache.get(turn.modelSelection.model.trim())?.contextWindow,
+                      completedAt,
+                      outputDurationMs,
+                    ),
+                  };
+                })()),
           };
           Object.assign(turn.providerTurn, providerTurn);
           state.providerTurns.set(String(providerTurn.id), providerTurn);
@@ -1921,25 +1937,28 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             driver: OPENCODE_PROVIDER,
             nativeItemId,
           });
-          // A cancelled todo is not outstanding work, and plan steps have no
-          // cancelled status, so drop it rather than show it as pending.
-          const steps: Array<OrchestrationV2PlanStep> = todos.flatMap((todo, index) =>
-            todo.status === "cancelled"
-              ? []
-              : [
-                  {
-                    id: `${nativeItemId}:${index + 1}`,
-                    text: todo.content.trim() || `Todo ${index + 1}`,
-                    status:
-                      todo.status === "completed"
-                        ? "completed"
-                        : todo.status === "in_progress"
-                          ? "running"
-                          : "pending",
-                  },
-                ],
-          );
-          const completed = todos.length > 0 && steps.every((step) => step.status === "completed");
+          // Drop cancelled/skipped todos since plan steps have no such status.
+          const steps: Array<OrchestrationV2PlanStep> = todos.flatMap((todo, index) => {
+            const status = todo.status.trim().toLowerCase();
+            if (status === "cancelled" || status === "canceled" || status === "skipped") {
+              return [];
+            }
+            return [
+              {
+                id: `${nativeItemId}:${index + 1}`,
+                text: todo.content.trim() || `Todo ${index + 1}`,
+                status:
+                  status === "completed"
+                    ? "completed"
+                    : status === "in_progress"
+                      ? "running"
+                      : status === "failed" || status === "error" || status === "interrupted"
+                        ? "failed"
+                        : "pending",
+              },
+            ];
+          });
+          const completed = steps.length > 0 && steps.every((step) => step.status === "completed");
           yield* emitProviderEvent({
             type: "node.updated",
             driver: OPENCODE_PROVIDER,
@@ -2536,6 +2555,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             startedAt,
             itemOrdinals: new Map(),
             usage: makeOpenCodeTurnTokenUsageAccumulator(),
+            outputSpeed: new OutputSpeedTracker(),
             parts: new Map(),
             partIdsByMessage: new Map(),
             toolNamesByCallId: new Map(),
@@ -2674,6 +2694,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               ordinal: itemOrdinal(turn, nativeItemId),
               type: "compaction",
               driver: OPENCODE_PROVIDER,
+              trigger: turn.manualCompaction ? "manual" : "auto",
               status: "completed",
               title: "Context compacted",
               startedAt: turn.startedAt,
@@ -2754,6 +2775,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             return;
           }
           if (part.type === "step-finish") {
+            turn.outputSpeed.endSegment();
             const usage = turn.usage;
             const ownership = usage.assistantOwnershipByMessageId.get(part.messageID);
             if (ownership === "owned") accumulateOpenCodeStepUsage(usage, part);
@@ -2770,6 +2792,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             return;
           }
           if (part.type === "tool") {
+            turn.outputSpeed.endSegment();
             turn.toolNamesByCallId.set(part.callID, part.tool);
           } else {
             turn.parts.set(part.id, part);
@@ -2806,6 +2829,9 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           ) {
             return;
           }
+          if (event.properties.delta.length > 0) {
+            turn.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+          }
           const updated = { ...current, text: current.text + event.properties.delta };
           turn.parts.set(updated.id, updated);
           yield* emitTextPart(state, turn, updated);
@@ -2820,6 +2846,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           const state = threads.get(message.sessionID);
           const turn = state?.activeTurn;
           if (state === undefined || turn === null || turn === undefined) return;
+          turn.outputSpeed.endSegment();
           // Versions may ignore supplied message IDs; completed assistant output admits settlement on idle.
           if (admitsPrompt && !turn.priorWakePromptIds.has(message.parentID ?? "")) {
             advanceOpenCodePromptAdmission(turn, "assistant-completed");
@@ -3796,6 +3823,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 : yield* makeOpenCodeMessageId(messageIdClock);
               const turn: ActiveOpenCodeTurn = {
                 isRoot: true,
+                manualCompaction: /^\/compact(?:\s|$)/i.test(turnInput.message.text.trim()),
                 threadId: turnInput.threadId,
                 runId: turnInput.runId,
                 rootNodeId: turnInput.rootNodeId,
@@ -3808,6 +3836,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
                 startedAt,
                 itemOrdinals: new Map(),
                 usage: makeOpenCodeTurnTokenUsageAccumulator(),
+                outputSpeed: new OutputSpeedTracker(),
                 parts: new Map(),
                 partIdsByMessage: new Map(),
                 toolNamesByCallId: new Map(),

@@ -358,7 +358,8 @@ export function UsagePage() {
         {!limits && (
           <ToggleGroup
             aria-label={gt("Usage period")}
-            variant="segmented"
+            variant="chip"
+            size="sm"
             value={[String(windowDays)]}
             onValueChange={(next) => {
               const value = next[0];
@@ -473,7 +474,7 @@ export function UsagePage() {
         <ScrollArea className="min-h-0 flex-1">
           <WorkspacePageContainer width="wide">
             {selectedEnvironments.length === 0 ? (
-              <p className="rounded-2xl border border-dashed border-hairline bg-subcard px-4 py-8 text-center text-sm text-muted-foreground">
+              <p className="rounded-xl bg-tray px-4 py-8 text-center text-sm text-text-secondary">
                 {environments.length === 0
                   ? gt("Connect an environment to see usage.")
                   : gt("Select an environment to see usage.")}
@@ -649,7 +650,7 @@ function UsageOverview({
         </p>
       ))}
       <section className="grid gap-6 lg:grid-cols-[minmax(0,19rem)_minmax(0,1fr)]">
-        <div className="flex min-w-0 flex-col gap-4 rounded-2xl border border-hairline bg-card p-5">
+        <div className="flex min-w-0 flex-col gap-4 rounded-xl border border-hairline bg-card p-5">
           <div className="flex flex-col gap-1">
             <p
               className={cn(
@@ -729,7 +730,7 @@ function UsageOverview({
                       <span className="truncate">{PROVIDER_PRESENTATION[provider].label}</span>
                       <span
                         className={cn(
-                          "shrink-0 whitespace-nowrap text-2xs text-muted-foreground tabular-nums",
+                          "shrink-0 whitespace-nowrap text-xs text-muted-foreground tabular-nums",
                           figureClass(providerLoading),
                           awaitingData && "invisible",
                         )}
@@ -773,7 +774,7 @@ function UsageOverview({
           })}
         </div>
 
-        <div className="flex min-w-0 flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
+        <div className="flex min-w-0 flex-col gap-3 rounded-xl border border-hairline bg-card p-5">
           <h2 className="text-sm font-medium text-foreground">
             {shownHourly
               ? metric === "tokens"
@@ -799,7 +800,7 @@ function UsageOverview({
         </div>
       </section>
 
-      <section className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
+      <section className="flex flex-col gap-3 rounded-xl border border-hairline bg-card p-5">
         <h2 className="text-sm font-medium text-foreground">
           <T>Totals</T>
         </h2>
@@ -835,7 +836,7 @@ function UsageOverview({
       {merged.totalTokens > 0 ? (
         <section
           className={cn(
-            "grid gap-x-12 gap-y-8 rounded-2xl border border-hairline bg-card p-5 lg:grid-cols-2",
+            "grid gap-x-12 gap-y-8 rounded-xl border border-hairline bg-card p-5 lg:grid-cols-2",
             figureClass(loadingPartial),
           )}
         >
@@ -865,7 +866,7 @@ function UsageOverview({
         </section>
       ) : null}
 
-      <section className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
+      <section className="flex flex-col gap-3 rounded-xl border border-hairline bg-card p-5">
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-sm font-medium text-foreground">
             <T>Breakdown</T>
@@ -1372,7 +1373,7 @@ function UsageSkeleton() {
   return (
     <>
       <section className="grid gap-6 lg:grid-cols-[minmax(0,19rem)_minmax(0,1fr)]">
-        <div className="flex flex-col gap-4 rounded-2xl border border-hairline bg-card p-5">
+        <div className="flex flex-col gap-4 rounded-xl border border-hairline bg-card p-5">
           <div className="flex flex-col gap-1">
             <Skeleton className="h-10 w-36" />
             <Skeleton className="h-4 w-32" />
@@ -1392,7 +1393,7 @@ function UsageSkeleton() {
           ))}
         </div>
 
-        <div className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
+        <div className="flex flex-col gap-3 rounded-xl border border-hairline bg-card p-5">
           <Skeleton className="h-5 w-24" />
           <div className="flex flex-col gap-2 rounded-xl bg-subcard p-3">
             <Skeleton className="ml-16 h-56" />
@@ -1401,7 +1402,7 @@ function UsageSkeleton() {
         </div>
       </section>
 
-      <section className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
+      <section className="flex flex-col gap-3 rounded-xl border border-hairline bg-card p-5">
         <h2 className="text-sm font-medium text-foreground">
           <T>Totals</T>
         </h2>
@@ -1416,7 +1417,7 @@ function UsageSkeleton() {
         />
       </section>
 
-      <section className="grid gap-x-12 gap-y-8 rounded-2xl border border-hairline bg-card p-5 lg:grid-cols-2">
+      <section className="grid gap-x-12 gap-y-8 rounded-xl border border-hairline bg-card p-5 lg:grid-cols-2">
         <div className="flex flex-col gap-2.5">
           <Skeleton className="h-5 w-28" />
           <Skeleton className="h-2" />
@@ -1424,7 +1425,7 @@ function UsageSkeleton() {
         </div>
       </section>
 
-      <section className="flex flex-col gap-3 rounded-2xl border border-hairline bg-card p-5">
+      <section className="flex flex-col gap-3 rounded-xl border border-hairline bg-card p-5">
         <div className="flex items-center justify-between gap-3">
           <h2 className="text-sm font-medium text-foreground">
             <T>Breakdown</T>

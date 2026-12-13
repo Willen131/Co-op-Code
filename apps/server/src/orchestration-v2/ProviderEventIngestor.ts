@@ -7,6 +7,8 @@ import {
   type OrchestrationV2ExecutionNode,
   type OrchestrationV2PlanArtifact,
   type OrchestrationV2PlanStep,
+  type OrchestrationV2ProviderThread,
+  type OrchestrationV2ProviderTurn,
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
@@ -34,14 +36,16 @@ import * as SqlError from "effect/sql/SqlError";
 import { AgentScope } from "@coop-code/shared/AgentScope";
 import { resolveCoopMcpToolPresentation } from "@coop-code/shared/coopMcpToolPresentation";
 import { COOP_TOOL_CALL_NAME, unwrapCoopGatewayToolCall } from "@coop-code/shared/mcpToolPrewarm";
-import { modelSelectionsEqual } from "@coop-code/shared/model";
+import { findCustomModelContextOverride, modelSelectionsEqual } from "@coop-code/shared/model";
 import {
   toOrchestrationPlanStepStatus,
   type NormalizedPlanPayload,
 } from "@coop-code/shared/planToolNormalizer";
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ContextWindowCalibration from "../provider/ContextWindowCalibration.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
 import * as EventSink from "./EventSink.ts";
@@ -63,6 +67,7 @@ import {
   arePlanStepSnapshotsEqual,
   mergePlanChannelSteps,
   normalizePlanChannelFromToolItem,
+  resolveTodoPlanMergeBaseline,
 } from "./planChannelNormalizer.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
@@ -116,12 +121,14 @@ export const AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX = "mcp:task_plan:";
 const PLAN_STEP_STATUS_RANK: Readonly<Record<OrchestrationV2PlanStep["status"], number>> = {
   pending: 0,
   running: 1,
-  completed: 2,
+  failed: 2,
+  completed: 3,
 };
 
 export function mergeTodoListSteps(
   existingSteps: ReadonlyArray<OrchestrationV2PlanStep> | undefined,
   payload: NormalizedPlanPayload,
+  explicitStepIndices?: ReadonlySet<number>,
 ): Array<OrchestrationV2PlanStep> {
   return mergePlanChannelSteps(existingSteps, {
     mode: payload.mode,
@@ -130,6 +137,7 @@ export function mergeTodoListSteps(
       text: step.title,
       status: toOrchestrationPlanStepStatus(step.status),
     })),
+    ...(explicitStepIndices === undefined ? {} : { explicitStepIndices }),
   });
 }
 
@@ -203,9 +211,11 @@ export function withPlanStepDurations(
     const prior = previousById.get(step.id);
     return prior?.text === step.text ? prior : undefined;
   };
-  const hasNewCompletion = plan.steps.some((step) => {
+  const hasNewTerminal = plan.steps.some((step) => {
     const prior = previousStep(step);
-    return step.status === "completed" && prior?.status !== "completed";
+    return (
+      (step.status === "completed" || step.status === "failed") && prior?.status !== step.status
+    );
   });
   let fallbackCompletionConsumed = false;
 
@@ -214,8 +224,8 @@ export function withPlanStepDurations(
     steps: plan.steps.map((step) => {
       const prior = previousStep(step);
       const baseStep = { id: step.id, text: step.text, status: step.status };
-      if (step.status === "completed") {
-        if (prior?.status === "completed") {
+      if (step.status === "completed" || step.status === "failed") {
+        if (prior?.status === step.status) {
           return {
             ...baseStep,
             ...(prior.durationMs === undefined ? {} : { durationMs: prior.durationMs }),
@@ -246,7 +256,7 @@ export function withPlanStepDurations(
       return {
         ...baseStep,
         durationAnchorAt:
-          hasNewCompletion || prior?.status !== "pending"
+          hasNewTerminal || prior?.status !== "pending"
             ? occurredAtIso
             : (prior.durationAnchorAt ?? occurredAtIso),
       };
@@ -431,7 +441,207 @@ export const layer: Layer.Layer<
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
     const usageLimitResets = yield* UsageLimitResetFallback;
     const layerServerConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+    const layerServerSettingsOpt = yield* Effect.serviceOption(
+      ServerSettings.ServerSettingsService,
+    );
+    const layerCalibrationOpt = yield* Effect.serviceOption(
+      ContextWindowCalibration.ContextWindowCalibrationStore,
+    );
+    const calibrationStore = Option.isSome(layerCalibrationOpt)
+      ? layerCalibrationOpt.value
+      : yield* ContextWindowCalibration.makeMemory;
     const scope = yield* Effect.scope;
+
+    const resolveCalibrationContext =
+      /* Runs inside normalize per provider event; the outer ingest boundary owns the span. */
+      Effect.fnUntraced(function* (
+        input: ProviderEventIngestInput,
+        options: {
+          readonly threadId: ThreadId;
+          readonly runId?: RunId | null | undefined;
+          readonly runAttemptId?: RunAttemptId | null | undefined;
+          readonly providerThreadId?: ProviderThreadId | null | undefined;
+          readonly fallbackMaxTokens?: number | null | undefined;
+        },
+      ) {
+        const records = yield* projections
+          .getThreadRecords(
+            options.threadId,
+            options.runAttemptId != null
+              ? ["runs", "attempts", "providerThreads"]
+              : ["runs", "providerThreads"],
+            options.runId != null ? { runIds: [options.runId] } : undefined,
+          )
+          .pipe(Effect.catchCause(() => Effect.undefined));
+        const matchedRun =
+          options.runId != null
+            ? records?.runs.find((run) => run.id === options.runId)
+            : options.runAttemptId != null
+              ? (() => {
+                  const attempt = records?.attempts.find(
+                    (candidate) => candidate.id === options.runAttemptId,
+                  );
+                  return attempt === undefined
+                    ? undefined
+                    : records?.runs.find((run) => run.id === attempt.runId);
+                })()
+              : undefined;
+        const thread =
+          matchedRun !== undefined
+            ? null
+            : yield* projections
+                .findThread(options.threadId)
+                .pipe(Effect.catchCause(() => Effect.succeed(null)));
+        const modelSelection = matchedRun?.modelSelection ?? thread?.modelSelection;
+        const instanceId = modelSelection?.instanceId ?? input.providerInstanceId;
+        const modelId = modelSelection?.model?.trim() ?? "";
+        const runtimeSettingsOpt = Option.isSome(layerServerSettingsOpt)
+          ? layerServerSettingsOpt
+          : yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+        const settings =
+          modelId.length > 0 && Option.isSome(runtimeSettingsOpt)
+            ? yield* runtimeSettingsOpt.value.getSettings.pipe(
+                Effect.catchCause(() => Effect.undefined),
+              )
+            : undefined;
+        const instanceConfig = settings?.providerInstances?.[instanceId]?.config as
+          | { readonly customModels?: unknown }
+          | undefined;
+        const customModelOverride = findCustomModelContextOverride(
+          instanceConfig?.customModels,
+          modelId,
+        );
+        const providerThreadUsage =
+          options.providerThreadId == null
+            ? undefined
+            : records?.providerThreads.find(
+                (candidate) => candidate.id === options.providerThreadId,
+              )?.contextUsage;
+        const knownMaxTokens =
+          customModelOverride?.maxContextTokens ??
+          options.fallbackMaxTokens ??
+          providerThreadUsage?.maxTokens ??
+          undefined;
+        return { instanceId, modelId, customModelOverride, knownMaxTokens };
+      });
+
+    const calibrateProviderThread =
+      /* Runs inside normalize per provider event; the outer ingest boundary owns the span. */
+      Effect.fnUntraced(function* (
+        input: ProviderEventIngestInput,
+        threadId: ThreadId,
+        providerThread: OrchestrationV2ProviderThread,
+      ): Effect.fn.Return<OrchestrationV2ProviderThread> {
+        const rawUsage = providerThread.contextUsage;
+        if (rawUsage == null) return providerThread;
+        const ctx = yield* resolveCalibrationContext(input, {
+          threadId,
+          runId: input.runId,
+          providerThreadId: providerThread.id,
+          fallbackMaxTokens: rawUsage.maxTokens,
+        });
+        if (ctx.modelId.length === 0) return providerThread;
+        if (rawUsage.usedTokens > 0 && rawUsage.compactsAutomatically !== false) {
+          yield* calibrationStore.observeUsageWithoutCompaction({
+            driver: input.event.driver,
+            instanceId: ctx.instanceId,
+            modelId: ctx.modelId,
+            usedTokens: rawUsage.usedTokens,
+          });
+        }
+        const budget = yield* calibrationStore.resolveEffectiveContextBudget({
+          driver: input.event.driver,
+          instanceId: ctx.instanceId,
+          modelId: ctx.modelId,
+          reportedMaxTokens: rawUsage.maxTokens,
+          reportedThreshold: rawUsage.autoCompactThreshold,
+          reportedSource: rawUsage.autoCompactThresholdSource,
+          customModelOverride: ctx.customModelOverride,
+        });
+        const {
+          maxTokens: _prevMax,
+          autoCompactThreshold: _prevThreshold,
+          autoCompactThresholdSource: _prevSource,
+          ...restUsage
+        } = rawUsage;
+        const includeThreshold =
+          rawUsage.compactsAutomatically !== false && budget.autoCompactThreshold !== undefined;
+        return {
+          ...providerThread,
+          contextUsage: {
+            ...restUsage,
+            ...(budget.maxTokens !== null ? { maxTokens: budget.maxTokens } : {}),
+            ...(includeThreshold
+              ? {
+                  autoCompactThreshold: budget.autoCompactThreshold,
+                  ...(budget.autoCompactThresholdSource !== undefined
+                    ? { autoCompactThresholdSource: budget.autoCompactThresholdSource }
+                    : {}),
+                }
+              : {}),
+          },
+        };
+      });
+
+    const calibrateProviderTurn =
+      /* Runs inside normalize per provider event; the outer ingest boundary owns the span. */
+      Effect.fnUntraced(function* (
+        input: ProviderEventIngestInput,
+        providerTurn: OrchestrationV2ProviderTurn,
+        eventThreadId: ThreadId | undefined,
+      ): Effect.fn.Return<OrchestrationV2ProviderTurn> {
+        const rawUsage = providerTurn.tokenUsage;
+        if (rawUsage === undefined) return providerTurn;
+        const ctx = yield* resolveCalibrationContext(input, {
+          threadId: eventThreadId ?? input.threadId,
+          runId: input.runId,
+          runAttemptId: providerTurn.runAttemptId,
+          providerThreadId: providerTurn.providerThreadId,
+          fallbackMaxTokens: rawUsage.maxTokens,
+        });
+        if (ctx.modelId.length === 0) return providerTurn;
+        if (rawUsage.usedTokens > 0) {
+          yield* calibrationStore.observeUsageWithoutCompaction({
+            driver: input.event.driver,
+            instanceId: ctx.instanceId,
+            modelId: ctx.modelId,
+            usedTokens: rawUsage.usedTokens,
+          });
+        }
+        const budget = yield* calibrationStore.resolveEffectiveContextBudget({
+          driver: input.event.driver,
+          instanceId: ctx.instanceId,
+          modelId: ctx.modelId,
+          reportedMaxTokens: rawUsage.maxTokens,
+          reportedThreshold: rawUsage.autoCompactThreshold,
+          reportedSource: rawUsage.autoCompactThresholdSource,
+          customModelOverride: ctx.customModelOverride,
+        });
+        const {
+          autoCompactThreshold: _prevThreshold,
+          autoCompactThresholdSource: _prevSource,
+          ...restUsage
+        } = rawUsage;
+        return {
+          ...providerTurn,
+          tokenUsage: {
+            ...restUsage,
+            ...(budget.maxTokens !== null
+              ? { maxTokens: budget.maxTokens }
+              : rawUsage.maxTokens !== undefined
+                ? { maxTokens: rawUsage.maxTokens }
+                : {}),
+            ...(budget.autoCompactThreshold !== undefined
+              ? {
+                  autoCompactThreshold: budget.autoCompactThreshold,
+                  ...(budget.autoCompactThresholdSource !== undefined
+                    ? { autoCompactThresholdSource: budget.autoCompactThresholdSource }
+                    : {}),
+                }
+              : {}),
+          },
+        };
+      });
 
     const makeDomainEvent =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
@@ -663,7 +873,9 @@ export const layer: Layer.Layer<
         .getThreadRecords(turnItem.threadId, ["nodes", "subagents", "plans", "turnItems", "runs"], {
           includeLatestRun: true,
           turnItemTypes: ["todo_list"],
-          ...(turnItem.runId === null ? {} : { turnItemRunIds: [turnItem.runId] }),
+          ...(turnItem.runId === null || normalized.mode === "merge"
+            ? {}
+            : { turnItemRunIds: [turnItem.runId] }),
         })
         .pipe(
           Effect.catchTags({
@@ -677,22 +889,23 @@ export const layer: Layer.Layer<
           item.type === "todo_list" ? [[item.planId, item]] : [],
         ),
       );
-      const matchingPlans = records.plans.filter(
-        (plan): plan is TodoListPlan => plan.kind === "todo_list" && plan.runId === turnItem.runId,
-      );
-      const existingPlan =
-        matchingPlans.findLast((plan) =>
+      const { currentRunPlan: existingPlan, baselinePlan } = resolveTodoPlanMergeBaseline({
+        mode: normalized.mode,
+        plans: records.plans,
+        runs: records.runs,
+        currentRunId: turnItem.runId,
+        isAuthoritativePlanId: (planId) =>
           todoItemsByPlanId
-            .get(plan.id)
-            ?.nativeItemRef?.nativeId?.startsWith(AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX),
-        ) ?? matchingPlans.at(-1);
+            .get(planId)
+            ?.nativeItemRef?.nativeId?.startsWith(AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX) === true,
+      });
       const existingTodoItem =
         existingPlan === undefined ? undefined : todoItemsByPlanId.get(existingPlan.id);
-      const nextSteps = mergePlanChannelSteps(existingPlan?.steps, normalized);
+      const nextSteps = mergePlanChannelSteps(baselinePlan?.steps, normalized);
       if (nextSteps.length === 0 && existingPlan === undefined) {
         return [];
       }
-      const nextExplanation = normalized.explanation ?? existingPlan?.explanation;
+      const nextExplanation = normalized.explanation ?? baselinePlan?.explanation;
       if (
         existingPlan !== undefined &&
         arePlanStepSnapshotsEqual(existingPlan.steps, nextSteps) &&
@@ -728,7 +941,8 @@ export const layer: Layer.Layer<
         idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId });
       const run = records.runs.find((candidate) => candidate.id === turnItem.runId);
       const rootNodeId = run?.rootNodeId ?? turnItem.nodeId ?? nodeId;
-      const completed = nextSteps.every((step) => step.status === "completed");
+      const completed =
+        nextSteps.length > 0 && nextSteps.every((step) => step.status === "completed");
       const plan = withPlanStepDurations(
         {
           id: planId,
@@ -740,7 +954,7 @@ export const layer: Layer.Layer<
           steps: nextSteps,
           ...(nextExplanation === undefined ? {} : { explanation: nextExplanation }),
         },
-        existingPlan,
+        baselinePlan,
         now,
       );
       const startedAt = existingTodoItem?.startedAt ?? now;
@@ -869,10 +1083,15 @@ export const layer: Layer.Layer<
               ];
             case "provider_thread.updated": {
               const threadId = input.event.providerThread.appThreadId ?? input.threadId;
+              const calibratedThread = yield* calibrateProviderThread(
+                input,
+                threadId,
+                input.event.providerThread,
+              );
               const updated = yield* makeDomainEvent(input, {
                 type: "provider-thread.updated",
                 threadId,
-                payload: input.event.providerThread,
+                payload: calibratedThread,
               });
               return input.event.retainedNativeTurnIds === undefined
                 ? [updated]
@@ -880,19 +1099,24 @@ export const layer: Layer.Layer<
                     updated,
                     ...(yield* rollBackRewoundRuns(input, {
                       threadId,
-                      providerThreadId: input.event.providerThread.id,
+                      providerThreadId: calibratedThread.id,
                       retainedNativeTurnIds: new Set(input.event.retainedNativeTurnIds),
                     })),
                   ];
             }
-            case "provider_turn.updated":
+            case "provider_turn.updated": {
+              const calibratedTurn = yield* calibrateProviderTurn(
+                input,
+                input.event.providerTurn,
+                input.event.threadId,
+              );
               return [
                 ...(["completed", "interrupted", "failed", "cancelled"].includes(
-                  input.event.providerTurn.status,
+                  calibratedTurn.status,
                 )
                   ? yield* dismissNativeUserInputs(
                       input,
-                      input.event.providerTurn.id,
+                      calibratedTurn.id,
                       input.event.threadId,
                       input.event.retainedRuntimeRequestIds,
                     )
@@ -900,10 +1124,11 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "provider-turn.updated",
                   ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                  payload: input.event.providerTurn,
-                  nodeId: input.event.providerTurn.nodeId,
+                  payload: calibratedTurn,
+                  nodeId: calibratedTurn.nodeId,
                 }),
               ];
+            }
             case "node.updated":
               // Adapters send an unchanged node again with each text delta. Compare with the
               // stored node, not the last one sent, because the server also writes nodes.
@@ -948,6 +1173,30 @@ export const layer: Layer.Layer<
                 isBenignProviderAnnouncement(normalizedTurnItem.message)
                   ? { ...normalizedTurnItem, level: "info" as const }
                   : normalizedTurnItem;
+              if (
+                turnItem.type === "compaction" &&
+                turnItem.status === "completed" &&
+                turnItem.trigger === "auto" &&
+                turnItem.beforeTokenCount !== undefined &&
+                turnItem.beforeTokenCount > 0
+              ) {
+                const ctx = yield* resolveCalibrationContext(input, {
+                  threadId: turnItem.threadId,
+                  runId: turnItem.runId ?? input.runId,
+                  providerThreadId: turnItem.providerThreadId,
+                });
+                if (ctx.modelId.length > 0) {
+                  yield* calibrationStore.recordAutoCompaction({
+                    driver: turnItem.driver ?? input.event.driver,
+                    instanceId: ctx.instanceId,
+                    modelId: ctx.modelId,
+                    beforeTokenCount: turnItem.beforeTokenCount,
+                    maxTokens: ctx.knownMaxTokens,
+                    trigger: turnItem.trigger,
+                    compactionItemId: turnItem.id,
+                  });
+                }
+              }
               const itemEvent = yield* makeDomainEvent(input, {
                 type: "turn-item.updated",
                 threadId: turnItem.threadId,

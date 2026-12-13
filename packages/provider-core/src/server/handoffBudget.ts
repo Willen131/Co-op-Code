@@ -57,6 +57,14 @@ export function latestNativeContextUsage(
         ...(turn.tokenUsage.maxTokens != null && turn.tokenUsage.maxTokens > 0
           ? { maxTokens: turn.tokenUsage.maxTokens }
           : {}),
+        ...(turn.tokenUsage.autoCompactThreshold != null && turn.tokenUsage.autoCompactThreshold > 0
+          ? {
+              autoCompactThreshold: turn.tokenUsage.autoCompactThreshold,
+              ...(turn.tokenUsage.autoCompactThresholdSource === undefined
+                ? {}
+                : { autoCompactThresholdSource: turn.tokenUsage.autoCompactThresholdSource }),
+            }
+          : {}),
       },
       modelSelection: run.modelSelection,
       reportedAt: turn.tokenUsage.updatedAt,
@@ -111,10 +119,24 @@ export function handoffBudget(input: {
   readonly modelContextWindow?: number | undefined;
 }): number {
   const usage = input.providerThread.contextUsage;
+  const effectiveMax = input.modelContextWindow ?? usage?.maxTokens;
+  const minValidObserved = Math.max(
+    32_000,
+    effectiveMax !== undefined && effectiveMax > 0 ? Math.floor(effectiveMax * 0.2) : 0,
+  );
+  const safeThreshold =
+    usage?.autoCompactThreshold != null &&
+    (usage.autoCompactThresholdSource !== "observed" ||
+      (usage.autoCompactThreshold >= minValidObserved &&
+        (effectiveMax === undefined ||
+          effectiveMax <= 0 ||
+          usage.autoCompactThreshold <= effectiveMax)))
+      ? usage.autoCompactThreshold
+      : undefined;
   const window = Math.min(
-    input.modelContextWindow ?? usage?.maxTokens ?? 128_000,
+    effectiveMax ?? 128_000,
     usage?.maxTokens ?? Infinity,
-    usage?.autoCompactThreshold ?? Infinity,
+    safeThreshold ?? Infinity,
   );
   const native = usage?.usedTokens ?? input.nativeContextEstimate;
   const current =

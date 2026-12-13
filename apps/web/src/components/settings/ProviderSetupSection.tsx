@@ -53,7 +53,7 @@ export function ProviderSetupSection(props: ProviderSetupSectionProps) {
   return (
     <section
       aria-label={gt("Antigravity setup")}
-      className="@container/setup divide-y divide-border/50 text-xs [&_[data-slot=settings-row]]:rounded-none"
+      className="@container/setup divide-y divide-hairline text-xs [&_[data-slot=settings-row]]:rounded-none"
     >
       <SettingsRow
         className="@max-lg/setup:[&>div:first-child]:flex @max-lg/setup:[&>div:first-child]:items-stretch @max-lg/setup:[&>div:first-child]:gap-3"
@@ -65,7 +65,7 @@ export function ProviderSetupSection(props: ProviderSetupSectionProps) {
               {props.environmentLabel}
             </span>
             {!props.enabled && !props.readOnly && props.onEnable ? (
-              <Button size="sm" variant="outline" onClick={props.onEnable}>
+              <Button size="sm" variant="cta-accent" onClick={props.onEnable}>
                 <T>Enable Antigravity</T>
               </Button>
             ) : null}
@@ -214,7 +214,7 @@ function ProviderSetupActions({
   }
 
   return (
-    <div className="divide-y divide-border/50">
+    <div className="divide-y divide-hairline">
       {/* Keep the live region first so sibling divider rules do not add a divider after the last visible
        * row. */}
       <p className="sr-only" role="status">
@@ -259,7 +259,7 @@ function ProviderSetupActions({
                   // appearance:auto cannot bring the native widget back: the
                   // preflight border reset marks every <progress> as author-styled,
                   // so Chromium keeps its fallback paint. Use system colors instead.
-                  className="block h-1 w-full appearance-none overflow-hidden rounded-full bg-muted forced-colors:border [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-primary forced-colors:[&::-moz-progress-bar]:bg-[Highlight] [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary forced-colors:[&::-webkit-progress-value]:bg-[Highlight]"
+                  className="block h-1 w-full appearance-none overflow-hidden rounded-full bg-track forced-colors:border [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-primary forced-colors:[&::-moz-progress-bar]:bg-[Highlight] [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-track [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary forced-colors:[&::-webkit-progress-value]:bg-[Highlight]"
                   value={installation.downloadedBytes}
                   max={installation.totalBytes}
                 />

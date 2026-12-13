@@ -36,7 +36,7 @@ function Main({ className, ...props }: ComponentProps<"div">) {
     <div
       data-chat-composer-main-surface="true"
       className={cn(
-        "group relative z-10 rounded-2xl border border-hairline bg-composer shadow-composer-card transition-colors focus-within:border-border-strong",
+        "group relative z-10 rounded-2xl border border-hairline bg-composer shadow-composer-card transition-colors duration-150 ease-snappy focus-within:border-foreground/22 motion-reduce:transition-none",
         className,
       )}
       {...props}

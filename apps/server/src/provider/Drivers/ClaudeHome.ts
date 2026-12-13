@@ -1,6 +1,7 @@
 import type { ClaudeSettings, ProviderInstanceEnvironment } from "@coop-code/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
@@ -153,14 +154,52 @@ export const makeClaudeContinuationGroupKey = Effect.fn("makeClaudeContinuationG
   },
 );
 
+const MISSING_SETTINGS_FINGERPRINT = "missing";
+
+const statClaudeSettingsFingerprint = (
+  fileSystem: FileSystem.FileSystem,
+  filePath: string | undefined,
+) =>
+  filePath === undefined
+    ? Effect.succeed(MISSING_SETTINGS_FINGERPRINT)
+    : fileSystem.stat(filePath).pipe(
+        Effect.map(
+          (info) =>
+            `${Option.match(info.mtime, { onNone: () => "none", onSome: (at) => at.getTime() })}:${info.size}`,
+        ),
+        Effect.orElseSucceed(() => MISSING_SETTINGS_FINGERPRINT),
+      );
+
 export const makeClaudeCapabilitiesCacheKey = Effect.fn("makeClaudeCapabilitiesCacheKey")(
   function* (
     config: Pick<ClaudeSettings, "binaryPath" | "homePath">,
     cwd?: string,
     environment?: NodeJS.ProcessEnv,
-  ): Effect.fn.Return<string, never, Path.Path> {
+  ): Effect.fn.Return<string, never, FileSystem.FileSystem | Path.Path> {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
     const resolvedHomePath = yield* resolveClaudeHomePath(config, environment);
-    return `${config.binaryPath}\0${resolvedHomePath}\0${cwd ?? ""}`;
+    const trimmedCwd = cwd?.trim();
+    const projectCwd = trimmedCwd && trimmedCwd.length > 0 ? trimmedCwd : undefined;
+    const [homeSettings, projectSettings, localSettings] = yield* Effect.all([
+      statClaudeSettingsFingerprint(fileSystem, path.join(resolvedHomePath, "settings.json")),
+      statClaudeSettingsFingerprint(
+        fileSystem,
+        projectCwd ? path.join(projectCwd, ".claude", "settings.json") : undefined,
+      ),
+      statClaudeSettingsFingerprint(
+        fileSystem,
+        projectCwd ? path.join(projectCwd, ".claude", "settings.local.json") : undefined,
+      ),
+    ]);
+    return [
+      config.binaryPath,
+      resolvedHomePath,
+      cwd ?? "",
+      homeSettings,
+      projectSettings,
+      localSettings,
+    ].join("\0");
   },
 );
 

@@ -5283,6 +5283,24 @@ describe("plan management work entries", () => {
         },
       },
     };
+    const runUpdateSteps = {
+      ...runTaskPlan,
+      id: "w-5",
+      label: "Run update_steps",
+      toolTitle: "Run update_steps",
+      structuredPayload: {
+        ...runTaskPlan.structuredPayload,
+        id: TurnItemId.make("plan-5"),
+        toolName: "Run update_steps",
+        title: "Run update_steps",
+        input: {
+          steps: [
+            { title: "Inspect logs", status: "done" },
+            { title: "Patch adapter", status: "in_progress" },
+          ],
+        },
+      },
+    };
     const titleOnlyPrefixed = {
       id: "w-4",
       createdAt: "2026-09-19T00:00:00.000Z",
@@ -5292,7 +5310,7 @@ describe("plan management work entries", () => {
       toolTitle: "Run mcp_coop-code_task_plan",
     };
 
-    for (const entry of [runTaskPlan, todoWrite, writeTodos, titleOnlyPrefixed]) {
+    for (const entry of [runTaskPlan, todoWrite, writeTodos, runUpdateSteps, titleOnlyPrefixed]) {
       expect(isPlanManagementWorkEntry(entry)).toBe(true);
       expect(workEntryIsVisibleInGroup(entry, true)).toBe(false);
     }
@@ -5301,6 +5319,7 @@ describe("plan management work entries", () => {
     expect(liveWorkEntryLabel(runTaskPlan, undefined, true)).toBe("Verify timeline labels (1/2)");
     expect(workEntryDisplayLabel(todoWrite, undefined)).toBe("Checking filter (0/1)");
     expect(workEntryDisplayLabel(writeTodos, undefined)).toBe("Run targeted tests (0/1)");
+    expect(workEntryDisplayLabel(runUpdateSteps, undefined)).toBe("Patch adapter (1/2)");
     expect(workEntryDisplayLabel(titleOnlyPrefixed, undefined)).toBe("Task plan");
     expect(workEntryDisplayLabel(titleOnlyPrefixed, undefined)).not.toContain("mcp_coop-code");
   });
@@ -5455,5 +5474,121 @@ describe("coop_tool_call gateway unwrapping", () => {
       expect(toggleRow.summaryKind).toBe("browser");
       expect(toggleRow.summary).toBe("Used browser 2 times");
     }
+  });
+
+  it("formats multiple turn fold labels via custom resolvers and batches consecutive subagents", () => {
+    const r1 = RunId.make("fold-r1");
+    const r2 = RunId.make("fold-r2");
+    const makeSub = (id: string, ordinal: number): TimelineEntry => ({
+      kind: "event",
+      id,
+      createdAt: "2026-10-01T00:00:05.000Z",
+      projectedItem: {
+        sourceThreadId: ThreadId.make("t-sub"),
+        sourceItemId: TurnItemId.make(id),
+        visibility: "local",
+        position: ordinal,
+        item: {
+          id: TurnItemId.make(id),
+          threadId: ThreadId.make("t-sub"),
+          runId: r2,
+          nodeId: NodeId.make(id),
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal,
+          title: id,
+          status: "completed",
+          startedAt: DateTime.makeUnsafe(1_760_000_000_000),
+          completedAt: DateTime.makeUnsafe(1_760_000_005_000),
+          updatedAt: DateTime.makeUnsafe(1_760_000_005_000),
+          type: "subagent",
+          subagentId: NodeId.make(id),
+          origin: "app_owned",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          childThreadId: ThreadId.make(`c-${id}`),
+          prompt: id,
+          result: null,
+        },
+      },
+    });
+    const timelineEntries: TimelineEntry[] = [
+      {
+        kind: "work",
+        id: "w1",
+        createdAt: "2026-10-01T00:00:00.000Z",
+        entry: {
+          id: "w1",
+          runId: r1,
+          createdAt: "2026-10-01T00:00:00.000Z",
+          label: "Ran ls",
+          tone: "tool",
+          command: "ls",
+          toolLifecycleStatus: "completed",
+        },
+      },
+      {
+        kind: "message",
+        id: "m1",
+        createdAt: "2026-10-01T00:00:12.000Z",
+        message: {
+          id: MessageId.make("m1"),
+          role: "assistant",
+          runId: r1,
+          text: "Done 1",
+          streaming: false,
+          createdAt: "2026-10-01T00:00:12.000Z",
+          updatedAt: "2026-10-01T00:00:12.000Z",
+        },
+      },
+      makeSub("sub-1", 1),
+      makeSub("sub-2", 2),
+      makeSub("sub-3", 3),
+      {
+        kind: "message",
+        id: "m2",
+        createdAt: "2026-10-01T00:00:35.000Z",
+        message: {
+          id: MessageId.make("m2"),
+          role: "assistant",
+          runId: r2,
+          text: "Done 2",
+          streaming: false,
+          createdAt: "2026-10-01T00:00:35.000Z",
+          updatedAt: "2026-10-01T00:00:35.000Z",
+        },
+      },
+    ];
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries,
+      isWorking: false,
+      activeTurnStartedAt: null,
+      expandedRunIds: new Set([r2]),
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    const foldLabels = rows.filter((row) => row.kind === "turn-fold").map((row) => row.label);
+    expect(foldLabels).toEqual(["Worked for 12s", "Worked for 30s"]);
+    const batchedEvent = rows.find((row) => row.kind === "event" && row.subagents);
+    expect(
+      batchedEvent?.kind === "event" ? batchedEvent.subagents?.map((s) => s.item.id) : [],
+    ).toEqual([TurnItemId.make("sub-1"), TurnItemId.make("sub-2"), TurnItemId.make("sub-3")]);
+
+    const fallbackRows = deriveMessagesTimelineRows(
+      {
+        timelineEntries,
+        isWorking: false,
+        activeTurnStartedAt: null,
+        turnDiffSummaries: [],
+        supportsConversationRollback: false,
+      },
+      (() => "CUSTOM") as never,
+    );
+    expect(fallbackRows.filter((row) => row.kind === "turn-fold").map((row) => row.label)).toEqual([
+      "CUSTOM",
+      "CUSTOM",
+    ]);
   });
 });

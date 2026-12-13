@@ -1,6 +1,7 @@
 import { T, useGT } from "gt-react";
 import { CircleCheckIcon } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 
 export interface PermissionItem {
@@ -22,17 +23,20 @@ export function PermissionChecklist({
   return (
     <div className="space-y-2">
       {permissions.map((permission) => (
-        <div key={permission.id} className="flex items-center gap-3 rounded-lg border px-3 py-2">
+        <div
+          key={permission.id}
+          className="flex items-center gap-3 rounded-xl border border-hairline bg-subcard px-4 py-3"
+        >
           {permission.icon}
           <div className="min-w-0 flex-1">
-            <p className="font-medium">{permission.title}</p>
+            <p className="text-sm font-medium text-text-primary">{permission.title}</p>
             <p className="text-xs text-muted-foreground">{permission.description}</p>
           </div>
           {permission.granted ? (
-            <span role="status" className="flex items-center gap-1 text-xs text-success">
-              <CircleCheckIcon className="size-4" aria-hidden="true" />
+            <Badge role="status" variant="emerald">
+              <CircleCheckIcon aria-hidden="true" />
               <T context="permission status">Allowed</T>
-            </span>
+            </Badge>
           ) : (
             <Button size="xs" variant="outline" disabled={busy} onClick={permission.onAllow}>
               <T context="verb, grant a permission">Allow</T>
@@ -52,7 +56,7 @@ export function PermissionContinueButton({
 }: Omit<ComponentProps<typeof Button>, "disabled"> & { ready: boolean; busy?: boolean }) {
   const gt = useGT();
   return (
-    <Button {...props} disabled={!ready || busy}>
+    <Button variant="cta" {...props} disabled={!ready || busy}>
       {children ?? gt("Continue")}
     </Button>
   );

@@ -1337,7 +1337,7 @@ export function ProviderInstanceCard({
         className={cn(
           "group relative flex min-h-18 items-center gap-3 px-3 py-3 transition-colors",
           selected
-            ? "rounded-2xl border border-hairline bg-card shadow-float-pill"
+            ? "rounded-xl border border-border-strong bg-card"
             : "rounded-xl border border-transparent bg-subcard hover:bg-track",
         )}
       >

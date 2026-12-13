@@ -6,6 +6,7 @@ import {
   AuthSettingsWriteScope,
   DEFAULT_MEMORY_MAX_BYTES,
   GLOBAL_MEMORY_FILENAME,
+  isMemoryScopeEnabled,
   type EnvironmentId,
   type MemoryScope,
 } from "@coop-code/contracts";
@@ -37,12 +38,14 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
+import { Switch } from "../ui/switch";
 import { Textarea } from "../ui/textarea";
 import { toastManager } from "../ui/toast";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import {
   appendCard,
   buildMemoryExportFilename,
+  buildMemoryScopeEnabledPatch,
   cardsToMarkdown,
   computeProjectMemoryBudget,
   formatMemoryCapacityKb,
@@ -140,6 +143,18 @@ function EnvironmentMemoriesContent({ environmentId }: { readonly environmentId:
     : undefined;
   const selectValue =
     activeScope.kind === "global" ? GLOBAL_MEMORY_SELECT_VALUE : activeScope.projectId;
+  const globalMemoryEnabled = isMemoryScopeEnabled(settings, { kind: "global" });
+  const activeScopeEnabled = isMemoryScopeEnabled(settings, activeScope);
+  const toggleTitle =
+    activeScope.kind === "global" ? gt("Load global memories") : gt("Load project memories");
+  const toggleDescription =
+    activeScope.kind === "global"
+      ? gt(
+          "Automatically inject global memories into new sessions across all projects. Saved entries stay intact when turned off.",
+        )
+      : gt(
+          "Automatically inject this project's memories into new sessions independently of global memories. Saved entries stay intact when turned off.",
+        );
 
   return (
     <SettingsSection {...setting("project-memories")}>
@@ -165,13 +180,23 @@ function EnvironmentMemoriesContent({ environmentId }: { readonly environmentId:
               </SelectTrigger>
               <SelectPopup>
                 <SelectItem value={GLOBAL_MEMORY_SELECT_VALUE} label={globalLabel}>
-                  <span className="block truncate font-medium">{globalLabel}</span>
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="block truncate font-medium">{globalLabel}</span>
+                    {!globalMemoryEnabled ? <Badge variant="tag">{gt("Off")}</Badge> : null}
+                  </span>
                 </SelectItem>
                 {projects.map((project) => {
                   const title = project.isScratch ? gt("No project") : project.title;
+                  const projectEnabled = isMemoryScopeEnabled(settings, {
+                    kind: "project",
+                    projectId: project.id,
+                  });
                   return (
                     <SelectItem key={project.id} value={project.id} label={title}>
-                      <span className="block truncate">{title}</span>
+                      <span className="flex items-center justify-between gap-2">
+                        <span className="block truncate">{title}</span>
+                        {!projectEnabled ? <Badge variant="tag">{gt("Off")}</Badge> : null}
+                      </span>
                     </SelectItem>
                   );
                 })}
@@ -180,10 +205,25 @@ function EnvironmentMemoriesContent({ environmentId }: { readonly environmentId:
           </div>
         }
       />
+      <SettingsRow
+        title={toggleTitle}
+        description={toggleDescription}
+        control={
+          <Switch
+            checked={activeScopeEnabled}
+            disabled={!canWriteSettings}
+            aria-label={toggleTitle}
+            onCheckedChange={(checked) =>
+              updateSettings(buildMemoryScopeEnabledPatch(activeScope, checked))
+            }
+          />
+        }
+      />
       <ProjectMemoryWorkspace
         key={`${environmentId}:${selectValue}`}
         environmentId={environmentId}
         scope={activeScope}
+        enabled={activeScopeEnabled}
         projectTitle={activeProjectLabel}
         maxBytes={maxBytes}
         canWriteSettings={canWriteSettings}
@@ -196,6 +236,7 @@ function EnvironmentMemoriesContent({ environmentId }: { readonly environmentId:
 function ProjectMemoryWorkspace({
   environmentId,
   scope,
+  enabled,
   projectTitle,
   maxBytes,
   canWriteSettings,
@@ -203,6 +244,7 @@ function ProjectMemoryWorkspace({
 }: {
   readonly environmentId: EnvironmentId;
   readonly scope: MemoryScope;
+  readonly enabled: boolean;
   readonly projectTitle: string | undefined;
   readonly maxBytes: number;
   readonly canWriteSettings: boolean;
@@ -358,7 +400,25 @@ function ProjectMemoryWorkspace({
   };
 
   return (
-    <div className="space-y-4 border-t px-4 py-4">
+    <div className="space-y-4 border-t border-hairline px-4 py-4">
+      {!enabled ? (
+        <div
+          role="status"
+          className="animate-banner-in rounded-xl border border-hairline bg-tray px-3 py-2 text-xs text-text-secondary"
+        >
+          {scope.kind === "global" ? (
+            <T>
+              Global memory loading is off. Saved entries are kept and can still be edited, but they
+              will not be injected into new sessions until re-enabled.
+            </T>
+          ) : (
+            <T>
+              Project memory loading is off for this project. Saved entries are kept and can still
+              be edited, but they will not be injected into new sessions until re-enabled.
+            </T>
+          )}
+        </div>
+      ) : null}
       <div className="space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-medium text-foreground">
@@ -421,7 +481,7 @@ function ProjectMemoryWorkspace({
                   ? "error"
                   : budget.status === "near_limit"
                     ? "warning"
-                    : "secondary"
+                    : "tag"
               }
             >
               {budget.status === "exceeded"
@@ -543,6 +603,7 @@ function ProjectMemoryWorkspace({
         </Label>
         <ToggleGroup
           aria-label={gt("Project memory editor mode")}
+          variant="segmented"
           value={[mode]}
           onValueChange={(values) => {
             const nextMode = values[0] as ProjectMemoryEditorMode | undefined;
@@ -608,7 +669,7 @@ function ProjectMemoryWorkspace({
                   key={card.id}
                   className="flex items-center gap-2 rounded-md border bg-background/60 px-2.5 py-2"
                 >
-                  <Badge variant="outline">#{index + 1}</Badge>
+                  <Badge variant="tag">#{index + 1}</Badge>
                   <div className="min-w-0 flex-1">
                     <Input
                       disabled={!canSave || saving}

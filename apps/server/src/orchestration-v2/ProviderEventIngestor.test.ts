@@ -3406,3 +3406,269 @@ it.effect(
       ),
     ),
 );
+
+it.effect(
+  "handles update_steps skipped clearing as active and guards failed step rank and durations",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const allocator = yield* IdAllocator.IdAllocatorV2;
+      const threadEvent = yield* threadCreatedEvent(now);
+      const threadId = threadEvent.threadId;
+      const runId = RunId.make("run:update-steps-failed");
+      const rootNodeId = NodeId.make("node:update-steps-failed");
+      yield* sink.write({ events: [threadEvent] });
+      const providerSessionId = yield* allocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+
+      const ingestTool = (id: string, toolName: string, payload: unknown, ordinal: number) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          runId,
+          nodeId: rootNodeId,
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              id: TurnItemId.make(id),
+              threadId,
+              runId,
+              nodeId: rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal,
+              type: "dynamic_tool",
+              status: "completed",
+              title: toolName,
+              toolName,
+              input: payload,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        });
+
+      yield* ingestTool(
+        "item:us-1",
+        "update_steps",
+        {
+          steps: [
+            { title: "Step 1", status: "done" },
+            { title: "Skipped step", status: "skipped" },
+            { title: "Step 2", status: "in_progress" },
+          ],
+        },
+        1,
+      );
+      yield* TestClock.adjust("5 seconds");
+      yield* ingestTool(
+        "item:us-2",
+        "task_plan",
+        {
+          mode: "replace",
+          steps: [
+            { id: "1", title: "Step 1", status: "completed" },
+            { id: "3", title: "Step 2", status: "failed" },
+          ],
+        },
+        2,
+      );
+      const afterFailed = yield* projections.getThreadRecords(threadId, ["plans"]);
+      const failedPlan = afterFailed.plans.find((p) => p.kind === "todo_list" && p.runId === runId);
+      assert.equal(failedPlan?.kind, "todo_list");
+      if (failedPlan?.kind === "todo_list") {
+        assert.equal(failedPlan.status, "active");
+        assert.equal(failedPlan.steps[1]?.status, "failed");
+        assert.equal(failedPlan.steps[1]?.durationMs, 5000);
+      }
+
+      const regressed = yield* ingestTool(
+        "item:us-regress",
+        "task_plan",
+        {
+          mode: "replace",
+          steps: [
+            { id: "1", title: "Step 1", status: "completed" },
+            { id: "3", title: "Step 2", status: "pending" },
+          ],
+        },
+        3,
+      );
+      assert.isFalse(regressed.some((stored) => stored.event.type === "plan.updated"));
+
+      yield* ingestTool(
+        "item:us-all-skipped",
+        "update_steps",
+        { steps: [{ title: "Drop all", status: "skipped" }] },
+        4,
+      );
+      const afterCleared = yield* projections.getThreadRecords(threadId, ["plans", "turnItems"]);
+      const clearedPlan = afterCleared.plans.find(
+        (p) => p.kind === "todo_list" && p.runId === runId,
+      );
+      assert.equal(clearedPlan?.status, "active");
+      assert.deepEqual(clearedPlan?.kind === "todo_list" ? clearedPlan.steps : null, []);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "synthesizes cross-run task_plan merge onto prior unfinished plan and isolates freshContext",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const allocator = yield* IdAllocator.IdAllocatorV2;
+      const threadEvent = yield* threadCreatedEvent(now);
+      const threadId = threadEvent.threadId;
+      yield* sink.write({ events: [threadEvent] });
+      const providerSessionId = yield* allocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+      });
+
+      const writeRun = (ordinal: number, overrides: Partial<OrchestrationV2Run> = {}) =>
+        Effect.gen(function* () {
+          const id = RunId.make(`run:ingestor-merge-${ordinal}`);
+          const rootNodeId = NodeId.make(`node:ingestor-merge-${ordinal}`);
+          yield* sink.write({
+            events: [
+              {
+                id: yield* allocator.allocate.event({ threadId }),
+                type: "run.updated",
+                threadId,
+                runId: id,
+                nodeId: rootNodeId,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: {
+                  id,
+                  threadId,
+                  ordinal,
+                  providerInstanceId: modelSelection.instanceId,
+                  modelSelection,
+                  providerThreadId: null,
+                  userMessageId: MessageId.make(`msg:im-${ordinal}`),
+                  rootNodeId,
+                  activeAttemptId: null,
+                  status: "completed",
+                  requestedAt: now,
+                  startedAt: now,
+                  completedAt: now,
+                  checkpointId: null,
+                  contextHandoffId: null,
+                  ...overrides,
+                },
+              },
+            ],
+          });
+        });
+
+      const ingestTaskPlan = (runId: RunId, id: string, input: unknown, ordinal: number) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+          runId,
+          nodeId: NodeId.make(`node:${runId}`),
+          event: {
+            type: "turn_item.updated",
+            driver: CODEX_DRIVER,
+            turnItem: {
+              id: TurnItemId.make(id),
+              threadId,
+              runId,
+              nodeId: NodeId.make(`node:${runId}`),
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal,
+              type: "dynamic_tool",
+              status: "completed",
+              title: "task_plan",
+              toolName: "task_plan",
+              input,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+        });
+
+      const run1 = RunId.make("run:ingestor-merge-1");
+      const run2 = RunId.make("run:ingestor-merge-2");
+      const run3 = RunId.make("run:ingestor-merge-3");
+      yield* writeRun(1);
+      yield* ingestTaskPlan(
+        run1,
+        "item:im-1",
+        {
+          mode: "replace",
+          steps: [
+            { id: "1", title: "Read", status: "completed" },
+            { id: "2", title: "Patch", status: "in_progress" },
+          ],
+        },
+        1,
+      );
+
+      yield* writeRun(2, { status: "running", completedAt: null });
+      yield* ingestTaskPlan(
+        run2,
+        "item:im-2",
+        {
+          mode: "merge",
+          steps: [{ id: "2", title: "Patch", status: "completed" }],
+        },
+        1,
+      );
+
+      const afterRun2 = yield* projections.getThreadRecords(threadId, ["plans"]);
+      const plan1 = afterRun2.plans.find((p) => p.kind === "todo_list" && p.runId === run1);
+      const plan2 = afterRun2.plans.find((p) => p.kind === "todo_list" && p.runId === run2);
+      assert.isDefined(plan1);
+      assert.isDefined(plan2);
+      assert.notEqual(plan1?.id, plan2?.id);
+      assert.equal(plan1?.status, "active");
+      assert.equal(plan2?.status, "completed");
+      assert.deepEqual(
+        plan2?.kind === "todo_list" ? plan2.steps.map(({ id, status }) => ({ id, status })) : [],
+        [
+          { id: "1", status: "completed" },
+          { id: "2", status: "completed" },
+        ],
+      );
+
+      yield* writeRun(2, { status: "completed" });
+      yield* writeRun(3, { status: "running", freshContext: true, completedAt: null });
+      yield* ingestTaskPlan(
+        run3,
+        "item:im-3",
+        {
+          mode: "merge",
+          steps: [{ id: "1", title: "Fresh", status: "in_progress" }],
+        },
+        1,
+      );
+      const afterRun3 = yield* projections.getThreadRecords(threadId, ["plans"]);
+      const plan3 = afterRun3.plans.find((p) => p.kind === "todo_list" && p.runId === run3);
+      assert.deepEqual(
+        plan3?.kind === "todo_list"
+          ? plan3.steps.map(({ text, status }) => ({ text, status }))
+          : [],
+        [{ text: "Fresh", status: "running" }],
+      );
+    }).pipe(Effect.provide(layerTest)),
+);

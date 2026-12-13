@@ -239,11 +239,11 @@ export function AcpRegistrySearchStep({
 
       {results ? (
         results.length === 0 ? (
-          <div className="flex min-h-28 flex-col items-center justify-center rounded-2xl border border-dashed px-4 text-center">
-            <p className="text-sm font-medium">
+          <div className="flex min-h-28 flex-col items-center justify-center gap-1 rounded-xl bg-tray px-4 text-center">
+            <p className="text-sm font-semibold text-text-primary">
               <T>No compatible agents found</T>
             </p>
-            <p className="mt-1 text-xs text-muted-foreground">
+            <p className="text-xs text-text-secondary">
               <T>Try a broader search.</T>
             </p>
           </div>

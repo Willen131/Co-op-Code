@@ -9,7 +9,7 @@ import { DIFF_SURFACE_THEME_UNSAFE_CSS } from "~/lib/diffRendering";
 import { cn } from "~/lib/utils";
 
 export const FILE_SURFACE_SUBHEADER_CLASS =
-  "file-panel-toolbar flex h-10 min-h-10 shrink-0 items-center gap-2 border-b border-border/60 bg-muted/30 px-3 in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7";
+  "file-panel-toolbar flex h-10 min-h-10 shrink-0 items-center gap-2 border-b border-hairline bg-canvas px-3 in-data-[preview-panel-mode=inline]:mb-3 in-data-[preview-panel-mode=inline]:h-7 in-data-[preview-panel-mode=inline]:min-h-7";
 
 export const FILE_PREVIEW_CARD_CLASS =
   "mx-auto my-auto flex min-h-0 w-[calc(100%-2rem)] max-w-sm flex-col items-center gap-2 overflow-y-auto rounded-lg border border-border bg-card p-4 text-center text-card-foreground";

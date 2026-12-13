@@ -129,6 +129,7 @@ export interface ClaudeTurnObservations {
   readonly rootModels?: ReadonlySet<string>;
   // Ledger growth across every result this turn consumed, including steered segments.
   readonly ledger?: ClaudeLedgerUsage | undefined;
+  readonly outputDurationMs?: number | undefined;
 }
 
 export function normalizeClaudeTurnTokenUsage(
@@ -202,6 +203,7 @@ export function normalizeClaudeTurnTokenUsage(
           outputTokens: observed.ledger.outputTokens - rawOutputTokens,
         }
       : undefined;
+  const outputDurationMs = finiteNonNegativeInteger(observed.outputDurationMs);
   const commonUsage = {
     ...observedFields,
     ...(otherUsage === undefined ? {} : { otherUsage }),
@@ -210,6 +212,12 @@ export function normalizeClaudeTurnTokenUsage(
     ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
     ...(thinkingTokens !== undefined && rawOutputTokens !== undefined
       ? { reasoningTokens: Math.min(rawOutputTokens, thinkingTokens) }
+      : {}),
+    ...(rawOutputTokens !== undefined &&
+    rawOutputTokens > 0 &&
+    outputDurationMs !== undefined &&
+    outputDurationMs > 0
+      ? { outputDurationMs }
       : {}),
     hasSubagents,
   } as const;

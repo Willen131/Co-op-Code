@@ -389,17 +389,13 @@ export function SkillDetailPane({
                 type="button"
                 onClick={handleCopySource}
                 aria-label={copied ? gt("Copied") : gt("Copy source")}
-                className="inline-flex h-7 items-center gap-1 rounded-lg border border-border/70 px-2 text-xs text-muted-foreground transition-colors hover:text-foreground"
-                style={{ background: "rgba(37, 36, 33, 0.9)" }}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-popover px-2 text-xs text-muted-foreground transition-colors hover:text-foreground"
               >
                 {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
                 <span>{copied ? gt("Copied") : gt("Copy")}</span>
               </button>
             ) : null}
-            <div
-              className="flex items-center rounded-lg border border-border/70 p-0.5"
-              style={{ background: "rgba(37, 36, 33, 0.9)" }}
-            >
+            <div className="flex items-center rounded-lg border border-hairline bg-popover p-0.5">
               <button
                 type="button"
                 aria-label={gt("Preview")}

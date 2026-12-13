@@ -6,14 +6,14 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
-    <meta name="theme-color" content="#141413" />
+    <meta name="theme-color" content="#121213" />
     <link rel="icon" href="/favicon.ico" sizes="48x48" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <script>
       (() => {
-        const LIGHT_BACKGROUND = "#F4F3F0";
-        const DARK_BACKGROUND = "#141413";
+        const LIGHT_BACKGROUND = "#F4F4F4";
+        const DARK_BACKGROUND = "#121213";
         const CUSTOM_THEMES_STORAGE_KEY = "coop:themes:v1";
         const ENVIRONMENT_THEMES_STORAGE_KEY = "coop:environment-themes:v1";
         const THEME_FOLLOW_SYSTEM_STORAGE_KEY = "coop:theme-follow-system";
@@ -21,13 +21,13 @@
         const THEME_HALVES_STORAGE_KEY = "coop:theme-halves:v1";
         const SPLASH_COLORS = {
           light: {
-            background: "#F4F3F0",
+            background: "#F4F4F4",
             foreground: "#18181B",
             accent: "#16A34A",
           },
           dark: {
-            background: "#141413",
-            foreground: "#ECECE8",
+            background: "#121213",
+            foreground: "#F1F1F3",
             accent: "#22C55E",
           },
         };
@@ -407,7 +407,7 @@
       }
 
       body {
-        background: #f4f3f0;
+        background: #f4f4f4;
         color: #18181b;
         font-family:
           -apple-system, BlinkMacSystemFont, "Inter Variable", "Segoe UI", "PingFang SC",
@@ -415,8 +415,8 @@
       }
 
       html.dark body {
-        background: #141413;
-        color: #ecece8;
+        background: #121213;
+        color: #f1f1f3;
       }
 
       #boot-shell {
@@ -459,8 +459,8 @@
       }
 
       #boot-error {
-        --boot-error-fg: #1f1e1d;
-        --boot-error-bg: #faf9f5;
+        --boot-error-fg: #18181b;
+        --boot-error-bg: #ffffff;
         --boot-error-line: color-mix(in srgb, currentColor 12%, transparent);
         --boot-error-inset: color-mix(in srgb, var(--boot-error-fg) 4%, var(--boot-error-bg));
         box-sizing: border-box;
@@ -481,8 +481,8 @@
       }
 
       html.dark #boot-error {
-        --boot-error-fg: #ecebe6;
-        --boot-error-bg: #262624;
+        --boot-error-fg: #f1f1f3;
+        --boot-error-bg: #212124;
       }
 
       html[data-theme-selected="true"] #boot-error {

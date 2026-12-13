@@ -2,9 +2,14 @@ import { expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   EventId,
+  MessageId,
+  NodeId,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2Run,
+  PlanId,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
 } from "@coop-code/contracts";
 import * as IdAllocator from "@coop-code/provider-core/server/IdAllocator";
@@ -251,4 +256,147 @@ it.effect("rejects task_plan calls without thread caller context", () =>
       ),
     ),
   ),
+);
+
+it.effect(
+  "merges cross-run task_plan onto prior unfinished plan, isolates freshContext, and keeps empty steps active",
+  () =>
+    Effect.gen(function* () {
+      yield* seedThread(threadId);
+      const now = yield* DateTime.now;
+      const sink = yield* EventSink.EventSinkV2;
+      const toolkit = yield* TaskPlanToolkit;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const providerInstanceId = ProviderInstanceId.make("codex");
+      const call = (params: Parameters<typeof toolkit.handle<"task_plan">>[1]) =>
+        toolkit.handle("task_plan", params).pipe(
+          Stream.unwrap,
+          Stream.runCollect,
+          Effect.map((parts) => parts.at(-1)?.result),
+        );
+      const writeRun = (ordinal: number, overrides: Partial<OrchestrationV2Run> = {}) => {
+        const id = RunId.make(`run:task-plan-${ordinal}`);
+        const rootNodeId = NodeId.make(`node:task-plan-${ordinal}`);
+        return sink.write({
+          events: [
+            {
+              id: EventId.make(`event:run:${ordinal}:${overrides.status ?? "completed"}`),
+              type: "run.updated",
+              threadId,
+              runId: id,
+              nodeId: rootNodeId,
+              providerInstanceId,
+              occurredAt: now,
+              payload: {
+                id,
+                threadId,
+                ordinal,
+                providerInstanceId,
+                modelSelection: { instanceId: providerInstanceId, model: "gpt-5.4" },
+                providerThreadId: null,
+                userMessageId: MessageId.make(`msg:${ordinal}`),
+                rootNodeId,
+                activeAttemptId: null,
+                status: "completed",
+                requestedAt: now,
+                startedAt: now,
+                completedAt: now,
+                checkpointId: null,
+                contextHandoffId: null,
+                ...overrides,
+              },
+            },
+          ],
+        });
+      };
+
+      yield* writeRun(1, { status: "completed" });
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:plan:run1"),
+            type: "plan.updated",
+            threadId,
+            runId: RunId.make("run:task-plan-1"),
+            nodeId: NodeId.make("node:plan-run1"),
+            providerInstanceId,
+            occurredAt: now,
+            payload: {
+              id: PlanId.make("plan:run1"),
+              threadId,
+              runId: RunId.make("run:task-plan-1"),
+              nodeId: NodeId.make("node:plan-run1"),
+              kind: "todo_list",
+              status: "active",
+              steps: [
+                { id: "1", text: "Audit", status: "completed" },
+                { id: "2", text: "Implement", status: "running" },
+                { id: "3", text: "Verify", status: "pending" },
+              ],
+            },
+          },
+        ],
+      });
+
+      yield* writeRun(2, { status: "running", completedAt: null });
+      expect(
+        yield* call({
+          mode: "merge",
+          steps: [{ id: "2", title: "Implement", status: "completed" }],
+        }),
+      ).toBe("ok");
+
+      const afterCrossRun = yield* projections.getThreadRecords(threadId, ["plans"]);
+      const run1Plan = afterCrossRun.plans.find((p) => p.id === PlanId.make("plan:run1"));
+      const run2Plan = afterCrossRun.plans.find(
+        (p) => p.kind === "todo_list" && p.runId === RunId.make("run:task-plan-2"),
+      );
+      expect(run1Plan?.kind === "todo_list" ? run1Plan.steps[1]?.status : null).toBe("running");
+      expect(run2Plan?.id).not.toBe(PlanId.make("plan:run1"));
+      expect(
+        run2Plan?.kind === "todo_list"
+          ? run2Plan.steps.map(({ id, text, status }) => ({ id, text, status }))
+          : [],
+      ).toEqual([
+        { id: "1", text: "Audit", status: "completed" },
+        { id: "2", text: "Implement", status: "completed" },
+        { id: "3", text: "Verify", status: "pending" },
+      ]);
+
+      yield* writeRun(2, { status: "completed" });
+      yield* writeRun(3, { status: "running", freshContext: true, completedAt: null });
+      expect(
+        yield* call({
+          mode: "merge",
+          steps: [{ id: "1", title: "Fresh task", status: "in_progress" }],
+        }),
+      ).toBe("ok");
+      const afterFresh = yield* projections.getThreadRecords(threadId, ["plans"]);
+      const run3Plan = afterFresh.plans.find(
+        (p) => p.kind === "todo_list" && p.runId === RunId.make("run:task-plan-3"),
+      );
+      expect(
+        run3Plan?.kind === "todo_list"
+          ? run3Plan.steps.map(({ text, status }) => ({ text, status }))
+          : [],
+      ).toEqual([{ text: "Fresh task", status: "running" }]);
+
+      expect(yield* call({ mode: "replace", steps: [] })).toBe("ok");
+      const afterEmpty = yield* projections.getThreadRecords(threadId, ["plans"]);
+      const emptyPlan = afterEmpty.plans.find(
+        (p) => p.kind === "todo_list" && p.runId === RunId.make("run:task-plan-3"),
+      );
+      expect(emptyPlan?.status).toBe("active");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          McpHttpServer.layerTaskPlanToolkit,
+          McpToolAccess.HandlersLayer.layer(TaskPlanHandlers.layer),
+        ).pipe(
+          Layer.provideMerge(makePersistenceLayer()),
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provideMerge(threadScopeLayer),
+        ),
+      ),
+    ),
 );

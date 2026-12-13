@@ -123,7 +123,7 @@ export function PairingRouteSurface({
         ) : null}
 
         <div className="flex flex-wrap gap-2">
-          <Button disabled={isSubmitting} size="sm" type="submit">
+          <Button disabled={isSubmitting} size="sm" type="submit" variant="cta">
             {isSubmitting ? gt("Pairing...") : gt("Continue")}
           </Button>
           <Button
@@ -137,7 +137,7 @@ export function PairingRouteSurface({
         </div>
       </form>
 
-      <div className="mt-6 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs leading-relaxed text-muted-foreground">
+      <div className="mt-6 rounded-xl bg-tray p-4 text-xs leading-relaxed text-text-secondary">
         {describeSupportedMethods(auth.bootstrapMethods, messages)}
       </div>
     </StandalonePage>
@@ -244,10 +244,10 @@ export function HostedPairingRouteSurface() {
       />
 
       {request ? (
-        <div className="mt-5 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs leading-relaxed wrap-anywhere text-muted-foreground">
+        <div className="mt-5 rounded-xl bg-tray p-4 text-xs leading-relaxed wrap-anywhere text-text-secondary">
           <T>
             Host:{" "}
-            <span className="font-mono text-foreground/80">
+            <span className="font-mono text-text-primary">
               <Var>{request.host}</Var>
             </span>
           </T>
@@ -267,16 +267,16 @@ export function HostedPairingRouteSurface() {
 
       <div className="mt-6 flex flex-wrap gap-2">
         {status === "pairing" ? (
-          <Button disabled size="sm">
+          <Button disabled size="sm" variant="cta">
             <T>Pairing...</T>
           </Button>
         ) : canRetry ? (
-          <Button size="sm" onClick={() => void submitHostedPairingRequest()}>
+          <Button size="sm" variant="cta" onClick={() => void submitHostedPairingRequest()}>
             <T>Try again</T>
           </Button>
         ) : null}
         {status === "paired" ? (
-          <Button size="sm" variant="outline" onClick={() => (window.location.href = "/")}>
+          <Button size="sm" variant="cta" onClick={() => (window.location.href = "/")}>
             <T>Open app</T>
           </Button>
         ) : null}

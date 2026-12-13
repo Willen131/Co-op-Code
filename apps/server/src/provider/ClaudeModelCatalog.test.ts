@@ -6,6 +6,8 @@ import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
   capClaudeCatalogEffort,
   type ClaudeModelCatalog,
+  claudeEnvMappedModels,
+  claudeReportedModels,
   formatClaudeVersionUpgradeMessage,
   getClaudeCatalogModelCapabilities,
   normalizeClaudeCatalogEffort,
@@ -15,6 +17,7 @@ import {
   resolveClaudeModelCatalog,
   resolveClaudeModelsForVersion,
   resolveClaudeModelSlug,
+  resolveClaudeReportedModelSlug,
   resolveClaudeUpdateRequiredModels,
   scopeClaudeModelCatalog,
   withClaudeCodeModelRoutes,
@@ -536,6 +539,134 @@ describe("Claude model catalog", () => {
     assert.strictEqual(
       maxLabel([{ maxEffortLevel: "medium" }, perModel({ opus: "high" })]),
       "Max (capped to Medium)",
+    );
+  });
+
+  it("keeps third-party models mapped behind built-in aliases without letting customModels swallow them", () => {
+    const models = claudeReportedModels(
+      BUNDLED_CLAUDE_MODEL_CATALOG,
+      ["claude-opus-5.5", { slug: "minimax-m4[1m]", name: "MiniMax (custom)" }],
+      [
+        { value: "default", resolvedModel: "glm-5.4", displayName: "Default", description: "" },
+        {
+          value: "opus",
+          resolvedModel: "glm-5.4",
+          displayName: "GLM 5.4",
+          description: "",
+          supportsEffort: true,
+          supportedEffortLevels: ["low", "high"],
+        },
+        {
+          value: "sonnet[1m]",
+          resolvedModel: "deepseek-v4.1-flash",
+          displayName: "Sonnet",
+          description: "",
+        },
+        {
+          value: "haiku",
+          resolvedModel: "minimax-m4",
+          displayName: "Haiku",
+          description: "",
+        },
+        {
+          value: "fable",
+          resolvedModel: "glm-5.4[1m]",
+          displayName: "Fable",
+          description: "",
+        },
+        {
+          value: "claude-opus-5.5",
+          resolvedModel: "qwen-3.5-coder",
+          displayName: "Claude Opus 5.5",
+          description: "",
+        },
+      ],
+    );
+
+    assert.deepStrictEqual(
+      models.map((model) => [model.slug, model.name]),
+      [
+        ["glm-5.4", "GLM 5.4"],
+        ["deepseek-v4.1-flash[1m]", "deepseek-v4.1-flash[1m]"],
+        ["qwen-3.5-coder", "qwen-3.5-coder"],
+      ],
+    );
+    assert.deepStrictEqual(models[0]?.capabilities?.optionDescriptors, [
+      {
+        id: "effort",
+        label: "Reasoning",
+        type: "select",
+        options: [
+          { id: "default", label: "Default", isDefault: true },
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+      },
+    ]);
+  });
+
+  it("merges env-configured third-party models and deduplicates by base model id", () => {
+    const reported = claudeReportedModels(
+      BUNDLED_CLAUDE_MODEL_CATALOG,
+      ["claude-opus-5.5"],
+      [{ value: "opus", resolvedModel: "glm-5.4[1m]", displayName: "Opus", description: "" }],
+    );
+    const merged = claudeEnvMappedModels(
+      BUNDLED_CLAUDE_MODEL_CATALOG,
+      ["claude-opus-5.5", { slug: "minimax-m4", name: "MiniMax" }],
+      reported,
+      [
+        "glm-5.4",
+        "deepseek-v4.1-flash",
+        "minimax-m4[1m]",
+        "claude-sonnet-5-5",
+        "global.anthropic.claude-opus-5-5",
+        "qwen-3.5-coder[1m]",
+        "qwen-3.5-coder",
+      ],
+    );
+
+    assert.deepStrictEqual(
+      merged.map((model) => model.slug),
+      ["deepseek-v4.1-flash", "qwen-3.5-coder[1m]"],
+    );
+  });
+
+  it("passes third-party model ids through verbatim without first-party slug or date rewrites", () => {
+    const customScoped = scopeClaudeModelCatalog(BUNDLED_CLAUDE_MODEL_CATALOG, [
+      { slug: "glm-5", name: "GLM 5", capabilities: { optionDescriptors: [] } },
+      "claude-opus-5.5",
+    ]);
+    const routed = withClaudeCodeModelRoutes(customScoped, [
+      { value: "opus", resolvedModel: "glm-5-v1" },
+      { value: "sonnet", resolvedModel: "deepseek-v4.1-flash@latest" },
+      { value: "haiku", resolvedModel: "minimax-m4[1m]" },
+    ]);
+    assert.strictEqual(routed, customScoped);
+
+    for (const thirdPartyId of [
+      "glm-5.4",
+      "glm-5.4[1m]",
+      "deepseek-v4.1-flash",
+      "deepseek-v4.1-flash-20260101",
+      "minimax-m4",
+      "glm-5-20260101",
+      "claude-opus-5.5",
+    ]) {
+      assert.strictEqual(resolveClaudeModelSlug(routed, thirdPartyId), thirdPartyId);
+      assert.strictEqual(resolveClaudeReportedModelSlug(routed, thirdPartyId), thirdPartyId);
+      assert.strictEqual(
+        resolveClaudeCatalogApiModelId(routed, {
+          instanceId: ProviderInstanceId.make("claudeAgent"),
+          model: thirdPartyId,
+          options: [{ id: "contextWindow", value: "1m" }],
+        }),
+        thirdPartyId,
+      );
+    }
+    assert.strictEqual(
+      resolveClaudeReportedModelSlug(BUNDLED_CLAUDE_MODEL_CATALOG, "claude-opus-4-5-20251101"),
+      "claude-opus-4-5",
     );
   });
 });

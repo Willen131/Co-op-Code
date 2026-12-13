@@ -1,6 +1,7 @@
 /* oxlint-disable coop/no-global-process-runtime -- Runs in the packaged engine before an Effect runtime exists. */
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeModule from "node:module";
 import * as NodeV8 from "node:v8";
@@ -148,10 +149,6 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
     ? "server.asar"
     : "app.asar";
   const dist = NodePath.join(resources, archive, "apps/server/dist");
-  NodeFS.mkdirSync(prepared, { recursive: true });
-  const result = NodeModule.enableCompileCache({ directory: prepared, portable: true });
-  if (result.status !== NodeModule.constants.compileCacheStatus.ENABLED)
-    throw new Error("Cannot enable release compile cache");
   const files = NodeFS.readdirSync(dist);
   const cli = files.find((file) => /^binCli-.*\.mjs$/.test(file));
   if (!cli) throw new Error("Missing bundled server CLI");
@@ -164,24 +161,40 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
   if (servers.length > 1) throw new Error("Ambiguous bundled server entry");
   const server = servers[0];
   if (!server) throw new Error("Missing bundled server entry");
-  await import(NodeURL.pathToFileURL(NodePath.join(dist, cli)).href);
-  // The CLI loads the server dynamically; importing its declarative layers does not launch them.
-  await import(NodeURL.pathToFileURL(NodePath.join(dist, server)).href);
-  NodeModule.flushCompileCache();
-  const active = NodeModule.getCompileCacheDir()!;
-  const entries = files
-    .filter((file) => file.endsWith(".mjs"))
-    .flatMap((file) => {
-      const key = cacheKey(active, NodePath.join(dist, file));
-      if (!NodeFS.existsSync(NodePath.join(active, key))) return [];
-      NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
-      return [{ module: `${archive}/apps/server/dist/${file}`, file: key }];
-    });
-  if (![cli, server].every((file) => entries.some((entry) => entry.module.endsWith(`/${file}`))))
-    throw new Error("Packaged engine cache key format is unsupported");
-  NodeFS.writeFileSync(
-    NodePath.join(prepared, "manifest.json"),
-    JSON.stringify({ format: 1, runtime: runtimeIdentity(), entries }),
-  );
-  NodeFS.rmSync(active, { recursive: true });
+  const scratch = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "coop-server-compile-cache-"));
+  try {
+    const result = NodeModule.enableCompileCache({ directory: scratch, portable: true });
+    if (result.status !== NodeModule.constants.compileCacheStatus.ENABLED)
+      throw new Error("Cannot enable release compile cache");
+    await import(NodeURL.pathToFileURL(NodePath.join(dist, cli)).href);
+    // The CLI loads the server dynamically; importing its declarative layers does not launch them.
+    await import(NodeURL.pathToFileURL(NodePath.join(dist, server)).href);
+    NodeModule.flushCompileCache();
+    const active = NodeModule.getCompileCacheDir()!;
+    NodeFS.mkdirSync(prepared, { recursive: true });
+    const entries = files
+      .filter((file) => file.endsWith(".mjs"))
+      .flatMap((file) => {
+        const key = cacheKey(active, NodePath.join(dist, file));
+        if (!NodeFS.existsSync(NodePath.join(active, key))) return [];
+        NodeFS.copyFileSync(NodePath.join(active, key), NodePath.join(prepared, key));
+        return [{ module: `${archive}/apps/server/dist/${file}`, file: key }];
+      });
+    if (![cli, server].every((file) => entries.some((entry) => entry.module.endsWith(`/${file}`))))
+      throw new Error("Packaged engine cache key format is unsupported");
+    NodeFS.writeFileSync(
+      NodePath.join(prepared, "manifest.json"),
+      JSON.stringify({ format: 1, runtime: runtimeIdentity(), entries }),
+    );
+  } finally {
+    try {
+      const originalFs = process.getBuiltinModule("original-fs") as typeof NodeFS | undefined;
+      (originalFs ?? NodeFS).rmSync(scratch, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+    } catch {}
+  }
 }

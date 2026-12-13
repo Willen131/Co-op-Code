@@ -10,6 +10,12 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 - **多智能体支持**。Code 模式统一管理项目、智能体会话、终端和 Git 改动。
 - **独立的 Chat 浏览器**。在桌面端打开 AI 网站，重启应用后可继续使用已登录的会话。
 
+## v0.1.24 更新
+
+- **会话遥测、输出速度与自动压缩阈值**：在聊天输入框与会话详情中新增每轮输出速度、累计 Token/缓存命中、压缩次数及递归子智能体用量遥测；实时显示各驱动的自动压缩阈值与来源，并区分手动（`/compact`）与自动压缩记录。
+- **界面配色动效与独立记忆开关**：统一中性冷白/炭黑配色及 Windows 标题栏配色，优化菜单/弹窗/标签切换过渡动效，右侧面板标签栏支持浏览器式自适应宽度；新增全局记忆与项目记忆的独立加载开关，并修复全权限模式下误显示「启用自动模式」提示。
+- **沙箱安全加固与 Windows 稳定性修复**：拦截静态资源、附件与手机共享目录的软链/NTFS junction 逃逸，加固 WebSocket 与预览隔离；跨轮合并未完成的 `task_plan` 计划；修复 Windows 子进程清理、过期维护锁回收与 ACP Registry 平台 `tar` 解压问题，并优化热路径性能。
+
 ## v0.1.23 更新
 
 - **Windows 顶部标题栏与 Bento 圆角画布对齐**：引入统一的 38px 顶部底座标题栏带，让 Windows 原生窗口按钮、面板切换、侧边栏控制与拖拽区共线并融入浅色/深色主题，彻底修复原生标题栏遮挡主画布与 Chat 画布右上角 16px 圆角的问题。
@@ -78,10 +84,10 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 
 | 平台               | 版本       | 下载                                                                                                                        |
 | ------------------ | ---------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Windows x64 电脑端 | **0.1.23** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.23/Co-op-Code-0.1.23-x64.exe)   |
-| Android 手机端     | **1.3.4**  | [下载 Android 安装包（APK）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.23/Co-op-Code-Mobile-1.3.4.apk) |
+| Windows x64 电脑端 | **0.1.24** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.24/Co-op-Code-0.1.24-x64.exe)   |
+| Android 手机端     | **1.3.4**  | [下载 Android 安装包（APK）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.24/Co-op-Code-Mobile-1.3.4.apk) |
 
-Windows 安装包、Android 1.3.4 安装包与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.23/SHA256SUMS.txt) 均位于 [v0.1.23 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.23)。
+Windows 安装包、Android 1.3.4 安装包与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.24/SHA256SUMS.txt) 均位于 [v0.1.24 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.24)。
 
 Windows 安装包由本项目自行构建，未使用商业代码签名证书。首次打开时，若 Windows SmartScreen 提示且你已核对下载来源和校验值，可点击「更多信息 → 仍要运行」。Code 模式所用的智能体需要在本机单独安装和配置。
 

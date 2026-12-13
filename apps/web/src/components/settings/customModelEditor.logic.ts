@@ -30,6 +30,8 @@ export interface CustomModelDraft {
   readonly slug: string;
   readonly name: string;
   readonly descriptors: ReadonlyArray<EditorDescriptor>;
+  readonly maxContextTokensInput?: string | undefined;
+  readonly autoCompactThresholdInput?: string | undefined;
 }
 
 interface DescriptorPreset {
@@ -199,11 +201,23 @@ function descriptorToEditor(descriptor: ProviderOptionDescriptor): EditorDescrip
   };
 }
 
+function parseTokenOverrideInput(raw: string | undefined): number | null | "invalid" {
+  const trimmed = (raw ?? "").trim().replace(/[,\s_]/gu, "");
+  if (trimmed.length === 0) return null;
+  if (!/^\d+$/u.test(trimmed)) return "invalid";
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : "invalid";
+}
+
 export function draftFromDefinition(entry: CustomModelDefinition): CustomModelDraft {
   return {
     slug: entry.slug,
     name: entry.name === entry.slug ? "" : entry.name,
     descriptors: (entry.capabilities?.optionDescriptors ?? []).map(descriptorToEditor),
+    maxContextTokensInput:
+      entry.maxContextTokens !== undefined ? String(entry.maxContextTokens) : "",
+    autoCompactThresholdInput:
+      entry.autoCompactThreshold !== undefined ? String(entry.autoCompactThreshold) : "",
   };
 }
 
@@ -221,6 +235,33 @@ export function validateDraft(
   draft: CustomModelDraft,
   resolve: MessageResolver = m,
 ): string | null {
+  const maxContextTokens = parseTokenOverrideInput(draft.maxContextTokensInput);
+  if (maxContextTokens === "invalid") {
+    return resolve(
+      msg("Context limit must be a positive integer.", {
+        $context: "custom model editor validation",
+      }),
+    );
+  }
+  const autoCompactThreshold = parseTokenOverrideInput(draft.autoCompactThresholdInput);
+  if (autoCompactThreshold === "invalid") {
+    return resolve(
+      msg("Auto-compact threshold must be a positive integer.", {
+        $context: "custom model editor validation",
+      }),
+    );
+  }
+  if (
+    maxContextTokens !== null &&
+    autoCompactThreshold !== null &&
+    autoCompactThreshold >= maxContextTokens
+  ) {
+    return resolve(
+      msg("Auto-compact threshold must be smaller than the context limit.", {
+        $context: "custom model editor validation",
+      }),
+    );
+  }
   const seenIds = new Set<string>();
   for (const [index, descriptor] of draft.descriptors.entries()) {
     const position = index + 1;
@@ -282,10 +323,14 @@ export function definitionFromDraft(draft: CustomModelDraft): CustomModelDefinit
     };
   });
   const name = draft.name.trim();
+  const maxContextTokens = parseTokenOverrideInput(draft.maxContextTokensInput);
+  const autoCompactThreshold = parseTokenOverrideInput(draft.autoCompactThresholdInput);
   return {
     slug: draft.slug,
     name: name || draft.slug,
     capabilities:
       descriptors.length > 0 ? createModelCapabilities({ optionDescriptors: descriptors }) : null,
+    ...(typeof maxContextTokens === "number" ? { maxContextTokens } : {}),
+    ...(typeof autoCompactThreshold === "number" ? { autoCompactThreshold } : {}),
   };
 }

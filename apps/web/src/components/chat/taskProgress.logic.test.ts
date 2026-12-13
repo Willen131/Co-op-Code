@@ -725,6 +725,9 @@ describe("multi-source task plan normalization", () => {
       "TaskUpdate",
       "TaskList",
       "update_plan",
+      "update_steps",
+      "Run update_steps",
+      "default_api:update_steps",
       "task_plan",
       "Run mcp_coop-code_task_plan",
       "mcp_coop-code_task_plan",
@@ -1518,5 +1521,224 @@ describe("multi-source task plan normalization", () => {
       { id: "4", title: "Ship fix", status: "in_progress" },
     ]);
     expect(extractTaskPlanToolSummary(todoItem)).toBe("Ship fix (1/2)");
+  });
+
+  it("restores historical Run update_steps checklists, filters skipped/cancelled, and preserves failed steps", () => {
+    const updateStepsItem = dynamicTool("us-1", 10, "Run update_steps", {
+      steps: [
+        { title: "Inspect logs", status: "done" },
+        { title: "Optional cleanup", status: "skipped" },
+        { title: "Apply patch", status: "failed" },
+        { title: "Run tests", status: "pending" },
+      ],
+    });
+    const indexed = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run],
+        subagents: [],
+        nodes: [node("us-1")],
+        turnItems: [updateStepsItem],
+      },
+      "showAll",
+    );
+
+    const completed = indexed.forRun(runId, "completed", null);
+    expect(completed?.plan?.steps).toEqual([
+      { id: "1", title: "Inspect logs", status: "completed" },
+      { id: "3", title: "Apply patch", status: "failed" },
+      { id: "4", title: "Run tests", status: "pending" },
+    ]);
+    expect(completed?.steps).toEqual([
+      { id: "1", text: "Inspect logs", status: "completed" },
+      { id: "3", text: "Apply patch", status: "failed" },
+      { id: "4", text: "Run tests", status: "pending" },
+    ]);
+
+    const settledFromWaiting = indexTaskProgress(
+      {
+        plans: [],
+        runs: [{ ...run, status: "waiting" as const, completedAt: at(30) }],
+        subagents: [],
+        nodes: [node("us-1")],
+        turnItems: [updateStepsItem],
+      },
+      "showAll",
+    ).forRun(runId, "waiting", null);
+    expect(settledFromWaiting?.status).toBe("completed");
+    expect(settledFromWaiting?.plan?.steps.map((s) => s.status)).toEqual([
+      "completed",
+      "failed",
+      "pending",
+    ]);
+
+    const onlyFailedLive = indexTaskProgress(
+      {
+        plans: [],
+        runs: [{ ...run, status: "running" as const, completedAt: null }],
+        subagents: [],
+        nodes: [node("us-f")],
+        turnItems: [
+          dynamicTool("us-f", 10, "update_steps", {
+            steps: [
+              { title: "Step 1", status: "done" },
+              { title: "Step 2", status: "failed" },
+            ],
+          }),
+        ],
+      },
+      "showAll",
+    ).forRun(runId, "running", null);
+    expect(onlyFailedLive?.plan?.steps.map((s) => s.status)).toEqual(["completed", "failed"]);
+    expect(onlyFailedLive?.steps.map((s) => s.status)).toEqual(["completed", "failed"]);
+
+    const clearedBySkip = deriveTaskPlanState({
+      turnItems: [
+        updateStepsItem,
+        dynamicTool("us-2", 20, "update_steps", {
+          steps: [{ title: "All dropped", status: "skipped" }],
+        }),
+      ],
+    });
+    expect(clearedBySkip.steps).toEqual([]);
+  });
+
+  it("merges cross-run mode:merge plan updates onto the earlier unfinished checklist without truncating", () => {
+    const run1 = {
+      ...run,
+      id: RunId.make("chain-1"),
+      userMessageId: MessageId.make("chain-msg-1"),
+      status: "waiting" as const,
+      completedAt: null,
+    };
+    const run2 = {
+      ...run,
+      id: RunId.make("chain-2"),
+      userMessageId: MessageId.make("chain-msg-2"),
+      manualContinuationOfRunId: run1.id,
+      status: "running" as const,
+      completedAt: null,
+    };
+    const run3 = {
+      ...run,
+      id: RunId.make("chain-3"),
+      userMessageId: MessageId.make("chain-msg-3"),
+      manualContinuationOfRunId: run2.id,
+      status: "running" as const,
+      completedAt: null,
+    };
+    const initialPlan = dynamicTool(
+      "c-plan-1",
+      10,
+      "task_plan",
+      {
+        mode: "replace",
+        steps: [
+          { id: "1", title: "Inspect", status: "completed" },
+          { id: "2", title: "Patch", status: "in_progress" },
+          { id: "3", title: "Test", status: "pending" },
+          { id: "4", title: "Report", status: "pending" },
+        ],
+      },
+      { runId: run1.id },
+    );
+    const mergeStep2 = dynamicTool(
+      "c-plan-2",
+      20,
+      "task_plan",
+      {
+        mode: "merge",
+        steps: [{ id: "2", status: "completed" }],
+      },
+      { runId: run2.id },
+    );
+    const mergeStep3 = dynamicTool(
+      "c-plan-3",
+      30,
+      "task_plan",
+      {
+        mode: "merge",
+        steps: [{ id: "3", status: "failed" }],
+      },
+      { runId: run3.id },
+    );
+    const index = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run1, run2, run3],
+        subagents: [],
+        nodes: [node("c-plan-1"), node("c-plan-2"), node("c-plan-3")],
+        turnItems: [initialPlan, mergeStep2, mergeStep3],
+      },
+      "showAll",
+    );
+    const atRun3 = index.forRun(run3.id, "completed", null);
+    expect(atRun3?.plan?.steps).toEqual([
+      { id: "1", title: "Inspect", status: "completed" },
+      { id: "2", title: "Patch", status: "completed" },
+      { id: "3", title: "Test", status: "failed" },
+      { id: "4", title: "Report", status: "pending" },
+    ]);
+    expect(index.forRun(run2.id, "completed", null)?.plan?.steps).toEqual([
+      { id: "1", title: "Inspect", status: "completed" },
+      { id: "2", title: "Patch", status: "completed" },
+      { id: "3", title: "Test", status: "pending" },
+      { id: "4", title: "Report", status: "pending" },
+    ]);
+
+    // Exercises >16 unsorted snapshot sorting in both planSnapshots and deriveTaskPlanState.
+    const bulkPlanId = PlanId.make("bulk-plan");
+    const reversedSnaps = Array.from({ length: 20 }, (_, i) => {
+      const idx = 20 - i;
+      return {
+        ...snapshot(`bulk-${idx}`, idx * 5, [
+          {
+            id: "1",
+            text: `Milestone ${idx}`,
+            status: idx === 20 ? ("completed" as const) : ("running" as const),
+          },
+        ]),
+        planId: bulkPlanId,
+        runId: run1.id,
+      };
+    });
+    const bulkProgress = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run1],
+        subagents: [],
+        nodes: reversedSnaps.map((s) => node(s.nodeId)),
+        turnItems: reversedSnaps,
+      },
+      "showAll",
+    ).forRun(run1.id, "completed", null);
+    expect(bulkProgress?.steps).toEqual([{ id: "1", text: "Milestone 20", status: "completed" }]);
+
+    // Does not merge across freshContext or rolled_back boundaries.
+    const freshRun = { ...run2, id: RunId.make("fresh-merge"), freshContext: true };
+    const freshMerge = { ...mergeStep2, id: TurnItemId.make("fm-1"), runId: freshRun.id };
+    const freshRes = indexTaskProgress(
+      {
+        plans: [],
+        runs: [run1, freshRun],
+        subagents: [],
+        nodes: [node("c-plan-1"), node("fm-1")],
+        turnItems: [initialPlan, freshMerge],
+      },
+      "showAll",
+    ).forRun(freshRun.id, "completed", null);
+    expect(freshRes).toBeNull();
+
+    const rolledBackRes = indexTaskProgress(
+      {
+        plans: [],
+        runs: [{ ...run1, status: "rolled_back" as const }, run2],
+        subagents: [],
+        nodes: [node("c-plan-1"), node("c-plan-2")],
+        turnItems: [initialPlan, mergeStep2],
+      },
+      "showAll",
+    ).forRun(run2.id, "completed", null);
+    expect(rolledBackRes).toBeNull();
   });
 });

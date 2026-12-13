@@ -146,10 +146,13 @@ function SettingsContentLayout() {
 
   return (
     <AppRouteModal label={gt("Settings")}>
-      <div className="relative flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1 bg-chassis">
         <SettingsSidebarNav pathname={location.pathname} />
-        <div {...contentArea} className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <header className="flex h-12 shrink-0 items-center gap-3 border-b ps-5 pe-2">
+        <div
+          {...contentArea}
+          className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas sm:my-2 sm:me-2 sm:rounded-2xl sm:border sm:border-hairline"
+        >
+          <header className="flex h-12 shrink-0 items-center gap-3 border-b border-hairline ps-5 pe-2">
             <SettingsBreadcrumb pathname={location.pathname} />
             <div className="ms-auto flex shrink-0 items-center gap-1">
               {location.pathname === "/settings/general" ? (

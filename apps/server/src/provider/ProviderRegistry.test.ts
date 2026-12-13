@@ -4121,7 +4121,16 @@ it.layer(
           decodeServerSettings(
             deepMerge(encodedDefaultServerSettings, {
               providerInstances: {
-                ...disabledDefaultSlots("codex", "claudeAgent", "cursor", "grok", "opencode"),
+                ...disabledDefaultSlots(
+                  "codex",
+                  "claudeAgent",
+                  "cursor",
+                  "grok",
+                  "opencode",
+                  "antigravity",
+                  "pi",
+                  "muse",
+                ),
                 ghost_main: {
                   driver: "ghostDriver",
                   displayName: "A fork-only driver we don't ship",
@@ -4794,6 +4803,135 @@ it.layer(
           }),
         ),
       ),
+    );
+
+    it.effect(
+      "merges CC Switch settings.json model mappings with probe alias mappings and customModels without swallowing",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const configDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "coop-claude-ccswitch-",
+          });
+          yield* fileSystem.writeFileString(
+            path.join(configDir, "settings.json"),
+            JSON.stringify({
+              env: {
+                ANTHROPIC_BASE_URL: "https://gateway.example",
+                ANTHROPIC_MODEL: "glm-5.4",
+                ANTHROPIC_DEFAULT_OPUS_MODEL: "glm-5.4[1m]",
+                ANTHROPIC_DEFAULT_SONNET_MODEL: "deepseek-v4.1-flash",
+                ANTHROPIC_DEFAULT_HAIKU_MODEL: "minimax-m4",
+                ANTHROPIC_DEFAULT_FABLE_MODEL: "qwen-3.5-coder[1m]",
+              },
+            }),
+          );
+          const status = yield* checkClaudeProviderStatus(
+            {
+              ...defaultClaudeSettings,
+              homePath: configDir,
+              customModels: ["claude-opus-5.5", { slug: "minimax-m4[1m]", name: "MiniMax Mine" }],
+            },
+            claudeCapabilities({
+              models: [
+                {
+                  value: "opus",
+                  resolvedModel: "glm-5.4[1m]",
+                  displayName: "GLM 5.4",
+                  description: "",
+                },
+                {
+                  value: "sonnet",
+                  resolvedModel: "claude-sonnet-5-5",
+                  displayName: "Sonnet",
+                  description: "",
+                },
+              ],
+            }),
+            {},
+          );
+          const catalogSlugs = new Set(
+            BUNDLED_CLAUDE_MODEL_CATALOG.models.map((m) => m.model.slug),
+          );
+          const added = status.models.filter((model) => !catalogSlugs.has(model.slug));
+
+          assert.deepStrictEqual(
+            added.map((model) => [model.slug, model.name, model.isCustom]),
+            [
+              ["glm-5.4[1m]", "GLM 5.4", false],
+              ["deepseek-v4.1-flash", "deepseek-v4.1-flash", false],
+              ["qwen-3.5-coder[1m]", "qwen-3.5-coder[1m]", false],
+              ["claude-opus-5.5", "claude-opus-5.5", true],
+              ["minimax-m4[1m]", "MiniMax Mine", true],
+            ],
+          );
+        }).pipe(
+          Effect.provide(
+            layerMockSpawner((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
+    );
+
+    it.effect(
+      "merges third-party env models from settings.json and project settings when probe returns no models",
+      () =>
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const configDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "coop-claude-env-only-",
+          });
+          const projectDir = yield* fileSystem.makeTempDirectoryScoped({
+            prefix: "coop-claude-project-env-",
+          });
+          yield* fileSystem.writeFileString(
+            path.join(configDir, "settings.json"),
+            JSON.stringify({
+              env: {
+                ANTHROPIC_DEFAULT_OPUS_MODEL: "glm-5.4",
+                ANTHROPIC_DEFAULT_SONNET_MODEL: "deepseek-v4.1-flash",
+              },
+            }),
+          );
+          yield* fileSystem.makeDirectory(path.join(projectDir, ".claude"), { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(projectDir, ".claude", "settings.local.json"),
+            JSON.stringify({
+              env: {
+                ANTHROPIC_DEFAULT_SONNET_MODEL: "minimax-m4[1m]",
+              },
+            }),
+          );
+
+          const status = yield* checkClaudeProviderStatus(
+            { ...defaultClaudeSettings, homePath: configDir },
+            claudeCapabilities(),
+            {},
+            projectDir,
+          );
+          const catalogSlugs = new Set(
+            BUNDLED_CLAUDE_MODEL_CATALOG.models.map((m) => m.model.slug),
+          );
+          const added = status.models.filter((model) => !catalogSlugs.has(model.slug));
+
+          assert.deepStrictEqual(
+            added.map((model) => model.slug),
+            ["glm-5.4", "minimax-m4[1m]"],
+          );
+        }).pipe(
+          Effect.provide(
+            layerMockSpawner((args) => {
+              const joined = args.join(" ");
+              if (joined === "--version") return { stdout: "1.0.0\n", stderr: "", code: 0 };
+              throw new Error(`Unexpected args: ${joined}`);
+            }),
+          ),
+        ),
     );
   });
 });

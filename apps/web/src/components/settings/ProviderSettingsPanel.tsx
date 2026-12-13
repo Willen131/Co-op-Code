@@ -1147,7 +1147,7 @@ export function EnvironmentProviderSettings({
         <div
           className={cn(
             providerCardHeightClassName,
-            "flex flex-col gap-4 @min-[48rem]/providers:grid @min-[48rem]/providers:grid-cols-[17rem_minmax(0,1fr)] @min-[48rem]/providers:gap-0 @min-[48rem]/providers:overflow-hidden @min-[48rem]/providers:rounded-2xl @min-[48rem]/providers:border @min-[48rem]/providers:border-hairline @min-[48rem]/providers:bg-card",
+            "flex flex-col gap-4 @min-[48rem]/providers:grid @min-[48rem]/providers:grid-cols-[17rem_minmax(0,1fr)] @min-[48rem]/providers:gap-0 @min-[48rem]/providers:overflow-hidden @min-[48rem]/providers:rounded-xl @min-[48rem]/providers:border @min-[48rem]/providers:border-hairline @min-[48rem]/providers:bg-card",
           )}
         >
           <div className="rounded-xl bg-subcard @min-[48rem]/providers:flex @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:flex-col @min-[48rem]/providers:rounded-none @min-[48rem]/providers:border-r @min-[48rem]/providers:border-hairline">
@@ -1174,7 +1174,7 @@ export function EnvironmentProviderSettings({
 
           <div
             data-provider-detail
-            className="min-w-0 rounded-2xl border border-hairline bg-card @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:rounded-none @min-[48rem]/providers:border-0 @min-[48rem]/providers:bg-canvas"
+            className="min-w-0 rounded-xl border border-hairline bg-card @min-[48rem]/providers:min-h-0 @min-[48rem]/providers:rounded-none @min-[48rem]/providers:border-0 @min-[48rem]/providers:bg-canvas"
           >
             {selectedRow ? (
               <ScrollArea scrollFade chainVerticalScroll className="@min-[48rem]/providers:h-full">

@@ -1,5 +1,5 @@
 import { resolveTimelineMinimapPreview, type TimelineMinimapItem } from "./timelineMinimapItems";
-import { useRef, useState, type MouseEvent } from "react";
+import { useRef, useState, useSyncExternalStore, type MouseEvent } from "react";
 import { T, useGT } from "gt-react";
 import { ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { Button } from "../ui/button";
@@ -30,26 +30,78 @@ function onMouseButtonsReleased(onRelease: () => void): () => void {
   return stop;
 }
 
+export interface TimelineMinimapViewState {
+  readonly hasPersistentGutter: boolean;
+  readonly hitStripWidth: number;
+  readonly currentIndex: number | null;
+  readonly atEnd: boolean;
+}
+
+export interface TimelineMinimapStore {
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => TimelineMinimapViewState;
+  readonly update: (patch: Partial<TimelineMinimapViewState>) => void;
+}
+
+// Scroll and layout metrics update per frame during streaming; keep them in a
+// store subscribed only by the minimap so ConversationTimeline does not re-render.
+export function createTimelineMinimapStore(): TimelineMinimapStore {
+  let snapshot: TimelineMinimapViewState = {
+    hasPersistentGutter: false,
+    hitStripWidth: 0,
+    currentIndex: null,
+    atEnd: false,
+  };
+  const listeners = new Set<() => void>();
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => snapshot,
+    update: (patch) => {
+      const hasPersistentGutter = patch.hasPersistentGutter ?? snapshot.hasPersistentGutter;
+      const hitStripWidth = patch.hitStripWidth ?? snapshot.hitStripWidth;
+      const currentIndex =
+        patch.currentIndex !== undefined ? patch.currentIndex : snapshot.currentIndex;
+      const atEnd = patch.atEnd ?? snapshot.atEnd;
+      if (
+        hasPersistentGutter === snapshot.hasPersistentGutter &&
+        hitStripWidth === snapshot.hitStripWidth &&
+        currentIndex === snapshot.currentIndex &&
+        atEnd === snapshot.atEnd
+      ) {
+        return;
+      }
+      snapshot = { hasPersistentGutter, hitStripWidth, currentIndex, atEnd };
+      for (const listener of listeners) {
+        listener();
+      }
+    },
+  };
+}
+
 export function TimelineMinimap({
-  hasPersistentGutter,
-  hitStripWidth,
-  currentIndex,
-  atEnd,
+  store,
   items,
   stripMap,
   onWheel,
   onSelect,
 }: {
-  hasPersistentGutter: boolean;
-  hitStripWidth: number;
-  currentIndex: number | null;
-  atEnd: boolean;
+  store: TimelineMinimapStore;
   items: ReadonlyArray<TimelineMinimapItem>;
   stripMap: Map<string, HTMLSpanElement>;
   onWheel: (event: WheelEvent) => void;
   onSelect: (item: TimelineMinimapItem) => void;
 }) {
   const gt = useGT();
+  const { hasPersistentGutter, hitStripWidth, currentIndex, atEnd } = useSyncExternalStore(
+    store.subscribe,
+    store.getSnapshot,
+    store.getSnapshot,
+  );
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
   const wheelTargetRef = (node: HTMLDivElement | null) => {
     if (!node) return;

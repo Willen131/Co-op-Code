@@ -32,6 +32,7 @@ import {
   type ServerProviderSkill,
   type ThreadId,
 } from "@coop-code/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -45,6 +46,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ProviderHost from "@coop-code/provider-core/server/ProviderHost";
+import { OutputSpeedTracker } from "@coop-code/provider-core/server/OutputSpeedTracker";
 import { mcpToolPresentation } from "@coop-code/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@coop-code/provider-core/server/McpProviderSessions";
 import * as McpProviderSession from "@coop-code/provider-core/server/mcpSession";
@@ -556,18 +558,31 @@ function cursorTodoSteps(
 ): ReadonlyArray<OrchestrationV2PlanStep> {
   const todos =
     toolCall.result?.status === "success" ? toolCall.result.value.todos : toolCall.args.todos;
-  return todos
-    .filter((todo) => todo.status !== "cancelled" && todo.content.trim().length > 0)
-    .map((todo, index) => ({
-      id: `todo-${index + 1}`,
-      text: todo.content,
-      status:
-        todo.status === "inProgress"
-          ? "running"
-          : todo.status === "completed"
-            ? "completed"
-            : "pending",
-    }));
+  return todos.flatMap((todo, index) => {
+    const status = typeof todo.status === "string" ? todo.status.trim().toLowerCase() : "";
+    if (
+      status === "cancelled" ||
+      status === "canceled" ||
+      status === "skipped" ||
+      todo.content.trim().length === 0
+    ) {
+      return [];
+    }
+    return [
+      {
+        id: `todo-${index + 1}`,
+        text: todo.content,
+        status:
+          status === "inprogress" || status === "in_progress"
+            ? "running"
+            : status === "completed"
+              ? "completed"
+              : status === "failed" || status === "error" || status === "interrupted"
+                ? "failed"
+                : "pending",
+      },
+    ];
+  });
 }
 
 function assistantTextsFromConversationSteps(steps: ReadonlyArray<unknown>): ReadonlyArray<string> {
@@ -984,6 +999,7 @@ interface ActiveCursorTurn {
   readonly session: CursorAgentSdk.CursorAgentSdkSession;
   /** What Cursor billed for this run, summed over its turn-ended updates. */
   usage: CursorTurnUsage | undefined;
+  readonly outputSpeed: OutputSpeedTracker;
 }
 
 type CursorTurnUsage = NonNullable<Extract<InteractionUpdate, { type: "turn-ended" }>["usage"]>;
@@ -1671,6 +1687,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               completedAt: input.completed ? now : null,
             },
           });
+          const completedPlan =
+            steps.length > 0 && steps.every((step) => step.status === "completed");
           yield* emitProviderEvent({
             type: "plan.updated",
             driver: CursorAgentSdk.CURSOR_PROVIDER,
@@ -1680,7 +1698,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               runId: input.context.input.runId,
               nodeId,
               kind: "todo_list",
-              status: input.completed ? "active" : "draft",
+              status: input.completed ? (completedPlan ? "completed" : "active") : "draft",
               steps: [...steps],
             },
           });
@@ -2242,6 +2260,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               if (context.assistant.current === null) {
                 context.assistantReply = new CursorTransportFailure();
               }
+              if (update.text.length > 0) {
+                context.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+              }
               context.assistantReply.push(update.text);
               yield* completeReasoning(context);
               yield* appendTextSegment({
@@ -2253,6 +2274,9 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               yield* emitAssistant(parentTarget(context), context.assistant.current, false);
               return;
             case "thinking-delta":
+              if (update.text.length > 0) {
+                context.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+              }
               yield* completeAssistant(context);
               yield* appendTextSegment({
                 context,
@@ -2263,11 +2287,13 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               yield* emitReasoning(parentTarget(context), context.reasoning.current, false);
               return;
             case "thinking-completed":
+              context.outputSpeed.endSegment();
               yield* completeReasoning(context);
               return;
             case "tool-call-started":
             case "partial-tool-call":
             case "tool-call-completed":
+              context.outputSpeed.endSegment();
               yield* completeAssistant(context);
               yield* completeReasoning(context);
               yield* handleToolUpdate(context, update);
@@ -2277,6 +2303,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               return;
             case "step-completed":
             case "turn-ended":
+              context.outputSpeed.endSegment();
               yield* completeAssistant(context);
               yield* completeReasoning(context);
               return;
@@ -2340,21 +2367,29 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           ...(input.tokenUsage === undefined ? {} : { tokenUsage: input.tokenUsage }),
           ...(input.completedAt === null || input.context.usage === undefined
             ? {}
-            : {
-                turnTokenUsage: {
-                  usageScope: "main_agent",
-                  usageStatus: input.status === "completed" ? "complete" : "partial",
-                  // Cursor's inputTokens already include cache reads and writes.
-                  inputTokens: input.context.usage.inputTokens,
-                  cachedInputTokens: input.context.usage.cacheReadTokens,
-                  cacheCreationTokens: input.context.usage.cacheWriteTokens,
-                  outputTokens: input.context.usage.outputTokens,
-                  ...(input.context.usage.reasoningTokens === undefined
-                    ? {}
-                    : { reasoningTokens: input.context.usage.reasoningTokens }),
-                  hasSubagents: input.context.subagents.size > 0,
-                },
-              }),
+            : (() => {
+                input.context.outputSpeed.endSegment();
+                const outputDurationMs = input.context.outputSpeed.currentDurationMs();
+                return {
+                  turnTokenUsage: {
+                    usageScope: "main_agent" as const,
+                    usageStatus:
+                      input.status === "completed" ? ("complete" as const) : ("partial" as const),
+                    // Cursor's inputTokens already include cache reads and writes.
+                    inputTokens: input.context.usage.inputTokens,
+                    cachedInputTokens: input.context.usage.cacheReadTokens,
+                    cacheCreationTokens: input.context.usage.cacheWriteTokens,
+                    outputTokens: input.context.usage.outputTokens,
+                    ...(input.context.usage.reasoningTokens === undefined
+                      ? {}
+                      : { reasoningTokens: input.context.usage.reasoningTokens }),
+                    ...(input.context.usage.outputTokens > 0 && outputDurationMs > 0
+                      ? { outputDurationMs }
+                      : {}),
+                    hasSubagents: input.context.subagents.size > 0,
+                  },
+                };
+              })()),
         });
 
         const finalizeTurn = Effect.fnUntraced(function* (input: {
@@ -2853,6 +2888,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               turnEnded: false,
               session: agent.session,
               usage: undefined,
+              outputSpeed: new OutputSpeedTracker(),
             };
             yield* Ref.set(activeTurn, context);
             yield* emitProviderEvent({

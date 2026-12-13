@@ -22,6 +22,7 @@ import {
   isThreadEnvironmentLocked,
   recallCheckoutIsRepo,
   rememberCheckoutIsRepo,
+  shouldOfferEnableAutoMode,
   threadErrorIsServerRuntime,
 } from "./ChatView.logic";
 import { ProviderDriverKind, type ServerProvider } from "@coop-code/contracts";
@@ -1673,6 +1674,80 @@ describe("threadErrorIsServerRuntime", () => {
         isServerThread: false,
         localServerError: null,
         runtimeError: "E",
+      }),
+    ).toBe(false);
+  });
+});
+
+describe("shouldOfferEnableAutoMode", () => {
+  const withAuto = ["approval-required", "auto-accept-edits", "auto", "full-access"] as const;
+
+  it("offers auto mode only when supported explicitly and current mode is neither auto nor full-access", () => {
+    expect(
+      shouldOfferEnableAutoMode({
+        canOperateThread: true,
+        runtimeMode: "approval-required",
+        supportedRuntimeModes: withAuto,
+        autoModeDenied: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldOfferEnableAutoMode({
+        canOperateThread: true,
+        runtimeMode: "auto-accept-edits",
+        supportedRuntimeModes: withAuto,
+        autoModeDenied: false,
+      }),
+    ).toBe(true);
+    expect(
+      shouldOfferEnableAutoMode({
+        canOperateThread: true,
+        runtimeMode: "auto",
+        supportedRuntimeModes: withAuto,
+        autoModeDenied: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldOfferEnableAutoMode({
+        canOperateThread: true,
+        runtimeMode: "full-access",
+        supportedRuntimeModes: withAuto,
+        autoModeDenied: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("hides auto mode when unsupported, omitted, denied, or thread is read-only", () => {
+    expect(
+      shouldOfferEnableAutoMode({
+        canOperateThread: true,
+        runtimeMode: "approval-required",
+        supportedRuntimeModes: undefined,
+        autoModeDenied: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldOfferEnableAutoMode({
+        canOperateThread: true,
+        runtimeMode: "approval-required",
+        supportedRuntimeModes: ["approval-required", "full-access"],
+        autoModeDenied: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldOfferEnableAutoMode({
+        canOperateThread: true,
+        runtimeMode: "approval-required",
+        supportedRuntimeModes: withAuto,
+        autoModeDenied: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldOfferEnableAutoMode({
+        canOperateThread: false,
+        runtimeMode: "approval-required",
+        supportedRuntimeModes: withAuto,
+        autoModeDenied: false,
       }),
     ).toBe(false);
   });

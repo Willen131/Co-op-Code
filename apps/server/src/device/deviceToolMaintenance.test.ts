@@ -59,6 +59,42 @@ it.effect("leaves installed device tools alone without a process runner", () =>
   pruneLocalDeviceTools("/tools", process.execPath, "hub"),
 );
 
+it.each([
+  ["readdirSync", "EPERM"],
+  ["readdirSync", "EACCES"],
+  ["unlinkSync", "EPERM"],
+  ["unlinkSync", "EACCES"],
+  ["rmdirSync", "EACCES"],
+])("reclaims a stale lock after transient %s failure with %s", async (method, code) => {
+  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "coop-tool-reclaim-"));
+  try {
+    const lock = NodePath.join(root, ".maintenance-lock");
+    const stale = NodePath.join(lock, "stale-owner.json");
+    await NodeFSP.mkdir(lock);
+    await NodeFSP.writeFile(stale, JSON.stringify({ pid: 2147483647 }));
+    const script =
+      deviceToolMaintenanceScript +
+      `
+const method = ${JSON.stringify(method)};
+const target = ${JSON.stringify(method === "unlinkSync" ? stale : lock)};
+const original = maintenanceFs[method];
+maintenanceFs[method] = (path, ...args) => {
+  if (path !== target) return original(path, ...args);
+  maintenanceFs[method] = original;
+  throw Object.assign(Error('delete pending'), { code: ${JSON.stringify(code)} });
+};
+withToolMaintenance(${JSON.stringify(root)}, () => {
+  if (maintenanceFs[method] !== original) throw Error('fault was not injected');
+  console.log('acquired');
+}).catch(error => { console.error(error); process.exitCode = 1; });`;
+    const { stdout } = await exec(process.execPath, ["-e", script]);
+    expect(stdout.trim()).toBe("acquired");
+    expect(await NodeFSP.readdir(root)).toEqual([]);
+  } finally {
+    await NodeFSP.rm(root, { recursive: true, force: true });
+  }
+});
+
 it("serializes competing maintenance processes after reclaiming a stale lock", async () => {
   const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "coop-tool-contention-"));
   try {

@@ -401,7 +401,7 @@ function EmptySourceControlDiscovery({
 
   return (
     <SettingsSection id={searchableSetting("source-control").id} title={gt("Server environment")}>
-      <Empty>
+      <Empty variant="recessed" className="m-4">
         <EmptyMedia variant="icon">
           <PullRequestGlyph.pullRequest />
         </EmptyMedia>

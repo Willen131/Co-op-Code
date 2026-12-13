@@ -98,7 +98,7 @@ function paceMarkStyles(timeLeft: number | null) {
     // For a track painted on an element that also draws focus rings, which a clip would cut.
     gappedTrack: {
       backgroundColor: "transparent",
-      backgroundImage: `linear-gradient(to right, var(--color-muted) ${left}, transparent ${left}, transparent ${right}, var(--color-muted) ${right})`,
+      backgroundImage: `linear-gradient(to right, var(--bg-track) ${left}, transparent ${left}, transparent ${right}, var(--bg-track) ${right})`,
     },
   };
 }
@@ -173,7 +173,7 @@ function WindowBar({
       >
         {/* Clip both layers so the gap exposes even a translucent composer surface. */}
         <div className="absolute inset-0" style={paceMark?.gap}>
-          <div className="absolute inset-x-0 inset-y-1.5 rounded-full bg-muted" />
+          <div className="absolute inset-x-0 inset-y-1.5 rounded-full bg-track" />
           {remaining > 0 ? (
             <div
               className="absolute inset-y-1.5 left-0 rounded-full"
@@ -333,7 +333,7 @@ function ResetCreditDialog({
           <AlertDialogClose render={<Button variant="outline" />}>
             <T>Cancel</T>
           </AlertDialogClose>
-          <Button disabled={disabled} onClick={onConfirm}>
+          <Button disabled={disabled} variant="cta" onClick={onConfirm}>
             <T>Use credit</T>
           </Button>
         </AlertDialogFooter>

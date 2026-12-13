@@ -882,6 +882,46 @@ it.layer(Layer.mergeAll(testNodeServices, NodeCrypto.layer))("server settings", 
     }).pipe(Effect.provide(layerServerSettings())),
   );
 
+  it.effect(
+    "prefers an enabled text generator defaultModel over unbound Claude when Codex is disabled",
+    () =>
+      Effect.gen(function* () {
+        const serverSettings = yield* ServerSettingsModule.ServerSettingsService;
+        const deepseekId = ProviderInstanceId.make("deepseek");
+        const next = yield* serverSettings.updateSettings({
+          providerInstances: {
+            [ProviderInstanceId.make("codex")]: {
+              driver: ProviderDriverKind.make("codex"),
+              enabled: false,
+              config: {},
+            },
+          },
+          textGenerators: {
+            [deepseekId]: {
+              kind: "openaiCompatible",
+              label: "DeepSeek",
+              baseUrl: "https://api.deepseek.com",
+              defaultModel: "deepseek-chat",
+              apiKey: "test-key",
+              enabled: true,
+            },
+          },
+        });
+
+        assert.deepEqual(next.textGenerationModelSelection, {
+          instanceId: deepseekId,
+          model: "deepseek-chat",
+        });
+        assert.deepEqual(
+          ServerSettingsModule.resolveReviewGuideModelSelection(next, undefined, null),
+          {
+            instanceId: ProviderInstanceId.make("claudeAgent"),
+            model: "claude-haiku-5-5",
+          },
+        );
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   // A backend behind a custom model may refuse the built-in default.
   it.effect("falls back to the thread default when it is a custom model on that instance", () =>
     Effect.gen(function* () {

@@ -22,12 +22,15 @@ const badgeVariants = cva(
       variant: {
         default: "bg-primary text-primary-foreground [button&,a&]:hover:bg-primary/90",
         destructive: "bg-destructive text-white [button&,a&]:hover:bg-destructive/90",
+        emerald: "border-accent-border bg-accent-soft text-accent-soft-fg",
         error: "bg-destructive/8 text-destructive-foreground dark:bg-destructive/16",
         info: "border-accent-border bg-accent-soft text-accent-soft-fg",
         outline: "border-border-strong bg-canvas text-foreground [button&,a&]:hover:bg-track",
         secondary: "border-hairline bg-subcard text-text-secondary [button&,a&]:hover:bg-track",
         success: "border-accent-border bg-accent-soft text-accent-soft-fg",
-        warning: "bg-warning/8 text-warning-foreground dark:bg-warning/16",
+        tag: "border-hairline bg-track text-text-secondary [button&,a&]:hover:bg-track-hover",
+        warning:
+          "border-warning/24 bg-warning/8 text-warning-foreground dark:border-warning/32 dark:bg-warning/16",
         label:
           "bg-[color-mix(in_srgb,var(--label)_8%,transparent)] text-[color-mix(in_srgb,var(--label)_30%,var(--color-foreground))] dark:bg-[color-mix(in_srgb,var(--label)_12%,transparent)] dark:text-[color-mix(in_srgb,var(--label)_45%,var(--color-foreground))]",
       },

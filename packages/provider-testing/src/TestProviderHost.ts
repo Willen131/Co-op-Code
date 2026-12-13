@@ -36,9 +36,13 @@ export const layer = (
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
-      const baseDir = yield* fileSystem
-        .makeTempDirectoryScoped({ prefix: "coop-provider-host-" })
-        .pipe(Effect.orDie);
+      const baseDir = yield* Effect.acquireRelease(
+        fileSystem
+          .makeTempDirectory({ prefix: "coop-provider-host-" })
+          .pipe(Effect.flatMap(fileSystem.realPath), Effect.orDie),
+        (directory) =>
+          fileSystem.remove(directory, { recursive: true, force: true }).pipe(Effect.ignore),
+      );
       const stateDir = path.join(baseDir, "userdata");
       const providerStatusCacheDir = path.join(baseDir, "caches");
       const attachmentsDir = path.join(stateDir, "attachments");

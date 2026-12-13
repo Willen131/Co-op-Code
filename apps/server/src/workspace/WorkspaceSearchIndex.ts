@@ -156,7 +156,7 @@ export class WorkspaceSearchIndex extends Context.Service<
 
 // Only the host separator becomes `/`: on POSIX `\` is a file name character.
 function toPosixPath(input: string, hostIsWindows: boolean): string {
-  return hostIsWindows ? input.replaceAll("\\", "/") : input;
+  return hostIsWindows && input.includes("\\") ? input.replaceAll("\\", "/") : input;
 }
 
 function trimDirectorySeparator(input: string): string {
@@ -180,11 +180,6 @@ function toProjectEntry(item: MixedItem, hostIsWindows: boolean): ProjectEntry |
   };
 }
 
-function toFileEntry(item: FileItem, hostIsWindows: boolean): ProjectEntry | null {
-  const normalizedPath = trimDirectorySeparator(toPosixPath(item.relativePath, hostIsWindows));
-  return normalizedPath ? { path: normalizedPath, kind: "file" } : null;
-}
-
 function toDirectoryEntry(item: DirItem, hostIsWindows: boolean): ProjectEntry | null {
   const normalizedPath = trimDirectorySeparator(toPosixPath(item.relativePath, hostIsWindows));
   return normalizedPath ? { path: normalizedPath, kind: "directory" } : null;
@@ -206,13 +201,23 @@ function mapFileSearchResult(
   hostIsWindows: boolean,
   imageOnly = false,
 ): ProjectSearchEntriesResult {
-  const entries = result.items.flatMap((item) => {
-    const entry = toFileEntry(item, hostIsWindows);
-    return entry && (!imageOnly || isProjectFaviconPath(entry.path)) ? [entry] : [];
-  });
+  const entries: ProjectEntry[] = [];
+  let hasOverflow = false;
+  for (const item of result.items) {
+    const normalizedPath = trimDirectorySeparator(toPosixPath(item.relativePath, hostIsWindows));
+    if (!normalizedPath || (imageOnly && !isProjectFaviconPath(normalizedPath))) {
+      continue;
+    }
+    if (entries.length < limit) {
+      entries.push({ path: normalizedPath, kind: "file" });
+    } else {
+      hasOverflow = true;
+      break;
+    }
+  }
   return {
-    entries: entries.slice(0, limit),
-    truncated: entries.length > limit || result.totalMatched > result.items.length,
+    entries,
+    truncated: hasOverflow || result.totalMatched > result.items.length,
   };
 }
 
@@ -221,13 +226,25 @@ function mapDirectorySearchResult(
   limit: number,
   hostIsWindows: boolean,
 ): ProjectSearchEntriesResult {
-  const entries = result.items.flatMap((item) => {
-    const entry = toDirectoryEntry(item, hostIsWindows);
-    return entry ? [entry] : [];
-  });
-  const rootDirectoryCount = result.items.some((item) => item.relativePath.length === 0) ? 1 : 0;
+  const entries: ProjectEntry[] = [];
+  let hasRootDirectory = false;
+  for (const item of result.items) {
+    if (item.relativePath.length === 0) {
+      hasRootDirectory = true;
+      continue;
+    }
+    if (entries.length < limit) {
+      const entry = toDirectoryEntry(item, hostIsWindows);
+      if (entry) {
+        entries.push(entry);
+      }
+    } else if (hasRootDirectory || result.totalMatched !== limit + 1) {
+      break;
+    }
+  }
+  const rootDirectoryCount = hasRootDirectory ? 1 : 0;
   return {
-    entries: entries.slice(0, limit),
+    entries,
     truncated: result.totalMatched - rootDirectoryCount > limit,
   };
 }
@@ -238,21 +255,23 @@ function mapMixedSearchResult(
   hostIsWindows: boolean,
 ): { readonly entries: ProjectEntry[]; readonly truncated: boolean } {
   const entries: ProjectEntry[] = [];
+  let hasRootDirectory = false;
   for (const item of result.items) {
-    const entry = toProjectEntry(item, hostIsWindows);
-    if (entry) {
-      entries.push(entry);
+    if (item.type === "directory" && item.item.relativePath.length === 0) {
+      hasRootDirectory = true;
+      continue;
     }
-    if (entries.length >= limit) {
+    if (entries.length < limit) {
+      const entry = toProjectEntry(item, hostIsWindows);
+      if (entry) {
+        entries.push(entry);
+      }
+    } else if (hasRootDirectory || result.totalMatched !== limit + 1) {
       break;
     }
   }
 
-  const rootDirectoryCount = result.items.some(
-    (item) => item.type === "directory" && item.item.relativePath.length === 0,
-  )
-    ? 1
-    : 0;
+  const rootDirectoryCount = hasRootDirectory ? 1 : 0;
   return {
     entries,
     truncated: result.totalMatched - rootDirectoryCount > limit,
@@ -295,50 +314,224 @@ function buildWholeWordPattern(query: string, caseSensitive: boolean): string {
   return `(?${caseSensitive ? "" : "i"}-u)\\b${query}\\b`;
 }
 
+let cachedWordPatternWord = "";
+let cachedWordPatternCaseSensitive = false;
+let cachedWordPattern: RegExp | undefined;
+
+function getWordRangePattern(word: string, caseSensitive: boolean): RegExp {
+  if (
+    cachedWordPattern !== undefined &&
+    cachedWordPatternWord === word &&
+    cachedWordPatternCaseSensitive === caseSensitive
+  ) {
+    cachedWordPattern.lastIndex = 0;
+    return cachedWordPattern;
+  }
+  // No `u` flag: with it, `i` would fold `ſ` and `K` onto ASCII letters.
+  const pattern = new RegExp(word, caseSensitive ? "g" : "gi");
+  cachedWordPatternWord = word;
+  cachedWordPatternCaseSensitive = caseSensitive;
+  cachedWordPattern = pattern;
+  return pattern;
+}
+
 // fff's ranges for that pattern are not used: the JS word check decides, on every hit in the line.
-function findWordRanges(
+export function findWordRanges(
   line: string,
   word: string,
   caseSensitive: boolean,
+  compiledPattern?: RegExp,
 ): Array<{ readonly start: number; readonly end: number }> {
-  // No `u` flag: with it, `i` would fold `ſ` and `K` onto ASCII letters.
-  return Array.from(line.matchAll(new RegExp(word, caseSensitive ? "g" : "gi")), (match) => ({
-    start: match.index,
-    end: match.index + match[0].length,
-  }));
+  const pattern = compiledPattern ?? getWordRangePattern(word, caseSensitive);
+  pattern.lastIndex = 0;
+  const ranges: Array<{ readonly start: number; readonly end: number }> = [];
+  while (true) {
+    const match = pattern.exec(line);
+    if (match === null) break;
+    const start = match.index;
+    const length = match[0].length;
+    ranges.push({ start, end: start + length });
+    if (length === 0) {
+      if (pattern.lastIndex >= line.length) break;
+      pattern.lastIndex += 1;
+    }
+  }
+  return ranges;
 }
 
-function mapContentMatchRanges(
+export function mapContentMatchRanges(
   line: string,
   byteRanges: ReadonlyArray<readonly [number, number]>,
 ): Array<{ readonly start: number; readonly end: number }> {
-  const lineBytes = Buffer.from(line);
-  const toStringIndex = (byteOffset: number) => lineBytes.subarray(0, byteOffset).toString().length;
-  return byteRanges.map(([startByte, endByte]) => ({
-    start: toStringIndex(startByte),
-    end: toStringIndex(endByte),
-  }));
+  const rangeCount = byteRanges.length;
+  if (rangeCount === 0) return [];
+  const lineLength = line.length;
+  if (Buffer.byteLength(line) === lineLength) {
+    const result = new Array<{ readonly start: number; readonly end: number }>(rangeCount);
+    for (let i = 0; i < rangeCount; i += 1) {
+      const range = byteRanges[i]!;
+      const startByte = range[0];
+      const endByte = range[1];
+      result[i] = {
+        start:
+          startByte < 0
+            ? Math.max(0, lineLength + startByte)
+            : startByte < lineLength
+              ? startByte
+              : lineLength,
+        end:
+          endByte < 0
+            ? Math.max(0, lineLength + endByte)
+            : endByte < lineLength
+              ? endByte
+              : lineLength,
+      };
+    }
+    return result;
+  }
+
+  let monotonic = true;
+  let hasNegative = false;
+  let prevByte = 0;
+  for (let i = 0; i < rangeCount; i += 1) {
+    const range = byteRanges[i]!;
+    const startByte = range[0];
+    const endByte = range[1];
+    if (startByte < 0 || endByte < 0) {
+      hasNegative = true;
+      break;
+    }
+    if (startByte < prevByte || endByte < startByte) {
+      monotonic = false;
+    }
+    prevByte = endByte;
+  }
+
+  if (hasNegative) {
+    const lineBytes = Buffer.from(line);
+    const toStringIndex = (byteOffset: number) =>
+      lineBytes.subarray(0, byteOffset).toString().length;
+    return byteRanges.map(([startByte, endByte]) => ({
+      start: toStringIndex(startByte),
+      end: toStringIndex(endByte),
+    }));
+  }
+
+  let charIdx = 0;
+  let bytePos = 0;
+  const advanceToByte = (targetByte: number): number => {
+    while (charIdx < lineLength && bytePos < targetByte) {
+      const code = line.charCodeAt(charIdx);
+      if (code < 0x80) {
+        bytePos += 1;
+        charIdx += 1;
+        continue;
+      }
+      let charBytes: number;
+      let charUnits = 1;
+      if (code < 0x800) {
+        charBytes = 2;
+      } else if (code >= 0xd800 && code <= 0xdbff && charIdx + 1 < lineLength) {
+        const next = line.charCodeAt(charIdx + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          charBytes = 4;
+          charUnits = 2;
+        } else {
+          charBytes = 3;
+        }
+      } else {
+        charBytes = 3;
+      }
+      if (bytePos + charBytes > targetByte) {
+        return charIdx + 1;
+      }
+      bytePos += charBytes;
+      charIdx += charUnits;
+    }
+    return charIdx;
+  };
+
+  if (monotonic) {
+    const result = new Array<{ readonly start: number; readonly end: number }>(rangeCount);
+    for (let i = 0; i < rangeCount; i += 1) {
+      const range = byteRanges[i]!;
+      const start = advanceToByte(range[0]);
+      const end = advanceToByte(range[1]);
+      result[i] = { start, end };
+    }
+    return result;
+  }
+
+  // Sort endpoint indices when ranges overlap or arrive unsorted to keep a single forward UTF-8 pass.
+  const endpointCount = rangeCount * 2;
+  const order = new Array<number>(endpointCount);
+  for (let i = 0; i < endpointCount; i += 1) order[i] = i;
+  const readEndpointByte = (slot: number): number => {
+    const range = byteRanges[slot >> 1]!;
+    return (slot & 1) === 0 ? range[0] : range[1];
+  };
+  order.sort((a, b) => readEndpointByte(a) - readEndpointByte(b));
+  const mapped = new Uint32Array(endpointCount);
+  for (let i = 0; i < endpointCount; i += 1) {
+    const slot = order[i]!;
+    mapped[slot] = advanceToByte(readEndpointByte(slot));
+  }
+  const result = new Array<{ readonly start: number; readonly end: number }>(rangeCount);
+  for (let i = 0; i < rangeCount; i += 1) {
+    result[i] = { start: mapped[i * 2]!, end: mapped[i * 2 + 1]! };
+  }
+  return result;
 }
 
 function escapeRegExp(input: string): string {
   return input.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
 }
 
+const REGEX_MATCH_TEXT_BYTES_CACHE_MAX = 128;
+const regexMatchTextBytesCache = new Map<string, Buffer>();
+
+function getUtf8BytesCached(text: string): Buffer {
+  const cached = regexMatchTextBytesCache.get(text);
+  if (cached !== undefined) return cached;
+  const bytes = Buffer.from(text);
+  if (regexMatchTextBytesCache.size >= REGEX_MATCH_TEXT_BYTES_CACHE_MAX) {
+    regexMatchTextBytesCache.clear();
+  }
+  regexMatchTextBytesCache.set(text, bytes);
+  return bytes;
+}
+
 // Git before 2.55 reports wrong `--column` values for every match after a line's first, so
 // later matches are found by their text, searching on from the end of the previous one.
-function locateRegexMatches(
+export function locateRegexMatches(
   line: string,
   matches: { readonly column: number; readonly texts: ReadonlyArray<string> } | undefined,
 ): Array<readonly [number, number]> {
-  if (!matches) return [];
+  if (!matches || matches.texts.length === 0) return [];
+  const firstStart = matches.column - 1;
+  if (firstStart < 0) return [];
+  const texts = matches.texts;
+  const firstEnd = firstStart + Buffer.byteLength(texts[0]!);
+  if (texts.length === 1) return [[firstStart, firstEnd]];
+  const ranges: Array<readonly [number, number]> = [[firstStart, firstEnd]];
+  let prevEnd = firstEnd;
+  if (Buffer.byteLength(line) === line.length) {
+    for (let i = 1; i < texts.length; i += 1) {
+      const text = texts[i]!;
+      const start = line.indexOf(text, prevEnd);
+      if (start < 0) break;
+      prevEnd = start + text.length;
+      ranges.push([start, prevEnd]);
+    }
+    return ranges;
+  }
   const lineBytes = Buffer.from(line);
-  const ranges: Array<readonly [number, number]> = [];
-  let start = matches.column - 1;
-  for (const text of matches.texts) {
-    const textBytes = Buffer.from(text);
-    if (ranges.length > 0) start = lineBytes.indexOf(textBytes, ranges.at(-1)![1]);
+  for (let i = 1; i < texts.length; i += 1) {
+    const textBytes = getUtf8BytesCached(texts[i]!);
+    const start = lineBytes.indexOf(textBytes, prevEnd);
     if (start < 0) break;
-    ranges.push([start, start + textBytes.length]);
+    prevEnd = start + textBytes.length;
+    ranges.push([start, prevEnd]);
   }
   return ranges;
 }
@@ -499,46 +692,437 @@ function decideByIgnoreFiles(
   return undefined;
 }
 
+const ASCII_CHAR_MASK = (() => {
+  const table = new Uint32Array(128);
+  for (let code = 97; code <= 122; code += 1) table[code] = 1 << (code - 97);
+  for (let code = 48; code <= 57; code += 1) table[code] = 1 << 26;
+  table[47] = 1 << 27;
+  table[46] = 1 << 28;
+  table[45] = 1 << 29;
+  table[95] = 1 << 30;
+  return table;
+})();
+
+interface PreparedSymlinkSubset {
+  readonly entries: ReadonlyArray<ProjectEntry>;
+  readonly lowerPaths: ReadonlyArray<string>;
+  asciiMasks?: Uint32Array;
+  queryCount: number;
+}
+
+interface PreparedSymlinkIndex {
+  readonly entries: ReadonlyArray<ProjectEntry>;
+  readonly linkPaths: ReadonlySet<string>;
+  all?: PreparedSymlinkSubset;
+  byPath?: Map<string, number>;
+  file?: PreparedSymlinkSubset;
+  directory?: PreparedSymlinkSubset;
+  image?: PreparedSymlinkSubset;
+}
+
+function computeAsciiMask(value: string): number {
+  let mask = 0;
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 128) mask |= ASCII_CHAR_MASK[code]!;
+  }
+  return mask;
+}
+
+function analyzeQueryMask(query: string): { readonly mask: number; readonly impossible: boolean } {
+  let mask = 0;
+  for (let i = 0; i < query.length; i += 1) {
+    const code = query.charCodeAt(i);
+    if (code >= 65 && code <= 90) {
+      return { mask: 0, impossible: true };
+    }
+    if (code < 128) mask |= ASCII_CHAR_MASK[code]!;
+  }
+  return { mask, impossible: false };
+}
+
+function buildPreparedSymlinkIndex(
+  rawEntries: ReadonlyArray<ProjectEntry>,
+  linkPaths: ReadonlySet<string>,
+  ignoredPaths: ReadonlySet<string>,
+  hostIsWindows: boolean,
+): PreparedSymlinkIndex {
+  const entries =
+    ignoredPaths.size === 0
+      ? rawEntries
+      : rawEntries.filter((entry) => !isIgnoredPath(ignoredPaths, entry.path, hostIsWindows));
+  return { entries, linkPaths };
+}
+
+function ensureAllPreparedSymlinks(index: PreparedSymlinkIndex): PreparedSymlinkSubset {
+  if (index.all !== undefined) return index.all;
+  const entries = index.entries;
+  const lowerPaths = new Array<string>(entries.length);
+  for (let i = 0; i < entries.length; i += 1) {
+    lowerPaths[i] = entries[i]!.path.toLowerCase();
+  }
+  const subset: PreparedSymlinkSubset = { entries, lowerPaths, queryCount: 0 };
+  index.all = subset;
+  return subset;
+}
+
+function getSymlinkIndexByPath(index: PreparedSymlinkIndex): Map<string, number> {
+  if (index.byPath !== undefined) return index.byPath;
+  const map = new Map<string, number>();
+  const entries = index.entries;
+  for (let i = 0; i < entries.length; i += 1) {
+    map.set(entries[i]!.path, i);
+  }
+  index.byPath = map;
+  return map;
+}
+
+function matchesSymlinkFilter(
+  entry: ProjectEntry,
+  kind: ProjectEntryKind | undefined,
+  imageOnly: boolean | undefined,
+): boolean {
+  return imageOnly
+    ? entry.kind === "file" && isProjectFaviconPath(entry.path)
+    : kind === undefined || entry.kind === kind;
+}
+
+function filterPreparedSubset(
+  all: PreparedSymlinkSubset,
+  predicate: (entry: ProjectEntry) => boolean,
+): PreparedSymlinkSubset {
+  const entries: ProjectEntry[] = [];
+  const lowerPaths: string[] = [];
+  for (let i = 0; i < all.entries.length; i += 1) {
+    const entry = all.entries[i]!;
+    if (predicate(entry)) {
+      entries.push(entry);
+      lowerPaths.push(all.lowerPaths[i]!);
+    }
+  }
+  return { entries, lowerPaths, queryCount: 0 };
+}
+
+function getPreparedSymlinks(
+  index: PreparedSymlinkIndex,
+  kind: ProjectEntryKind | undefined,
+  imageOnly: boolean | undefined,
+): PreparedSymlinkSubset {
+  const all = ensureAllPreparedSymlinks(index);
+  if (imageOnly) {
+    index.image ??= filterPreparedSubset(
+      all,
+      (entry) => entry.kind === "file" && isProjectFaviconPath(entry.path),
+    );
+    return index.image;
+  }
+  if (kind === "file") {
+    index.file ??= filterPreparedSubset(all, (entry) => entry.kind === "file");
+    return index.file;
+  }
+  if (kind === "directory") {
+    index.directory ??= filterPreparedSubset(all, (entry) => entry.kind === "directory");
+    return index.directory;
+  }
+  return all;
+}
+
+function isWorseCandidate(scoreA: number, orderA: number, scoreB: number, orderB: number): boolean {
+  return scoreA > scoreB || (scoreA === scoreB && orderA > orderB);
+}
+
+function ensureAsciiMasks(subset: PreparedSymlinkSubset): Uint32Array | undefined {
+  if (subset.asciiMasks !== undefined) return subset.asciiMasks;
+  subset.queryCount += 1;
+  // Amortize bitmask construction across repeated keystrokes rather than slowing the first cold read.
+  if (subset.queryCount < 2) return undefined;
+  const lowerPaths = subset.lowerPaths;
+  const masks = new Uint32Array(lowerPaths.length);
+  for (let i = 0; i < lowerPaths.length; i += 1) {
+    masks[i] = computeAsciiMask(lowerPaths[i]!);
+  }
+  subset.asciiMasks = masks;
+  return masks;
+}
+
+function selectTopSymlinkMatches(
+  subset: PreparedSymlinkSubset,
+  indexedLinkPaths: ReadonlySet<string> | undefined,
+  query: string,
+  queryMask: number,
+  capacity: number,
+  initialStrictCutoff: number,
+  initialTruncatedKnown: boolean,
+  keptCount: number,
+): {
+  readonly entries: ReadonlyArray<ProjectEntry>;
+  readonly scores: ReadonlyArray<number>;
+  readonly totalMatched: number;
+} {
+  const symlinks = subset.entries;
+  const lowerPaths = subset.lowerPaths;
+  const asciiMasks = ensureAsciiMasks(subset);
+  const heapEntries: ProjectEntry[] = [];
+  const heapScores: number[] = [];
+  const heapOrders: number[] = [];
+  let heapSize = 0;
+  let totalMatched = 0;
+  let truncatedKnown = initialTruncatedKnown;
+  let strictCutoff = initialStrictCutoff;
+  const queryLength = query.length;
+
+  const siftDown = (start: number, size: number) => {
+    let index = start;
+    while (true) {
+      const left = index * 2 + 1;
+      if (left >= size) break;
+      const right = left + 1;
+      const worst =
+        right < size &&
+        isWorseCandidate(
+          heapScores[right]!,
+          heapOrders[right]!,
+          heapScores[left]!,
+          heapOrders[left]!,
+        )
+          ? right
+          : left;
+      if (
+        !isWorseCandidate(
+          heapScores[worst]!,
+          heapOrders[worst]!,
+          heapScores[index]!,
+          heapOrders[index]!,
+        )
+      ) {
+        break;
+      }
+      const tmpEntry = heapEntries[index]!;
+      const tmpScore = heapScores[index]!;
+      const tmpOrder = heapOrders[index]!;
+      heapEntries[index] = heapEntries[worst]!;
+      heapScores[index] = heapScores[worst]!;
+      heapOrders[index] = heapOrders[worst]!;
+      heapEntries[worst] = tmpEntry;
+      heapScores[worst] = tmpScore;
+      heapOrders[worst] = tmpOrder;
+      index = worst;
+    }
+  };
+
+  for (let i = 0; i < symlinks.length; i += 1) {
+    if (asciiMasks !== undefined && (asciiMasks[i]! & queryMask) !== queryMask) {
+      continue;
+    }
+    const lowerPath = lowerPaths[i]!;
+    const lengthDelta = lowerPath.length - queryLength;
+    if (lengthDelta < 0) continue;
+    // scoreSubsequenceMatch adds Math.min(64, lengthDelta) plus non-negative position/gap penalties.
+    if (truncatedKnown && (lengthDelta < 64 ? lengthDelta : 64) >= strictCutoff) {
+      continue;
+    }
+    const candidateEntry = symlinks[i]!;
+    if (indexedLinkPaths !== undefined && indexedLinkPaths.has(candidateEntry.path)) {
+      continue;
+    }
+    const entryScore = scoreSubsequenceMatch(lowerPath, query);
+    if (entryScore === null) continue;
+    totalMatched += 1;
+    if (!truncatedKnown && keptCount + totalMatched > capacity) {
+      truncatedKnown = true;
+    }
+    if (capacity <= 0 || entryScore >= strictCutoff) continue;
+    if (heapSize < capacity) {
+      let index = heapSize;
+      heapEntries[index] = candidateEntry;
+      heapScores[index] = entryScore;
+      heapOrders[index] = i;
+      heapSize += 1;
+      while (index > 0) {
+        const parent = (index - 1) >> 1;
+        if (
+          !isWorseCandidate(
+            heapScores[index]!,
+            heapOrders[index]!,
+            heapScores[parent]!,
+            heapOrders[parent]!,
+          )
+        ) {
+          break;
+        }
+        const tmpEntry = heapEntries[parent]!;
+        const tmpScore = heapScores[parent]!;
+        const tmpOrder = heapOrders[parent]!;
+        heapEntries[parent] = heapEntries[index]!;
+        heapScores[parent] = heapScores[index]!;
+        heapOrders[parent] = heapOrders[index]!;
+        heapEntries[index] = tmpEntry;
+        heapScores[index] = tmpScore;
+        heapOrders[index] = tmpOrder;
+        index = parent;
+      }
+      if (heapSize === capacity && heapScores[0]! < strictCutoff) {
+        strictCutoff = heapScores[0]!;
+      }
+    } else {
+      heapEntries[0] = candidateEntry;
+      heapScores[0] = entryScore;
+      heapOrders[0] = i;
+      siftDown(0, heapSize);
+      if (heapScores[0]! < strictCutoff) {
+        strictCutoff = heapScores[0]!;
+      }
+    }
+  }
+
+  const entries = new Array<ProjectEntry>(heapSize);
+  const scores = new Array<number>(heapSize);
+  for (let remaining = heapSize; remaining > 0; remaining -= 1) {
+    entries[remaining - 1] = heapEntries[0]!;
+    scores[remaining - 1] = heapScores[0]!;
+    if (remaining > 1) {
+      heapEntries[0] = heapEntries[remaining - 1]!;
+      heapScores[0] = heapScores[remaining - 1]!;
+      heapOrders[0] = heapOrders[remaining - 1]!;
+      siftDown(0, remaining - 1);
+    }
+  }
+  return { entries, scores, totalMatched };
+}
+
 /** Places each symlink before the first index result that matches the query less closely. */
 function mergeSymlinkMatches(
   indexed: ProjectSearchEntriesResult,
-  linkPaths: ReadonlySet<string>,
-  symlinks: ReadonlyArray<ProjectEntry>,
+  symlinkIndex: PreparedSymlinkIndex,
+  subset: PreparedSymlinkSubset,
+  kind: ProjectEntryKind | undefined,
+  imageOnly: boolean | undefined,
   query: string,
   limit: number,
 ): ProjectSearchEntriesResult {
+  const { linkPaths } = symlinkIndex;
   if (linkPaths.size === 0) return indexed;
-  // fff's watcher indexes links created after its scan, under a kind of its own choosing, so a
-  // path it already returned takes the link's kind (or drops out of a kind-filtered search).
-  const symlinkByPath = new Map(symlinks.map((entry) => [entry.path, entry]));
-  const score = (entry: ProjectEntry) =>
-    scoreSubsequenceMatch(entry.path.toLowerCase(), query) ?? Number.POSITIVE_INFINITY;
-  const indexedPaths = new Set(indexed.entries.map((entry) => entry.path));
-  const pending = symlinks
-    .flatMap((entry) => {
-      const entryScore = score(entry);
-      return Number.isFinite(entryScore) && !indexedPaths.has(entry.path)
-        ? [{ entry, score: entryScore }]
-        : [];
-    })
-    .toSorted((left, right) => left.score - right.score);
+  const symlinks = subset.entries;
+  const k = Math.max(0, limit);
+  const keptEntries: ProjectEntry[] = [];
+  const keptLowerPaths: Array<string | undefined> = [];
+  let hasKeptOverflow = false;
+  let indexedLinkPaths: Set<string> | undefined;
+  const needLinkDedup = symlinks.length > 0;
+  let byPath: Map<string, number> | undefined;
+  for (let i = 0; i < indexed.entries.length; i += 1) {
+    const indexedEntry = indexed.entries[i]!;
+    let entry: ProjectEntry | undefined;
+    let lowerPath: string | undefined;
+    if (linkPaths.has(indexedEntry.path)) {
+      if (needLinkDedup) {
+        indexedLinkPaths ??= new Set();
+        indexedLinkPaths.add(indexedEntry.path);
+      }
+      byPath ??= getSymlinkIndexByPath(symlinkIndex);
+      const linkIndex = byPath.get(indexedEntry.path);
+      if (linkIndex !== undefined) {
+        const linkEntry = symlinkIndex.entries[linkIndex]!;
+        if (matchesSymlinkFilter(linkEntry, kind, imageOnly)) {
+          entry = linkEntry;
+          lowerPath = symlinkIndex.all?.lowerPaths[linkIndex];
+        }
+      }
+    } else {
+      entry = indexedEntry;
+    }
+    if (!entry) continue;
+    if (keptEntries.length < k) {
+      keptEntries.push(entry);
+      keptLowerPaths.push(lowerPath);
+    } else {
+      hasKeptOverflow = true;
+      if (!needLinkDedup) break;
+    }
+  }
+  if (!needLinkDedup) {
+    return { entries: keptEntries, truncated: indexed.truncated || hasKeptOverflow };
+  }
+  if (query.length === 0) {
+    let truncated = indexed.truncated || hasKeptOverflow;
+    for (let i = 0; i < symlinks.length; i += 1) {
+      const entry = symlinks[i]!;
+      if (indexedLinkPaths !== undefined && indexedLinkPaths.has(entry.path)) continue;
+      if (keptEntries.length < k) {
+        keptEntries.push(entry);
+      } else {
+        truncated = true;
+        break;
+      }
+    }
+    return { entries: keptEntries, truncated };
+  }
+  const { mask: queryMask, impossible } = analyzeQueryMask(query);
+  if (impossible) {
+    return { entries: keptEntries, truncated: indexed.truncated || hasKeptOverflow };
+  }
+  const keptScores = new Float64Array(keptEntries.length);
+  let maxKeptScore = -1;
+  for (let i = 0; i < keptEntries.length; i += 1) {
+    const lowerPath = keptLowerPaths[i] ?? keptEntries[i]!.path.toLowerCase();
+    const matchScore = scoreSubsequenceMatch(lowerPath, query);
+    const entryScore = matchScore === null ? Number.POSITIVE_INFINITY : matchScore;
+    keptScores[i] = entryScore;
+    if (entryScore > maxKeptScore) maxKeptScore = entryScore;
+  }
+  const keptFull = keptEntries.length >= k;
+  if (keptFull && maxKeptScore <= 0) {
+    if (indexed.truncated || hasKeptOverflow) {
+      return { entries: keptEntries, truncated: true };
+    }
+    const lowerPaths = subset.lowerPaths;
+    const asciiMasks = subset.asciiMasks;
+    for (let i = 0; i < symlinks.length; i += 1) {
+      if (asciiMasks !== undefined && (asciiMasks[i]! & queryMask) !== queryMask) continue;
+      const lowerPath = lowerPaths[i]!;
+      if (lowerPath.length < query.length) continue;
+      if (indexedLinkPaths !== undefined && indexedLinkPaths.has(symlinks[i]!.path)) continue;
+      if (scoreSubsequenceMatch(lowerPath, query) !== null) {
+        return { entries: keptEntries, truncated: true };
+      }
+    }
+    return { entries: keptEntries, truncated: false };
+  }
+  const top = selectTopSymlinkMatches(
+    subset,
+    indexedLinkPaths,
+    query,
+    queryMask,
+    k,
+    keptFull ? maxKeptScore : Number.POSITIVE_INFINITY,
+    indexed.truncated || hasKeptOverflow,
+    keptEntries.length,
+  );
+  if (top.entries.length === 0) {
+    return {
+      entries: keptEntries,
+      truncated: indexed.truncated || hasKeptOverflow || keptEntries.length + top.totalMatched > k,
+    };
+  }
   const entries: ProjectEntry[] = [];
   let nextPending = 0;
-  for (const indexedEntry of indexed.entries) {
-    const entry = linkPaths.has(indexedEntry.path)
-      ? symlinkByPath.get(indexedEntry.path)
-      : indexedEntry;
-    if (!entry) continue;
-    const entryScore = score(entry);
-    while (nextPending < pending.length && pending[nextPending]!.score < entryScore) {
-      entries.push(pending[nextPending++]!.entry);
+  for (let i = 0; i < keptEntries.length && entries.length < k; i += 1) {
+    const entryScore = keptScores[i]!;
+    while (
+      nextPending < top.entries.length &&
+      top.scores[nextPending]! < entryScore &&
+      entries.length < k
+    ) {
+      entries.push(top.entries[nextPending++]!);
     }
-    entries.push(entry);
+    if (entries.length < k) entries.push(keptEntries[i]!);
   }
-  for (; nextPending < pending.length; nextPending += 1) entries.push(pending[nextPending]!.entry);
+  while (nextPending < top.entries.length && entries.length < k) {
+    entries.push(top.entries[nextPending++]!);
+  }
   return {
-    entries: entries.slice(0, limit),
-    truncated: indexed.truncated || entries.length > limit,
+    entries,
+    truncated: indexed.truncated || hasKeptOverflow || keptEntries.length + top.totalMatched > k,
   };
 }
 
@@ -1050,32 +1634,49 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         scannedDirectoriesCache.set(entry.directory, entry);
       }
     }
-    const scanned = Array.from(scannedDirectoriesCache.values());
-    const candidates = scanned.flatMap((directory) => directory.links);
-    const linkPaths = new Set(scanned.flatMap((directory) => directory.linkPaths));
+    const candidates: ProjectEntry[] = [];
+    const linkPaths = new Set<string>();
+    const ignoreFiles: Array<{ readonly directory: string; readonly file: IgnoreFile }> = [];
+    const repositories: string[] = [""];
+    for (const directory of scannedDirectoriesCache.values()) {
+      for (const link of directory.links) candidates.push(link);
+      for (const linkPath of directory.linkPaths) linkPaths.add(linkPath);
+      if (directory.ignoreFile !== undefined) {
+        ignoreFiles.push({
+          directory: directory.directory,
+          file: parseIgnoreFileCached(directory.ignoreFile),
+        });
+      }
+      if (directory.isRepository && directory.directory) {
+        repositories.push(directory.directory);
+      }
+    }
     if (candidates.length === 0) return { entries: candidates, linkPaths, indexComplete };
 
-    const ignoreFiles = scanned
-      .flatMap(({ directory, ignoreFile }) =>
-        ignoreFile === undefined ? [] : [{ directory, file: parseIgnoreFileCached(ignoreFile) }],
-      )
-      .toSorted((left, right) => right.directory.length - left.directory.length);
-    const decisions = new Map(
-      candidates.map((entry) => [entry.path, decideByIgnoreFiles(entry, ignoreFiles)]),
-    );
-    const repositories = [
-      "",
-      ...scanned.flatMap(({ directory, isRepository }) =>
-        isRepository && directory ? [directory] : [],
-      ),
-    ].toSorted((left, right) => right.length - left.length);
-    const entriesByRepository = Map.groupBy(
-      candidates.filter((entry) => decisions.get(entry.path) === undefined),
-      (entry) =>
-        repositories.find(
-          (repository) => isWithin(entry.path, repository) && entry.path !== repository,
-        ) ?? "",
-    );
+    ignoreFiles.sort((left, right) => right.directory.length - left.directory.length);
+    const decisions =
+      ignoreFiles.length === 0
+        ? undefined
+        : new Map(candidates.map((entry) => [entry.path, decideByIgnoreFiles(entry, ignoreFiles)]));
+    const unchecked =
+      decisions === undefined
+        ? candidates
+        : candidates.filter((entry) => decisions.get(entry.path) === undefined);
+    let entriesByRepository: ReadonlyArray<readonly [string, ReadonlyArray<ProjectEntry>]>;
+    if (repositories.length === 1) {
+      entriesByRepository = unchecked.length > 0 ? [["", unchecked]] : [];
+    } else {
+      repositories.sort((left, right) => right.length - left.length);
+      entriesByRepository = Array.from(
+        Map.groupBy(
+          unchecked,
+          (entry) =>
+            repositories.find(
+              (repository) => isWithin(entry.path, repository) && entry.path !== repository,
+            ) ?? "",
+        ),
+      );
+    }
     const ignored = new Set(
       (yield* Effect.forEach(
         entriesByRepository,
@@ -1083,15 +1684,14 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         { concurrency: 4 },
       )).flat(),
     );
-    return {
-      entries: candidates.filter((entry) =>
-        decisions.get(entry.path) === undefined
-          ? !ignored.has(entry.path)
-          : decisions.get(entry.path) === "included",
-      ),
-      linkPaths,
-      indexComplete,
-    };
+    const entries =
+      decisions === undefined && ignored.size === 0
+        ? candidates
+        : candidates.filter((entry) => {
+            const decision = decisions?.get(entry.path);
+            return decision === undefined ? !ignored.has(entry.path) : decision === "included";
+          });
+    return { entries, linkPaths, indexComplete };
   });
 
   // One scan runs at a time and outlives the reads that started it. Only the first read waits for
@@ -1193,6 +1793,13 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     );
     return done;
   });
+  let cachedSymlinkIndex:
+    | {
+        readonly scan: SymlinkScan;
+        readonly ignored: ReadonlySet<string>;
+        readonly index: PreparedSymlinkIndex;
+      }
+    | undefined;
   const listSymlinkEntries = Effect.fn("WorkspaceSearchIndex.listSymlinkEntries")(function* () {
     if (
       lastSymlinkScanExpiresAt !== undefined &&
@@ -1212,13 +1819,23 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
     if (result === undefined)
       return yield* Effect.die("The symlink scan finished without a result.");
-    return {
-      // Git's ignore rules hide a link the same way searchVisible hides the files it indexes.
-      entries: result.entries.filter(
-        (entry) => !isIgnoredPath(ignoredPaths, entry.path, hostIsWindows),
-      ),
-      linkPaths: result.linkPaths,
-    };
+    if (
+      cachedSymlinkIndex === undefined ||
+      cachedSymlinkIndex.scan !== result ||
+      cachedSymlinkIndex.ignored !== ignoredPaths
+    ) {
+      cachedSymlinkIndex = {
+        scan: result,
+        ignored: ignoredPaths,
+        index: buildPreparedSymlinkIndex(
+          result.entries,
+          result.linkPaths,
+          ignoredPaths,
+          hostIsWindows,
+        ),
+      };
+    }
+    return cachedSymlinkIndex.index;
   });
 
   // Grows the first page until hidden entries can no longer crowd visible ones out of it.
@@ -1319,17 +1936,14 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     kind: ProjectEntryKind | undefined,
     imageOnly: boolean | undefined,
   ) {
-    const { entries: allSymlinks, linkPaths } = yield* listSymlinkEntries();
-    const symlinks = allSymlinks.filter((entry) =>
-      imageOnly
-        ? entry.kind === "file" && isProjectFaviconPath(entry.path)
-        : kind === undefined || entry.kind === kind,
-    );
+    const symlinkIndex = yield* listSymlinkEntries();
+    const symlinks = getPreparedSymlinks(symlinkIndex, kind, imageOnly);
+    const { linkPaths } = symlinkIndex;
     // Index results that are filtered-out links get dropped in the merge, so fetch past them.
-    const indexLimit = limit + linkPaths.size - symlinks.length;
+    const indexLimit = limit + linkPaths.size - symlinks.entries.length;
     const pageSize = Math.max(1, indexLimit + 1);
     const merge = (indexed: ProjectSearchEntriesResult) =>
-      mergeSymlinkMatches(indexed, linkPaths, symlinks, query, limit);
+      mergeSymlinkMatches(indexed, symlinkIndex, symlinks, kind, imageOnly, query, limit);
     if (kind === "file" || imageOnly) {
       const searchFiles = (fileQuery: string, size: number) =>
         searchVisible(
@@ -1420,6 +2034,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     }
     // fff reads glob and path syntax out of a query even in regex mode, so only a bare word qualifies.
     const wholeWordPrefilter = input.wholeWord && !input.useRegex && ASCII_WORD.test(input.query);
+    // No `u` flag: with it, `i` would fold `ſ` and `K` onto ASCII letters.
+    const wholeWordPattern = wholeWordPrefilter
+      ? new RegExp(input.query, input.caseSensitive ? "g" : "gi")
+      : undefined;
     let { searchQuery, regexMode } = wholeWordPrefilter
       ? { searchQuery: buildWholeWordPattern(input.query, input.caseSensitive), regexMode: true }
       : buildContentSearchQuery(input);
@@ -1457,7 +2075,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
         if (isIgnoredPath(ignoredPaths, match.relativePath, hostIsWindows)) continue;
         const matchRanges = (
           wholeWordPrefilter
-            ? findWordRanges(match.lineContent, input.query, input.caseSensitive)
+            ? findWordRanges(match.lineContent, input.query, input.caseSensitive, wholeWordPattern)
             : mapContentMatchRanges(match.lineContent, match.matchRanges)
         ).filter((range) => !input.wholeWord || isWholeWordRange(match.lineContent, range));
         // fff reports hits past its 512-char lineContent cap with no ranges, so whole words can't be verified there.

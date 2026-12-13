@@ -512,50 +512,89 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect("drops context usage carried over from before a completed compaction", () =>
-    Effect.gen(function* () {
-      const { runtime, thread } = yield* resumed(
-        [
-          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
-          promptAccepted,
-          event("session.step.ended", {
-            sessionID: SESSION,
-            assistantMessageID: "msg_0eb735d5b001oAFVeY5jz3WD4Z",
-            finish: "stop",
-            cost: 0,
-            tokens: { input: 150_000, output: 40, reasoning: 0, cache: { read: 0, write: 0 } },
-          }),
-          event("session.compaction.started", { sessionID: SESSION, reason: "manual", recent: "" }),
-          event("session.compaction.ended", {
-            sessionID: SESSION,
-            reason: "manual",
-            text: "Summary",
-            recent: "",
-          }),
-          event("session.execution.succeeded", { sessionID: SESSION }),
-        ],
-        { contextUsage: { usedTokens: 150_000, maxTokens: 160_000 } },
-      );
-      assert.equal(thread.contextUsage?.usedTokens, 150_000);
-      const collected = yield* runtime.events.pipe(
-        Stream.takeUntil((event) => event.type === "turn.terminal"),
-        Stream.runCollect,
-        Effect.forkScoped,
-      );
-      yield* runtime.startTurn(turnInput(thread));
-      const seen = yield* Fiber.join(collected);
-      const usage = seen.flatMap((event) =>
-        event.type === "provider_thread.updated" ? [event.providerThread.contextUsage] : [],
-      );
-      assert.isNull(usage.at(-1));
-      const settled = seen.findLast(
-        (event) =>
-          event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
-      );
-      assert.isUndefined(
-        settled?.type === "provider_turn.updated" ? settled.providerTurn.tokenUsage : "missing",
-      );
-    }),
+  it.effect.each([false, true])(
+    "drops context usage carried over from before a completed compaction (new step: %s)",
+    (withNewStep) =>
+      Effect.gen(function* () {
+        const { runtime, thread } = yield* resumed(
+          [
+            out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+            promptAccepted,
+            event("session.step.ended", {
+              sessionID: SESSION,
+              assistantMessageID: "msg_0eb735d5b001oAFVeY5jz3WD4Z",
+              finish: "stop",
+              cost: 0,
+              tokens: { input: 150_000, output: 40, reasoning: 0, cache: { read: 0, write: 0 } },
+            }),
+            event("session.compaction.started", {
+              sessionID: SESSION,
+              reason: "manual",
+              recent: "",
+            }),
+            event("session.compaction.ended", {
+              sessionID: SESSION,
+              reason: "manual",
+              text: "Summary",
+              recent: "",
+            }),
+            ...(withNewStep
+              ? [
+                  event("session.step.ended", {
+                    sessionID: SESSION,
+                    assistantMessageID: "msg_0eb735d5b001oAFVeY5jz3WD4Y",
+                    finish: "stop",
+                    cost: 0,
+                    tokens: {
+                      input: 30_000,
+                      output: 10,
+                      reasoning: 0,
+                      cache: { read: 0, write: 0 },
+                    },
+                  }),
+                ]
+              : []),
+            event("session.execution.succeeded", { sessionID: SESSION }),
+          ],
+          { contextUsage: { usedTokens: 150_000, maxTokens: 160_000 } },
+        );
+        assert.equal(thread.contextUsage?.usedTokens, 150_000);
+        const collected = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const seen = yield* Fiber.join(collected);
+        const usage = seen.flatMap((event) =>
+          event.type === "provider_thread.updated" ? [event.providerThread.contextUsage] : [],
+        );
+        if (withNewStep) assert.equal(usage.at(-1)?.usedTokens, 30_010);
+        else assert.isNull(usage.at(-1));
+        const compactions = seen.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [event.turnItem]
+            : [],
+        );
+        assert.deepEqual(
+          compactions.map((item) => item.beforeTokenCount),
+          [150_040, 150_040],
+        );
+        assert.isUndefined(compactions.at(-1)?.afterTokenCount);
+        const settled = seen.findLast(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
+        );
+        if (settled?.type !== "provider_turn.updated") return assert.fail("missing settled turn");
+        assert.equal(settled.providerTurn.providerThreadId, thread.id);
+        if (withNewStep) {
+          assert.equal(settled.providerTurn.tokenUsage?.usedTokens, 30_010);
+          assert.equal(
+            settled.providerTurn.tokenUsage?.updatedAt,
+            DateTime.formatIso(settled.providerTurn.completedAt!),
+          );
+        } else assert.isUndefined(settled.providerTurn.tokenUsage);
+      }),
   );
 
   it.effect("never sends a saved variant the catalog model does not list", () =>
@@ -5074,7 +5113,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       assert.equal(plans[0]?.steps[0]?.id, plans[1]?.steps[0]?.id);
       assert.deepEqual(
         plans.map((plan) => plan.status),
-        ["active", "completed", "completed", "completed", "active"],
+        ["active", "completed", "active", "active", "active"],
       );
       const items = collected.flatMap((event) =>
         event.type === "turn_item.updated" ? [event.turnItem] : [],

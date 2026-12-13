@@ -439,6 +439,46 @@ const make = Effect.gen(function* () {
       !path.isAbsolute(relative)
     );
   };
+  // Win32 collapses `..` before traversing a symlinked `.git` (git-annex),
+  // breaking relative `commondir` discovery unless GIT_DIR is bound.
+  const annexedGitEnv = Effect.fnUntraced(
+    function* (cwd: string) {
+      if (!isWindows) return undefined;
+      const gitLink = path.join(cwd, ".git");
+      if ((yield* fs.lstat(gitLink)).type !== "SymbolicLink") return undefined;
+      const adminDir = yield* fs.realPath(path.resolve(cwd, yield* fs.readLink(gitLink)));
+      const gitdir = (yield* fs.readFileString(path.join(adminDir, "gitdir"))).trim();
+      const pointsBackTo = path.dirname(path.resolve(adminDir, gitdir));
+      const realCwd = yield* fs.realPath(cwd);
+      if (pathKey(yield* fs.realPath(pointsBackTo)) !== pathKey(realCwd)) return undefined;
+      return { GIT_DIR: adminDir, GIT_WORK_TREE: realCwd } as NodeJS.ProcessEnv;
+    },
+    Effect.orElseSucceed(() => undefined),
+  );
+  const executeWorktreeGit = Effect.fnUntraced(function* (input: GitVcsDriver.ExecuteGitInput) {
+    const hasExplicitGitDir =
+      input.env?.GIT_DIR !== undefined ||
+      input.args.some((arg) => arg === "--git-dir" || arg.startsWith("--git-dir="));
+    const targetCwd =
+      input.args[0] === "-C" && input.args[1] !== undefined
+        ? path.resolve(input.cwd, input.args[1])
+        : input.cwd;
+    const gitEnv = hasExplicitGitDir ? undefined : yield* annexedGitEnv(targetCwd);
+    return yield* git.execute(
+      gitEnv === undefined ? input : { ...input, env: { ...gitEnv, ...input.env } },
+    );
+  });
+  const resolveWorktreeCommit = Effect.fnUntraced(function* (cwd: string, revision: string) {
+    const gitEnv = yield* annexedGitEnv(cwd);
+    if (gitEnv === undefined) return yield* git.resolveCommit({ cwd, revision });
+    const result = yield* git.execute({
+      operation: "StorageCleanup.resolveCommit",
+      cwd,
+      args: ["rev-parse", "--verify", `${revision}^{commit}`],
+      env: gitEnv,
+    });
+    return { commitSha: result.stdout.trim() };
+  });
   // pnpm imports packages by clone or reflink when its store shares a device
   // with the worktree. Those files have one link but share blocks with the
   // store, so removing them frees almost nothing. A store on another device
@@ -484,7 +524,7 @@ const make = Effect.gen(function* () {
       );
       const moduleStores: string[] = [];
       if (inspectRepositories === true && (yield* fs.exists(path.join(root, ".gitmodules")))) {
-        const submodules = yield* git.execute({
+        const submodules = yield* executeWorktreeGit({
           operation: "StorageCleanup.nestedRepositories",
           cwd: root,
           args: [
@@ -1149,21 +1189,19 @@ const make = Effect.gen(function* () {
       });
     // Return null for missing/non-repository cwd; force untranslated git diagnostics for matching.
     const read = Effect.fnUntraced(function* (args: string[], allowedExitCode?: number) {
-      const result = yield* git
-        .execute({
-          operation: "StorageCleanup.branchChanged",
-          cwd,
-          args,
-          env: { LC_ALL: "C" },
-          allowNonZeroExit: true,
-        })
-        .pipe(
-          Effect.catch((error) =>
-            Effect.flatMap(fs.exists(cwd), (exists) =>
-              exists ? Effect.fail(error) : Effect.succeed(null),
-            ),
+      const result = yield* executeWorktreeGit({
+        operation: "StorageCleanup.branchChanged",
+        cwd,
+        args,
+        env: { LC_ALL: "C" },
+        allowNonZeroExit: true,
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.flatMap(fs.exists(cwd), (exists) =>
+            exists ? Effect.fail(error) : Effect.succeed(null),
           ),
-        );
+        ),
+      );
       if (result === null) return null;
       if (result.exitCode === 0 || result.exitCode === allowedExitCode) return result;
       if (isNonRepositoryGitStderr(result.stderr)) return null;
@@ -1235,7 +1273,7 @@ const make = Effect.gen(function* () {
     cwd: string,
   ) {
     const inspect = (args: string[], stdin?: string) =>
-      git.execute({
+      executeWorktreeGit({
         operation: "StorageCleanup.hiddenTrackedChanges",
         cwd,
         args,
@@ -1253,7 +1291,7 @@ const make = Effect.gen(function* () {
     const flagged: Array<{ readonly mode: string; readonly id: string; readonly file: string }> =
       [];
     let overflow = false;
-    yield* git.execute({
+    yield* executeWorktreeGit({
       operation: "StorageCleanup.hiddenTrackedChanges",
       cwd,
       args: ["-c", "core.quotePath=false", "ls-files", "-s", "-v"],
@@ -1329,7 +1367,7 @@ const make = Effect.gen(function* () {
   const worktreeRepository = Effect.fn("StorageCleanup.worktreeRepository")(function* (
     worktreePath: string,
   ) {
-    const commonDir = yield* git.execute({
+    const commonDir = yield* executeWorktreeGit({
       operation: "StorageCleanup.worktreeRepository",
       cwd: worktreePath,
       args: ["rev-parse", "--git-common-dir"],
@@ -1342,7 +1380,7 @@ const make = Effect.gen(function* () {
     cwd: string,
     rules: WorktreeCleanupRules,
   ) {
-    const status = yield* git.execute({
+    const status = yield* executeWorktreeGit({
       operation: "StorageCleanup.localChanges",
       cwd,
       args: [
@@ -1368,7 +1406,7 @@ const make = Effect.gen(function* () {
     const hidden = yield* hiddenTrackedChange(cwd);
     if (hidden !== null) return hidden;
     if (rules.worktreeKeepWhen !== "any-local-files") return null;
-    const ignored = yield* git.execute({
+    const ignored = yield* executeWorktreeGit({
       operation: "StorageCleanup.ignoredFiles",
       cwd,
       args: ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"],
@@ -1385,7 +1423,7 @@ const make = Effect.gen(function* () {
   const submoduleRemoval = Effect.fn("StorageCleanup.submoduleRemoval")(
     function* (cwd: string, rules: WorktreeCleanupRules) {
       const inspect = (args: string[], maxOutputBytes = 64 * 1024) =>
-        git.execute({
+        executeWorktreeGit({
           operation: "StorageCleanup.submodules",
           cwd,
           args,
@@ -1505,7 +1543,7 @@ const make = Effect.gen(function* () {
     args: string[],
     command: string,
   ) {
-    const result = yield* git.execute({
+    const result = yield* executeWorktreeGit({
       operation: "StorageCleanup.cleanupGit",
       cwd,
       args,
@@ -1947,7 +1985,7 @@ const make = Effect.gen(function* () {
         }
         const changes = yield* localChangesReason(worktreePath, settings);
         if (changes !== null) return keep(changes);
-        const head = yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" });
+        const head = yield* resolveWorktreeCommit(worktreePath, "HEAD");
         if (!eligible) {
           const repositoryCwd = path.resolve(project.workspaceRoot);
           const remotes = yield* git.execute({
@@ -2021,11 +2059,8 @@ const make = Effect.gen(function* () {
             }
             yield* refresh;
           }
-          const base = yield* git.resolveCommit({
-            cwd: worktreePath,
-            revision: defaultRef,
-          });
-          const ancestor = yield* git.execute({
+          const base = yield* resolveWorktreeCommit(worktreePath, defaultRef);
+          const ancestor = yield* executeWorktreeGit({
             operation: "StorageCleanup.integratedBranch",
             cwd: worktreePath,
             args: ["merge-base", "--is-ancestor", head.commitSha, base.commitSha],
@@ -2070,10 +2105,7 @@ const make = Effect.gen(function* () {
             if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
             if (yield* branchChanged(worktreePath, thread.branch))
               return keep("repository or branch changed since check");
-            if (
-              (yield* git.resolveCommit({ cwd: worktreePath, revision: "HEAD" })).commitSha !==
-              head.commitSha
-            )
+            if ((yield* resolveWorktreeCommit(worktreePath, "HEAD")).commitSha !== head.commitSha)
               return keep("commit changed since check");
             const finalChanges = yield* localChangesReason(worktreePath, settings);
             if (finalChanges !== null) return keep(finalChanges);
@@ -2239,7 +2271,7 @@ const make = Effect.gen(function* () {
     for (const [cwd, prefixes] of targets) {
       yield* Effect.gen(function* () {
         if (!(yield* fs.exists(cwd))) return;
-        const result = yield* git.execute({
+        const result = yield* executeWorktreeGit({
           operation: "StorageCleanup.checkpointRepository",
           cwd,
           args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],

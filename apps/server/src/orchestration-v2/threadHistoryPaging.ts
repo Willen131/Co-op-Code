@@ -114,12 +114,12 @@ export function projectedRowEncodedBytes(row: HistoryRow): number {
   return bytesOfJson(row);
 }
 
-/** Charge local items twice because bounded snapshots also include projection.turnItems; inherited rows appear only once. */
-export function projectedRowBoundedSnapshotEncodedBytes(
-  row: OrchestrationV2ProjectedTurnItem,
+function projectedRowBoundedSnapshotEncodedBytesForItem(
+  row: Pick<OrchestrationV2ProjectedTurnItem, "sourceThreadId" | "sourceItemId" | "visibility">,
+  item: OrchestrationV2TurnItem,
   threadId: ThreadId | string,
 ): number {
-  const itemBytes = bytesOfJson(row.item);
+  const itemBytes = bytesOfJson(item);
   // Avoid re-stringifying `row` (which would serialize `row.item` twice); estimate the tiny fixed wrapper keys directly.
   const rowBytes =
     itemBytes +
@@ -131,6 +131,14 @@ export function projectedRowBoundedSnapshotEncodedBytes(
     return rowBytes + itemBytes;
   }
   return rowBytes;
+}
+
+/** Charge local items twice because bounded snapshots also include projection.turnItems; inherited rows appear only once. */
+export function projectedRowBoundedSnapshotEncodedBytes(
+  row: OrchestrationV2ProjectedTurnItem,
+  threadId: ThreadId | string,
+): number {
+  return projectedRowBoundedSnapshotEncodedBytesForItem(row, row.item, threadId);
 }
 
 function renumberPositions<Row extends HistoryRow>(items: ReadonlyArray<Row>): Row[] {
@@ -578,24 +586,20 @@ function isRetainedDependency(
 function retainedInterruptRequestTurnItems(
   projection: OrchestrationV2ThreadProjection,
   visible: ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+  dependencies: ReadonlyArray<OrchestrationV2TurnItem>,
 ): OrchestrationV2TurnItem[] {
+  if (dependencies.length === 0) return [];
   const visibleLocalIds = new Set<string>();
   for (const row of visible) {
     if (isLocalProjectedRow(projection, row)) {
       visibleLocalIds.add(String(row.sourceItemId));
     }
   }
-
-  const pendingRequestIds = pendingRequestIdsOf(projection);
   const retained: OrchestrationV2TurnItem[] = [];
-  for (const item of projection.turnItems) {
-    if (!isRetainedDependency(item, pendingRequestIds)) {
-      continue;
+  for (const item of dependencies) {
+    if (!visibleLocalIds.has(String(item.id))) {
+      retained.push(item);
     }
-    if (visibleLocalIds.has(String(item.id))) {
-      continue;
-    }
-    retained.push(item);
   }
   return retained;
 }
@@ -709,16 +713,27 @@ export function buildBoundedThreadProjection(input: {
   };
   const latestLocalTurnOrdinal = computeLatestLocalTurnOrdinal(input.projection.turnItems);
 
-  const dependencyReserve = (() => {
-    let reserve = 0;
-    const pendingRequestIds = pendingRequestIdsOf(controlProjection);
-    for (const item of controlProjection.turnItems) {
-      if (isRetainedDependency(item, pendingRequestIds)) {
-        reserve += bytesOfJson(projectItem ? projectItem(item) : item);
-      }
+  const projectedItemsCache = projectItem
+    ? new Map<OrchestrationV2TurnItem, OrchestrationV2TurnItem>()
+    : null;
+  const projectTurnItem = (item: OrchestrationV2TurnItem): OrchestrationV2TurnItem => {
+    if (!projectItem || !projectedItemsCache) return item;
+    const cached = projectedItemsCache.get(item);
+    if (cached !== undefined) return cached;
+    const projected = projectItem(item);
+    projectedItemsCache.set(item, projected);
+    return projected;
+  };
+
+  const pendingRequestIds = pendingRequestIdsOf(controlProjection);
+  const dependencyItems: OrchestrationV2TurnItem[] = [];
+  let dependencyReserve = 0;
+  for (const item of controlProjection.turnItems) {
+    if (isRetainedDependency(item, pendingRequestIds)) {
+      dependencyItems.push(item);
+      dependencyReserve += bytesOfJson(projectTurnItem(item));
     }
-    return reserve;
-  })();
+  }
   const controlBytes = bytesOfJson({
     ...controlProjection,
     messages: [],
@@ -732,33 +747,25 @@ export function buildBoundedThreadProjection(input: {
   );
   const windowPolicy: ThreadHistoryPagePolicy = { ...policy, maxEncodedBytes: windowBudget };
 
-  const projectedRowsCache = projectItem
-    ? new Map<OrchestrationV2ProjectedTurnItem, OrchestrationV2ProjectedTurnItem>()
-    : null;
-  const projectRow = (row: OrchestrationV2ProjectedTurnItem): OrchestrationV2ProjectedTurnItem => {
-    if (!projectItem || !projectedRowsCache) return row;
-    const cached = projectedRowsCache.get(row);
-    if (cached !== undefined) return cached;
-    const projectedItem = projectItem(row.item);
-    const projected = projectedItem === row.item ? row : { ...row, item: projectedItem };
-    projectedRowsCache.set(row, projected);
-    return projected;
-  };
-
   const window = selectRecentTimelineWindow({
     items: controlProjection.visibleTurnItems,
     snapshotSequence: input.snapshotSequence,
     policy: windowPolicy,
-    rowEncodedBytes: (row) => projectedRowBoundedSnapshotEncodedBytes(projectRow(row), threadId),
+    rowEncodedBytes: (row) =>
+      projectedRowBoundedSnapshotEncodedBytesForItem(row, projectTurnItem(row.item), threadId),
   });
-  const visibleTurnItems = renumberPositions(
-    projectItem ? window.items.map(projectRow) : window.items,
-  );
+  const visibleTurnItems = projectItem
+    ? window.items.map((row) => {
+        const projectedItem = projectTurnItem(row.item);
+        return projectedItem === row.item ? row : { ...row, item: projectedItem };
+      })
+    : window.items;
   const windowTurnItems = localTurnItemsForVisibleWindow(controlProjection, visibleTurnItems);
   const dependencyTurnItems = retainedInterruptRequestTurnItems(
     controlProjection,
     visibleTurnItems,
-  ).map((item) => (projectItem ? projectItem(item) : item));
+    dependencyItems,
+  ).map(projectTurnItem);
   const turnItemById = new Map<string, OrchestrationV2TurnItem>();
   for (const item of windowTurnItems) {
     turnItemById.set(String(item.id), item);

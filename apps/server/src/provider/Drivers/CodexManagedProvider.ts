@@ -13,7 +13,9 @@ import { ChildProcessSpawner } from "effect/process";
 import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneration.ts";
 import * as ProviderHost from "@coop-code/provider-core/server/ProviderHost";
 import { chatGptModels } from "../CodexChatGptModels.ts";
+import { hashCodexAccessToken } from "../CodexChatGptAuth.ts";
 import { makeCodexManagedRuntime } from "../CodexManagedRuntime.ts";
+import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
 import { ProviderDriverError } from "../Errors.ts";
 import { createCodexAdapterV2 } from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import {
@@ -41,6 +43,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const host = yield* ProviderHost.ProviderHost;
+  const broker = yield* CodexManagedTokenBroker.CodexManagedTokenBroker;
   const runtime = yield* makeCodexManagedRuntime({
     instanceId,
     enabled,
@@ -243,9 +246,42 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   // Launch settings bind the refresh command to the signed-in profile. The registry
   // already wraps openSession in withAccess, so resolve without re-entering it.
   const models = snapshot.getSnapshot.pipe(Effect.map((value) => value.models));
+  const managedAuthRecovery = {
+    readActiveTokenHash: (profileKey: string) =>
+      runtime.auth.brokerAccess(profileKey).pipe(
+        Effect.map((credentials) => hashCodexAccessToken(credentials.accessToken)),
+        Effect.orElseSucceed(() => undefined),
+      ),
+    forceRefresh: (profileKey: string, failedTokenHash: string) =>
+      broker.forceRefresh(instanceId, profileKey, failedTokenHash).pipe(
+        Effect.tap((result) =>
+          result.refreshed
+            ? runtime.auth.brokerAccess(profileKey).pipe(Effect.ignore)
+            : Effect.void,
+        ),
+        Effect.map((result) =>
+          result.refreshed
+            ? ({
+                refreshed: true,
+                tokenHash: hashCodexAccessToken(result.credentials.accessToken),
+              } as const)
+            : ({
+                refreshed: false,
+                reason: result.reason,
+              } as const),
+        ),
+        Effect.catch((error) =>
+          Effect.succeed({
+            refreshed: false as const,
+            reason: error._tag === "ProviderSetupError" ? error.operation : "broker_error",
+          }),
+        ),
+      ),
+  };
   const orchestrationAdapter = yield* createCodexAdapterV2(input, {
     models,
     resolveRuntime: runtime.resolve,
+    managedAuthRecovery,
   }).pipe(
     Effect.mapError(
       (cause) =>

@@ -302,9 +302,11 @@ export const layerAuthBodyLimit = Layer.succeed(EnvironmentAuthBodyLimit, (effec
 
 const PAIRING_RATE_LIMIT_WINDOW_MS = 60_000;
 const PAIRING_RATE_LIMIT_MAX_ATTEMPTS = 30;
+const MAX_RATE_LIMIT_BUCKETS = 4096;
 
 export function makePairingRateLimiter() {
   const buckets = new Map<string, Array<number>>();
+  let earliestLastAttempt = Infinity;
   return (key: string, nowMs: number): boolean => {
     const cutoff = nowMs - PAIRING_RATE_LIMIT_WINDOW_MS;
     const existing = buckets.get(key);
@@ -329,15 +331,20 @@ export function makePairingRateLimiter() {
       buckets.delete(key);
     }
     buckets.set(key, recent);
-    if (buckets.size > 1024) {
-      for (const [k, list] of buckets) {
-        const lastTs = list[list.length - 1];
-        if (lastTs === undefined || lastTs <= cutoff) {
-          buckets.delete(k);
+    earliestLastAttempt = Math.min(earliestLastAttempt, nowMs);
+    if (buckets.size > 1024 && earliestLastAttempt <= cutoff) {
+      earliestLastAttempt = Infinity;
+      for (const [bucketKey, attempts] of buckets) {
+        const lastAttempt = attempts.at(-1)!;
+        if (lastAttempt <= cutoff) {
+          buckets.delete(bucketKey);
         } else {
-          break;
+          earliestLastAttempt = Math.min(earliestLastAttempt, lastAttempt);
         }
       }
+    }
+    if (buckets.size > MAX_RATE_LIMIT_BUCKETS) {
+      buckets.delete(buckets.keys().next().value!);
     }
     return true;
   };

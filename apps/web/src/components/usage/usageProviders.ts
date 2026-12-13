@@ -18,33 +18,37 @@ export const PROVIDER_PRESENTATION = {
   },
   claude: {
     label: "Claude Code",
-    color: "#d97757",
+    color: "var(--emerald-accent)",
     driverKind: ProviderDriverKind.make("claudeAgent"),
   },
   grok: {
     label: "Grok Build",
-    color: "color-mix(in oklab, var(--contrast-foreground) 72%, var(--background))",
+    color: "color-mix(in oklab, var(--contrast-foreground) 62%, var(--background))",
     driverKind: ProviderDriverKind.make("grok"),
   },
-  cursor: { label: "Cursor", color: "#8b8b8b", driverKind: ProviderDriverKind.make("cursor") },
+  cursor: {
+    label: "Cursor",
+    color: "color-mix(in oklab, var(--contrast-foreground) 38%, var(--background))",
+    driverKind: ProviderDriverKind.make("cursor"),
+  },
   opencode: {
     label: "OpenCode",
-    color: "#5b9bbd",
+    color: "color-mix(in oklab, var(--emerald-accent) 52%, var(--background))",
     driverKind: ProviderDriverKind.make("opencode"),
   },
   antigravity: {
     label: "Antigravity",
-    color: "#8c7bd1",
+    color: "color-mix(in oklab, var(--emerald-accent) 55%, var(--contrast-foreground))",
     driverKind: ProviderDriverKind.make("antigravity"),
   },
   pi: {
     label: "Pi",
-    color: "#4d9f8a",
+    color: "color-mix(in oklab, var(--emerald-accent) 26%, var(--background))",
     driverKind: ProviderDriverKind.make("pi"),
   },
   muse: {
     label: "Muse Code",
-    color: "#0866ff",
+    color: "color-mix(in oklab, var(--contrast-foreground) 20%, var(--background))",
     driverKind: ProviderDriverKind.make("muse"),
   },
 } satisfies Record<UsageProviderKind, UsageProviderPresentation>;

@@ -143,7 +143,7 @@ describe("provider accent color picker", () => {
     );
 
     await open("Add accent color for Example provider");
-    expect(byLabel<HTMLInputElement>("Custom hex accent color").value).toBe("#2563eb");
+    expect(byLabel<HTMLInputElement>("Custom hex accent color").value).toBe("#16a34a");
     expect(onCommit).not.toHaveBeenCalled();
     await userEvent.keyboard("{Escape}");
     expect(onCommit).not.toHaveBeenCalled();
@@ -162,7 +162,7 @@ describe("provider accent color picker", () => {
     await open("Add accent color for Example provider");
     await userEvent.click(page.getByRole("button", { name: "Add color", exact: true }));
 
-    expect(onCommit).toHaveBeenCalledExactlyOnceWith("#2563eb");
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith("#16a34a");
     await expect
       .element(screen.getByRole("button", { name: "Change accent color for Example provider" }))
       .toBeVisible();
@@ -189,7 +189,7 @@ describe("provider accent color picker", () => {
     await userEvent.tab();
     await userEvent.keyboard("{Enter}");
 
-    expect(onCommit).toHaveBeenCalledExactlyOnceWith("#2563eb");
+    expect(onCommit).toHaveBeenCalledExactlyOnceWith("#16a34a");
     await expect
       .element(screen.getByRole("button", { name: "Change accent color for Example provider" }))
       .toBeVisible();
@@ -251,10 +251,10 @@ describe("provider accent color picker", () => {
 
     expect(byLabel<HTMLInputElement>("Custom hex accent color").value).toBe("#ff0000");
     await screen.echo("");
-    expect(byLabel<HTMLInputElement>("Custom hex accent color").value).toBe("#2563eb");
+    expect(byLabel<HTMLInputElement>("Custom hex accent color").value).toBe("#16a34a");
     await userEvent.click(page.getByRole("button", { name: "Add color", exact: true }));
-    expect(screen.onCommit).toHaveBeenLastCalledWith("#2563eb");
+    expect(screen.onCommit).toHaveBeenLastCalledWith("#16a34a");
 
-    expect(byLabel("Change accent color for Codex").style.backgroundColor).toBe("rgb(37, 99, 235)");
+    expect(byLabel("Change accent color for Codex").style.backgroundColor).toBe("rgb(22, 163, 74)");
   });
 });

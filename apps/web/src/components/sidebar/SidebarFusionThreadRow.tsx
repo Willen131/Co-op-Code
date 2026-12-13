@@ -180,7 +180,7 @@ export const SidebarFusionThreadRow = memo(function SidebarFusionThreadRow(
             {branchPill ? (
               <span
                 data-sidebar-fusion-branch-pill=""
-                className="ms-1.5 shrink-0 truncate rounded-full px-1.5 py-0.5 font-mono text-2xs"
+                className="ms-1.5 shrink-0 truncate rounded-full px-1.5 py-0.5 font-mono text-xs"
               >
                 {branchPill}
               </span>

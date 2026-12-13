@@ -45,6 +45,7 @@ import {
   type RuntimeRequestId,
 } from "@coop-code/contracts";
 import type * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Digest from "effect/crypto/Digest";
@@ -62,6 +63,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 
 import * as ProviderHost from "@coop-code/provider-core/server/ProviderHost";
+import { OutputSpeedTracker } from "@coop-code/provider-core/server/OutputSpeedTracker";
 import * as OpenCode2Client from "./OpenCode2Client.ts";
 import * as OpenCode2Server from "./OpenCode2Server.ts";
 import * as OpenCodeRuntime from "../OpenCodeRuntime.ts";
@@ -120,7 +122,17 @@ const NativeTodoList = Schema.Struct({
   todos: Schema.Array(
     Schema.Struct({
       content: Schema.String,
-      status: Schema.Literals(["pending", "in_progress", "completed", "cancelled"]),
+      status: Schema.Literals([
+        "pending",
+        "in_progress",
+        "completed",
+        "cancelled",
+        "canceled",
+        "skipped",
+        "failed",
+        "error",
+        "interrupted",
+      ]),
     }),
   ),
 });
@@ -222,6 +234,10 @@ const OpenCode2ProviderCapabilities = {
 type EventOf<T extends OpenCodeEvent["type"]> = Extract<OpenCodeEvent, { readonly type: T }>;
 type Tokens = EventOf<"session.step.ended">["data"]["tokens"];
 
+function stepUsedTokens(step: NonNullable<Tokens>) {
+  return step.input + step.cache.read + step.cache.write + step.output;
+}
+
 interface TurnOwner {
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: OrchestrationV2AppThread["id"];
@@ -230,6 +246,7 @@ interface TurnOwner {
   readonly rootNodeId: ProviderAdapter.ProviderAdapterV2TurnInput["rootNodeId"];
   readonly modelSelection: ModelSelection;
   readonly runtimePolicy: Pick<ProviderAdapter.ProviderAdapterV2RuntimePolicy, "cwd">;
+  readonly message?: { readonly text: string } | undefined;
 }
 
 interface ActiveTurn {
@@ -258,8 +275,15 @@ interface ActiveTurn {
   steps: number;
   readonly models: Set<string>;
   lastStep: Tokens | undefined;
+  readonly outputSpeed: OutputSpeedTracker;
   before: string | null | undefined;
-  compaction: { readonly nativeId: string; readonly startedAt: DateTime.Utc } | undefined;
+  compaction:
+    | {
+        readonly nativeId: string;
+        readonly startedAt: DateTime.Utc;
+        readonly beforeTokenCount: number | undefined;
+      }
+    | undefined;
   compactions: number;
   todoPlanId: PlanId | undefined;
   retry:
@@ -796,6 +820,7 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
     turn.models.size === 0 || turn.missedEvents || turn.steps > turn.startedSteps
       ? {}
       : { models: [...turn.models] };
+  const outputDurationMs = turn.outputSpeed.currentDurationMs();
   return turn.steps === 0
     ? {
         usageScope: "main_agent" as const,
@@ -815,6 +840,7 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
         cacheCreationTokens: turn.usage.cacheWrite,
         outputTokens: turn.usage.output,
         reasoningTokens: turn.usage.reasoning,
+        ...(turn.usage.output > 0 && outputDurationMs > 0 ? { outputDurationMs } : {}),
         hasSubagents: turn.usedSubagents,
       };
 };
@@ -1365,22 +1391,26 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const now = yield* DateTime.now;
       const startedAt = turn.startedAt.get(nativeId) ?? now;
       turn.startedAt.set(nativeId, startedAt);
-      const steps: Array<OrchestrationV2PlanStep> = todos.flatMap((todo, index) =>
-        todo.status === "cancelled"
-          ? []
-          : [
-              {
-                id: `${nativeId}:${index + 1}`,
-                text: todo.content.trim() || `Todo ${index + 1}`,
-                status:
-                  todo.status === "completed"
-                    ? "completed"
-                    : todo.status === "in_progress"
-                      ? "running"
-                      : "pending",
-              },
-            ],
-      );
+      const steps: Array<OrchestrationV2PlanStep> = todos.flatMap((todo, index) => {
+        const status = todo.status.trim().toLowerCase();
+        if (status === "cancelled" || status === "canceled" || status === "skipped") {
+          return [];
+        }
+        return [
+          {
+            id: `${nativeId}:${index + 1}`,
+            text: todo.content.trim() || `Todo ${index + 1}`,
+            status:
+              status === "completed"
+                ? "completed"
+                : status === "in_progress"
+                  ? "running"
+                  : status === "failed" || status === "error" || status === "interrupted"
+                    ? "failed"
+                    : "pending",
+          },
+        ];
+      });
       const base = itemBase(state, turn, nativeId, "completed", startedAt, now, now);
       yield* emitNode(state, turn, nativeId, "todo_list", "completed", startedAt, now);
       yield* emit({
@@ -1393,7 +1423,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           runId: turn.input.runId,
           nodeId: base.nodeId,
           kind: "todo_list",
-          status: steps.every((step) => step.status === "completed") ? "completed" : "active",
+          status:
+            steps.length > 0 && steps.every((step) => step.status === "completed")
+              ? "completed"
+              : "active",
           steps,
         },
       });
@@ -1547,6 +1580,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           nodeId: turn.input.rootNodeId,
           type: "compaction",
           driver,
+          ...(compaction.beforeTokenCount === undefined
+            ? {}
+            : { beforeTokenCount: compaction.beforeTokenCount }),
+          trigger: /^\/compact(?:\s|$)/i.test(turn.input.message?.text.trim() ?? "")
+            ? "manual"
+            : "auto",
           title:
             status === "running"
               ? "Compacting context"
@@ -1666,6 +1705,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       steps: 0,
       models: new Set(),
       lastStep: undefined,
+      outputSpeed: new OutputSpeedTracker(),
       before: undefined,
       compaction: undefined,
       compactions: 0,
@@ -2395,6 +2435,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         terminal.status,
         terminal.status === "failed" ? terminal.failure : undefined,
       );
+      turn.outputSpeed.endSegment();
+      const outputDurationMs = turn.outputSpeed.currentDurationMs();
       const window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       const lastStep = turn.lastStep;
       yield* emitProviderTurn(state, turn, {
@@ -2406,13 +2448,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           ? {}
           : {
               tokenUsage: {
-                usedTokens:
-                  lastStep.input + lastStep.cache.read + lastStep.cache.write + lastStep.output,
+                usedTokens: stepUsedTokens(lastStep),
                 maxTokens: window ?? null,
                 inputTokens: lastStep.input + lastStep.cache.read + lastStep.cache.write,
                 cachedInputTokens: lastStep.cache.read,
                 outputTokens: lastStep.output,
                 reasoningOutputTokens: lastStep.reasoning,
+                ...(lastStep.output > 0 && outputDurationMs > 0 ? { outputDurationMs } : {}),
                 updatedAt: DateTime.formatIso(completedAt),
               },
             }),
@@ -2438,6 +2480,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       }
       state.providerThread = {
         ...state.providerThread,
+        ...(lastStep === undefined
+          ? {}
+          : {
+              contextUsage: {
+                usedTokens: stepUsedTokens(lastStep),
+                ...(window !== undefined && window > 0 ? { maxTokens: window } : {}),
+              },
+            }),
         status: threadDisposition === "broken" ? "error" : "idle",
         updatedAt: completedAt,
       };
@@ -2767,6 +2817,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       if (state === undefined) return;
       const target = requestTurn(asking);
       if (target !== undefined && !target.turn.awaitingStart) {
+        target.turn.outputSpeed.endSegment();
         if (asked.type === "permission") return yield* onPermissionAsked(asked.request);
         return yield* onFormCreated(asked.form);
       }
@@ -2847,12 +2898,28 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         case "session.text.ended":
         case "session.reasoning.ended": {
           const data = event.data;
+          if (event.type === "session.text.started" || event.type === "session.reasoning.started") {
+            turn.outputSpeed.endSegment();
+            turn.outputSpeed.startSegment();
+          } else if (
+            (event.type === "session.text.delta" || event.type === "session.reasoning.delta") &&
+            "delta" in data &&
+            data.delta.length > 0
+          ) {
+            turn.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+          } else if (
+            event.type === "session.text.ended" ||
+            event.type === "session.reasoning.ended"
+          ) {
+            turn.outputSpeed.endSegment();
+          }
           const kind = event.type.startsWith("session.text.") ? "text" : "reasoning";
           return yield* emitText(state, turn, data, kind, (text) =>
             "delta" in data ? text + data.delta : "text" in data ? data.text : text,
           );
         }
         case "session.tool.input.started":
+          turn.outputSpeed.endSegment();
           turn.closingText = undefined;
           if (event.data.name === "question") return;
           if (event.data.name === "subagent") return yield* startCall(state, turn, event.data.id);
@@ -2967,12 +3034,21 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           turn.tools.delete(event.data.id);
           return;
         }
-        case "session.compaction.started":
+        case "session.compaction.started": {
+          const usedTokens =
+            turn.lastStep === undefined
+              ? state.providerThread.contextUsage?.usedTokens
+              : stepUsedTokens(turn.lastStep);
           turn.compaction = {
             nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
             startedAt: yield* DateTime.now,
+            beforeTokenCount:
+              usedTokens !== undefined && Number.isSafeInteger(usedTokens) && usedTokens >= 0
+                ? usedTokens
+                : undefined,
           };
           return yield* emitCompaction(state, turn, "running");
+        }
         case "session.compaction.ended":
           return yield* emitCompaction(state, turn, "completed", event.data.text);
         case "session.compaction.failed":
@@ -2983,6 +3059,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           return;
         case "session.step.ended":
         case "session.step.failed": {
+          turn.outputSpeed.endSegment();
           const tokens = event.data.tokens;
           if (tokens === undefined) return;
           turn.steps += 1;

@@ -285,9 +285,9 @@ export function resolveInitialMainWindowBounds(
 
 function buildConnectingSplashDataUrl(shouldUseDarkColors: boolean): string {
   const background = getInitialWindowBackgroundColor(shouldUseDarkColors);
-  const label = shouldUseDarkColors ? "#9ca3af" : "#6b7280";
-  const accent = shouldUseDarkColors ? "#f8fafc" : "#1f2937";
-  const track = shouldUseDarkColors ? "rgba(248,250,252,0.18)" : "rgba(31,41,55,0.18)";
+  const label = shouldUseDarkColors ? "#85858f" : "#71717a";
+  const accent = shouldUseDarkColors ? "#4ade80" : "#16a34a";
+  const track = shouldUseDarkColors ? "rgba(255,255,255,0.13)" : "rgba(0,0,0,0.11)";
   const html = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><style>html,body{margin:0;height:100%}body{background:${background};color:${label};font-family:system-ui,-apple-system,'Segoe UI',sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;-webkit-user-select:none;user-select:none;-webkit-app-region:drag}.spinner{width:26px;height:26px;border:3px solid ${track};border-top-color:${accent};border-radius:50%;animation:spin .8s linear infinite}.label{font-size:13px}@keyframes spin{to{transform:rotate(360deg)}}</style></head><body><div class="spinner"></div><div class="label">Connecting to WSL…</div></body></html>`;
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
@@ -367,7 +367,7 @@ function getTitleBarOverlay(shouldUseDarkColors: boolean, platform: NodeJS.Platf
         ? getInitialWindowBackgroundColor(shouldUseDarkColors)
         : TITLEBAR_TRANSPARENT_COLOR,
     height: TITLEBAR_HEIGHT,
-    symbolColor: shouldUseDarkColors ? "#ecece8" : "#18181b",
+    symbolColor: shouldUseDarkColors ? "#f1f1f3" : "#18181b",
   };
 }
 
@@ -378,7 +378,7 @@ function getWindowControlsSymbolColor(background: string): string {
   };
   const luminance =
     0.2126 * linearChannel(1) + 0.7152 * linearChannel(3) + 0.0722 * linearChannel(5);
-  return luminance < 0.179 ? "#ecece8" : "#18181b";
+  return luminance < 0.179 ? "#f1f1f3" : "#18181b";
 }
 
 function syncWindowAppearance(
@@ -1017,7 +1017,7 @@ export const make = Effect.gen(function* () {
       webPreferences.sandbox = true;
       webPreferences.nodeIntegration = false;
       webPreferences.nodeIntegrationInSubFrames = false;
-      webPreferences.contextIsolation = false;
+      webPreferences.contextIsolation = true;
       webPreferences.webviewTag = false;
       webPreferences.webSecurity = true;
       webPreferences.allowRunningInsecureContent = false;

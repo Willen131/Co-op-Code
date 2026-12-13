@@ -13,16 +13,20 @@ import { vi } from "vite-plus/test";
 import type * as Electron from "electron";
 import * as NodeEvents from "node:events";
 
-const { focusedWebContents, ownerWindow, allContents, fromPartition } = vi.hoisted(() => ({
-  focusedWebContents: vi.fn(),
-  ownerWindow: vi.fn(),
-  allContents: vi.fn(),
-  fromPartition: vi.fn(),
-}));
+const { focusedWebContents, ownerWindow, allContents, fromPartition, netRequest } = vi.hoisted(
+  () => ({
+    focusedWebContents: vi.fn(),
+    ownerWindow: vi.fn(),
+    allContents: vi.fn(),
+    fromPartition: vi.fn(),
+    netRequest: vi.fn(),
+  }),
+);
 vi.mock("electron", () => ({
   webContents: { getFocusedWebContents: focusedWebContents, getAllWebContents: allContents },
   session: { fromPartition },
   BrowserWindow: { fromWebContents: ownerWindow },
+  net: { request: netRequest },
 }));
 
 import * as DesktopBackendConfiguration from "../../backend/DesktopBackendConfiguration.ts";
@@ -294,21 +298,131 @@ describe("toLocalBackendPath", () => {
 });
 
 describe("readMedia", () => {
-  it.effect("reads http(s) media only for the main window", () =>
+  type FakeRequest = NodeEvents.EventEmitter & {
+    abort: ReturnType<typeof vi.fn>;
+    followRedirect: ReturnType<typeof vi.fn>;
+    end: () => void;
+  };
+
+  const makeRequest = (
+    onEnd: (req: FakeRequest, isAborted: () => boolean) => void,
+  ): FakeRequest => {
+    let aborted = false;
+    const req = Object.assign(new NodeEvents.EventEmitter(), {
+      abort: vi.fn(() => {
+        aborted = true;
+        req.emit("abort");
+      }),
+      followRedirect: vi.fn(),
+      end: () => {
+        queueMicrotask(() => onEnd(req, () => aborted));
+      },
+    });
+    return req;
+  };
+
+  const emitResponse = (
+    req: FakeRequest,
+    statusCode: number,
+    headers: Record<string, string | string[]>,
+    body?: Uint8Array,
+  ) => {
+    const res = Object.assign(new NodeEvents.EventEmitter(), { statusCode, headers });
+    req.emit("response", res);
+    if (body) res.emit("data", Buffer.from(body));
+    res.emit("end");
+  };
+
+  it.effect("reads http(s) media, validates redirects, and aborts oversized streams", () =>
     Effect.gen(function* () {
-      const mib = new Uint8Array(1024 * 1024);
-      const fetch = vi.fn(async (url: string) => {
-        if (url.endsWith("/missing.png")) return new Response("Not Found", { status: 404 });
-        if (url.endsWith("/small.png")) return new Response(new Uint8Array([1, 2]));
-        let sent = 0;
-        // 257 MiB from one reused chunk: over the cap without allocating it.
-        const huge = new ReadableStream<Uint8Array>({
-          pull: (controller) => (sent++ < 257 ? controller.enqueue(mib) : controller.close()),
+      const mib = Buffer.alloc(1024 * 1024);
+      let hugeChunks = 0;
+      let hugeReq: FakeRequest | undefined;
+      const requests: Array<{
+        options: Electron.ClientRequestConstructorOptions;
+        req: FakeRequest;
+      }> = [];
+      const session = {} as Electron.Session;
+
+      netRequest.mockImplementation((options: Electron.ClientRequestConstructorOptions) => {
+        const url = options.url ?? "";
+        const req = makeRequest((current, isAborted) => {
+          if (url.endsWith("/missing.png")) {
+            emitResponse(current, 404, { "content-type": "text/plain;charset=UTF-8" });
+          } else if (url.endsWith("/small.png")) {
+            emitResponse(current, 200, {}, new Uint8Array([1, 2]));
+          } else if (url.endsWith("/to-file")) {
+            current.emit("redirect", 302, "GET", "file:///etc/passwd", {
+              location: ["file:///etc/passwd"],
+            });
+          } else if (url.endsWith("/same-origin-redirect")) {
+            current.emit("redirect", 302, "GET", "https://example.com/small.png", {
+              location: ["/small.png"],
+            });
+          } else if (url.endsWith("/cdn-redirect")) {
+            current.emit("redirect", 307, "GET", "https://cdn.example.net/asset.png", {
+              location: ["https://cdn.example.net/asset.png"],
+            });
+          } else if (url === "https://cdn.example.net/asset.png") {
+            emitResponse(current, 200, { "content-type": "image/png" }, new Uint8Array([3, 4]));
+          } else if (url.endsWith("/bounce-out")) {
+            current.emit("redirect", 302, "GET", "https://cdn.example.net/bounce-back", {
+              location: ["https://cdn.example.net/bounce-back"],
+            });
+          } else if (url === "https://cdn.example.net/bounce-back") {
+            current.emit("redirect", 302, "GET", "https://example.com/small.png", {
+              location: ["https://example.com/small.png"],
+            });
+          } else if (url.includes("/hop5-")) {
+            const hop = Number(url.slice(url.lastIndexOf("-") + 1));
+            if (hop < 5) {
+              current.emit("redirect", 302, "GET", `https://example.com/hop5-${hop + 1}`, {
+                location: [`/hop5-${hop + 1}`],
+              });
+            } else {
+              emitResponse(current, 200, { "content-type": "image/png" }, new Uint8Array([5, 6]));
+            }
+          } else if (url.includes("/loop-")) {
+            const hop = Number(url.slice(url.lastIndexOf("-") + 1));
+            current.emit("redirect", 302, "GET", `https://example.com/loop-${hop + 1}`, {
+              location: [`/loop-${hop + 1}`],
+            });
+          } else if (url.endsWith("/no-location")) {
+            emitResponse(current, 302, {});
+          } else if (url.endsWith("/empty-redirect")) {
+            current.emit("redirect", 302, "GET", "   ", {});
+          } else if (url.endsWith("/opaque-zero")) {
+            emitResponse(current, 0, {});
+          } else if (url.endsWith("/response-to-data")) {
+            emitResponse(current, 302, { location: "data:image/png;base64,AA==" });
+          } else if (url.endsWith("/aborted")) {
+            const res = Object.assign(new NodeEvents.EventEmitter(), {
+              statusCode: 200,
+              headers: { "content-type": "image/png" },
+            });
+            current.emit("response", res);
+            res.emit("data", Buffer.from([1]));
+            res.emit("aborted");
+          } else {
+            hugeReq = current;
+            const res = Object.assign(new NodeEvents.EventEmitter(), {
+              statusCode: 200,
+              headers: {},
+            });
+            current.emit("response", res);
+            for (let i = 0; i < 300 && !isAborted(); i++) {
+              hugeChunks++;
+              res.emit("data", mib);
+            }
+            if (!isAborted()) res.emit("end");
+          }
         });
-        return new Response(huge);
+        requests.push({ options, req });
+        return req;
       });
+
       const main = {
-        webContents: { id: 1, session: { fetch } },
+        webContents: { id: 1, session },
       } as unknown as Electron.BrowserWindow;
       const read = (url: string, senderId: number) =>
         readMedia
@@ -318,10 +432,22 @@ describe("readMedia", () => {
               Layer.mock(ElectronWindow.ElectronWindow)({ main: Effect.succeedSome(main) }),
             ),
           );
+      const resetCalls = () => {
+        netRequest.mockClear();
+        requests.length = 0;
+      };
+      const callSummary = () =>
+        requests.map(({ options }) => [
+          options.url,
+          options.session === session,
+          options.credentials,
+          options.redirect,
+        ]);
 
       assert.strictEqual(yield* read("https://example.com/a.png", 2), null);
       assert.strictEqual(yield* read("file:///etc/passwd", 1), null);
-      assert.strictEqual(fetch.mock.calls.length, 0);
+      assert.strictEqual(requests.length, 0);
+
       assert.deepEqual(yield* read("https://example.com/small.png", 1), {
         status: 200,
         mimeType: "",
@@ -332,11 +458,78 @@ describe("readMedia", () => {
         mimeType: "text/plain;charset=UTF-8",
         data: new Uint8Array(),
       });
+
+      resetCalls();
+      assert.strictEqual(yield* read("https://example.com/to-file", 1), null);
+      assert.strictEqual(requests.length, 1);
+      assert.strictEqual(requests[0]!.req.followRedirect.mock.calls.length, 0);
+      assert.strictEqual(requests[0]!.req.abort.mock.calls.length, 1);
+
+      resetCalls();
+      assert.deepEqual(yield* read("https://example.com/same-origin-redirect", 1), {
+        status: 200,
+        mimeType: "",
+        data: Buffer.from([1, 2]),
+      });
+      assert.deepEqual(callSummary(), [
+        ["https://example.com/same-origin-redirect", true, "include", "manual"],
+        ["https://example.com/small.png", true, "include", "manual"],
+      ]);
+
+      resetCalls();
+      assert.deepEqual(yield* read("https://example.com/cdn-redirect", 1), {
+        status: 200,
+        mimeType: "image/png",
+        data: Buffer.from([3, 4]),
+      });
+      assert.deepEqual(callSummary(), [
+        ["https://example.com/cdn-redirect", true, "include", "manual"],
+        ["https://cdn.example.net/asset.png", true, "omit", "manual"],
+      ]);
+
+      resetCalls();
+      assert.deepEqual(yield* read("https://example.com/bounce-out", 1), {
+        status: 200,
+        mimeType: "",
+        data: Buffer.from([1, 2]),
+      });
+      assert.deepEqual(callSummary(), [
+        ["https://example.com/bounce-out", true, "include", "manual"],
+        ["https://cdn.example.net/bounce-back", true, "omit", "manual"],
+        ["https://example.com/small.png", true, "omit", "manual"],
+      ]);
+
+      resetCalls();
+      assert.deepEqual(yield* read("https://example.com/hop5-0", 1), {
+        status: 200,
+        mimeType: "image/png",
+        data: Buffer.from([5, 6]),
+      });
+      assert.strictEqual(requests.length, 6);
+
+      resetCalls();
+      assert.strictEqual(yield* read("https://example.com/loop-0", 1), null);
+      assert.strictEqual(requests.length, 6);
+
+      for (const blockedUrl of [
+        "https://example.com/no-location",
+        "https://example.com/empty-redirect",
+        "https://example.com/opaque-zero",
+        "https://example.com/response-to-data",
+        "https://example.com/aborted",
+      ]) {
+        resetCalls();
+        assert.strictEqual(yield* read(blockedUrl, 1), null);
+        assert.strictEqual(requests.length, 1);
+      }
+
       assert.deepEqual(yield* read("https://example.com/huge.mp4", 1), {
         status: 413,
         mimeType: "",
         data: new Uint8Array(),
       });
+      assert.strictEqual(hugeChunks, 257);
+      assert.strictEqual(hugeReq?.abort.mock.calls.length, 1);
     }),
   );
 });

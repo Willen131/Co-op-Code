@@ -198,8 +198,8 @@ function ActiveSshPasswordPrompt({
                   <span
                     className={
                       isExpired
-                        ? "shrink-0 text-xs font-medium text-destructive"
-                        : "shrink-0 text-xs text-muted-foreground"
+                        ? "shrink-0 text-xs font-medium text-destructive tabular-nums"
+                        : "shrink-0 text-xs text-text-muted tabular-nums"
                     }
                   >
                     {isExpired ? gt("Expired") : remainingLabel}
@@ -219,7 +219,7 @@ function ActiveSshPasswordPrompt({
             {visibleResponseError ? (
               <p className="text-sm text-destructive">{visibleResponseError}</p>
             ) : (
-              <p className="text-sm text-muted-foreground">
+              <p className="rounded-lg bg-tray px-3 py-2.5 text-xs leading-relaxed text-text-secondary">
                 <T>
                   SSH keys may replace a password, but your server can still require a verification
                   code.
@@ -232,7 +232,7 @@ function ActiveSshPasswordPrompt({
           <Button disabled={isResponding} type="button" variant="outline" onClick={cancelPrompt}>
             {isExpired ? gt("Dismiss") : gt("Cancel")}
           </Button>
-          <Button disabled={isResponding || isExpired} form={formId} type="submit">
+          <Button disabled={isResponding || isExpired} form={formId} type="submit" variant="cta">
             <T>Continue</T>
           </Button>
         </DialogFooter>

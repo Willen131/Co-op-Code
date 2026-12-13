@@ -25,12 +25,15 @@ export function HostedEmptyState() {
           <div className="mx-auto w-full max-w-(--chat-content-max-width) px-6 pt-8 pb-20">
             <EmptyHeader className="max-w-none">
               <EmptyTitle>
-                <h1 className="font-editorial text-3xl text-text-primary sm:text-4xl">
+                <h1 className="animate-surface-in text-2xl leading-tight sm:text-3xl font-semibold tracking-tight text-balance text-text-primary">
                   {localEnvironmentOff ? <T>This computer is off</T> : <T>No computer connected</T>}
                 </h1>
               </EmptyTitle>
               <EmptyDescription>
-                <span className="text-sm text-text-muted">
+                <span
+                  className="block animate-surface-in text-sm text-text-muted"
+                  style={{ animationDelay: "40ms" }}
+                >
                   <T>Your agents run on your computer. Start Co-op Code there first.</T>
                 </span>
               </EmptyDescription>

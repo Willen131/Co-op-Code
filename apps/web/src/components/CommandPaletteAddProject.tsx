@@ -139,10 +139,10 @@ export function NewProjectSummary(props: {
           <FolderGit2Icon className={ITEM_ICON_CLASS} />
         </CommandPaletteTitleIcon>
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate text-foreground text-sm">
+          <span className="truncate text-text-primary text-sm">
             {props.name.length > 0 ? props.name : gt("New project")}
           </span>
-          <span className="truncate text-muted-foreground/85 text-xs">
+          <span className="truncate text-text-muted text-xs">
             {props.name.length > 0
               ? environment === null
                 ? gt("Creates {path}", { path: props.pathPreview })
@@ -167,7 +167,7 @@ export function RemoteRepositorySummary(props: {
 }) {
   return (
     <div className="shrink-0 p-2 pb-0">
-      <div className="px-2 py-1.5 font-medium text-muted-foreground text-xs">
+      <div className="px-2 py-1.5 font-medium text-text-muted text-xs">
         <T>Repository</T>
       </div>
       <div className="flex min-h-8 items-center gap-2 rounded-sm px-2 py-1.5">
@@ -175,8 +175,8 @@ export function RemoteRepositorySummary(props: {
           {remoteProjectSourceIcon(props.source, ITEM_ICON_CLASS)}
         </CommandPaletteTitleIcon>
         <span className="flex min-w-0 flex-1 flex-col">
-          <span className="truncate text-foreground text-sm">{props.title}</span>
-          <span className="truncate text-muted-foreground/85 text-xs">{props.description}</span>
+          <span className="truncate text-text-primary text-sm">{props.title}</span>
+          <span className="truncate text-text-muted text-xs">{props.description}</span>
         </span>
       </div>
     </div>

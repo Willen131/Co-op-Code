@@ -94,6 +94,8 @@ function compactionSnapshot(
   item: CompactionItem,
   maxTokens: number | null,
   updatedAt: string,
+  autoCompactThreshold: number | null = null,
+  autoCompactThresholdSource: ThreadTokenUsageSnapshot["autoCompactThresholdSource"] | null = null,
 ): ContextWindowSnapshot | null {
   const usedTokens = asFiniteNumber(item.afterTokenCount);
   if (usedTokens === null || usedTokens < 0) return null;
@@ -118,7 +120,8 @@ function compactionSnapshot(
     toolUses: null,
     durationMs: null,
     compactsAutomatically: true,
-    autoCompactThreshold: null,
+    autoCompactThreshold,
+    autoCompactThresholdSource: autoCompactThreshold !== null ? autoCompactThresholdSource : null,
     cost: null,
     updatedAt,
   };
@@ -147,10 +150,19 @@ export function deriveLatestContextWindowSnapshot(
     // Usage reported before the compaction describes the context it just discarded; usage at
     // the same instant is the provider's own post-compaction report.
     if (usageUpdatedAt === null || Date.parse(compactedAt) > Date.parse(usageUpdatedAt)) {
+      const inheritedThreshold =
+        liveUsage?.autoCompactThreshold ??
+        asFiniteNumber(providerThread?.contextUsage?.autoCompactThreshold);
+      const inheritedSource =
+        liveUsage?.autoCompactThreshold != null
+          ? (liveUsage.autoCompactThresholdSource ?? null)
+          : (providerThread?.contextUsage?.autoCompactThresholdSource ?? null);
       return compactionSnapshot(
         latestCompletedCompaction,
         liveUsage?.maxTokens ?? asFiniteNumber(providerThread?.contextUsage?.maxTokens),
         compactedAt,
+        inheritedThreshold,
+        inheritedSource,
       );
     }
   }
@@ -183,6 +195,7 @@ export function deriveLatestContextWindowSnapshot(
       durationMs: null,
       compactsAutomatically: true,
       autoCompactThreshold: liveUsage.autoCompactThreshold ?? null,
+      autoCompactThresholdSource: liveUsage.autoCompactThresholdSource ?? null,
       cost: null,
       updatedAt: liveUsage.updatedAt,
     };
@@ -219,6 +232,7 @@ export function deriveLatestContextWindowSnapshot(
       compactsAutomatically: providerUsage.compactsAutomatically ?? null,
       cost: providerUsage.cost ?? null,
       autoCompactThreshold: providerUsage.autoCompactThreshold ?? null,
+      autoCompactThresholdSource: providerUsage.autoCompactThresholdSource ?? null,
       updatedAt: DateTime.formatIso(providerUsageUpdatedAt),
     };
   }
@@ -236,6 +250,85 @@ export function deriveLatestContextWindowSnapshot(
   }
 
   return null;
+}
+
+export interface PostCompactionPendingContext {
+  readonly status: "compacted_pending";
+  readonly maxTokens: number | null;
+  readonly beforeTokenCount: number | null;
+  readonly compactedAt: string;
+  readonly autoCompactThreshold: number | null;
+  readonly autoCompactThresholdSource:
+    | ThreadTokenUsageSnapshot["autoCompactThresholdSource"]
+    | null;
+  readonly compactsAutomatically: boolean | null;
+}
+
+export interface DerivePostCompactionPendingContextFallback {
+  readonly modelMaxContextTokens?: number | null | undefined;
+  readonly autoCompactThreshold?: number | null | undefined;
+  readonly autoCompactThresholdSource?:
+    | ThreadTokenUsageSnapshot["autoCompactThresholdSource"]
+    | null
+    | undefined;
+  readonly compactsAutomatically?: boolean | null | undefined;
+}
+
+function positiveTokenLimit(value: unknown): number | null {
+  const limit = asFiniteNumber(value);
+  return limit !== null && limit > 0 ? limit : null;
+}
+
+export function derivePostCompactionPendingContext(
+  entries: ReadonlyArray<{
+    readonly item: ThreadStructureTurnItem;
+  }>,
+  liveUsage?: OrchestrationV2ProviderTurnTokenUsage | null,
+  providerThread?: Pick<OrchestrationV2ProviderThread, "id" | "contextUsage" | "updatedAt"> | null,
+  fallback?: number | DerivePostCompactionPendingContextFallback | null,
+): PostCompactionPendingContext | null {
+  if (deriveLatestContextWindowSnapshot(entries, liveUsage, providerThread) !== null) return null;
+
+  const compaction = entries.findLast(
+    (entry): entry is { readonly item: CompactionItem } =>
+      entry.item.type === "compaction" &&
+      entry.item.status === "completed" &&
+      !isRetiredProviderThreadItem(entry.item, providerThread),
+  )?.item;
+  if (compaction === undefined) return null;
+
+  const compactedAt = DateTime.formatIso(compaction.completedAt ?? compaction.updatedAt);
+  const usageUpdatedAt =
+    liveUsage?.updatedAt ??
+    (providerThread?.contextUsage != null ? DateTime.formatIso(providerThread.updatedAt) : null);
+  if (usageUpdatedAt !== null && Date.parse(compactedAt) <= Date.parse(usageUpdatedAt)) return null;
+
+  const fallbackObj = typeof fallback === "number" ? { modelMaxContextTokens: fallback } : fallback;
+  const providerUsage = providerThread?.contextUsage;
+  const maxTokens =
+    positiveTokenLimit(liveUsage?.maxTokens) ??
+    positiveTokenLimit(providerUsage?.maxTokens) ??
+    positiveTokenLimit(fallbackObj?.modelMaxContextTokens);
+  const compactsAutomatically =
+    providerUsage?.compactsAutomatically ??
+    fallbackObj?.compactsAutomatically ??
+    (liveUsage != null ? true : null);
+  const thresholdUsage =
+    compactsAutomatically === false
+      ? null
+      : [liveUsage, providerUsage, fallbackObj].find(
+          (usage) => positiveTokenLimit(usage?.autoCompactThreshold) !== null,
+        );
+  const beforeTokenCount = asFiniteNumber(compaction.beforeTokenCount);
+  return {
+    status: "compacted_pending",
+    maxTokens,
+    beforeTokenCount: beforeTokenCount !== null && beforeTokenCount >= 0 ? beforeTokenCount : null,
+    compactedAt,
+    autoCompactThreshold: thresholdUsage?.autoCompactThreshold ?? null,
+    autoCompactThresholdSource: thresholdUsage?.autoCompactThresholdSource ?? null,
+    compactsAutomatically,
+  };
 }
 
 export function hasDismissedResumeCompaction(

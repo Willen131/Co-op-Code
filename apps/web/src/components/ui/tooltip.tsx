@@ -142,9 +142,9 @@ function TooltipPopup({
       <TooltipPositioner align={align} anchor={anchor} side={side} sideOffset={sideOffset}>
         <TooltipPrimitive.Popup
           className={cn(
-            "relative flex origin-(--transform-origin) text-foreground text-xs transition-[scale,opacity] data-ending-style:scale-98 data-starting-style:scale-98 data-ending-style:opacity-0 data-starting-style:opacity-0 data-instant:duration-0",
+            "relative flex origin-(--transform-origin) text-foreground text-xs transition-[scale,opacity] duration-120 ease-snappy motion-reduce:transition-none data-ending-style:scale-98 data-starting-style:scale-98 data-ending-style:opacity-0 data-starting-style:opacity-0 data-instant:duration-0",
             variant === "glass"
-              ? "rounded-2xl border border-border-strong bg-card shadow-modal"
+              ? "rounded-2xl border border-border-strong bg-popover shadow-modal"
               : variant === "code"
                 ? "rounded-lg border border-border-strong bg-subcard shadow-float-pill"
                 : "rounded-lg border border-border-strong bg-card shadow-float-pill",

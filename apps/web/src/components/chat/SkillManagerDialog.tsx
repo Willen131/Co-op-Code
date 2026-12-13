@@ -13,6 +13,7 @@ import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { Dialog, DialogDescription, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { SkillDetailPane, type SkillRowItem } from "./SkillDetailPane";
 import type { ThreadDetailsUsageInput } from "./ThreadDetailsUsage";
 
@@ -260,12 +261,9 @@ export function ContextSkillManager({
       <li
         key={skillKey(skill)}
         onClick={() => openDetail(skill)}
-        className="flex cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 transition-colors hover:bg-accent/60"
+        className="flex cursor-pointer items-center gap-3 rounded-xl px-3 py-2.5 transition-colors duration-120 hover:bg-sidebar-row-hover"
       >
-        <div
-          className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-border/60"
-          style={{ background: "#1e1d1b" }}
-        >
+        <div className="flex size-9 shrink-0 items-center justify-center rounded-lg border border-hairline bg-subcard">
           <FileTextIcon className="size-4 text-muted-foreground" />
         </div>
 
@@ -280,7 +278,9 @@ export function ContextSkillManager({
           className="flex shrink-0 items-center gap-2.5"
           onClick={(event) => event.stopPropagation()}
         >
-          {dateText ? <span className="text-xs text-muted-foreground/80">{dateText}</span> : null}
+          {dateText ? (
+            <span className="text-xs text-muted-foreground tabular-nums">{dateText}</span>
+          ) : null}
 
           {skill.manageable ? (
             <button
@@ -296,16 +296,16 @@ export function ContextSkillManager({
                     : gt("Disabled")
                   : gt("Controlled by the agent configuration")
               }
-              className="rounded-full p-0.5 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              style={{
-                width: 34,
-                height: 20,
-                background: skill.enabled ? "#4f8ff7" : "#4a4946",
-              }}
+              className={
+                skill.enabled
+                  ? "rounded-full bg-switch-on p-0.5 transition-colors duration-150 disabled:opacity-45 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  : "rounded-full bg-track-hover p-0.5 inset-ring inset-ring-hairline transition-colors duration-150 disabled:opacity-45 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+              }
+              style={{ width: 34, height: 20 }}
               onClick={() => void change(skill, skill.enabled ? "disable" : "enable")}
             >
               <span
-                className="block rounded-full bg-white transition-transform motion-reduce:transition-none"
+                className="block rounded-full bg-white shadow-float-pill transition-transform motion-reduce:transition-none"
                 style={{
                   width: 16,
                   height: 16,
@@ -314,7 +314,7 @@ export function ContextSkillManager({
               />
             </button>
           ) : (
-            <span className="px-1.5 text-xs text-muted-foreground/80">{gt("Read only")}</span>
+            <span className="px-1.5 text-xs text-muted-foreground">{gt("Read only")}</span>
           )}
 
           <Menu>
@@ -323,7 +323,7 @@ export function ContextSkillManager({
                 <button
                   type="button"
                   aria-label={gt("More actions for {name}", { name: skill.name })}
-                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+                  className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors duration-120 hover:bg-track-hover hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
                 />
               }
             >
@@ -364,7 +364,7 @@ export function ContextSkillManager({
       <section className="mb-3 last:mb-0">
         <h3 className="flex items-center gap-2 px-3 py-2 text-xs font-medium text-muted-foreground">
           <span>{enabled ? gt("Enabled") : gt("Disabled")}</span>
-          <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+          <span className="inline-flex min-w-5 items-center justify-center rounded-full bg-tray px-1.5 py-0.5 text-xs font-medium text-muted-foreground tabular-nums">
             {matching.length}
           </span>
         </h3>
@@ -420,35 +420,29 @@ export function ContextSkillManager({
                   type="search"
                   value={query}
                   onChange={(event) => setQuery(event.currentTarget.value)}
-                  className="min-w-0 flex-1 rounded-lg border border-border/70 px-3 py-1.5 text-sm text-foreground placeholder:text-muted-foreground/70 focus:border-foreground/25 focus:outline-none"
-                  style={{ background: "#1c1b19" }}
+                  className="h-8 min-w-0 flex-1 rounded-lg border border-hairline bg-subcard px-3 text-sm text-foreground placeholder:text-muted-foreground focus-visible:border-border-strong focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/40 focus-visible:outline-none"
                   placeholder={gt("Search skills")}
                   aria-label={gt("Search skills")}
                 />
-                <div
-                  className="flex shrink-0 items-center rounded-lg border border-border/70 p-0.5"
-                  style={{ background: "#1c1b19" }}
+                <ToggleGroup
+                  aria-label={gt("Skills")}
+                  className="shrink-0"
+                  value={[filter]}
+                  onValueChange={(next) => {
+                    const value = filterOptions.find((option) => option.id === next[0]);
+                    if (value) setFilter(value.id);
+                  }}
                 >
                   {filterOptions.map((option) => (
-                    <button
-                      key={option.id}
-                      type="button"
-                      aria-pressed={filter === option.id}
-                      onClick={() => setFilter(option.id)}
-                      className={
-                        filter === option.id
-                          ? "rounded-md bg-accent px-2.5 py-1 text-xs font-medium text-foreground"
-                          : "rounded-md px-2.5 py-1 text-xs text-muted-foreground transition-colors hover:text-foreground"
-                      }
-                    >
+                    <Toggle key={option.id} value={option.id}>
                       {option.label}
-                    </button>
+                    </Toggle>
                   ))}
-                </div>
+                </ToggleGroup>
               </div>
 
               {pendingDelete ? (
-                <div className="mt-2 flex items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs">
+                <div className="mt-2 flex items-center justify-between gap-3 rounded-xl bg-destructive/8 px-3 py-2 text-xs inset-ring inset-ring-destructive/24">
                   <span className="truncate text-foreground">
                     {gt("Move {name} to trash?", { name: pendingDelete.name })}
                   </span>
@@ -456,7 +450,7 @@ export function ContextSkillManager({
                     <button
                       type="button"
                       onClick={() => setPendingDelete(null)}
-                      className="rounded-md px-2 py-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                      className="rounded-full px-2.5 py-1 text-muted-foreground transition-colors duration-120 hover:bg-track-hover hover:text-foreground"
                     >
                       {gt("Cancel")}
                     </button>
@@ -468,7 +462,7 @@ export function ContextSkillManager({
                         setPendingDelete(null);
                         void change(target, "trash");
                       }}
-                      className="rounded-md bg-destructive/80 px-2.5 py-1 font-medium text-white hover:bg-destructive disabled:opacity-50"
+                      className="rounded-full bg-destructive px-3 py-1 font-medium text-white transition-colors duration-120 hover:bg-destructive/90 disabled:opacity-45"
                     >
                       {gt("Delete")}
                     </button>
@@ -496,7 +490,7 @@ export function ContextSkillManager({
               {shown.length ? renderGroup(true) : null}
               {shown.length ? renderGroup(false) : null}
               {!shown.length ? (
-                <p className="px-3 py-6 text-center text-sm text-muted-foreground">
+                <p className="rounded-xl bg-tray px-3 py-6 text-center text-sm text-muted-foreground">
                   {rows === null
                     ? gt("Loading skills…")
                     : term || filter !== "all"

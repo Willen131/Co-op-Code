@@ -1,4 +1,5 @@
 import { ProviderDriverKind, type CodexSettings } from "@coop-code/contracts";
+import * as Option from "effect/Option";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
@@ -6,6 +7,7 @@ import * as Schema from "effect/Schema";
 import * as PlatformError from "effect/PlatformError";
 
 import { expandHomePath } from "@coop-code/provider-core/server/pathExpansion";
+import { tokenizeCliArgs } from "@coop-code/shared/cliArgs";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import {
   createShadowLink,
@@ -420,6 +422,100 @@ const ensureShadowAuthIsPrivate = Effect.fn("CodexHomeLayout.ensureShadowAuthIsP
   },
 );
 
+const isolatedSettings = new Set([
+  "openai_base_url",
+  "model_provider",
+  "model_catalog_json",
+  "model_context_window",
+  "experimental_realtime_webrtc_call_base_url",
+]);
+
+function sanitizeConfig(source: string) {
+  // Keep complete logical statements together, including multi-line strings and nested arrays.
+  const tokens =
+    /"""(?:\\[\s\S]|"(?!"")|[^"\\])*?"""|"([^"\\\n]|\\.)*"|'''[\s\S]*?'''|'[^'\n]*'|#[^\n]*|[[\]{}\n]/gu;
+  let depth = 0;
+  let start = 0;
+  let topLevel = true;
+  let stripTable = false;
+  const kept: string[] = [];
+  function statement(end: number) {
+    const raw = source.slice(start, end);
+    start = end;
+    const line = raw.trimStart();
+    if (line.startsWith("[")) {
+      topLevel = false;
+      stripTable =
+        /^\[\[?\s*(?:"hooks"|'hooks'|hooks)\s*\.\s*(?:"Interrupt"|'Interrupt'|Interrupt|"state"|'state'|state)\s*[\].]/u.test(
+          line,
+        );
+    }
+    const key = topLevel && /^(?:"([^"]+)"|'([^']+)'|([\w-]+))\s*=/u.exec(line);
+    if (!stripTable && !(key && isolatedSettings.has(key[1] ?? key[2] ?? key[3]!))) kept.push(raw);
+  }
+  for (const token of source.matchAll(tokens)) {
+    if (token[0] === "[" || token[0] === "{") depth++;
+    else if (token[0] === "]" || token[0] === "}") depth--;
+    else if (token[0] === "\n" && depth === 0) statement(token.index + 1);
+  }
+  statement(source.length);
+  return kept.join("");
+}
+
+const configStamps = new Map<string, { source: string; mtimeMs: number; size: bigint }>();
+const syncConfig = Effect.fn("CodexHomeLayout.syncConfig")(function* (
+  sharedHomePath: string,
+  effectiveHomePath: string,
+  hasSource: boolean,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const entryName = "config.toml";
+  const source = path.join(sharedHomePath, entryName);
+  const linkPath = path.join(effectiveHomePath, entryName);
+  const state = yield* readLinkState({
+    fileSystem: fs,
+    sharedHomePath,
+    effectiveHomePath,
+    entryName,
+    linkPath,
+  });
+  yield* Effect.gen(function* () {
+    if (!hasSource) {
+      if (state._tag !== "Missing") yield* fs.remove(linkPath);
+      configStamps.delete(linkPath);
+      return;
+    }
+    const info = yield* fs.stat(source);
+    const mtimeMs = Option.getOrUndefined(info.mtime)?.getTime();
+    const stamp = configStamps.get(linkPath);
+    if (
+      state._tag === "NotSymlink" &&
+      stamp?.source === source &&
+      stamp.mtimeMs === mtimeMs &&
+      stamp.size === info.size
+    )
+      return;
+    const contents = sanitizeConfig(yield* fs.readFileString(source));
+    const tmp = yield* fs.makeTempFileScoped({ directory: effectiveHomePath });
+    yield* fs.writeFileString(tmp, contents);
+    yield* fs.rename(tmp, linkPath);
+    if (mtimeMs !== undefined) configStamps.set(linkPath, { source, mtimeMs, size: info.size });
+  }).pipe(
+    Effect.scoped,
+    Effect.mapError(
+      (cause) =>
+        new CodexShadowHomeFileSystemError({
+          sharedHomePath,
+          effectiveHomePath,
+          path: linkPath,
+          operation: "copyFile",
+          cause,
+        }),
+    ),
+  );
+});
+
 export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome")(function* (
   layout: CodexHomeLayout,
 ) {
@@ -476,6 +572,7 @@ export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome"
   const entries = new Set<string>(KNOWN_SHARED_DIRECTORIES);
   for (const entryName of sharedEntryNames) {
     if (
+      entryName !== "config.toml" &&
       !PRIVATE_ENTRY_NAMES.has(entryName) &&
       !SHADOW_LOCAL_ENTRY_NAMES.has(entryName) &&
       !isShadowUnlinkableEntry(entryName)
@@ -484,6 +581,30 @@ export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome"
     }
   }
 
+  const canonical = yield* Effect.forEach([layout.sharedHomePath, effectiveHomePath], (dir) =>
+    fileSystem.realPath(dir),
+  ).pipe(
+    Effect.mapError(
+      (cause) =>
+        new CodexShadowHomeFileSystemError({
+          sharedHomePath: layout.sharedHomePath,
+          effectiveHomePath,
+          path: effectiveHomePath,
+          operation: "stat",
+          cause,
+        }),
+    ),
+  );
+  if (path.relative(canonical[0]!, canonical[1]!) === "")
+    return yield* new CodexShadowHomePathConflictError({
+      sharedHomePath: layout.sharedHomePath,
+      effectiveHomePath,
+    });
+  yield* syncConfig(
+    layout.sharedHomePath,
+    effectiveHomePath,
+    sharedEntryNames.includes("config.toml"),
+  );
   yield* healShadowLocalEntries({
     sharedHomePath: layout.sharedHomePath,
     shadowHomePath: effectiveHomePath,
@@ -502,7 +623,7 @@ export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome"
       entryName,
       linkPath,
     });
-    const isPrivate = PRIVATE_ENTRY_NAMES.has(entryName);
+    const isPrivate = entryName === "config.toml" || PRIVATE_ENTRY_NAMES.has(entryName);
     if (state._tag === "NotSymlink" && !isPrivate) {
       if (entries.has(entryName)) continue;
       // The shared source is gone, so the mirror is stale.
@@ -572,4 +693,74 @@ export function codexContinuationIdentity(layout: CodexHomeLayout) {
     driverKind: ProviderDriverKind.make("codex"),
     continuationKey: layout.continuationKey,
   };
+}
+
+function parsePositiveTomlIntegerLiteral(rawValue: string): number | undefined {
+  const withoutComment = rawValue.replace(/\s*#.*$/u, "").trim();
+  if (!/^\d(?:_?\d)*$/u.test(withoutComment)) return undefined;
+  const parsed = Number(withoutComment.replaceAll("_", ""));
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export function parseCodexAutoCompactTokenLimitFromToml(source: string): number | undefined {
+  const tokens =
+    /"""(?:\\[\s\S]|"(?!"")|[^"\\])*?"""|"([^"\\\n]|\\.)*"|'''[\s\S]*?'''|'[^'\n]*'|#[^\n]*|[[\]{}\n]/gu;
+  let depth = 0;
+  let start = 0;
+  let topLevel = true;
+  let resolved: number | undefined;
+  function inspectStatement(end: number) {
+    const raw = source.slice(start, end);
+    start = end;
+    const line = raw.trimStart();
+    if (line.startsWith("[")) {
+      topLevel = false;
+      return;
+    }
+    if (!topLevel) return;
+    const match =
+      /^(?:"model_auto_compact_token_limit"|'model_auto_compact_token_limit'|model_auto_compact_token_limit)\s*=\s*(.+)$/u.exec(
+        line.trim(),
+      );
+    if (!match?.[1]) return;
+    const parsed = parsePositiveTomlIntegerLiteral(match[1]);
+    if (parsed !== undefined) resolved = parsed;
+  }
+  for (const token of source.matchAll(tokens)) {
+    if (token[0] === "[" || token[0] === "{") depth++;
+    else if (token[0] === "]" || token[0] === "}") depth--;
+    else if (token[0] === "\n" && depth === 0) inspectStatement(token.index + 1);
+  }
+  inspectStatement(source.length);
+  return resolved;
+}
+
+export function parseCodexAutoCompactTokenLimitFromLaunchArgs(
+  launchArgs: string,
+): number | undefined {
+  const tokens = tokenizeCliArgs(launchArgs);
+  let resolved: number | undefined;
+  const parseOverride = (assignment: string) => {
+    const match = /^model_auto_compact_token_limit\s*=\s*(.+)$/u.exec(assignment.trim());
+    if (!match?.[1]) return;
+    const unquoted = match[1].trim().replace(/^["']|["']$/gu, "");
+    const parsed = parsePositiveTomlIntegerLiteral(unquoted);
+    if (parsed !== undefined) resolved = parsed;
+  };
+  for (let index = 0; index < tokens.length; index++) {
+    const token = tokens[index];
+    if (token === undefined) continue;
+    if (token === "-c" || token === "--config") {
+      const next = tokens[index + 1];
+      if (next !== undefined) {
+        parseOverride(next);
+        index++;
+      }
+    } else if (token.startsWith("-c=")) {
+      parseOverride(token.slice(3));
+    } else if (token.startsWith("--config=")) {
+      parseOverride(token.slice(9));
+    }
+  }
+  return resolved;
 }

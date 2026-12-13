@@ -37,6 +37,7 @@ function truncateDetail(
 ): string | undefined {
   if (
     value === undefined ||
+    value.length * 3 <= maxBytes ||
     (value.length <= maxBytes && Buffer.byteLength(value, "utf8") <= maxBytes)
   ) {
     return value;
@@ -67,6 +68,17 @@ export function boundFileChangeForStorage(item: OrchestrationV2TurnItem): Orches
 }
 
 function summarizeDynamicValue(value: unknown): unknown {
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    typeof value === "number"
+  ) {
+    return value;
+  }
+  if (typeof value === "string" && value.length * 6 + 2 <= MAX_DYNAMIC_VALUE_BYTES) {
+    return value;
+  }
   let serialized: string;
   try {
     if (typeof value === "string" && value.length > MAX_DYNAMIC_VALUE_BYTES) {
@@ -180,13 +192,14 @@ export function projectTurnItemForWire(item: OrchestrationV2TurnItem): Orchestra
         ? { ...projected, diffStr: truncateDetail(diffStr) }
         : projected;
     }
-    case "subagent":
-      return {
-        ...item,
-        prompt: truncateDetail(item.prompt) ?? "",
-        progress: truncateDetail(item.progress),
-        result: item.result === null ? null : (truncateDetail(item.result) ?? null),
-      };
+    case "subagent": {
+      const prompt = truncateDetail(item.prompt) ?? "";
+      const progress = truncateDetail(item.progress);
+      const result = item.result === null ? null : (truncateDetail(item.result) ?? null);
+      return prompt === item.prompt && progress === item.progress && result === item.result
+        ? item
+        : { ...item, prompt, progress, result };
+    }
     case "dynamic_tool": {
       const { output: rawOutput, ...projected } = item;
       const output = compactDynamicToolOutput(rawOutput);
@@ -304,24 +317,59 @@ export function projectContextHandoffForWire(
 export function projectThreadProjectionForWire(
   projection: OrchestrationV2ThreadProjection,
 ): OrchestrationV2ThreadProjection {
-  const projectedById = new Map<string, OrchestrationV2TurnItem>();
-  const project = (item: OrchestrationV2TurnItem) => {
-    const key = `${item.threadId}:${item.id}`;
-    const existing = projectedById.get(key);
-    if (existing !== undefined) return existing;
-    const projected = projectTurnItemForWire(item);
-    projectedById.set(key, projected);
-    return projected;
-  };
+  const sourceTurnItems = projection.turnItems;
+  const turnItems = sourceTurnItems.map(projectTurnItemForWire);
+  const sourceVisible = projection.visibleTurnItems;
+  const visibleTurnItems = new Array<OrchestrationV2ThreadProjection["visibleTurnItems"][number]>(
+    sourceVisible.length,
+  );
+  let projectedByRef: Map<OrchestrationV2TurnItem, OrchestrationV2TurnItem> | null = null;
+  let projectedById: Map<string, OrchestrationV2TurnItem> | null = null;
+
+  for (let i = 0; i < sourceVisible.length; i += 1) {
+    const row = sourceVisible[i]!;
+    const item = row.item;
+    let projectedItem: OrchestrationV2TurnItem;
+    if (i < sourceTurnItems.length && item === sourceTurnItems[i]) {
+      projectedItem = turnItems[i]!;
+    } else {
+      if (projectedByRef === null) {
+        projectedByRef = new Map<OrchestrationV2TurnItem, OrchestrationV2TurnItem>();
+        for (let j = 0; j < sourceTurnItems.length; j += 1) {
+          projectedByRef.set(sourceTurnItems[j]!, turnItems[j]!);
+        }
+      }
+      const byRef = projectedByRef.get(item);
+      if (byRef !== undefined) {
+        projectedItem = byRef;
+      } else {
+        if (projectedById === null) {
+          projectedById = new Map<string, OrchestrationV2TurnItem>();
+          for (let j = 0; j < sourceTurnItems.length; j += 1) {
+            const source = sourceTurnItems[j]!;
+            const key = `${source.threadId}:${source.id}`;
+            if (!projectedById.has(key)) projectedById.set(key, turnItems[j]!);
+          }
+        }
+        const key = `${item.threadId}:${item.id}`;
+        const existing = projectedById.get(key);
+        if (existing !== undefined) {
+          projectedItem = existing;
+        } else {
+          projectedItem = projectTurnItemForWire(item);
+          projectedById.set(key, projectedItem);
+        }
+      }
+    }
+    visibleTurnItems[i] = projectedItem === item ? row : { ...row, item: projectedItem };
+  }
+
   return {
     ...projection,
     checkpoints: projection.checkpoints.map(capCheckpointFiles),
     contextHandoffs: projection.contextHandoffs.map(projectContextHandoffForWire),
-    turnItems: projection.turnItems.map(project),
-    visibleTurnItems: projection.visibleTurnItems.map((row) => ({
-      ...row,
-      item: project(row.item),
-    })),
+    turnItems,
+    visibleTurnItems,
   };
 }
 

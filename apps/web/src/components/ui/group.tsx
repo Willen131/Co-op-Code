@@ -24,16 +24,27 @@ const groupVariants = cva(
 function Group({
   className,
   orientation,
+  variant = "default",
   children,
   ...props
 }: {
   className?: string;
   orientation?: VariantProps<typeof groupVariants>["orientation"];
+  /** `recessed` is a tray panel for nested setting rows, not an attached control group. */
+  variant?: "default" | "recessed";
   children: React.ReactNode;
 } & React.ComponentProps<"div">) {
   return (
     <div
-      className={cn(groupVariants({ orientation }), className)}
+      className={cn(
+        variant === "recessed"
+          ? cn(
+              "flex w-full gap-3 rounded-xl border border-transparent bg-tray p-4",
+              orientation === "horizontal" ? "flex-row items-center" : "flex-col",
+            )
+          : groupVariants({ orientation }),
+        className,
+      )}
       data-orientation={orientation}
       data-slot="group"
       role="group"

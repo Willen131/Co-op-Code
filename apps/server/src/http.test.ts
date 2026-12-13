@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Junction fixtures test symlink containment.
+import * as NodeFSP from "node:fs/promises";
 import { expect, it } from "@effect/vitest";
 import { describe, vi } from "vite-plus/test";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -639,6 +641,51 @@ it.layer(
       yield* Fiber.interrupt(cancelled);
       yield* Queue.take(closed);
       expect(active.size).toBe(0);
+    }),
+  );
+
+  it.effect("rejects symlinks and junctions escaping staticDir with 404", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const staticDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-static-escape-" });
+      const outsideDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-static-outside-" });
+      const outsideSecret = path.join(outsideDir, "secret.txt");
+      const outsideIndex = path.join(outsideDir, "index.html");
+      yield* fs.writeFileString(path.join(staticDir, "index.html"), "<html>app</html>");
+      yield* fs.writeFileString(outsideSecret, "TOP_SECRET_OUTSIDE_FILE");
+      yield* fs.writeFileString(outsideIndex, "<html>OUTSIDE_INDEX</html>");
+      yield* Effect.promise(() =>
+        NodeFSP.symlink(outsideDir, path.join(staticDir, "linked"), "junction"),
+      );
+      const fileSymlinkCreated = yield* Effect.promise(async () => {
+        try {
+          await NodeFSP.symlink(outsideSecret, path.join(staticDir, "escape.txt"));
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "EPERM") return false;
+          throw error;
+        }
+      });
+
+      const request = yield* makeStaticRequest(staticDir);
+      const linkedFileRes = yield* request("/linked/secret.txt");
+      expect(linkedFileRes.status).toBe(404);
+      expect(yield* linkedFileRes.text).not.toContain("TOP_SECRET_OUTSIDE_FILE");
+
+      const linkedDirRes = yield* request("/linked");
+      expect(linkedDirRes.status).toBe(404);
+      expect(yield* linkedDirRes.text).not.toContain("OUTSIDE_INDEX");
+
+      if (fileSymlinkCreated) {
+        const symlinkRes = yield* request("/escape.txt");
+        expect(symlinkRes.status).toBe(404);
+        expect(yield* symlinkRes.text).not.toContain("TOP_SECRET_OUTSIDE_FILE");
+      }
+
+      const normalRes = yield* request("/");
+      expect(normalRes.status).toBe(200);
+      expect(yield* normalRes.text).toBe("<html>app</html>");
     }),
   );
 });

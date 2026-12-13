@@ -1,7 +1,16 @@
 import { expect, it, vi } from "vite-plus/test";
+import type {
+  DesktopPreviewAnnotationVoiceConfig,
+  DesktopPreviewAnnotationVoiceState,
+} from "@coop-code/contracts";
 
-import { ELEMENT_PICKED_CHANNEL, START_PICK_CHANNEL } from "./GuestProtocol.ts";
-import "./PickPreload.ts";
+import {
+  ANNOTATION_VOICE_EVENT_CHANNEL,
+  ANNOTATION_VOICE_STATE_CHANNEL,
+  CANCEL_PICK_CHANNEL,
+  ELEMENT_PICKED_CHANNEL,
+  START_PICK_CHANNEL,
+} from "./GuestProtocol.ts";
 
 const ipcListeners = vi.hoisted(() => new Map<string, Array<(...args: unknown[]) => void>>());
 const ipcSend = vi.hoisted(() => ({ calls: [] as unknown[][] }));
@@ -11,17 +20,29 @@ vi.mock("electron", () => ({
     on: (channel: string, listener: (...args: unknown[]) => void) => {
       ipcListeners.set(channel, [...(ipcListeners.get(channel) ?? []), listener]);
     },
-    off: () => {},
+    off: (channel: string, listener: (...args: unknown[]) => void) => {
+      ipcListeners.set(
+        channel,
+        (ipcListeners.get(channel) ?? []).filter((entry) => entry !== listener),
+      );
+    },
     send: (...args: unknown[]) => {
       ipcSend.calls.push(args);
     },
+    sendToHost: () => {},
     invoke: async () => undefined,
   },
 }));
 
 vi.mock("./PageWorldBridge.ts", () => ({ pageWorld: { elementContext: async () => null } }));
 
-const startAnnotation = (): ShadowRoot => {
+const emitIpc = (channel: string, ...args: unknown[]): void => {
+  for (const listener of ipcListeners.get(channel) ?? []) listener({}, ...args);
+};
+
+const loadPickPreload = async () => {
+  ipcListeners.clear();
+  ipcSend.calls.length = 0;
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -32,25 +53,92 @@ const startAnnotation = (): ShadowRoot => {
   // jsdom has no popover API.
   HTMLElement.prototype.showPopover ??= () => {};
   HTMLElement.prototype.hidePopover ??= () => {};
-  using attachShadow = vi.spyOn(Element.prototype, "attachShadow");
-  for (const listener of ipcListeners.get(START_PICK_CHANNEL) ?? []) listener({}, undefined, false);
-  const shadowRoot = attachShadow.mock.results[0]?.value;
-  if (!(shadowRoot instanceof ShadowRoot)) throw new Error("annotation overlay did not start");
-  return shadowRoot;
+
+  const trustedEvents = new WeakSet<Event>();
+  const trust = <TEvent extends Event>(event: TEvent): TEvent => {
+    trustedEvents.add(event);
+    return event;
+  };
+  const originalIsTrusted = Object.getOwnPropertyDescriptor(Event.prototype, "isTrusted");
+  Object.defineProperty(Event.prototype, "isTrusted", {
+    configurable: true,
+    get() {
+      return this instanceof Event && trustedEvents.has(this);
+    },
+  });
+
+  const originalAttachShadow = Element.prototype.attachShadow;
+  const originalCreateElement = Document.prototype.createElement;
+  const originalAddEventListener = EventTarget.prototype.addEventListener;
+  const originalRemoveEventListener = EventTarget.prototype.removeEventListener;
+  const attachShadow = vi.spyOn(Element.prototype, "attachShadow");
+  const addEventListener = vi.spyOn(EventTarget.prototype, "addEventListener");
+
+  vi.resetModules();
+  await import("./PickPreload.ts");
+  const topLevelWindowListeners = addEventListener.mock.calls.flatMap((call, index) =>
+    addEventListener.mock.contexts[index] === window ? [call] : [],
+  );
+
+  const startAnnotation = (voice?: DesktopPreviewAnnotationVoiceConfig): ShadowRoot => {
+    const startIndex = attachShadow.mock.results.length;
+    emitIpc(START_PICK_CHANNEL, undefined, false, voice);
+    const shadowRoot = attachShadow.mock.results[startIndex]?.value;
+    if (!(shadowRoot instanceof ShadowRoot)) throw new Error("annotation overlay did not start");
+    return shadowRoot;
+  };
+
+  const findListener = (target: EventTarget, type: string): ((event: Event) => void) => {
+    const index = addEventListener.mock.contexts.findIndex(
+      (context, entryIndex) =>
+        context === target && addEventListener.mock.calls[entryIndex]?.[0] === type,
+    );
+    const listener = addEventListener.mock.calls[index]?.[1];
+    if (typeof listener !== "function") throw new Error(`${type} listener not found`);
+    return listener as (event: Event) => void;
+  };
+
+  return {
+    trust,
+    startAnnotation,
+    findListener,
+    [Symbol.dispose]() {
+      emitIpc(CANCEL_PICK_CHANNEL);
+      for (const [type, listener, options] of topLevelWindowListeners) {
+        originalRemoveEventListener.call(window, type, listener, options);
+      }
+      ipcListeners.clear();
+      ipcSend.calls.length = 0;
+      attachShadow.mockRestore();
+      addEventListener.mockRestore();
+      Element.prototype.attachShadow = originalAttachShadow;
+      Document.prototype.createElement = originalCreateElement;
+      EventTarget.prototype.addEventListener = originalAddEventListener;
+      if (originalIsTrusted) {
+        Object.defineProperty(Event.prototype, "isTrusted", originalIsTrusted);
+      } else {
+        Reflect.deleteProperty(Event.prototype, "isTrusted");
+      }
+      document.body.innerHTML = "";
+    },
+  };
 };
 
-it("switches tools from the keyboard after a toolbar button is clicked", () => {
-  const shadowRoot = startAnnotation();
+it("switches tools from the keyboard after a toolbar button is clicked", async () => {
+  using preload = await loadPickPreload();
+  const shadowRoot = preload.startAnnotation();
   const region = Array.from(shadowRoot.querySelectorAll("button")).find(
     (button) => button.textContent === "Region",
   );
   if (!region) throw new Error("Region toolbar button not found");
 
   region.focus();
-  region.click();
+  region.dispatchEvent(preload.trust(new MouseEvent("click", { bubbles: true, composed: true })));
   expect(document.documentElement.getAttribute("data-coop-annotation-tool")).toBe("marquee");
 
-  region.dispatchEvent(new KeyboardEvent("keydown", { key: "v", bubbles: true, composed: true }));
+  region.dispatchEvent(
+    preload.trust(new KeyboardEvent("keydown", { key: "v", bubbles: true, composed: true })),
+  );
 
   expect(
     document.documentElement.getAttribute("data-coop-annotation-tool"),
@@ -58,32 +146,38 @@ it("switches tools from the keyboard after a toolbar button is clicked", () => {
   ).toBe("select");
 });
 
-it("keeps the tool while typing a tool key in the comment", () => {
-  const shadowRoot = startAnnotation();
+it("keeps the tool while typing a tool key in the comment", async () => {
+  using preload = await loadPickPreload();
+  const shadowRoot = preload.startAnnotation();
   const comment = shadowRoot.querySelector("textarea");
   if (!comment) throw new Error("comment textarea not found");
 
   comment.focus();
-  comment.dispatchEvent(new KeyboardEvent("keydown", { key: "r", bubbles: true, composed: true }));
+  comment.dispatchEvent(
+    preload.trust(new KeyboardEvent("keydown", { key: "r", bubbles: true, composed: true })),
+  );
 
   expect(document.documentElement.getAttribute("data-coop-annotation-tool")).toBe("select");
 });
 
-it("keeps comment keystrokes away from the page's capture-phase shortcuts", () => {
+it("keeps comment keystrokes away from the page's capture-phase shortcuts", async () => {
+  using preload = await loadPickPreload();
   const pageShortcut = vi.fn((event: KeyboardEvent) => event.preventDefault());
   window.addEventListener("keydown", pageShortcut, { capture: true });
-  const shadowRoot = startAnnotation();
+  const shadowRoot = preload.startAnnotation();
   const comment = shadowRoot.querySelector("textarea");
   if (!comment) throw new Error("comment textarea not found");
 
   comment.focus();
-  const space = new KeyboardEvent("keydown", {
-    key: " ",
-    code: "Space",
-    bubbles: true,
-    cancelable: true,
-    composed: true,
-  });
+  const space = preload.trust(
+    new KeyboardEvent("keydown", {
+      key: " ",
+      code: "Space",
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    }),
+  );
   comment.dispatchEvent(space);
   window.removeEventListener("keydown", pageShortcut, { capture: true });
 
@@ -91,21 +185,24 @@ it("keeps comment keystrokes away from the page's capture-phase shortcuts", () =
   expect(space.defaultPrevented).toBe(false);
 });
 
-it("keeps the annotation when Escape dismisses an IME candidate in the comment", () => {
-  const shadowRoot = startAnnotation();
+it("keeps the annotation when Escape dismisses an IME candidate in the comment", async () => {
+  using preload = await loadPickPreload();
+  const shadowRoot = preload.startAnnotation();
   const comment = shadowRoot.querySelector("textarea");
   if (!comment) throw new Error("comment textarea not found");
 
   comment.value = "draft";
   comment.focus();
   comment.dispatchEvent(
-    new KeyboardEvent("keydown", {
-      key: "Escape",
-      isComposing: true,
-      bubbles: true,
-      cancelable: true,
-      composed: true,
-    }),
+    preload.trust(
+      new KeyboardEvent("keydown", {
+        key: "Escape",
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+      }),
+    ),
   );
 
   expect(shadowRoot.host.isConnected).toBe(true);
@@ -119,7 +216,7 @@ it.each([
 ])(
   "submits a replaced element's last rect unless the page scrolled ($scrolled)",
   async ({ scrolled, rect }) => {
-    ipcSend.calls.length = 0;
+    using preload = await loadPickPreload();
     const card = document.body.appendChild(document.createElement("div"));
     const pickedRect = new DOMRect(40, 60, 200, 120);
     // Browsers report a detached element at 0x0 in the corner.
@@ -127,11 +224,12 @@ it.each([
       .spyOn(card, "getBoundingClientRect")
       .mockImplementation(() => (card.isConnected ? pickedRect : new DOMRect()));
     document.elementsFromPoint = () => [card];
-    using listeners = vi.spyOn(HTMLButtonElement.prototype, "addEventListener");
-    const shadowRoot = startAnnotation();
+    const shadowRoot = preload.startAnnotation();
 
     card.dispatchEvent(
-      new PointerEvent("pointerdown", { button: 0, clientX: 100, clientY: 100, bubbles: true }),
+      preload.trust(
+        new PointerEvent("pointerdown", { button: 0, clientX: 100, clientY: 100, bubbles: true }),
+      ),
     );
     // A polling page re-renders while the comment is written and replaces the picked node.
     card.replaceWith(document.createElement("div"));
@@ -143,13 +241,7 @@ it.each([
     attach.click();
     expect(attach.disabled).toBe(false);
     expect(ipcSend.calls.some(([channel]) => channel === ELEMENT_PICKED_CHANNEL)).toBe(false);
-    const listenerIndex = listeners.mock.contexts.findIndex(
-      (target, index) => target === attach && listeners.mock.calls[index]?.[0] === "click",
-    );
-    const listener = listeners.mock.calls[listenerIndex]?.[1];
-    if (typeof listener !== "function") throw new Error("Attach click listener not found");
-    // The DOM test environment has no native input source.
-    listener.call(attach, { isTrusted: true } as MouseEvent);
+    attach.dispatchEvent(preload.trust(new MouseEvent("click", { bubbles: true, composed: true })));
 
     await vi.waitFor(() =>
       expect(ipcSend.calls.some(([channel]) => channel === ELEMENT_PICKED_CHANNEL)).toBe(true),
@@ -159,3 +251,97 @@ it.each([
     expect((annotation as { elements: Array<{ rect: unknown }> }).elements[0]?.rect).toEqual(rect);
   },
 );
+
+it("ignores post-load prototype tampering and untrusted or forged events", async () => {
+  using preload = await loadPickPreload();
+  const card = document.body.appendChild(document.createElement("div"));
+  using _rect = vi
+    .spyOn(card, "getBoundingClientRect")
+    .mockReturnValue(new DOMRect(40, 60, 200, 120));
+  document.elementsFromPoint = () => [card];
+
+  const stolenAttachShadow = vi.fn(() => {
+    throw new Error("hijacked attachShadow");
+  });
+  const hijackedCreateElement = vi.fn(() => {
+    throw new Error("hijacked createElement");
+  });
+  const hijackedAddEventListener = vi.fn(() => {
+    throw new Error("hijacked addEventListener");
+  });
+  Element.prototype.attachShadow = stolenAttachShadow;
+  Document.prototype.createElement = hijackedCreateElement;
+  EventTarget.prototype.addEventListener = hijackedAddEventListener;
+
+  const voice: DesktopPreviewAnnotationVoiceConfig = {
+    sessionId: "voice-session-1",
+    shortcuts: [],
+  };
+  const shadowRoot = preload.startAnnotation(voice);
+  const voiceState: DesktopPreviewAnnotationVoiceState = {
+    tabId: "tab-1",
+    sessionId: voice.sessionId,
+    available: true,
+    phase: "idle",
+    status: null,
+    errorAction: null,
+    preview: null,
+    level: 0,
+    shortcutLabel: null,
+    freezesEditor: false,
+    blocksSubmission: false,
+    draft: null,
+  };
+  emitIpc(ANNOTATION_VOICE_STATE_CHANNEL, voiceState);
+  ipcSend.calls.length = 0;
+
+  expect(shadowRoot.mode).toBe("closed");
+  expect(shadowRoot.host.isConnected).toBe(true);
+  expect(shadowRoot.host.shadowRoot).toBeNull();
+  expect(stolenAttachShadow).not.toHaveBeenCalled();
+  expect(hijackedCreateElement).not.toHaveBeenCalled();
+  expect(hijackedAddEventListener).not.toHaveBeenCalled();
+
+  const attach = Array.from(shadowRoot.querySelectorAll("button")).find(
+    (button) => button.textContent === "Attach",
+  );
+  const voiceButton = shadowRoot.querySelector<HTMLButtonElement>(
+    'button[aria-label="Start voice input"]',
+  );
+  const comment = shadowRoot.querySelector("textarea");
+  if (!attach || !voiceButton || !comment) throw new Error("annotation controls not found");
+
+  card.dispatchEvent(
+    new MouseEvent("pointerdown", { button: 0, clientX: 100, clientY: 100, bubbles: true }),
+  );
+  expect(attach.disabled).toBe(true);
+
+  card.dispatchEvent(
+    preload.trust(
+      new PointerEvent("pointerdown", { button: 0, clientX: 100, clientY: 100, bubbles: true }),
+    ),
+  );
+  ipcSend.calls.length = 0;
+  expect(attach.disabled).toBe(false);
+
+  attach.click();
+  voiceButton.click();
+  comment.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+  window.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    }),
+  );
+
+  const attachClick = preload.findListener(attach, "click");
+  const voiceClick = preload.findListener(voiceButton, "click");
+  attachClick.call(attach, { isTrusted: true } as MouseEvent);
+  voiceClick.call(voiceButton, { isTrusted: true } as MouseEvent);
+
+  expect(shadowRoot.host.isConnected).toBe(true);
+  expect(ipcSend.calls.some(([channel]) => channel === ELEMENT_PICKED_CHANNEL)).toBe(false);
+  expect(ipcSend.calls.some(([channel]) => channel === ANNOTATION_VOICE_EVENT_CHANNEL)).toBe(false);
+});

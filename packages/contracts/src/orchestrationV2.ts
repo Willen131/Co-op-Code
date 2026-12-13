@@ -88,6 +88,7 @@ import {
 import { ProviderDriverKind, ProviderInstanceId } from "./providerInstance.ts";
 import { OrchestrationProjectShell } from "./orchestrationProject.ts";
 import {
+  AutoCompactThresholdSource,
   TurnTokenUsage,
   ToolActivitySurface,
   ToolActivityIcon,
@@ -235,6 +236,9 @@ export const OrchestrationV2ContextTransferResolution = Schema.Union([
 export type OrchestrationV2ContextTransferResolution =
   typeof OrchestrationV2ContextTransferResolution.Type;
 
+export const CompactionTrigger = Schema.Literals(["auto", "manual"]);
+export type CompactionTrigger = typeof CompactionTrigger.Type;
+
 export const OrchestrationV2ProviderTurnTokenUsage = Schema.Struct({
   usedTokens: NonNegativeInt,
   maxTokens: Schema.optional(Schema.NullOr(NonNegativeInt)),
@@ -242,8 +246,10 @@ export const OrchestrationV2ProviderTurnTokenUsage = Schema.Struct({
   cachedInputTokens: Schema.optional(NonNegativeInt),
   outputTokens: Schema.optional(NonNegativeInt),
   reasoningOutputTokens: Schema.optional(NonNegativeInt),
+  outputDurationMs: Schema.optional(NonNegativeInt),
   promptCacheTtlMs: Schema.optional(PositiveInt),
   autoCompactThreshold: Schema.optional(PositiveInt),
+  autoCompactThresholdSource: Schema.optional(AutoCompactThresholdSource),
   promptCacheExpiresAt: Schema.optional(Schema.String),
   updatedAt: Schema.String,
 });
@@ -1483,7 +1489,7 @@ export type OrchestrationV2ConversationMessage = typeof OrchestrationV2Conversat
 export const OrchestrationV2PlanStep = Schema.Struct({
   id: TrimmedNonEmptyString,
   text: TrimmedNonEmptyString,
-  status: Schema.Literals(["pending", "running", "completed"]),
+  status: Schema.Literals(["pending", "running", "completed", "failed"]),
   durationAnchorAt: Schema.optional(IsoDateTime),
   durationMs: Schema.optional(NonNegativeInt),
 });
@@ -1913,6 +1919,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("compaction"),
     driver: Schema.NullOr(ProviderDriverKind),
+    trigger: Schema.optional(CompactionTrigger),
     summary: Schema.optional(Schema.String),
     beforeTokenCount: Schema.optional(NonNegativeInt),
     afterTokenCount: Schema.optional(NonNegativeInt),
@@ -2193,6 +2200,22 @@ export const OrchestrationV2DomainEvent = Schema.Union([
 ]);
 export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
 
+export const OrchestrationV2ThreadTelemetry = Schema.Struct({
+  turnCount: NonNegativeInt,
+  stepCount: NonNegativeInt,
+  totalInputTokens: NonNegativeInt,
+  totalCachedInputTokens: NonNegativeInt,
+  totalOutputTokens: NonNegativeInt,
+  totalOutputDurationMs: NonNegativeInt,
+  timedOutputTokens: Schema.optional(NonNegativeInt),
+  compactionCount: Schema.optional(NonNegativeInt),
+  subagentInputTokens: Schema.optional(NonNegativeInt),
+  subagentCachedInputTokens: Schema.optional(NonNegativeInt),
+  subagentOutputTokens: Schema.optional(NonNegativeInt),
+  subagentCount: Schema.optional(NonNegativeInt),
+});
+export type OrchestrationV2ThreadTelemetry = typeof OrchestrationV2ThreadTelemetry.Type;
+
 export const OrchestrationV2ThreadProjection = Schema.Struct({
   thread: OrchestrationV2AppThread,
   runs: Schema.Array(OrchestrationV2Run),
@@ -2217,6 +2240,7 @@ export const OrchestrationV2ThreadProjection = Schema.Struct({
       item: ForwardCompatibleUnion(OrchestrationV2TurnItem.members, "type"),
     })),
   ),
+  telemetry: Schema.optional(OrchestrationV2ThreadTelemetry),
   updatedAt: Schema.DateTimeUtc,
 });
 export type OrchestrationV2ThreadProjection = typeof OrchestrationV2ThreadProjection.Type;
@@ -2799,6 +2823,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("compaction"),
     driver: Schema.NullOr(ProviderDriverKind),
+    trigger: Schema.optional(CompactionTrigger),
     summary: Schema.optional(Schema.String),
     beforeTokenCount: Schema.optional(NonNegativeInt),
     afterTokenCount: Schema.optional(NonNegativeInt),

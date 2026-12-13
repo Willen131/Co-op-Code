@@ -17,7 +17,7 @@ import serverPackageJson from "../apps/server/package.json" with { type: "json" 
 
 import { windowsSystemTar } from "./lib/windows-tar.ts";
 
-export const NPM_LAUNCHER_PACKAGE_NAME = "coop-code";
+const NPM_LAUNCHER_PACKAGE_NAME = "coop-code";
 
 const encodePackageJson = Schema.encodeEffect(fromJsonStringPretty(Schema.Unknown));
 
@@ -31,7 +31,7 @@ export class NpmLauncherCommandFailedError extends Schema.TaggedError<NpmLaunche
 }
 
 /** engines requires import.meta.dirname and fetch. `coopCode` is read back by npmReleaseDatabaseMigration. */
-export function npmLauncherPackageManifest(version: string, databaseMigration: number) {
+function npmLauncherPackageManifest(version: string, databaseMigration: number) {
   return {
     name: NPM_LAUNCHER_PACKAGE_NAME,
     version,

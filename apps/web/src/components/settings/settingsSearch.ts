@@ -1122,7 +1122,19 @@ export const SETTINGS_SEARCH_ITEMS = [
     to: "/settings/providers",
     searchTerms: [
       msg(
-        "model api api key openai openrouter anthropic ollama lm studio custom endpoint base url thread titles commit messages",
+        "model api api key openai openrouter anthropic deepseek ollama lm studio custom endpoint base url default model thread titles commit messages",
+      ),
+    ],
+    providerSettingsOnly: true,
+    textGeneratorsOnly: true,
+  },
+  {
+    id: "text-generation-assignments",
+    title: msg("Text generation assignments"),
+    to: "/settings/providers",
+    searchTerms: [
+      msg(
+        "default text generation model thread titles commit messages pull request review guide voice transcript cleanup fallback",
       ),
     ],
     providerSettingsOnly: true,

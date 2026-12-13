@@ -3550,8 +3550,13 @@ function makeHardeningTurnStartHarness(input: {
   readonly parentThreadId?: ThreadId;
   readonly parentMessages?: ReadonlyArray<OrchestrationV2ThreadProjection["messages"][number]>;
   readonly agentPresets?: ReadonlyArray<AgentPreset>;
+  readonly projectId?: ProjectId;
   readonly stateDir?: string;
   readonly attachmentsDir?: string;
+  readonly memoriesDir?: string;
+  readonly globalMemoryEnabled?: boolean;
+  readonly projectMemoryEnabled?: Readonly<Record<string, boolean>>;
+  readonly fileSystem?: FileSystem.FileSystem;
 }) {
   const now = DateTime.makeUnsafe("2026-12-08T04:00:00Z");
   const threadId = ThreadId.make("thread-hardening");
@@ -3621,7 +3626,7 @@ function makeHardeningTurnStartHarness(input: {
       id: threadId,
       title: "Hardening thread",
       activeProviderThreadId: providerThreadId,
-      projectId: ProjectId.make("project-hardening"),
+      projectId: input.projectId ?? ProjectId.make("project-hardening"),
       providerInstanceId: modelSelection.instanceId,
       modelSelection,
       runtimeMode: "full-access",
@@ -3787,10 +3792,17 @@ function makeHardeningTurnStartHarness(input: {
           worktreesDir: managedWorktreesDir,
           ...(input.stateDir === undefined ? {} : { stateDir: input.stateDir }),
           ...(input.attachmentsDir === undefined ? {} : { attachmentsDir: input.attachmentsDir }),
+          ...(input.memoriesDir === undefined ? {} : { memoriesDir: input.memoriesDir }),
         } as never),
         Layer.mock(ServerSettings.ServerSettingsService)({
           getSettings: Effect.succeed({
             agentPresets: [...(input.agentPresets ?? [])],
+            ...(input.globalMemoryEnabled === undefined
+              ? {}
+              : { globalMemoryEnabled: input.globalMemoryEnabled }),
+            ...(input.projectMemoryEnabled === undefined
+              ? {}
+              : { projectMemoryEnabled: input.projectMemoryEnabled }),
           } as never),
         }),
         Layer.mock(Orchestrator.OrchestratorV2)({
@@ -3800,7 +3812,9 @@ function makeHardeningTurnStartHarness(input: {
               return { sequence: dispatchedCommands.length, storedEvents: [] };
             }),
         }),
-        FileSystem.layerNoop({ exists: () => Effect.succeed(true) }),
+        input.fileSystem === undefined
+          ? FileSystem.layerNoop({ exists: () => Effect.succeed(true) })
+          : Layer.succeed(FileSystem.FileSystem, input.fileSystem),
         NodePath.layer,
         Layer.mock(GitWorkflow.GitWorkflowService)({}),
         Layer.mock(ProjectService.ProjectService)({
@@ -4288,6 +4302,37 @@ it("formats active plan turn reminders across turns, boundaries, and read-only g
       isSubagentThread: false,
     }),
   ).toBe("");
+
+  const failedOnlyPlan = makeTodoPlan("plan-failed-only", run1.id, [
+    { id: "s1", text: "Prepare patch", status: "completed" },
+    { id: "s2", text: "Run broken command", status: "failed" },
+  ]);
+  expect(
+    ProviderTurnStart.formatActivePlanTurnReminder({
+      plans: [failedOnlyPlan],
+      runs: [run1, run2],
+      currentRun: run2,
+      isReadOnlyThread: false,
+      isSubagentThread: false,
+    }),
+  ).toBe("");
+
+  const failedWithPendingPlan = makeTodoPlan("plan-failed-pending", run1.id, [
+    { id: "s1", text: "Prepare patch", status: "completed" },
+    { id: "s2", text: "Blocked step", status: "failed" },
+    { id: "s3", text: "Run remaining checks", status: "pending" },
+  ]);
+  expect(
+    ProviderTurnStart.formatActivePlanTurnReminder({
+      plans: [failedWithPendingPlan],
+      runs: [run1, run2],
+      currentRun: run2,
+      isReadOnlyThread: false,
+      isSubagentThread: false,
+    }),
+  ).toBe(
+    '[Active plan: 1/3 done; next: "Run remaining checks". Update plan status as you progress and finish.]',
+  );
 });
 
 effectIt.effect(
@@ -4457,4 +4502,72 @@ effectIt.effect(
         yield* runInput.recoverLostNativeSession!(turnInput, lostSessionError),
       ).toBeUndefined();
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+effectIt.effect("gates global and per-project memory injection independently by scope switch", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const pathSvc = yield* Path.Path;
+    const tmpDir = yield* fs.makeTempDirectoryScoped({ prefix: "coop-turn-start-memory-" });
+    const memoriesDir = pathSvc.join(tmpDir, "memories");
+    yield* fs.makeDirectory(memoriesDir, { recursive: true });
+
+    const projectA = ProjectId.make("proj-memory-a");
+    const projectB = ProjectId.make("proj-memory-b");
+    yield* fs.writeFileString(pathSvc.join(memoriesDir, "_global.md"), "- global-rule-alpha\n");
+    yield* fs.writeFileString(
+      pathSvc.join(memoriesDir, `${projectA}.md`),
+      "- project-a-rule-beta\n",
+    );
+    yield* fs.writeFileString(
+      pathSvc.join(memoriesDir, `${projectB}.md`),
+      "- project-b-rule-gamma\n",
+    );
+
+    // Default: both global and project memories load
+    const bothOn = makeHardeningTurnStartHarness({
+      text: "Run check",
+      projectId: projectA,
+      memoriesDir,
+      fileSystem: fs,
+    });
+    yield* bothOn.start;
+    expect(bothOn.startTurnCalls[0]?.message.text).toContain("global-rule-alpha");
+    expect(bothOn.startTurnCalls[0]?.message.text).toContain("project-a-rule-beta");
+
+    // Global off, project A stays on
+    const globalOff = makeHardeningTurnStartHarness({
+      text: "Run check",
+      projectId: projectA,
+      memoriesDir,
+      globalMemoryEnabled: false,
+      fileSystem: fs,
+    });
+    yield* globalOff.start;
+    expect(globalOff.startTurnCalls[0]?.message.text).not.toContain("global-rule-alpha");
+    expect(globalOff.startTurnCalls[0]?.message.text).toContain("project-a-rule-beta");
+
+    // Project A off, global and project B stay on
+    const projectAOff = makeHardeningTurnStartHarness({
+      text: "Run check",
+      projectId: projectA,
+      memoriesDir,
+      projectMemoryEnabled: { [projectA]: false },
+      fileSystem: fs,
+    });
+    yield* projectAOff.start;
+    expect(projectAOff.startTurnCalls[0]?.message.text).toContain("global-rule-alpha");
+    expect(projectAOff.startTurnCalls[0]?.message.text).not.toContain("project-a-rule-beta");
+
+    const projectBStillOn = makeHardeningTurnStartHarness({
+      text: "Run check",
+      projectId: projectB,
+      memoriesDir,
+      projectMemoryEnabled: { [projectA]: false },
+      fileSystem: fs,
+    });
+    yield* projectBStillOn.start;
+    expect(projectBStillOn.startTurnCalls[0]?.message.text).toContain("global-rule-alpha");
+    expect(projectBStillOn.startTurnCalls[0]?.message.text).toContain("project-b-rule-gamma");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

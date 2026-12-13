@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
 
+import { BUNDLED_CLAUDE_MODEL_CATALOG, claudeReportedModels } from "./ClaudeModelCatalog.ts";
 import {
   buildClaudeCapabilitiesProbeQueryOptions,
   probeClaudeCapabilities,
@@ -191,5 +192,48 @@ it.effect("uses launcher-thread on win32 and ignores non-string argumentHint arr
     assert.deepEqual(capabilities.slashCommands, [
       { name: "review", description: "Review changes" },
     ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("preserves alias-to-third-party resolvedModel entries reported by the probe", () =>
+  Effect.gen(function* () {
+    const query = vi.spyOn(ClaudeSdk, "query").mockImplementation(() => {
+      return {
+        initializationResult: async () => ({
+          account: { email: "dev@example.com", subscriptionType: "pro", tokenSource: "oauth" },
+          commands: [],
+          models: [
+            { value: "default", resolvedModel: "glm-5.4", displayName: "Default", description: "" },
+            { value: "opus", resolvedModel: "glm-5.4", displayName: "Opus", description: "" },
+            {
+              value: "sonnet",
+              resolvedModel: "deepseek-v4.1-flash[1m]",
+              displayName: "DeepSeek V4.1 Flash",
+              description: "",
+            },
+            { value: "haiku", resolvedModel: "minimax-m4", displayName: "Haiku", description: "" },
+          ],
+        }),
+      } as unknown as ReturnType<typeof ClaudeSdk.query>;
+    });
+    yield* Effect.addFinalizer(() => Effect.sync(() => query.mockRestore()));
+
+    const capabilities = yield* probeClaudeCapabilities(
+      yield* decodeClaudeSettings({ binaryPath: "claude" }),
+      { PATH: (yield* HostProcess.Environment).PATH },
+    );
+    const discovered = claudeReportedModels(
+      BUNDLED_CLAUDE_MODEL_CATALOG,
+      ["claude-opus-5.5"],
+      capabilities.models,
+    );
+    assert.deepEqual(
+      discovered.map((model) => [model.slug, model.name]),
+      [
+        ["glm-5.4", "glm-5.4"],
+        ["deepseek-v4.1-flash[1m]", "DeepSeek V4.1 Flash"],
+        ["minimax-m4", "minimax-m4"],
+      ],
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

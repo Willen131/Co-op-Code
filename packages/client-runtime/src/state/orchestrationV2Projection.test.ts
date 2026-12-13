@@ -1218,4 +1218,329 @@ describe("visibility guards and batched projection events", () => {
       getProjectionArrayReplacementIndex(initial.visibleTurnItems, batchedMixed!.visibleTurnItems),
     ).toBeUndefined();
   });
+
+  it("absorbs completed provider-turn and turn-item telemetry incrementally", () => {
+    const providerTurnId = ProviderTurnId.make("provider-turn-telemetry");
+    const providerThreadId = ProviderThreadId.make("provider-thread-telemetry");
+    const nodeId = NodeId.make("node-telemetry");
+    const initial: OrchestrationV2ThreadProjection = {
+      ...emptyProjection,
+      runs: [run],
+      telemetry: {
+        turnCount: 1,
+        stepCount: 2,
+        totalInputTokens: 1_000,
+        totalCachedInputTokens: 200,
+        totalOutputTokens: 150,
+        totalOutputDurationMs: 1_000,
+        timedOutputTokens: 150,
+        compactionCount: 1,
+        subagentInputTokens: 500,
+        subagentCachedInputTokens: 100,
+        subagentOutputTokens: 80,
+        subagentCount: 2,
+      },
+    };
+    const runningTurn = {
+      id: providerTurnId,
+      providerThreadId,
+      nodeId,
+      runAttemptId: null,
+      nativeTurnRef: null,
+      ordinal: 2,
+      status: "running" as const,
+      startedAt: now,
+      completedAt: null,
+      tokenUsage: {
+        usedTokens: 500,
+        inputTokens: 400,
+        cachedInputTokens: 100,
+        outputTokens: 100,
+        outputDurationMs: 600,
+        updatedAt: "2026-06-20T00:00:00.000Z",
+      },
+    };
+    const userItem = {
+      id: TurnItemId.make("telemetry-user"),
+      threadId,
+      runId,
+      nodeId,
+      providerThreadId,
+      providerTurnId,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "completed" as const,
+      title: null,
+      startedAt: now,
+      completedAt: now,
+      updatedAt: now,
+      type: "user_message" as const,
+      messageId: MessageId.make("msg-telemetry-user"),
+      inputIntent: "steer" as const,
+      text: "hello",
+      attachments: [],
+      createdBy: "user" as const,
+      creationSource: "web" as const,
+    } as OrchestrationV2TurnItem;
+    const stepOne = {
+      ...commandItem("telemetry-step-1", "out", 2),
+      providerTurnId,
+      status: "running" as const,
+    };
+    const stepTwo = {
+      ...commandItem("telemetry-step-2", "out", 3),
+      providerTurnId,
+      status: "completed" as const,
+    };
+    const standaloneRunning = {
+      ...commandItem("telemetry-standalone", "out", 4),
+      status: "running" as const,
+    };
+
+    const streaming = applyOrchestrationV2ProjectionEvents(initial, [
+      {
+        id: "ev-turn-start",
+        type: "provider-turn.updated",
+        threadId,
+        occurredAt: now,
+        payload: runningTurn,
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-user",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: userItem,
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-step-1",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: stepOne,
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-step-2",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: stepTwo,
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-standalone-run",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: standaloneRunning,
+      } as OrchestrationV2DomainEvent,
+    ]);
+    expect(streaming?.telemetry).toEqual(initial.telemetry);
+
+    const completedTurn = {
+      ...runningTurn,
+      status: "completed" as const,
+      completedAt: now,
+      turnTokenUsage: {
+        usageScope: "main_agent" as const,
+        usageStatus: "complete" as const,
+        hasSubagents: false,
+        inputTokens: 800,
+        cachedInputTokens: 300,
+        outputTokens: 250,
+        outputDurationMs: 1_250,
+      },
+    };
+    const afterCompletion = applyOrchestrationV2ProjectionEvent(streaming, {
+      id: "ev-turn-complete",
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: completedTurn,
+    } as OrchestrationV2DomainEvent);
+    expect(afterCompletion?.telemetry).toEqual({
+      turnCount: 2,
+      stepCount: 4,
+      totalInputTokens: 1_800,
+      totalCachedInputTokens: 500,
+      totalOutputTokens: 400,
+      totalOutputDurationMs: 2_250,
+      timedOutputTokens: 400,
+      compactionCount: 1,
+      subagentInputTokens: 500,
+      subagentCachedInputTokens: 100,
+      subagentOutputTokens: 80,
+      subagentCount: 2,
+    });
+
+    const lateStep = { ...commandItem("telemetry-step-late", "late", 5), providerTurnId };
+    const afterFollowUps = applyOrchestrationV2ProjectionEvents(afterCompletion, [
+      {
+        id: "ev-turn-adjust",
+        type: "provider-turn.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...completedTurn,
+          turnTokenUsage: {
+            ...completedTurn.turnTokenUsage,
+            outputTokens: 300,
+            outputDurationMs: 1_500,
+          },
+        },
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-late-step",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: lateStep,
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-late-step-dup",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...lateStep, output: "updated" },
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-standalone-done",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...standaloneRunning, status: "completed" },
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-standalone-dup",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...standaloneRunning, status: "completed", output: "again" },
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-turn-without-usage-patch",
+        type: "provider-turn.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...completedTurn, turnTokenUsage: undefined, tokenUsage: undefined },
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-standalone-waiting",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...commandItem("telemetry-step-waiting", "wait", 7), status: "waiting" },
+      } as OrchestrationV2DomainEvent,
+    ]);
+    expect(afterFollowUps?.telemetry).toEqual({
+      turnCount: 2,
+      stepCount: 6,
+      totalInputTokens: 1_800,
+      totalCachedInputTokens: 500,
+      totalOutputTokens: 450,
+      totalOutputDurationMs: 2_500,
+      timedOutputTokens: 450,
+      compactionCount: 1,
+      subagentInputTokens: 500,
+      subagentCachedInputTokens: 100,
+      subagentOutputTokens: 80,
+      subagentCount: 2,
+    });
+
+    const afterWaitingCompleted = applyOrchestrationV2ProjectionEvents(afterFollowUps, [
+      {
+        id: "ev-standalone-waiting-done",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...commandItem("telemetry-step-waiting", "wait", 7), status: "completed" },
+      } as OrchestrationV2DomainEvent,
+    ]);
+    expect(afterWaitingCompleted?.telemetry?.stepCount).toBe(7);
+  });
+
+  it("tracks compactionCount transitions and keeps untimed turns out of timedOutputTokens", () => {
+    const compactionItem = (status: "running" | "completed" | "failed") =>
+      ({
+        id: TurnItemId.make("telemetry-compaction-1"),
+        threadId,
+        runId,
+        nodeId: NodeId.make("node-compact"),
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status,
+        title: "Compact",
+        startedAt: now,
+        completedAt: status === "completed" ? now : null,
+        updatedAt: now,
+        type: "compaction" as const,
+        driver: "codex" as const,
+      }) as OrchestrationV2TurnItem;
+
+    const afterRunning = applyOrchestrationV2ProjectionEvent(emptyProjection, {
+      id: "ev-compact-run",
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: compactionItem("running"),
+    } as OrchestrationV2DomainEvent);
+    expect(afterRunning?.telemetry?.compactionCount ?? 0).toBe(0);
+
+    const afterCompleted = applyOrchestrationV2ProjectionEvents(afterRunning, [
+      {
+        id: "ev-compact-done",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: compactionItem("completed"),
+      } as OrchestrationV2DomainEvent,
+      {
+        id: "ev-compact-done-dup",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: compactionItem("completed"),
+      } as OrchestrationV2DomainEvent,
+    ]);
+    expect(afterCompleted?.telemetry?.compactionCount).toBe(1);
+
+    const afterReverted = applyOrchestrationV2ProjectionEvent(afterCompleted, {
+      id: "ev-compact-fail",
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: compactionItem("failed"),
+    } as OrchestrationV2DomainEvent);
+    expect(afterReverted?.telemetry?.compactionCount).toBe(0);
+
+    const untimedTurn = applyOrchestrationV2ProjectionEvent(afterReverted, {
+      id: "ev-untimed-turn",
+      type: "provider-turn.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: ProviderTurnId.make("pt-untimed"),
+        providerThreadId: ProviderThreadId.make("pthread-untimed"),
+        nodeId: NodeId.make("node-untimed"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: now,
+        turnTokenUsage: {
+          usageScope: "main_agent" as const,
+          usageStatus: "complete" as const,
+          hasSubagents: false,
+          inputTokens: 100,
+          outputTokens: 75,
+        },
+      },
+    } as OrchestrationV2DomainEvent);
+    expect(untimedTurn?.telemetry?.totalOutputTokens).toBe(75);
+    expect(untimedTurn?.telemetry?.timedOutputTokens).toBe(0);
+  });
 });

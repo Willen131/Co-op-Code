@@ -51,6 +51,7 @@ import type {
   OrchestrationV2ShellThreadStatus,
   OrchestrationV2ThreadShell,
   OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadTelemetry,
   OrchestrationV2TurnItem,
   GuestShareId,
   ProviderThreadId,
@@ -933,15 +934,128 @@ export const writeThreadTouches = Effect.fnUntraced(function* (
 
 export const ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION = 2;
 
+function findIndexByIdFromEnd<T extends { readonly id: string }>(
+  items: ReadonlyArray<T>,
+  id: string,
+): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (items[index]!.id === id) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function replaceAt<T>(items: ReadonlyArray<T>, index: number, next: T): Array<T> {
+  const updated = items.slice();
+  updated[index] = next;
+  return updated;
+}
+
 function upsertById<T extends { readonly id: string }>(items: ReadonlyArray<T>, next: T): Array<T> {
-  const index = items.findIndex((item) => item.id === next.id);
+  const index = findIndexByIdFromEnd(items, next.id);
   if (index === -1) {
     return [...items, next];
   }
+  return replaceAt(items, index, next);
+}
 
-  const updated = [...items];
-  updated[index] = next;
-  return updated;
+function upsertByIdWith<T extends { readonly id: string }>(
+  items: ReadonlyArray<T>,
+  next: T,
+  merge: (current: T | undefined, next: T) => T,
+): Array<T> {
+  const index = findIndexByIdFromEnd(items, next.id);
+  const merged = merge(index === -1 ? undefined : items[index], next);
+  return index === -1 ? [...items, merged] : replaceAt(items, index, merged);
+}
+
+type LocalVisibleTurnItemsSource = {
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly attempts: ReadonlyArray<OrchestrationV2ThreadProjection["attempts"][number]>;
+  readonly turnItems: ReadonlyArray<OrchestrationV2TurnItem>;
+};
+
+// Tracks which (runs, attempts, turnItems) arrays a local visibleTurnItems array was derived from.
+const localVisibleTurnItemsSource = new WeakMap<
+  ReadonlyArray<OrchestrationV2ProjectedTurnItem>,
+  LocalVisibleTurnItemsSource
+>();
+
+function sameTurnItemVisibilityKeys(
+  left: OrchestrationV2TurnItem,
+  right: OrchestrationV2TurnItem,
+): boolean {
+  if (
+    left.type !== right.type ||
+    left.runId !== right.runId ||
+    left.nodeId !== right.nodeId ||
+    left.threadId !== right.threadId
+  ) {
+    return false;
+  }
+  if (left.type === "user_message" && right.type === "user_message") {
+    return left.inputIntent === right.inputIntent;
+  }
+  return true;
+}
+
+function applyTurnItemUpdate(
+  projection: OrchestrationV2ThreadProjection,
+  base: OrchestrationV2ThreadProjection,
+  nextItem: OrchestrationV2TurnItem,
+): OrchestrationV2ThreadProjection {
+  const index = findIndexByIdFromEnd(base.turnItems, nextItem.id);
+  if (index === -1) {
+    return withLocalVisibleTurnItems({
+      ...base,
+      turnItems: [...base.turnItems, nextItem],
+    });
+  }
+
+  const prevItem = base.turnItems[index]!;
+  const turnItems = replaceAt(base.turnItems, index, nextItem);
+  const source = localVisibleTurnItemsSource.get(projection.visibleTurnItems);
+  if (
+    source !== undefined &&
+    source.runs === projection.runs &&
+    source.attempts === projection.attempts &&
+    source.turnItems === projection.turnItems &&
+    sameTurnItemVisibilityKeys(prevItem, nextItem)
+  ) {
+    let visibleIndex = -1;
+    for (let i = projection.visibleTurnItems.length - 1; i >= 0; i -= 1) {
+      if (projection.visibleTurnItems[i]!.sourceItemId === nextItem.id) {
+        visibleIndex = i;
+        break;
+      }
+    }
+    const visibleTurnItems =
+      visibleIndex === -1
+        ? projection.visibleTurnItems
+        : replaceAt(projection.visibleTurnItems, visibleIndex, {
+            position: projection.visibleTurnItems[visibleIndex]!.position,
+            visibility: "local" as const,
+            sourceThreadId: nextItem.threadId,
+            sourceItemId: nextItem.id,
+            item: nextItem,
+          });
+    localVisibleTurnItemsSource.set(visibleTurnItems, {
+      runs: base.runs,
+      attempts: base.attempts,
+      turnItems,
+    });
+    return {
+      ...base,
+      turnItems,
+      visibleTurnItems,
+    };
+  }
+
+  return withLocalVisibleTurnItems({
+    ...base,
+    turnItems,
+  });
 }
 
 class IndexedCollection<T extends { readonly id: string }> {
@@ -996,13 +1110,12 @@ function upsertProviderTurn(
   turns: ReadonlyArray<OrchestrationV2ProviderTurn>,
   next: OrchestrationV2ProviderTurn,
 ): Array<OrchestrationV2ProviderTurn> {
-  const current = turns.find((turn) => turn.id === next.id);
-  return upsertById(turns, {
-    ...next,
-    ...((next.tokenUsage ?? current?.tokenUsage) === undefined
+  return upsertByIdWith(turns, next, (current, incoming) => ({
+    ...incoming,
+    ...((incoming.tokenUsage ?? current?.tokenUsage) === undefined
       ? {}
-      : { tokenUsage: next.tokenUsage ?? current?.tokenUsage }),
-  });
+      : { tokenUsage: incoming.tokenUsage ?? current?.tokenUsage }),
+  }));
 }
 
 function preserveRunRecordedFields(
@@ -1035,10 +1148,15 @@ function preserveCompletionDelivery(
 export function emptyProjection(
   event: Extract<OrchestrationV2DomainEvent, { readonly type: "thread.created" }>,
 ): OrchestrationV2ThreadProjection {
+  const runs: Array<OrchestrationV2Run> = [];
+  const attempts: Array<OrchestrationV2ThreadProjection["attempts"][number]> = [];
+  const turnItems: Array<OrchestrationV2TurnItem> = [];
+  const visibleTurnItems: Array<OrchestrationV2ProjectedTurnItem> = [];
+  localVisibleTurnItemsSource.set(visibleTurnItems, { runs, attempts, turnItems });
   return {
     thread: event.payload,
-    runs: [],
-    attempts: [],
+    runs,
+    attempts,
     nodes: [],
     subagents: [],
     providerSessions: [],
@@ -1047,12 +1165,12 @@ export function emptyProjection(
     runtimeRequests: [],
     messages: [],
     plans: [],
-    turnItems: [],
+    turnItems,
     checkpointScopes: [],
     checkpoints: [],
     contextHandoffs: [],
     contextTransfers: [],
-    visibleTurnItems: [],
+    visibleTurnItems,
     updatedAt: event.occurredAt,
   };
 }
@@ -1123,13 +1241,7 @@ export function applyToProjection(
     case "run.updated":
       return withLocalVisibleTurnItems({
         ...base,
-        runs: upsertById(
-          base.runs,
-          preserveRunRecordedFields(
-            base.runs.find((run) => run.id === event.payload.id),
-            event.payload,
-          ),
-        ),
+        runs: upsertByIdWith(base.runs, event.payload, preserveRunRecordedFields),
       });
     case "run.background-work-cancelled":
       return {
@@ -1157,13 +1269,7 @@ export function applyToProjection(
     case "subagent.updated":
       return {
         ...base,
-        subagents: upsertById(
-          base.subagents,
-          preserveCompletionDelivery(
-            base.subagents.find((task) => task.id === event.payload.id),
-            event.payload,
-          ),
-        ),
+        subagents: upsertByIdWith(base.subagents, event.payload, preserveCompletionDelivery),
       };
     case "provider-session.attached":
     case "provider-session.updated":
@@ -1189,13 +1295,8 @@ export function applyToProjection(
                 activeProviderThreadId: event.payload.id,
               }
             : base.thread,
-        providerThreads: upsertById(
-          base.providerThreads,
-          attributePendingBackgroundTasks(
-            event.payload,
-            base.providerThreads.find((thread) => thread.id === event.payload.id),
-            event.runId,
-          ),
+        providerThreads: upsertByIdWith(base.providerThreads, event.payload, (current, incoming) =>
+          attributePendingBackgroundTasks(incoming, current, event.runId),
         ),
       };
     case "provider-turn.updated":
@@ -1214,10 +1315,7 @@ export function applyToProjection(
         messages: upsertById(base.messages, event.payload),
       };
     case "turn-item.updated":
-      return withLocalVisibleTurnItems({
-        ...base,
-        turnItems: upsertById(base.turnItems, event.payload),
-      });
+      return applyTurnItemUpdate(projection, base, event.payload);
     case "plan.updated":
       return {
         ...base,
@@ -1869,9 +1967,15 @@ function inheritedVisibleTurnItemsFromLocalItems(
 function withLocalVisibleTurnItems(
   projection: OrchestrationV2ThreadProjection,
 ): OrchestrationV2ThreadProjection {
+  const visibleTurnItems = localVisibleTurnItems(projection);
+  localVisibleTurnItemsSource.set(visibleTurnItems, {
+    runs: projection.runs,
+    attempts: projection.attempts,
+    turnItems: projection.turnItems,
+  });
   return {
     ...projection,
-    visibleTurnItems: localVisibleTurnItems(projection),
+    visibleTurnItems,
   };
 }
 
@@ -4436,6 +4540,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           checkpointRows,
           contextHandoffRows,
           contextTransferRows,
+          telemetryRows,
         ] = yield* Effect.all([
           decodeThreadPayload(threadRow.payload_json),
           (fields !== undefined && !fields.includes("runs")) ||
@@ -4766,7 +4871,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               : sql<PayloadRow>`
             SELECT payload_json FROM orchestration_v2_projection_provider_turns
             WHERE thread_id = ${threadId}
-              AND (status IN ('starting','running','waiting')
+              AND (status IN ('pending','starting','running','waiting')
                 OR provider_turn_id IN (SELECT value FROM json_each(${cohortProviderTurnIds}))
                 OR node_id IN (SELECT value FROM json_each(${cohortNodeIds})))
             ORDER BY provider_thread_id ASC, ordinal ASC
@@ -4944,6 +5049,210 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   (SELECT value FROM json_each(${cohortHandoffIds})))
             ORDER BY rowid ASC
           `,
+          fields !== undefined && !fields.includes("telemetry")
+            ? Effect.undefined
+            : sql<{
+                readonly turn_count: number | null;
+                readonly step_count: number | null;
+                readonly total_input_tokens: number | null;
+                readonly total_cached_input_tokens: number | null;
+                readonly total_output_tokens: number | null;
+                readonly total_output_duration_ms: number | null;
+                readonly timed_output_tokens: number | null;
+                readonly compaction_count: number | null;
+                readonly subagent_input_tokens: number | null;
+                readonly subagent_cached_input_tokens: number | null;
+                readonly subagent_output_tokens: number | null;
+                readonly subagent_count: number | null;
+              }>`
+            WITH RECURSIVE
+            is_subagent(flag, root_id) AS (
+              SELECT
+                CASE WHEN
+                  EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_threads AS self_t
+                    WHERE self_t.thread_id = ${threadId} AND json_valid(self_t.payload_json)
+                      AND json_extract(self_t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                  )
+                  OR EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_subagents AS self_s
+                    WHERE self_s.child_thread_id = ${threadId}
+                  )
+                THEN 1 ELSE 0 END,
+                COALESCE(
+                  (SELECT CASE WHEN json_valid(rt.payload_json)
+                    THEN COALESCE(json_extract(rt.payload_json, '$.lineage.rootThreadId'), ${threadId})
+                    ELSE ${threadId} END
+                   FROM orchestration_v2_projection_threads AS rt WHERE rt.thread_id = ${threadId}),
+                  ${threadId}
+                )
+            ),
+            lineage_edges(parent_id, child_id) AS (
+              SELECT json_extract(t.payload_json, '$.lineage.parentThreadId'), t.thread_id
+              FROM orchestration_v2_projection_threads AS t, is_subagent
+              WHERE is_subagent.flag = 0
+                AND (CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END) = is_subagent.root_id
+                AND t.deleted_at IS NULL
+                AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
+                AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL
+            ),
+            descendants(child_id) AS (
+              SELECT le.child_id FROM lineage_edges AS le
+              WHERE le.parent_id = ${threadId} AND le.child_id != ${threadId}
+              UNION
+              SELECT s.child_thread_id FROM orchestration_v2_projection_subagents AS s, is_subagent
+              WHERE is_subagent.flag = 0 AND s.thread_id = ${threadId}
+                AND s.child_thread_id IS NOT NULL AND s.child_thread_id != ${threadId}
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_threads AS dt
+                  WHERE dt.thread_id = s.child_thread_id AND dt.deleted_at IS NOT NULL
+                )
+              UNION
+              SELECT le.child_id FROM descendants AS d
+              JOIN lineage_edges AS le ON le.parent_id = d.child_id
+              WHERE le.child_id != ${threadId}
+              UNION
+              SELECT s.child_thread_id FROM descendants AS d
+              JOIN orchestration_v2_projection_subagents AS s ON s.thread_id = d.child_id
+              WHERE s.child_thread_id IS NOT NULL AND s.child_thread_id != ${threadId}
+                AND NOT EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_threads AS dt
+                  WHERE dt.thread_id = s.child_thread_id AND dt.deleted_at IS NOT NULL
+                )
+            ),
+            settled_turns AS (
+              SELECT
+                CASE WHEN json_valid(pt.payload_json) THEN MAX(0, CAST(COALESCE(
+                  CASE WHEN json_extract(pt.payload_json, '$.turnTokenUsage.outputTokens') IS NOT NULL
+                    THEN json_extract(pt.payload_json, '$.turnTokenUsage.inputTokens')
+                    ELSE json_extract(pt.payload_json, '$.tokenUsage.inputTokens') END, 0) AS INTEGER)) ELSE 0 END AS in_tok,
+                CASE WHEN json_valid(pt.payload_json) THEN MAX(0, CAST(COALESCE(
+                  CASE WHEN json_extract(pt.payload_json, '$.turnTokenUsage.outputTokens') IS NOT NULL
+                    THEN json_extract(pt.payload_json, '$.turnTokenUsage.cachedInputTokens')
+                    ELSE json_extract(pt.payload_json, '$.tokenUsage.cachedInputTokens') END, 0) AS INTEGER)) ELSE 0 END AS cached_tok,
+                CASE WHEN json_valid(pt.payload_json) THEN MAX(0, CAST(COALESCE(
+                  CASE WHEN json_extract(pt.payload_json, '$.turnTokenUsage.outputTokens') IS NOT NULL
+                    THEN json_extract(pt.payload_json, '$.turnTokenUsage.outputTokens')
+                    ELSE json_extract(pt.payload_json, '$.tokenUsage.outputTokens') END, 0) AS INTEGER)) ELSE 0 END AS out_tok,
+                CASE WHEN json_valid(pt.payload_json) THEN MAX(0, CAST(COALESCE(
+                  CASE WHEN json_extract(pt.payload_json, '$.turnTokenUsage.outputTokens') IS NOT NULL
+                    THEN json_extract(pt.payload_json, '$.turnTokenUsage.outputDurationMs')
+                    ELSE json_extract(pt.payload_json, '$.tokenUsage.outputDurationMs') END, 0) AS INTEGER)) ELSE 0 END AS explicit_dur,
+                CASE WHEN json_valid(pt.payload_json)
+                  AND json_extract(pt.payload_json, '$.startedAt') IS NOT NULL
+                  AND json_extract(pt.payload_json, '$.completedAt') IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_turn_items AS ti_tool
+                    WHERE ti_tool.thread_id = ${threadId} AND ti_tool.provider_turn_id = pt.provider_turn_id
+                      AND ti_tool.type IN (
+                        'command_execution','file_change','file_search','web_search',
+                        'dynamic_tool','subagent','approval_request','user_input_request',
+                        'secret_request','link_request','compaction','handoff'
+                      )
+                  )
+                  THEN MAX(0, COALESCE(CAST(ROUND(
+                    (unixepoch(json_extract(pt.payload_json, '$.completedAt'), 'subsec')
+                      - unixepoch(json_extract(pt.payload_json, '$.startedAt'), 'subsec')) * 1000
+                  ) AS INTEGER), 0))
+                  ELSE 0 END AS fallback_dur,
+                CASE WHEN json_valid(pt.payload_json)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_subagents AS s_own
+                    WHERE s_own.thread_id = ${threadId} AND s_own.parent_node_id = pt.node_id
+                      AND s_own.origin = 'app_owned' AND s_own.child_thread_id IS NOT NULL
+                  )
+                  THEN MAX(0, CAST(COALESCE(json_extract(pt.payload_json, '$.turnTokenUsage.otherUsage.inputTokens'), 0) AS INTEGER))
+                  ELSE 0 END AS other_in_tok,
+                CASE WHEN json_valid(pt.payload_json)
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_subagents AS s_own
+                    WHERE s_own.thread_id = ${threadId} AND s_own.parent_node_id = pt.node_id
+                      AND s_own.origin = 'app_owned' AND s_own.child_thread_id IS NOT NULL
+                  )
+                  THEN MAX(0, CAST(COALESCE(json_extract(pt.payload_json, '$.turnTokenUsage.otherUsage.outputTokens'), 0) AS INTEGER))
+                  ELSE 0 END AS other_out_tok
+              FROM orchestration_v2_projection_provider_turns AS pt
+              WHERE pt.thread_id = ${threadId}
+                AND pt.status NOT IN ('idle', 'pending', 'starting', 'running', 'waiting')
+            ),
+            scored_turns AS (
+              SELECT in_tok, cached_tok, out_tok,
+                CASE WHEN out_tok > 0 AND explicit_dur = 0 THEN fallback_dur ELSE explicit_dur END AS eff_dur,
+                other_in_tok, other_out_tok
+              FROM settled_turns
+            ),
+            descendant_usage AS (
+              SELECT
+                COALESCE(SUM(CASE WHEN json_valid(dpt.payload_json) THEN MAX(0, CAST(COALESCE(
+                  json_extract(dpt.payload_json, '$.turnTokenUsage.inputTokens'),
+                  json_extract(dpt.payload_json, '$.tokenUsage.inputTokens'), 0) AS INTEGER)) ELSE 0 END), 0) AS input_tokens,
+                COALESCE(SUM(CASE WHEN json_valid(dpt.payload_json) THEN MAX(0, CAST(COALESCE(
+                  json_extract(dpt.payload_json, '$.turnTokenUsage.cachedInputTokens'),
+                  json_extract(dpt.payload_json, '$.tokenUsage.cachedInputTokens'), 0) AS INTEGER)) ELSE 0 END), 0) AS cached_input_tokens,
+                COALESCE(SUM(CASE WHEN json_valid(dpt.payload_json) THEN MAX(0, CAST(COALESCE(
+                  json_extract(dpt.payload_json, '$.turnTokenUsage.outputTokens'),
+                  json_extract(dpt.payload_json, '$.tokenUsage.outputTokens'), 0) AS INTEGER)) ELSE 0 END), 0) AS output_tokens
+              FROM orchestration_v2_projection_provider_turns AS dpt
+              JOIN descendants AS d ON d.child_id = dpt.thread_id
+              WHERE dpt.status NOT IN ('idle', 'pending', 'starting', 'running', 'waiting')
+            )
+            SELECT
+              COALESCE(COUNT(*), 0) AS turn_count,
+              COALESCE((
+                SELECT COUNT(*)
+                FROM orchestration_v2_projection_turn_items AS ti
+                WHERE ti.thread_id = ${threadId}
+                  AND ti.type != 'user_message'
+                  AND (
+                    (ti.provider_turn_id IS NULL AND ti.status NOT IN ('idle', 'pending', 'starting', 'running', 'waiting'))
+                    OR EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_provider_turns AS pt2
+                      WHERE pt2.provider_turn_id = ti.provider_turn_id
+                        AND pt2.thread_id = ${threadId}
+                        AND pt2.status NOT IN ('idle', 'pending', 'starting', 'running', 'waiting')
+                    )
+                  )
+              ), 0) AS step_count,
+              COALESCE(SUM(st.in_tok), 0) AS total_input_tokens,
+              COALESCE(SUM(st.cached_tok), 0) AS total_cached_input_tokens,
+              COALESCE(SUM(st.out_tok), 0) AS total_output_tokens,
+              COALESCE(SUM(CASE WHEN st.out_tok > 0 THEN st.eff_dur ELSE 0 END), 0) AS total_output_duration_ms,
+              COALESCE(SUM(CASE WHEN st.out_tok > 0 AND st.eff_dur > 0 THEN st.out_tok ELSE 0 END), 0) AS timed_output_tokens,
+              COALESCE((
+                SELECT COUNT(*)
+                FROM orchestration_v2_projection_turn_items AS ti
+                WHERE ti.thread_id = ${threadId}
+                  AND ti.type = 'compaction'
+                  AND ti.status = 'completed'
+                  AND (
+                    ti.run_id IS NULL
+                    OR NOT EXISTS (
+                      SELECT 1
+                      FROM orchestration_v2_projection_runs AS r
+                      WHERE r.run_id = ti.run_id
+                        AND r.status = 'rolled_back'
+                    )
+                  )
+              ), 0) AS compaction_count,
+              CASE WHEN (SELECT flag FROM is_subagent) = 1
+                THEN 0
+                ELSE MAX(0, COALESCE((SELECT input_tokens FROM descendant_usage), 0) + COALESCE(SUM(st.other_in_tok), 0))
+              END AS subagent_input_tokens,
+              CASE WHEN (SELECT flag FROM is_subagent) = 1
+                THEN 0
+                ELSE MAX(0, COALESCE((SELECT cached_input_tokens FROM descendant_usage), 0))
+              END AS subagent_cached_input_tokens,
+              CASE WHEN (SELECT flag FROM is_subagent) = 1
+                THEN 0
+                ELSE MAX(0, COALESCE((SELECT output_tokens FROM descendant_usage), 0) + COALESCE(SUM(st.other_out_tok), 0))
+              END AS subagent_output_tokens,
+              CASE WHEN (SELECT flag FROM is_subagent) = 1
+                THEN 0
+                ELSE MAX(0, COALESCE((SELECT COUNT(*) FROM descendants), 0))
+              END AS subagent_count
+            FROM scored_turns AS st
+          `,
         ]);
 
         const [
@@ -5022,6 +5331,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           for (const row of rows) messageOrdinals.set(row.message_id, row.ordinal);
         }
         const orderedMessages = sortMessagesByTurnItemOrder(messages, turnItems, messageOrdinals);
+        const nonNegativeInt = (value: number | null | undefined) =>
+          typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+        const telemetry: OrchestrationV2ThreadTelemetry | undefined =
+          telemetryRows === undefined
+            ? undefined
+            : {
+                turnCount: nonNegativeInt(telemetryRows[0]?.turn_count),
+                stepCount: nonNegativeInt(telemetryRows[0]?.step_count),
+                totalInputTokens: nonNegativeInt(telemetryRows[0]?.total_input_tokens),
+                totalCachedInputTokens: nonNegativeInt(telemetryRows[0]?.total_cached_input_tokens),
+                totalOutputTokens: nonNegativeInt(telemetryRows[0]?.total_output_tokens),
+                totalOutputDurationMs: nonNegativeInt(telemetryRows[0]?.total_output_duration_ms),
+                timedOutputTokens: nonNegativeInt(telemetryRows[0]?.timed_output_tokens),
+                compactionCount: nonNegativeInt(telemetryRows[0]?.compaction_count),
+                subagentInputTokens: nonNegativeInt(telemetryRows[0]?.subagent_input_tokens),
+                subagentCachedInputTokens: nonNegativeInt(
+                  telemetryRows[0]?.subagent_cached_input_tokens,
+                ),
+                subagentOutputTokens: nonNegativeInt(telemetryRows[0]?.subagent_output_tokens),
+                subagentCount: nonNegativeInt(telemetryRows[0]?.subagent_count),
+              };
         const projection = {
           thread,
           runs,
@@ -5040,6 +5370,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           contextHandoffs,
           contextTransfers,
           visibleTurnItems: [],
+          ...(telemetry === undefined ? {} : { telemetry }),
           updatedAt: thread.updatedAt,
         } satisfies OrchestrationV2ThreadProjection;
         return projection;

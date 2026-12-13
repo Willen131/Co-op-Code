@@ -2,6 +2,7 @@ export type CanonicalPlanToolName =
   | "task_plan"
   | "todowrite"
   | "update_plan"
+  | "update_steps"
   | "taskcreate"
   | "taskupdate"
   | "tasklist";
@@ -21,6 +22,7 @@ export interface NormalizedPlanPayload {
   readonly mode: "replace" | "merge";
   readonly steps: ReadonlyArray<NormalizedPlanStep>;
   readonly explicitInProgress: number;
+  readonly hadCancelledOrSkipped?: boolean;
   readonly explanation?: string;
   readonly toolSummary: string;
 }
@@ -33,6 +35,7 @@ const BUILTIN_TODO_ALIAS_MAP: Readonly<Record<string, CanonicalPlanToolName>> = 
   todo_write: "todowrite",
   write_todos: "todowrite",
   update_plan: "update_plan",
+  update_steps: "update_steps",
   task_plan: "task_plan",
   taskcreate: "taskcreate",
   task_create: "taskcreate",
@@ -131,8 +134,8 @@ export function normalizePlanStepStatus(raw: unknown): PlanStepStatus {
 
 export function toOrchestrationPlanStepStatus(
   status: PlanStepStatus,
-): "pending" | "running" | "completed" {
-  return status === "completed" ? "completed" : status === "in_progress" ? "running" : "pending";
+): "pending" | "running" | "completed" | "failed" {
+  return status === "in_progress" ? "running" : status;
 }
 
 function asPlainObject(value: unknown): Record<string, unknown> | null {
@@ -222,22 +225,25 @@ export function mergePlanInputPayloads(
   return merged;
 }
 
-function parseStepList(
-  entries: readonly unknown[],
-  titleKeys: readonly string[],
-): { steps: NormalizedPlanStep[]; explicitInProgress: number } {
+function parseStepList(entries: readonly unknown[], titleKeys: readonly string[]) {
   const steps: NormalizedPlanStep[] = [];
   let explicitInProgress = 0;
+  let hadCancelledOrSkipped = false;
   for (let idx = 0; idx < entries.length; idx++) {
     const obj = asPlainObject(entries[idx]);
     if (!obj) continue;
+    const rawStatus = readTrimmedString(obj.status)?.toLowerCase();
+    if (rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "skipped") {
+      hadCancelledOrSkipped = true;
+      continue;
+    }
     let title: string | undefined;
     for (const key of titleKeys) {
       title = readTrimmedString(obj[key]);
       if (title) break;
     }
     if (!title) continue;
-    const status = normalizePlanStepStatus(obj.status);
+    const status = normalizePlanStepStatus(rawStatus);
     if (status === "in_progress") explicitInProgress++;
     const detail = readTrimmedString(obj.detail) ?? readTrimmedString(obj.description);
     const activeForm = readTrimmedString(obj.activeForm);
@@ -249,7 +255,7 @@ function parseStepList(
       ...(activeForm ? { activeForm } : {}),
     });
   }
-  return { steps, explicitInProgress };
+  return { steps, explicitInProgress, ...(hadCancelledOrSkipped ? { hadCancelledOrSkipped } : {}) };
 }
 
 export function formatPlanToolSummary(
@@ -298,68 +304,38 @@ export function extractPlanPayload(input: ExtractPlanPayloadInput): NormalizedPl
     readTrimmedString(record.explanation);
   const explanation = readTrimmedString(record.explanation);
 
-  if (tool === "task_plan") {
-    const rawEntries = Array.isArray(record.steps)
-      ? record.steps
-      : Array.isArray(record.todos)
-        ? record.todos
-        : Array.isArray(record.plan)
-          ? record.plan
-          : null;
-    if (!rawEntries) return null;
-    const mode = readTrimmedString(record.mode)?.toLowerCase() === "merge" ? "merge" : "replace";
-    const parsed = parseStepList(rawEntries, ["title", "text", "content", "step"]);
-    if (parsed.steps.length === 0 && rawEntries.length > 0) return null;
-    return {
-      tool,
-      mode,
-      steps: parsed.steps,
-      explicitInProgress: parsed.explicitInProgress,
-      ...(explanation ? { explanation } : {}),
-      toolSummary: formatPlanToolSummary(parsed.steps, explicitSummary),
-    };
+  let listKeys: readonly string[];
+  let titleKeys: readonly string[] = ["title", "text", "content", "step"];
+  switch (tool) {
+    case "task_plan":
+      listKeys = ["steps", "todos", "plan"];
+      break;
+    case "update_steps":
+      listKeys = ["steps", "plan", "todos"];
+      break;
+    case "todowrite":
+      listKeys = ["todos", "steps", "plan"];
+      titleKeys = ["content", "title", "text", "step"];
+      break;
+    case "update_plan":
+      listKeys = ["plan", "steps"];
+      titleKeys = ["step", "title", "text", "content"];
+      break;
+    default:
+      return null;
   }
-
-  if (tool === "todowrite") {
-    // Allowlist + structural validation: must carry a non-empty structured todos/steps/plan list.
-    const rawEntries = Array.isArray(record.todos)
-      ? record.todos
-      : Array.isArray(record.steps)
-        ? record.steps
-        : Array.isArray(record.plan)
-          ? record.plan
-          : null;
-    if (!rawEntries || rawEntries.length === 0) return null;
-    const parsed = parseStepList(rawEntries, ["content", "title", "text", "step"]);
-    if (parsed.steps.length === 0) return null;
-    return {
-      tool,
-      mode: "replace",
-      steps: parsed.steps,
-      explicitInProgress: parsed.explicitInProgress,
-      ...(explanation ? { explanation } : {}),
-      toolSummary: formatPlanToolSummary(parsed.steps, explicitSummary),
-    };
+  const rawEntries = listKeys.map((key) => record[key]).find(Array.isArray);
+  if (!rawEntries || (tool === "todowrite" && rawEntries.length === 0)) return null;
+  const parsed = parseStepList(rawEntries, titleKeys);
+  if (parsed.steps.length === 0 && rawEntries.length > 0 && !parsed.hadCancelledOrSkipped) {
+    return null;
   }
-
-  if (tool === "update_plan") {
-    const rawEntries = Array.isArray(record.plan)
-      ? record.plan
-      : Array.isArray(record.steps)
-        ? record.steps
-        : null;
-    if (!rawEntries) return null;
-    const parsed = parseStepList(rawEntries, ["step", "title", "text", "content"]);
-    if (parsed.steps.length === 0 && rawEntries.length > 0) return null;
-    return {
-      tool,
-      mode: "replace",
-      steps: parsed.steps,
-      explicitInProgress: parsed.explicitInProgress,
-      ...(explanation ? { explanation } : {}),
-      toolSummary: formatPlanToolSummary(parsed.steps, explicitSummary),
-    };
-  }
-
-  return null;
+  const merge = tool === "task_plan" && readTrimmedString(record.mode)?.toLowerCase() === "merge";
+  return {
+    tool,
+    mode: merge ? "merge" : "replace",
+    ...parsed,
+    ...(explanation ? { explanation } : {}),
+    toolSummary: formatPlanToolSummary(parsed.steps, explicitSummary),
+  };
 }

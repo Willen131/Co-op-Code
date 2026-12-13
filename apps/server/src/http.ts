@@ -17,6 +17,7 @@ import {
 } from "@coop-code/shared/hostClassification";
 import { injectMcpAppCookieBootstrap, injectMcpAppThemeBootstrap } from "@coop-code/shared/mcpApp";
 import { FILE_PREVIEW_SCROLL_SCRIPT } from "@coop-code/shared/htmlRender";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as ByteSize from "effect/ByteSize";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -600,10 +601,44 @@ const loadImmutableBuildAssets = Effect.gen(function* () {
   );
 });
 
-const openStaticFile = Effect.fn("openStaticFile")(function* (filePath: string) {
+const hasAsarSegment = (targetPath: string) =>
+  targetPath.split(/[\\/]/u).some((segment) => segment.toLowerCase().endsWith(".asar"));
+
+const isWithinDirectory = (
+  path: Path.Path,
+  root: string,
+  candidate: string,
+  caseInsensitive: boolean,
+) => {
+  const normalizedRoot = caseInsensitive ? root.toLowerCase() : root;
+  const normalizedCandidate = caseInsensitive ? candidate.toLowerCase() : candidate;
+  const relative = path.relative(normalizedRoot, normalizedCandidate);
+  return (
+    relative === "" ||
+    (relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative))
+  );
+};
+
+const openStaticFile = Effect.fn("openStaticFile")(function* (
+  filePath: string,
+  realStaticRoot: string | null,
+  caseInsensitive: boolean,
+) {
   const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const pathInfo = yield* fileSystem.stat(filePath).pipe(Effect.orElseSucceed(() => null));
-  if (pathInfo?.type !== "File") return null;
+  if (pathInfo?.type !== "File") return { _tag: "missing" } as const;
+  if (realStaticRoot !== null) {
+    const realFilePath = yield* fileSystem
+      .realPath(filePath)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (
+      realFilePath === null ||
+      !isWithinDirectory(path, realStaticRoot, realFilePath, caseInsensitive)
+    ) {
+      return { _tag: "escaped" } as const;
+    }
+  }
   const file = yield* fileSystem.open(filePath, { flag: "r" }).pipe(
     Effect.catchTags({
       PlatformError: (error) =>
@@ -613,7 +648,19 @@ const openStaticFile = Effect.fn("openStaticFile")(function* (filePath: string) 
   // Electron asar can stat and read files even when opening a handle returns NotFound.
   // Refresh path metadata because the file may have been replaced since the first stat.
   const info = yield* file === null ? fileSystem.stat(filePath) : file.stat;
-  return info.type === "File" ? { file, info } : null;
+  if (info.type !== "File") return { _tag: "missing" } as const;
+  if (realStaticRoot !== null) {
+    const realAfterOpen = yield* fileSystem
+      .realPath(filePath)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (
+      realAfterOpen === null ||
+      !isWithinDirectory(path, realStaticRoot, realAfterOpen, caseInsensitive)
+    ) {
+      return { _tag: "escaped" } as const;
+    }
+  }
+  return { _tag: "ok", file, info } as const;
 });
 
 const streamStaticFile = (file: FileSystem.File, size: bigint) =>
@@ -675,7 +722,16 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     }
 
     const path = yield* Path.Path;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const caseInsensitive = (yield* HostProcess.Platform) === "win32";
     const staticRoot = path.resolve(staticDir);
+    const isAsarStaticRoot = hasAsarSegment(staticRoot);
+    const realStaticRoot = isAsarStaticRoot
+      ? null
+      : yield* fileSystem.realPath(staticRoot).pipe(Effect.orElseSucceed(() => null));
+    if (!isAsarStaticRoot && realStaticRoot === null) {
+      return HttpServerResponse.text("Not Found", { status: 404 });
+    }
     const staticRequestPath = url.value.pathname === "/" ? "/index.html" : url.value.pathname;
     const rawStaticRelativePath = staticRequestPath.replace(/^[/\\]+/, "");
     const hasRawLeadingParentSegment = rawStaticRelativePath.startsWith("..");
@@ -691,8 +747,7 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
     }
 
     const isWithinStaticRoot = (candidate: string) =>
-      candidate === staticRoot ||
-      candidate.startsWith(staticRoot.endsWith(path.sep) ? staticRoot : `${staticRoot}${path.sep}`);
+      isWithinDirectory(path, staticRoot, candidate, caseInsensitive);
 
     let filePath = path.resolve(staticRoot, staticRelativePath);
     if (!isWithinStaticRoot(filePath)) {
@@ -707,11 +762,14 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
       }
     }
 
-    let opened = yield* openStaticFile(filePath);
-    if (!opened) {
+    let opened = yield* openStaticFile(filePath, realStaticRoot, caseInsensitive);
+    if (opened._tag === "escaped") {
+      return HttpServerResponse.text("Not Found", { status: 404 });
+    }
+    if (opened._tag === "missing") {
       filePath = path.resolve(staticRoot, "index.html");
-      opened = yield* openStaticFile(filePath);
-      if (!opened) {
+      opened = yield* openStaticFile(filePath, realStaticRoot, caseInsensitive);
+      if (opened._tag !== "ok") {
         return HttpServerResponse.text("Not Found", { status: 404 });
       }
     }
@@ -769,7 +827,6 @@ const handleStaticAndDevRequest = Effect.fn("handleStaticAndDevRequest")(
 
     const contentType = isHtml ? "text/html; charset=utf-8" : mimeType;
     if (opened.file === null && request.method !== "HEAD") {
-      const fileSystem = yield* FileSystem.FileSystem;
       // Complete fallback reads before success headers; stream errors arrive too late for a 500.
       const bytes = yield* fileSystem.readFile(filePath);
       const info = yield* fileSystem.stat(filePath);

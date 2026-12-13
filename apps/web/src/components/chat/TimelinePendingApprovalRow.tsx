@@ -101,7 +101,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
         event.stopPropagation();
         void onRespondToApproval(approval.requestId, decision);
       }}
-      className="my-2 grid w-full min-w-0 gap-3 rounded-xl border border-border bg-card p-4 text-card-foreground shadow-sm focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
+      className="my-2 grid w-full min-w-0 gap-3 rounded-xl border border-hairline bg-card p-4 text-card-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
     >
       <header className="flex min-w-0 flex-wrap items-start gap-2.5">
         <span className="grid size-7 shrink-0 place-items-center rounded-lg bg-muted text-muted-foreground">
@@ -134,7 +134,7 @@ export const TimelinePendingApprovalRow = memo(function TimelinePendingApprovalR
           {approval.reason}
         </p>
       )}
-      <div className="relative min-w-0 rounded-lg border border-border bg-background">
+      <div className="relative min-w-0 rounded-lg border border-hairline bg-subcard">
         <code
           aria-label={m(presentation.detailLabel)}
           data-approval-detail="complete"

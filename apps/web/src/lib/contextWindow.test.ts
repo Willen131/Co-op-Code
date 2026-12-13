@@ -15,6 +15,7 @@ import {
 import { makeThreadProjectionFixture } from "../test-fixtures";
 import {
   deriveLatestContextWindowSnapshot,
+  derivePostCompactionPendingContext,
   latestProviderTurnTokenUsage,
   shouldOfferResumeCompaction,
 } from "@coop-code/client-runtime/state/context-window";
@@ -50,6 +51,7 @@ describe("V2 context window presentation", () => {
     const snapshot = deriveLatestContextWindowSnapshot([compactionEntry(null)]);
     expect(snapshot?.usedTokens).toBe(2_000);
     expect(snapshot?.totalProcessedTokens).toBe(10_000);
+    expect(derivePostCompactionPendingContext([compactionEntry(null)])).toBeNull();
   });
 
   it("ignores a retired provider thread's compaction after a provider switch", () => {
@@ -61,6 +63,10 @@ describe("V2 context window presentation", () => {
     const retired = compactionEntry(ProviderThreadId.make("pi-thread"));
     const current = compactionEntry(ProviderThreadId.make("acp-thread"));
     expect(deriveLatestContextWindowSnapshot([retired], null, activeProviderThread)).toBeNull();
+    const { afterTokenCount: _, ...withoutCount } = retired.item;
+    expect(
+      derivePostCompactionPendingContext([{ item: withoutCount }], null, activeProviderThread),
+    ).toBeNull();
     expect(
       deriveLatestContextWindowSnapshot([current], null, activeProviderThread)?.usedTokens,
     ).toBe(2_000);
@@ -75,6 +81,8 @@ describe("V2 context window presentation", () => {
     const usageBeforeCompaction = decodeTokenUsage({
       usedTokens: 985_000,
       maxTokens: 1_000_000,
+      autoCompactThreshold: 900_000,
+      autoCompactThresholdSource: "protocol",
       updatedAt: "2026-06-19T23:55:00.000Z",
     });
     const snapshot = deriveLatestContextWindowSnapshot(
@@ -100,6 +108,20 @@ describe("V2 context window presentation", () => {
     expect(
       deriveLatestContextWindowSnapshot([{ item: withoutCount }], usageBeforeCompaction),
     ).toBeNull();
+    const entries = [{ item: withoutCount }];
+    expect(derivePostCompactionPendingContext(entries, usageBeforeCompaction)).toEqual({
+      status: "compacted_pending",
+      maxTokens: 1_000_000,
+      beforeTokenCount: 10_000,
+      compactedAt: "2026-06-20T00:00:00.000Z",
+      autoCompactThreshold: 900_000,
+      autoCompactThresholdSource: "protocol",
+      compactsAutomatically: true,
+    });
+    expect(derivePostCompactionPendingContext(entries, reportedWithCompaction)).toBeNull();
+    expect(deriveLatestContextWindowSnapshot(entries, reportedWithCompaction)?.usedTokens).toBe(
+      2_000,
+    );
     // A metadata-only provider thread update reports no usage, so an older count stays hidden.
     const olderCompaction = {
       item: {
@@ -114,6 +136,84 @@ describe("V2 context window presentation", () => {
         updatedAt: DateTime.makeUnsafe("2026-06-21T00:00:00.000Z"),
       }),
     ).toBeNull();
+  });
+});
+
+describe("derivePostCompactionPendingContext", () => {
+  const { afterTokenCount: _, ...compaction } = compactionEntry(null).item;
+  const entries = [{ item: compaction }];
+  const fallback = {
+    modelMaxContextTokens: 200_000,
+    autoCompactThreshold: 150_000,
+    autoCompactThresholdSource: "config",
+  } as const;
+
+  it("requires a completed compaction even when model limits are known", () => {
+    expect(derivePostCompactionPendingContext([], null, null, fallback)).toBeNull();
+  });
+
+  it("uses the last completion time and preserves a zero count with a numeric fallback", () => {
+    const completedAt = "2026-06-20T00:01:00.000Z";
+    const latest = {
+      item: { ...compaction, completedAt: DateTime.makeUnsafe(completedAt), beforeTokenCount: 0 },
+    };
+    const live = { usedTokens: 800, updatedAt: "2026-06-20T00:00:30.000Z" };
+    expect(
+      derivePostCompactionPendingContext([compactionEntry(null), latest], live, null, 200_000),
+    ).toMatchObject({
+      compactedAt: completedAt,
+      beforeTokenCount: 0,
+      maxTokens: 200_000,
+    });
+  });
+
+  it("keeps model limits until the provider thread reports usage after compaction", () => {
+    const thread = {
+      id: ProviderThreadId.make("thread"),
+      contextUsage: null,
+      updatedAt: DateTime.makeUnsafe("2026-06-21T00:00:00.000Z"),
+    };
+    expect(derivePostCompactionPendingContext(entries, null, thread, fallback)).toEqual({
+      status: "compacted_pending",
+      maxTokens: 200_000,
+      beforeTokenCount: 10_000,
+      compactedAt: "2026-06-20T00:00:00.000Z",
+      autoCompactThreshold: 150_000,
+      autoCompactThresholdSource: "config",
+      compactsAutomatically: null,
+    });
+    const updated = { ...thread, contextUsage: { usedTokens: 0 } };
+    expect(derivePostCompactionPendingContext(entries, null, updated, fallback)).toBeNull();
+    expect(deriveLatestContextWindowSnapshot(entries, null, updated)?.usedTokens).toBe(0);
+  });
+
+  it("skips invalid live limits and respects a provider disabling automatic compaction", () => {
+    const live = {
+      updatedAt: "2026-06-19T23:59:00.000Z",
+      usedTokens: 10_000,
+      maxTokens: 0,
+      autoCompactThreshold: Infinity,
+      autoCompactThresholdSource: "protocol",
+    } as const;
+    const thread = {
+      id: ProviderThreadId.make("thread"),
+      updatedAt: DateTime.makeUnsafe(live.updatedAt),
+      contextUsage: { usedTokens: 10_000, maxTokens: 80_000, autoCompactThreshold: 70_000 },
+    };
+    expect(derivePostCompactionPendingContext(entries, live, thread, fallback)).toMatchObject({
+      maxTokens: 80_000,
+      autoCompactThreshold: 70_000,
+      autoCompactThresholdSource: null,
+    });
+    const disabled = {
+      ...thread,
+      contextUsage: { ...thread.contextUsage, compactsAutomatically: false },
+    };
+    expect(derivePostCompactionPendingContext(entries, live, disabled, fallback)).toMatchObject({
+      compactsAutomatically: false,
+      autoCompactThreshold: null,
+      autoCompactThresholdSource: null,
+    });
   });
 });
 

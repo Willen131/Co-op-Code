@@ -21,14 +21,16 @@ import { turnItemCanChangeUserWait } from "@coop-code/shared/agentAwareness";
 import * as NodeSqliteClient from "@coop-code/shared/nodeSqliteClient";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - a synchronous digest of a few project rows.
 import * as NodeCrypto from "node:crypto";
-import type * as Arr from "effect/Array";
+import * as Arr from "effect/Array";
 import type * as Cause from "effect/Cause";
+import * as Channel from "effect/Channel";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -607,26 +609,88 @@ export function toShellApplicationEvent(stored: ApplicationStoredEvent): ShellAp
       };
 }
 
+function eventAcknowledgesCommand(event: ShellApplicationEvent): boolean {
+  return (
+    "acknowledgesCommand" in event &&
+    (event as { readonly acknowledgesCommand?: unknown }).acknowledgesCommand === true
+  );
+}
+
 export function coalesceShellApplicationEvents<A extends ShellApplicationEvent>(
   events: ReadonlyArray<A>,
 ): ReadonlyArray<A> {
-  const latestByAggregate = new Map<string, A>();
-  for (const stored of events) {
-    const key =
-      "aggregateKind" in stored
-        ? `project:${stored.aggregateId}`
-        : `thread:${stored.event.threadId}`;
-    const previous = latestByAggregate.get(key);
-    latestByAggregate.set(
-      key,
-      previous && "acknowledgesCommand" in previous
-        ? { ...stored, acknowledgesCommand: true }
-        : stored,
-    );
+  const count = events.length;
+  if (count === 0) return [];
+  if (count === 1) return [events[0]!];
+
+  const threadIndex = new Map<string, number>();
+  let projectIndex: Map<string, number> | undefined;
+  const result: Array<A> = [];
+  const firstIndex: Array<number> = [];
+  let isStrictlyAscending = true;
+  let nextSequence = Number.POSITIVE_INFINITY;
+
+  for (let i = count - 1; i >= 0; i -= 1) {
+    const stored = events[i]!;
+    if (stored.sequence >= nextSequence) {
+      isStrictlyAscending = false;
+    }
+    nextSequence = stored.sequence;
+
+    if ("aggregateKind" in stored) {
+      if (projectIndex === undefined) {
+        projectIndex = new Map<string, number>();
+      }
+      const existingIdx = projectIndex.get(stored.aggregateId);
+      if (existingIdx === undefined) {
+        projectIndex.set(stored.aggregateId, result.length);
+        result.push(stored);
+        firstIndex.push(i);
+      } else {
+        firstIndex[existingIdx] = i;
+        if (eventAcknowledgesCommand(stored)) {
+          const current = result[existingIdx]!;
+          if (!eventAcknowledgesCommand(current)) {
+            result[existingIdx] = { ...current, acknowledgesCommand: true };
+          }
+        }
+      }
+    } else {
+      const existingIdx = threadIndex.get(stored.event.threadId);
+      if (existingIdx === undefined) {
+        threadIndex.set(stored.event.threadId, result.length);
+        result.push(stored);
+        firstIndex.push(i);
+      } else {
+        firstIndex[existingIdx] = i;
+        if (eventAcknowledgesCommand(stored)) {
+          const current = result[existingIdx]!;
+          if (!eventAcknowledgesCommand(current)) {
+            result[existingIdx] = { ...current, acknowledgesCommand: true };
+          }
+        }
+      }
+    }
   }
-  return Array.from(latestByAggregate.values()).sort(
-    (left, right) => left.sequence - right.sequence,
+
+  if (isStrictlyAscending) {
+    result.reverse();
+    return result;
+  }
+
+  const order = new Array<number>(result.length);
+  for (let i = 0; i < result.length; i += 1) {
+    order[i] = i;
+  }
+  order.sort(
+    (left, right) =>
+      result[left]!.sequence - result[right]!.sequence || firstIndex[left]! - firstIndex[right]!,
   );
+  const sorted = new Array<A>(result.length);
+  for (let i = 0; i < order.length; i += 1) {
+    sorted[i] = result[order[i]!]!;
+  }
+  return sorted;
 }
 
 /** Emit the authoritative initial snapshot before marked enrichment. */
@@ -780,65 +844,303 @@ export function shellStreamItemsFromResumeSnapshot(input: {
   );
 }
 
+function sameDateTime(left: DateTime.DateTime, right: DateTime.DateTime): boolean {
+  if (left === right) return true;
+  if (DateTime.toEpochMillis(left) !== DateTime.toEpochMillis(right)) return false;
+  const leftIsUtc = DateTime.isUtc(left);
+  return leftIsUtc === DateTime.isUtc(right) && (leftIsUtc || String(left) === String(right));
+}
+
+function sameOptionalDateTime(
+  left: DateTime.DateTime | null | undefined,
+  right: DateTime.DateTime | null | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left == null || right == null) return false;
+  return DateTime.isDateTime(left) && DateTime.isDateTime(right) && sameDateTime(left, right);
+}
+
+function sameStringArray(
+  left: ReadonlyArray<string> | undefined,
+  right: ReadonlyArray<string> | undefined,
+): boolean {
+  if (left === right) return true;
+  if (left === undefined || right === undefined || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i += 1) {
+    if (left[i] !== right[i]) return false;
+  }
+  return true;
+}
+
+function sameOptionalStructural(left: unknown, right: unknown): boolean {
+  return left === right || sameStructuralValue(left, right);
+}
+
 function sameStructuralValue(left: unknown, right: unknown): boolean {
   if (Object.is(left, right)) return true;
   if (left === null || right === null || typeof left !== "object" || typeof right !== "object") {
     return false;
   }
   if (DateTime.isDateTime(left)) {
-    if (!DateTime.isDateTime(right)) return false;
-    if (DateTime.toEpochMillis(left) !== DateTime.toEpochMillis(right)) return false;
-    return (
-      DateTime.isUtc(left) === DateTime.isUtc(right) &&
-      (DateTime.isUtc(left) || String(left) === String(right))
-    );
+    return DateTime.isDateTime(right) && sameDateTime(left, right);
   }
   if (DateTime.isDateTime(right)) return false;
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      const leftItem = left[i];
+      const rightItem = right[i];
+      if (leftItem === rightItem) {
+        if (leftItem === 0 && !Object.is(leftItem, rightItem)) return false;
+        continue;
+      }
+      if (!sameStructuralValue(leftItem, rightItem)) return false;
+    }
+    return true;
+  }
+  if (Array.isArray(right)) return false;
   if (left instanceof Date || right instanceof Date) {
     return (
       left instanceof Date && right instanceof Date && Object.is(left.getTime(), right.getTime())
     );
   }
-  if (Array.isArray(left)) {
-    if (!Array.isArray(right) || left.length !== right.length) return false;
-    for (let i = 0; i < left.length; i += 1) {
-      if (!sameStructuralValue(left[i], right[i])) return false;
-    }
-    return true;
-  }
-  if (Array.isArray(right)) return false;
   return sameRecord(left as Record<string, unknown>, right as Record<string, unknown>);
 }
 
-function sameRecord(
-  left: Record<string, unknown>,
-  right: Record<string, unknown>,
-  ignoredKey?: string,
-): boolean {
+function sameRecord(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
   let leftDefinedCount = 0;
   for (const key in left) {
-    if (!Object.prototype.hasOwnProperty.call(left, key) || key === ignoredKey) continue;
+    if (!Object.hasOwn(left, key)) continue;
     const leftValue = left[key];
     if (leftValue === undefined) continue;
     leftDefinedCount += 1;
-    if (!sameStructuralValue(leftValue, right[key])) return false;
+    const rightValue = right[key];
+    if (leftValue === rightValue) {
+      if (leftValue === 0 && !Object.is(leftValue, rightValue)) return false;
+      continue;
+    }
+    if (!sameStructuralValue(leftValue, rightValue)) return false;
   }
   let rightDefinedCount = 0;
   for (const key in right) {
-    if (!Object.prototype.hasOwnProperty.call(right, key) || key === ignoredKey) continue;
-    if (right[key] !== undefined) rightDefinedCount += 1;
+    if (Object.hasOwn(right, key) && right[key] !== undefined) rightDefinedCount += 1;
   }
   return leftDefinedCount === rightDefinedCount;
 }
+
+type CheckedThreadShellKey =
+  | "id"
+  | "projectId"
+  | "title"
+  | "providerInstanceId"
+  | "modelSelection"
+  | "runtimeMode"
+  | "interactionMode"
+  | "branch"
+  | "worktreePath"
+  | "linkedPullRequest"
+  | "pullRequests"
+  | "branchPullRequest"
+  | "issues"
+  | "lineage"
+  | "forkedFrom"
+  | "activeProviderThreadId"
+  | "historyOrigin"
+  | "linkOrigin"
+  | "delegatedFrom"
+  | "latestRunId"
+  | "latestRunRequestedAt"
+  | "latestRunStartedAt"
+  | "latestRunCompletedAt"
+  | "latestRunStopRequested"
+  | "latestRunBackgroundWake"
+  | "activeRunId"
+  | "activityRunStartedAt"
+  | "activityRunStatus"
+  | "blockedOnThreadWait"
+  | "status"
+  | "lastError"
+  | "lastErrorClass"
+  | "lastErrorCode"
+  | "usageLimitResetAt"
+  | "pendingRuntimeRequest"
+  | "pendingGuestMessageCount"
+  | "latestVisibleMessage"
+  | "latestUserMessageAt"
+  | "latestUserAuthoredMessageAt"
+  | "hasActionableProposedPlan"
+  | "pendingBackgroundTasks"
+  | "providerInstanceHistory"
+  | "goal"
+  | "itemCount"
+  | "visibleItemCount"
+  | "createdAt"
+  | "archivedAt"
+  | "settledOverride"
+  | "settledAt"
+  | "unsettledAt"
+  | "snoozedUntil"
+  | "snoozedAt"
+  | "limitRecovery"
+  | "pinnedAt"
+  | "autoSettleDisabledAt"
+  | "pinOrderKey"
+  | "activeOrderKey"
+  | "tags"
+  | "lastVisitedAt"
+  | "opens"
+  | "titleRegeneration"
+  | "lastTitleRegeneration"
+  | "deletedAt"
+  | "createdBy"
+  | "creationSource";
+
+type CheckedLatestVisibleMessageKey = "id" | "role" | "text" | "updatedAt";
+type CheckedModelSelectionKey = "instanceId" | "model" | "options";
+type CheckedLineageKey = "rootThreadId" | "parentThreadId" | "relationshipToParent" | "sideChat";
+
+// Compile-time guards: fail if OrchestrationV2ThreadShell or its manually compared sub-objects add fields.
+type _UncheckedThreadShellKey = Exclude<
+  keyof OrchestrationV2ThreadShell,
+  CheckedThreadShellKey | "updatedAt"
+>;
+type _UncheckedLatestVisibleMessageKey = Exclude<
+  keyof NonNullable<OrchestrationV2ThreadShell["latestVisibleMessage"]>,
+  CheckedLatestVisibleMessageKey
+>;
+type _UncheckedModelSelectionKey = Exclude<
+  keyof OrchestrationV2ThreadShell["modelSelection"],
+  CheckedModelSelectionKey
+>;
+type _UncheckedLineageKey = Exclude<keyof OrchestrationV2ThreadShell["lineage"], CheckedLineageKey>;
+type _NonPrimitiveHistoryOrigin = Exclude<
+  OrchestrationV2ThreadShell["historyOrigin"],
+  string | undefined
+>;
+const _assertAllThreadShellFieldsChecked: [
+  _UncheckedThreadShellKey,
+  _UncheckedLatestVisibleMessageKey,
+  _UncheckedModelSelectionKey,
+  _UncheckedLineageKey,
+  _NonPrimitiveHistoryOrigin,
+] extends [never, never, never, never, never]
+  ? true
+  : never = true;
 
 function sameThreadShellIgnoringUpdatedAt(
   left: OrchestrationV2ThreadShell,
   right: OrchestrationV2ThreadShell,
 ): boolean {
-  return sameRecord(
-    left as unknown as Record<string, unknown>,
-    right as unknown as Record<string, unknown>,
-    "updatedAt",
+  if (left === right) return true;
+  if (
+    left.status !== right.status ||
+    left.activityRunStatus !== right.activityRunStatus ||
+    left.itemCount !== right.itemCount ||
+    left.visibleItemCount !== right.visibleItemCount ||
+    left.activeRunId !== right.activeRunId ||
+    left.latestRunId !== right.latestRunId ||
+    left.title !== right.title ||
+    left.hasActionableProposedPlan !== right.hasActionableProposedPlan ||
+    left.pendingGuestMessageCount !== right.pendingGuestMessageCount ||
+    left.blockedOnThreadWait !== right.blockedOnThreadWait ||
+    left.latestRunStopRequested !== right.latestRunStopRequested ||
+    left.latestRunBackgroundWake !== right.latestRunBackgroundWake ||
+    left.settledOverride !== right.settledOverride ||
+    left.lastError !== right.lastError ||
+    left.lastErrorClass !== right.lastErrorClass ||
+    left.lastErrorCode !== right.lastErrorCode ||
+    left.usageLimitResetAt !== right.usageLimitResetAt ||
+    left.branch !== right.branch ||
+    left.worktreePath !== right.worktreePath ||
+    left.pinOrderKey !== right.pinOrderKey ||
+    left.activeOrderKey !== right.activeOrderKey ||
+    left.activeProviderThreadId !== right.activeProviderThreadId ||
+    left.providerInstanceId !== right.providerInstanceId ||
+    left.runtimeMode !== right.runtimeMode ||
+    left.interactionMode !== right.interactionMode ||
+    left.historyOrigin !== right.historyOrigin ||
+    left.createdBy !== right.createdBy ||
+    left.creationSource !== right.creationSource ||
+    left.id !== right.id ||
+    left.projectId !== right.projectId
+  ) {
+    return false;
+  }
+  const leftMsg = left.latestVisibleMessage;
+  const rightMsg = right.latestVisibleMessage;
+  if (leftMsg !== rightMsg) {
+    if (
+      leftMsg == null ||
+      rightMsg == null ||
+      leftMsg.id !== rightMsg.id ||
+      leftMsg.role !== rightMsg.role ||
+      leftMsg.text !== rightMsg.text ||
+      !sameOptionalDateTime(leftMsg.updatedAt, rightMsg.updatedAt)
+    ) {
+      return false;
+    }
+  }
+  const leftMs = left.modelSelection;
+  const rightMs = right.modelSelection;
+  if (leftMs !== rightMs) {
+    if (
+      leftMs == null ||
+      rightMs == null ||
+      leftMs.instanceId !== rightMs.instanceId ||
+      leftMs.model !== rightMs.model ||
+      !sameOptionalStructural(leftMs.options, rightMs.options)
+    ) {
+      return false;
+    }
+  }
+  const leftLin = left.lineage;
+  const rightLin = right.lineage;
+  if (leftLin !== rightLin) {
+    if (
+      leftLin == null ||
+      rightLin == null ||
+      leftLin.rootThreadId !== rightLin.rootThreadId ||
+      leftLin.parentThreadId !== rightLin.parentThreadId ||
+      leftLin.relationshipToParent !== rightLin.relationshipToParent ||
+      leftLin.sideChat !== rightLin.sideChat
+    ) {
+      return false;
+    }
+  }
+  return (
+    _assertAllThreadShellFieldsChecked &&
+    sameOptionalDateTime(left.archivedAt, right.archivedAt) &&
+    sameOptionalDateTime(left.deletedAt, right.deletedAt) &&
+    sameOptionalDateTime(left.settledAt, right.settledAt) &&
+    sameOptionalDateTime(left.unsettledAt, right.unsettledAt) &&
+    sameOptionalDateTime(left.snoozedUntil, right.snoozedUntil) &&
+    sameOptionalDateTime(left.snoozedAt, right.snoozedAt) &&
+    sameOptionalDateTime(left.pinnedAt, right.pinnedAt) &&
+    sameOptionalDateTime(left.autoSettleDisabledAt, right.autoSettleDisabledAt) &&
+    sameOptionalDateTime(left.lastVisitedAt, right.lastVisitedAt) &&
+    sameOptionalDateTime(left.latestUserMessageAt, right.latestUserMessageAt) &&
+    sameOptionalDateTime(left.latestUserAuthoredMessageAt, right.latestUserAuthoredMessageAt) &&
+    sameOptionalDateTime(left.activityRunStartedAt, right.activityRunStartedAt) &&
+    sameOptionalDateTime(left.latestRunRequestedAt, right.latestRunRequestedAt) &&
+    sameOptionalDateTime(left.latestRunStartedAt, right.latestRunStartedAt) &&
+    sameOptionalDateTime(left.latestRunCompletedAt, right.latestRunCompletedAt) &&
+    sameOptionalDateTime(left.createdAt, right.createdAt) &&
+    sameStringArray(left.providerInstanceHistory, right.providerInstanceHistory) &&
+    sameOptionalStructural(left.pendingRuntimeRequest, right.pendingRuntimeRequest) &&
+    sameOptionalStructural(left.pendingBackgroundTasks, right.pendingBackgroundTasks) &&
+    sameOptionalStructural(left.forkedFrom, right.forkedFrom) &&
+    sameOptionalStructural(left.linkedPullRequest, right.linkedPullRequest) &&
+    sameOptionalStructural(left.pullRequests, right.pullRequests) &&
+    sameOptionalStructural(left.branchPullRequest, right.branchPullRequest) &&
+    sameOptionalStructural(left.issues, right.issues) &&
+    sameOptionalStructural(left.linkOrigin, right.linkOrigin) &&
+    sameOptionalStructural(left.delegatedFrom, right.delegatedFrom) &&
+    sameOptionalStructural(left.goal, right.goal) &&
+    sameOptionalStructural(left.limitRecovery, right.limitRecovery) &&
+    sameOptionalStructural(left.tags, right.tags) &&
+    sameOptionalStructural(left.opens, right.opens) &&
+    sameOptionalStructural(left.titleRegeneration, right.titleRegeneration) &&
+    sameOptionalStructural(left.lastTitleRegeneration, right.lastTitleRegeneration)
   );
 }
 
@@ -862,33 +1164,69 @@ export function skipUnchangedThreadShells<A extends OrchestrationV2ShellStreamIt
         lastSent.delete(id);
       }
     };
-    return stream.pipe(
-      Stream.filterEffect((item) =>
-        Effect.map(Clock.currentTimeMillis, (now) => {
-          if (item.kind === "thread.removed") {
-            lastSent.delete(item.threadId);
-            return true;
+    return Stream.fromChannel(
+      Channel.filterMapEffect(Stream.toChannel(stream), (chunk) => {
+        let hasThreadUpdate = false;
+        for (let i = 0; i < chunk.length; i += 1) {
+          if (chunk[i]!.kind === "thread.updated") {
+            hasThreadUpdate = true;
+            break;
           }
-          if (item.kind !== "thread.updated") return true;
-          const previous = lastSent.get(item.thread.id);
-          if (
-            previous !== undefined &&
-            now - previous.sentAt < UNCHANGED_THREAD_SHELL_RESEND_MS &&
-            sameThreadShellIgnoringUpdatedAt(item.thread, previous.thread)
-          ) {
-            return false;
+        }
+        if (!hasThreadUpdate) {
+          for (let i = 0; i < chunk.length; i += 1) {
+            const item = chunk[i]!;
+            if (item.kind === "thread.removed") {
+              lastSent.delete(item.threadId);
+            }
           }
-          pruneExpired(now);
-          lastSent.delete(item.thread.id);
-          lastSent.set(item.thread.id, { thread: item.thread, sentAt: now });
-          while (lastSent.size > MAX_LAST_SENT_SHELLS) {
-            const oldest = lastSent.keys().next();
-            if (oldest.done) break;
-            lastSent.delete(oldest.value);
+          return Effect.succeed(Result.succeed(chunk));
+        }
+        return Effect.map(Clock.currentTimeMillis, (now) => {
+          let kept: Array<A> | undefined;
+          let prunedForChunk = false;
+          for (let i = 0; i < chunk.length; i += 1) {
+            const item = chunk[i]!;
+            if (item.kind === "thread.removed") {
+              lastSent.delete(item.threadId);
+              if (kept !== undefined) kept.push(item);
+              continue;
+            }
+            if (item.kind !== "thread.updated") {
+              if (kept !== undefined) kept.push(item);
+              continue;
+            }
+            const thread = item.thread;
+            const previous = lastSent.get(thread.id);
+            if (
+              previous !== undefined &&
+              now - previous.sentAt < UNCHANGED_THREAD_SHELL_RESEND_MS &&
+              sameThreadShellIgnoringUpdatedAt(thread, previous.thread)
+            ) {
+              if (kept === undefined) {
+                kept = chunk.slice(0, i);
+              }
+              continue;
+            }
+            if (!prunedForChunk) {
+              if (lastSent.size > 0) pruneExpired(now);
+              prunedForChunk = true;
+            }
+            if (previous !== undefined) {
+              lastSent.delete(thread.id);
+            }
+            lastSent.set(thread.id, { thread, sentAt: now });
+            while (lastSent.size > MAX_LAST_SENT_SHELLS) {
+              const oldest = lastSent.keys().next();
+              if (oldest.done) break;
+              lastSent.delete(oldest.value);
+            }
+            if (kept !== undefined) kept.push(item);
           }
-          return true;
-        }),
-      ),
+          if (kept === undefined) return Result.succeed(chunk);
+          return Arr.isReadonlyArrayNonEmpty(kept) ? Result.succeed(kept) : Result.failVoid;
+        });
+      }),
     );
   });
 }

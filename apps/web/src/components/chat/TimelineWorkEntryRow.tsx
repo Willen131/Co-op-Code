@@ -28,6 +28,7 @@ import type { MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 
 import { useAssetUrls } from "../../assets/assetUrls";
+import { localizeProviderErrorMessage } from "../../session-logic";
 import { useThreadShell } from "../../state/entities";
 import { formatChatTimestampTooltip, formatUpcomingTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
@@ -302,7 +303,7 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
             data-claude-error-well
             className="mt-1.5 cursor-auto text-xs leading-relaxed break-words whitespace-pre-wrap select-text"
           >
-            {failureItem.failure.message}
+            {localizeProviderErrorMessage(failureItem.failure.message, m)}
           </div>
         ) : null}
         {retryRunId !== null && onRetryWorkspacePreparation ? (

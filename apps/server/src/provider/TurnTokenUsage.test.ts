@@ -232,4 +232,56 @@ describe("billable native turn usage", () => {
       ),
     ).toMatchObject({ usageStatus: "complete", inputTokens: 9, outputTokens: 5 });
   });
+
+  it("includes outputDurationMs only when outputTokens and duration are both positive", () => {
+    expect(
+      normalizeClaudeTurnTokenUsage(
+        { subtype: "success", usage: { input_tokens: 10, output_tokens: 5 } },
+        false,
+        "completed",
+        [],
+        { outputDurationMs: 1250 },
+      ),
+    ).toMatchObject({ outputTokens: 5, outputDurationMs: 1250 });
+    expect(
+      normalizeClaudeTurnTokenUsage(
+        { subtype: "success", usage: { input_tokens: 10, output_tokens: 0 } },
+        false,
+        "completed",
+        [],
+        { outputDurationMs: 1250 },
+      ),
+    ).not.toHaveProperty("outputDurationMs");
+    expect(
+      normalizeClaudeTurnTokenUsage(
+        { subtype: "success", usage: { input_tokens: 10, output_tokens: 5 } },
+        false,
+        "completed",
+        [],
+        { outputDurationMs: 0 },
+      ),
+    ).not.toHaveProperty("outputDurationMs");
+
+    const codexPositive = makeCodexTurnTokenUsageState();
+    codexPositive.activeTurnId = "t1";
+    accumulateCodexTurnTokenUsage(codexPositive, "t1", update(breakdown(20, 4, 8)));
+    expect(completeCodexTurnTokenUsage(codexPositive, "t1", true, undefined, 900)).toMatchObject({
+      outputTokens: 8,
+      outputDurationMs: 900,
+    });
+
+    const codexZeroOutput = makeCodexTurnTokenUsageState();
+    codexZeroOutput.activeTurnId = "t2";
+    accumulateCodexTurnTokenUsage(codexZeroOutput, "t2", update(breakdown(20, 4, 0)));
+    expect(
+      completeCodexTurnTokenUsage(codexZeroOutput, "t2", true, undefined, 900),
+    ).not.toHaveProperty("outputDurationMs");
+
+    const codexZeroDuration = makeCodexTurnTokenUsageState();
+    codexZeroDuration.activeTurnId = "t3";
+    accumulateCodexTurnTokenUsage(codexZeroDuration, "t3", update(breakdown(20, 4, 8)));
+    expect(
+      completeCodexTurnTokenUsage(codexZeroDuration, "t3", true, undefined, 0),
+    ).not.toHaveProperty("outputDurationMs");
+  });
 });

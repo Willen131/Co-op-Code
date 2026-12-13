@@ -77,6 +77,8 @@ const SLOW_SERVER = [
 
 // The launcher mounts only under setsid, which stock macOS and Windows lack; there it extracts instead.
 const hasSetsid = NodeChildProcess.spawnSync("setsid", ["true"]).status === 0;
+// oxlint-disable-next-line coop/no-global-process-runtime -- Windows cannot execute POSIX #!/bin/sh shims directly.
+const isWindows = NodeOS.platform() === "win32";
 
 const lines = (stream: NodeJS.ReadableStream) => {
   const seen: Array<string> = [];
@@ -101,7 +103,7 @@ const lines = (stream: NodeJS.ReadableStream) => {
 };
 
 describe("renderCliShim", () => {
-  it.skipIf(!hasSetsid).each(["SIGTERM", "SIGHUP"] as const)(
+  it.skipIf(isWindows || !hasSetsid).each(["SIGTERM", "SIGHUP"] as const)(
     "keeps the AppImage mounted until the server exits after %s to the process group",
     async (signal) => {
       const { root, shim } = fakeAppImage(true, SLOW_SERVER);
@@ -141,7 +143,7 @@ describe("renderCliShim", () => {
     },
   );
 
-  it("extracts the AppImage where it cannot be mounted", () => {
+  it.skipIf(isWindows)("extracts the AppImage where it cannot be mounted", () => {
     const { shim } = fakeAppImage(false);
     const result = run(shim, ["--version"], { APPIMAGE_EXTRACT_AND_RUN: "1" });
     expect(result.status).toBe(3);
@@ -151,14 +153,14 @@ describe("renderCliShim", () => {
   });
 
   // The server skips its compile cache only under APPIMAGE; each mount path is new.
-  it("tells the CLI it runs from the mounted AppImage", () => {
+  it.skipIf(isWindows)("tells the CLI it runs from the mounted AppImage", () => {
     const { appImage, shim } = fakeAppImage();
     const result = run(shim, ["--version"]);
     expect(result.status).toBe(3);
     expect(result.stdout).toContain(`appimage=${appImage}`);
   });
 
-  it("keeps the install's Co-op Code home under sudo, unless one is set", () => {
+  it.skipIf(isWindows)("keeps the install's Co-op Code home under sudo, unless one is set", () => {
     const root = tempRoot();
     writeExecutable(NodePath.join(root, "app"), REPORTER);
     const shim = writeShim(root, {
@@ -175,7 +177,7 @@ describe("renderCliShim", () => {
     expect(relative.stdout).toContain(`cli=${shim}`);
   });
 
-  it("runs an installed app's server directly", () => {
+  it.skipIf(isWindows)("runs an installed app's server directly", () => {
     const root = tempRoot();
     const executable = NodePath.join(root, "opt", "Co-op Code", "coop");
     writeExecutable(executable, REPORTER);

@@ -424,9 +424,15 @@ export interface CustomModelDefinition {
   readonly slug: string;
   readonly name: string;
   readonly capabilities: ModelCapabilities | null;
+  readonly maxContextTokens?: number;
+  readonly autoCompactThreshold?: number;
 }
 
 const decodeCustomModelCapabilities = Schema.decodeUnknownOption(ModelCapabilities);
+
+function parseOptionalPositiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
 
 export function readCustomModelEntries(value: unknown): CustomModelDefinition[] {
   if (!Array.isArray(value)) return [];
@@ -437,7 +443,13 @@ export function readCustomModelEntries(value: unknown): CustomModelDefinition[] 
       typeof raw === "string"
         ? { slug: raw }
         : raw !== null && typeof raw === "object"
-          ? (raw as { slug?: unknown; name?: unknown; capabilities?: unknown })
+          ? (raw as {
+              slug?: unknown;
+              name?: unknown;
+              capabilities?: unknown;
+              maxContextTokens?: unknown;
+              autoCompactThreshold?: unknown;
+            })
           : null;
     if (!record) continue;
     const slug = normalizeCustomModelSlug(typeof record.slug === "string" ? record.slug : null);
@@ -449,12 +461,16 @@ export function readCustomModelEntries(value: unknown): CustomModelDefinition[] 
       record.capabilities === undefined || record.capabilities === null
         ? null
         : Option.getOrNull(decodeCustomModelCapabilities(record.capabilities));
+    const maxContextTokens = parseOptionalPositiveInt(record.maxContextTokens);
+    const autoCompactThreshold = parseOptionalPositiveInt(record.autoCompactThreshold);
     entries.push({
       slug,
       name,
       capabilities: capabilities
         ? createModelCapabilities({ optionDescriptors: capabilities.optionDescriptors ?? [] })
         : null,
+      ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
+      ...(autoCompactThreshold !== undefined ? { autoCompactThreshold } : {}),
     });
   }
   return entries;
@@ -463,12 +479,42 @@ export function readCustomModelEntries(value: unknown): CustomModelDefinition[] 
 export function toCustomModelSetting(entry: CustomModelDefinition): CustomModelSetting {
   const descriptors = entry.capabilities?.optionDescriptors ?? [];
   const name = entry.name !== entry.slug ? entry.name : undefined;
-  if (!name && descriptors.length === 0) return entry.slug;
+  const maxContextTokens = parseOptionalPositiveInt(entry.maxContextTokens);
+  const autoCompactThreshold = parseOptionalPositiveInt(entry.autoCompactThreshold);
+  if (
+    !name &&
+    descriptors.length === 0 &&
+    maxContextTokens === undefined &&
+    autoCompactThreshold === undefined
+  ) {
+    return entry.slug;
+  }
   return {
     slug: entry.slug,
     ...(name ? { name } : {}),
     ...(descriptors.length > 0
       ? { capabilities: createModelCapabilities({ optionDescriptors: descriptors }) }
+      : {}),
+    ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
+    ...(autoCompactThreshold !== undefined ? { autoCompactThreshold } : {}),
+  };
+}
+
+export function findCustomModelContextOverride(
+  customModels: unknown,
+  modelSlug: string | null | undefined,
+): { readonly maxContextTokens?: number; readonly autoCompactThreshold?: number } | undefined {
+  const normalized = normalizeCustomModelSlug(modelSlug);
+  if (!normalized) return undefined;
+  const match = readCustomModelEntries(customModels).find((entry) => entry.slug === normalized);
+  if (!match) return undefined;
+  if (match.maxContextTokens === undefined && match.autoCompactThreshold === undefined) {
+    return undefined;
+  }
+  return {
+    ...(match.maxContextTokens !== undefined ? { maxContextTokens: match.maxContextTokens } : {}),
+    ...(match.autoCompactThreshold !== undefined
+      ? { autoCompactThreshold: match.autoCompactThreshold }
       : {}),
   };
 }

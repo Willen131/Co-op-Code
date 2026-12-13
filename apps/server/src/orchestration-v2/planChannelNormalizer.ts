@@ -1,4 +1,10 @@
-import type { OrchestrationV2PlanStep } from "@coop-code/contracts";
+import type {
+  OrchestrationV2PlanArtifact,
+  OrchestrationV2PlanStep,
+  OrchestrationV2Run,
+  PlanId,
+  RunId,
+} from "@coop-code/contracts";
 import {
   COOP_TOOL_CALL_NAME,
   stripCoopToolPrefix,
@@ -10,9 +16,39 @@ import {
   stripPlanToolActionPrefix,
 } from "@coop-code/shared/planToolNormalizer";
 
-export type PlanChannelSource = "task_plan" | "acp_plan" | "todo_write" | "update_plan";
+export type PlanChannelSource =
+  | "task_plan"
+  | "acp_plan"
+  | "todo_write"
+  | "update_plan"
+  | "update_steps";
 
-export type CanonicalPlanChannelTool = "task_plan" | "todowrite" | "update_plan" | "acp_plan";
+export type CanonicalPlanChannelTool =
+  | "task_plan"
+  | "todowrite"
+  | "update_plan"
+  | "update_steps"
+  | "acp_plan";
+
+export type TodoListPlanArtifact = Extract<
+  OrchestrationV2PlanArtifact,
+  { readonly kind: "todo_list" }
+>;
+
+export interface ResolveTodoPlanMergeBaselineInput {
+  readonly mode: "replace" | "merge";
+  readonly plans: ReadonlyArray<OrchestrationV2PlanArtifact>;
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly currentRunId: RunId | null;
+  readonly isAuthoritativePlanId?: (planId: PlanId) => boolean;
+}
+
+export interface TodoPlanMergeBaseline {
+  readonly currentRunPlan: TodoListPlanArtifact | undefined;
+  readonly baselinePlan: TodoListPlanArtifact | undefined;
+  readonly existingSteps: ReadonlyArray<OrchestrationV2PlanStep> | undefined;
+  readonly explanation: string | undefined;
+}
 
 export interface PlanChannelToolInput {
   readonly toolName?: string | null | undefined;
@@ -95,7 +131,8 @@ function normalizeStepTextKey(text: string): string {
 function parsePlanStepStatus(raw: unknown): ParsedPlanStepStatus {
   const value = readTrimmedString(raw)?.toLowerCase();
   if (!value) return "pending";
-  if (value === "cancelled" || value === "canceled") return "cancelled";
+  if (value === "cancelled" || value === "canceled" || value === "skipped") return "cancelled";
+  if (value === "failed" || value === "error" || value === "interrupted") return "failed";
   if (value === "completed" || value === "done" || value === "finished") return "completed";
   if (
     value === "in_progress" ||
@@ -139,13 +176,18 @@ function isGatewayToolCallName(toolName: string | null | undefined): boolean {
 
 function resolveCanonicalPlanTool(
   rawName: string | null | undefined,
-): "task_plan" | "todowrite" | "update_plan" | null {
+): "task_plan" | "todowrite" | "update_plan" | "update_steps" | null {
   if (!rawName) return null;
   const cleaned = cleanToolName(rawName);
   if (!cleaned) return null;
   const mapped =
     normalizePlanToolName(cleaned) ?? normalizePlanToolName(stripCoopToolPrefix(cleaned));
-  if (mapped === "task_plan" || mapped === "todowrite" || mapped === "update_plan") {
+  if (
+    mapped === "task_plan" ||
+    mapped === "todowrite" ||
+    mapped === "update_plan" ||
+    mapped === "update_steps"
+  ) {
     return mapped;
   }
   return null;
@@ -310,6 +352,29 @@ export function normalizePlanChannelFromToolItem(
     };
   }
 
+  if (tool === "update_steps") {
+    const rawEntries = Array.isArray(record.steps)
+      ? record.steps
+      : Array.isArray(record.plan)
+        ? record.plan
+        : Array.isArray(record.todos)
+          ? record.todos
+          : null;
+    if (!rawEntries) return null;
+    const parsed = parseChannelStepEntries(rawEntries, ["title", "text", "content", "step"]);
+    if (parsed.steps.length === 0 && parsed.cancelledCount === 0 && rawEntries.length > 0) {
+      return null;
+    }
+    return {
+      channel: "update_steps",
+      tool,
+      mode: "replace",
+      steps: parsed.steps,
+      explicitStepIndices: parsed.explicitStepIndices,
+      ...(explanation ? { explanation } : {}),
+    };
+  }
+
   const rawEntries = Array.isArray(record.plan)
     ? record.plan
     : Array.isArray(record.steps)
@@ -405,4 +470,117 @@ export function mergePlanChannelSteps(
     }
   }
   return merged;
+}
+
+function isCompletedTodoPlan(plan: TodoListPlanArtifact): boolean {
+  return (
+    plan.status === "completed" ||
+    (plan.steps.length > 0 && plan.steps.every((step) => step.status === "completed"))
+  );
+}
+
+export function resolveTodoPlanMergeBaseline(
+  input: ResolveTodoPlanMergeBaselineInput,
+): TodoPlanMergeBaseline {
+  const isAuthoritative = input.isAuthoritativePlanId;
+  const currentPlans = input.plans.filter(
+    (plan): plan is TodoListPlanArtifact =>
+      plan.kind === "todo_list" &&
+      plan.runId === input.currentRunId &&
+      plan.status !== "superseded",
+  );
+  const currentRunPlan =
+    (isAuthoritative === undefined
+      ? undefined
+      : currentPlans.findLast((plan) => isAuthoritative(plan.id))) ?? currentPlans.at(-1);
+  if (currentRunPlan !== undefined) {
+    return {
+      currentRunPlan,
+      baselinePlan: currentRunPlan,
+      existingSteps: currentRunPlan.steps,
+      explanation: currentRunPlan.explanation,
+    };
+  }
+  if (input.mode !== "merge" || input.currentRunId === null) {
+    return {
+      currentRunPlan: undefined,
+      baselinePlan: undefined,
+      existingSteps: undefined,
+      explanation: undefined,
+    };
+  }
+  const currentRun = input.runs.find((run) => run.id === input.currentRunId);
+  if (currentRun === undefined || currentRun.freshContext === true) {
+    return {
+      currentRunPlan: undefined,
+      baselinePlan: undefined,
+      existingSteps: undefined,
+      explanation: undefined,
+    };
+  }
+  let boundaryOrdinal = 0;
+  for (const candidate of input.runs) {
+    if (
+      candidate.ordinal <= currentRun.ordinal &&
+      candidate.freshContext === true &&
+      candidate.status !== "queued" &&
+      candidate.status !== "rolled_back" &&
+      !(candidate.status === "cancelled" && candidate.startedAt === null) &&
+      candidate.ordinal > boundaryOrdinal
+    ) {
+      boundaryOrdinal = candidate.ordinal;
+    }
+  }
+  const eligibleRunOrdinals = new Map<RunId, number>();
+  for (const candidate of input.runs) {
+    if (
+      candidate.id !== currentRun.id &&
+      candidate.ordinal >= boundaryOrdinal &&
+      candidate.ordinal < currentRun.ordinal &&
+      candidate.status !== "rolled_back"
+    ) {
+      eligibleRunOrdinals.set(candidate.id, candidate.ordinal);
+    }
+  }
+  if (eligibleRunOrdinals.size === 0) {
+    return {
+      currentRunPlan: undefined,
+      baselinePlan: undefined,
+      existingSteps: undefined,
+      explanation: undefined,
+    };
+  }
+  let latestPlan: TodoListPlanArtifact | undefined;
+  let latestPlanOrdinal = -1;
+  let latestPlanAuthoritative = false;
+  for (const plan of input.plans) {
+    if (plan.kind !== "todo_list" || plan.status === "superseded" || plan.runId === null) {
+      continue;
+    }
+    const runOrdinal = eligibleRunOrdinals.get(plan.runId);
+    if (runOrdinal === undefined || runOrdinal < latestPlanOrdinal) {
+      continue;
+    }
+    const authoritative = isAuthoritative?.(plan.id) === true;
+    if (runOrdinal === latestPlanOrdinal && latestPlanAuthoritative && !authoritative) {
+      continue;
+    }
+    latestPlan = plan;
+    latestPlanOrdinal = runOrdinal;
+    latestPlanAuthoritative = authoritative;
+  }
+  if (latestPlan === undefined || isCompletedTodoPlan(latestPlan)) {
+    return {
+      currentRunPlan: undefined,
+      baselinePlan: undefined,
+      existingSteps: undefined,
+      explanation: undefined,
+    };
+  }
+  return {
+    currentRunPlan: undefined,
+    baselinePlan: latestPlan,
+    existingSteps: latestPlan.steps,
+    explanation: latestPlan.explanation,
+  };
 }

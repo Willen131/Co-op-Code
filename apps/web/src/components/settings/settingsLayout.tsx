@@ -656,7 +656,7 @@ export function SettingsPageContainer({
       >
         <WorkspacePageContainer
           width={width}
-          className={cn(width === "readable" && "max-w-3xl", "gap-7", className)}
+          className={cn(width === "readable" && "max-w-3xl", "animate-surface-in gap-7", className)}
         >
           <SettingsScopeSentence />
           {children}

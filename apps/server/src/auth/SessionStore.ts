@@ -490,6 +490,7 @@ export class SessionStore extends Context.Service<
 
 const SIGNING_SECRET_NAME = "server-signing-key";
 const DEFAULT_SESSION_TTL = Duration.days(30);
+const MAX_PROOF_KEY_SESSIONS = 4096;
 const DEFAULT_WEBSOCKET_TOKEN_TTL = Duration.minutes(5);
 
 const SessionClaims = Schema.Struct({
@@ -568,7 +569,18 @@ const make = Effect.gen(function* () {
   const changesPubSub = yield* PubSub.unbounded<SessionCredentialChange>();
   // Newest session per DPoP key. A live socket moves to it at expiry, so a
   // client that renews its short-lived token keeps its socket.
-  const latestSessionByProofKey = new Map<string, AuthSessionId>();
+  const latestSessionByProofKey = new Map<
+    string,
+    { sessionId: AuthSessionId; expiresAtMs: number }
+  >();
+  const pruneProofKeys = (nowMs: number, revoked?: ReadonlyArray<AuthSessionId>) => {
+    const removed = revoked?.length ? new Set(revoked) : undefined;
+    for (const [key, session] of latestSessionByProofKey) {
+      if (session.expiresAtMs <= nowMs || removed?.has(session.sessionId)) {
+        latestSessionByProofKey.delete(key);
+      }
+    }
+  };
   const cookieInput = {
     mode: serverConfig.mode,
     port: serverConfig.port,
@@ -629,6 +641,7 @@ const make = Effect.gen(function* () {
     const connected = connectedSessions.has(row.value.sessionId);
     const now = yield* DateTime.now;
     if (!connected && row.value.expiresAt.epochMilliseconds <= now.epochMilliseconds) {
+      pruneProofKeys(now.epochMilliseconds);
       return Option.none<AuthClientSession>();
     }
     return Option.some(
@@ -783,7 +796,21 @@ const make = Effect.gen(function* () {
             })
           : authSessions.create(sessionRecord).pipe(Effect.as([] as ReadonlyArray<AuthSessionId>))
       ).pipe(Effect.mapError((cause) => new SessionCredentialIssueError({ sessionId, cause })));
-      if (claims.jkt) latestSessionByProofKey.set(claims.jkt, sessionId);
+      if (claims.jkt || replacedSessionIds.length > 0) {
+        pruneProofKeys(issuedAt.epochMilliseconds, replacedSessionIds);
+      }
+      if (claims.jkt) {
+        latestSessionByProofKey.delete(claims.jkt);
+        if (sessionExpiresAt.epochMilliseconds > issuedAt.epochMilliseconds) {
+          latestSessionByProofKey.set(claims.jkt, {
+            sessionId,
+            expiresAtMs: sessionExpiresAt.epochMilliseconds,
+          });
+          if (latestSessionByProofKey.size > MAX_PROOF_KEY_SESSIONS) {
+            latestSessionByProofKey.delete(latestSessionByProofKey.keys().next().value!);
+          }
+        }
+      }
       if (replacedSessionIds.length > 0) {
         yield* Ref.update(connectedSessionsRef, (current) => {
           const next = new Map(current);
@@ -954,6 +981,12 @@ const make = Effect.gen(function* () {
             DateTime.isGreaterThan(current, now),
         );
       }
+      for (const entry of latestSessionByProofKey.values()) {
+        if (entry.sessionId === sessionId) {
+          entry.expiresAtMs = expiresAt.epochMilliseconds;
+          break;
+        }
+      }
       const session = yield* loadActiveSession(sessionId);
       if (Option.isSome(session)) yield* emitUpsert(session.value);
       return Option.some(expiresAt);
@@ -1007,10 +1040,13 @@ const make = Effect.gen(function* () {
       }
       yield* input.consumeProof;
       const expiresAt = DateTime.add(now, { milliseconds: Duration.toMillis(input.ttl) });
+      const sessionExpiresAt = DateTime.add(now, {
+        milliseconds: Duration.toMillis(input.renewalWindow),
+      });
       const extended = yield* authSessions
         .extend({
           sessionId: claims.sid,
-          expiresAt: DateTime.add(now, { milliseconds: Duration.toMillis(input.renewalWindow) }),
+          expiresAt: sessionExpiresAt,
           now,
         })
         .pipe(
@@ -1022,6 +1058,8 @@ const make = Effect.gen(function* () {
       if (!extended) {
         return yield* new SessionTokenNotRenewableError({ sessionId: claims.sid });
       }
+      const entry = latestSessionByProofKey.get(input.proofKeyThumbprint);
+      if (entry?.sessionId === claims.sid) entry.expiresAtMs = sessionExpiresAt.epochMilliseconds;
       const renewedToken = yield* signClaims({
         ...claims,
         iat: now.epochMilliseconds,
@@ -1158,6 +1196,7 @@ const make = Effect.gen(function* () {
   const listActive: SessionStore["Service"]["listActive"] = Effect.fn("SessionStore.listActive")(
     function* () {
       const now = yield* DateTime.now;
+      pruneProofKeys(now.epochMilliseconds);
       const connectedSessions = yield* Ref.get(connectedSessionsRef);
       const rows = yield* authSessions.listActive({
         now,
@@ -1191,6 +1230,7 @@ const make = Effect.gen(function* () {
         })
         .pipe(Effect.mapError((cause) => new SessionRevocationError({ sessionId, cause })));
       if (revoked) {
+        pruneProofKeys(revokedAt.epochMilliseconds, [sessionId]);
         yield* Ref.update(connectedSessionsRef, (current) => {
           const next = new Map(current);
           next.delete(sessionId);
@@ -1214,6 +1254,7 @@ const make = Effect.gen(function* () {
     const revokedSessionIds = yield* authSessions
       .revokeByProofKey({ proofKeyThumbprint, revokedAt })
       .pipe(Effect.mapError((cause) => new ProofKeySessionsError({ operation: "revoke", cause })));
+    pruneProofKeys(revokedAt.epochMilliseconds, revokedSessionIds);
     yield* Ref.update(connectedSessionsRef, (current) => {
       const next = new Map(current);
       for (const revokedSessionId of revokedSessionIds) next.delete(revokedSessionId);
@@ -1237,6 +1278,7 @@ const make = Effect.gen(function* () {
           (cause) => new OtherSessionsRevocationError({ currentSessionId: sessionId, cause }),
         ),
       );
+    pruneProofKeys(revokedAt.epochMilliseconds, revokedSessionIds);
     if (revokedSessionIds.length > 0) {
       yield* Ref.update(connectedSessionsRef, (current) => {
         const next = new Map(current);
@@ -1319,9 +1361,15 @@ const make = Effect.gen(function* () {
             current = latest.value;
             continue;
           }
-          const successorId =
-            renewalKey === undefined ? undefined : latestSessionByProofKey.get(renewalKey);
-          if (successorId === undefined || successorId === current.sessionId) return;
+          if (renewalKey === undefined) return;
+          const entry = latestSessionByProofKey.get(renewalKey);
+          if (!entry) return;
+          if (entry.expiresAtMs <= now.epochMilliseconds) {
+            latestSessionByProofKey.delete(renewalKey);
+            return;
+          }
+          const successorId = entry.sessionId;
+          if (successorId === current.sessionId) return;
           const successor = yield* readRow(successorId);
           // The socket keeps its original scopes, so the renewal must still grant all of them.
           if (

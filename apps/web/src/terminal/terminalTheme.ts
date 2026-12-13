@@ -44,25 +44,25 @@ const TERMINAL_PALETTES = {
     "#2563eb",
     "#c026d3",
     "#0891b2",
-    "#787770",
+    "#a1a1aa",
   ].map(hexToGhosttyColor),
   dark: [
-    "#232320",
+    "#27272b",
     "#e05252",
     "#22c55e",
     "#eab308",
     "#5b9cf6",
     "#d670d6",
     "#22b8cf",
-    "#e5e5e0",
-    "#787770",
+    "#d4d4d8",
+    "#71717a",
     "#f87171",
     "#4ade80",
     "#facc15",
     "#7cb3ff",
     "#e599f7",
     "#4dd4e8",
-    "#f4f3f0",
+    "#f4f4f5",
   ].map(hexToGhosttyColor),
 };
 
@@ -97,8 +97,8 @@ export function terminalThemeFromApp(mountElement?: HTMLElement | null): Ghostty
       : colorScheme === "light"
         ? false
         : document.documentElement.classList.contains("dark");
-  const fallbackBackground = isDark ? "#171715" : "#f7f6f3";
-  const fallbackForeground = isDark ? "#ecece8" : "#18181b";
+  const fallbackBackground = isDark ? "#1d1d20" : "#fafafa";
+  const fallbackForeground = isDark ? "#f1f1f3" : "#18181b";
   const bodyStyles = getComputedStyle(document.body);
   const rootThemeStyles = getComputedStyle(document.documentElement);
   const background = normalizeComputedColor(
@@ -122,7 +122,7 @@ export function terminalThemeFromApp(mountElement?: HTMLElement | null): Ghostty
   const terminalCursor = readThemeColor(
     themeStyles,
     "--terminal-cursor",
-    isDark ? "#ecece8" : "#18181b",
+    isDark ? "#f1f1f3" : "#18181b",
   );
   const terminalSelection = readThemeColor(
     themeStyles,
@@ -132,15 +132,15 @@ export function terminalThemeFromApp(mountElement?: HTMLElement | null): Ghostty
   return {
     background: parseTerminalColor(
       terminalBackground,
-      isDark ? { r: 23, g: 23, b: 21 } : { r: 247, g: 246, b: 243 },
+      isDark ? { r: 29, g: 29, b: 32 } : { r: 250, g: 250, b: 250 },
     ),
     foreground: parseTerminalColor(
       terminalForeground,
-      isDark ? { r: 236, g: 236, b: 232 } : { r: 24, g: 24, b: 27 },
+      isDark ? { r: 241, g: 241, b: 243 } : { r: 24, g: 24, b: 27 },
     ),
     cursor: parseTerminalColor(
       terminalCursor,
-      isDark ? { r: 236, g: 236, b: 232 } : { r: 24, g: 24, b: 27 },
+      isDark ? { r: 241, g: 241, b: 243 } : { r: 24, g: 24, b: 27 },
     ),
     palette: TERMINAL_PALETTES[isDark ? "dark" : "light"],
     selectionBackground: terminalSelection,
