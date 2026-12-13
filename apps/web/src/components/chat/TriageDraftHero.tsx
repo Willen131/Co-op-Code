@@ -23,7 +23,7 @@ export function TriageDraftHero(props: {
   });
   return (
     <div className="mx-auto flex w-full max-w-(--chat-content-max-width) flex-col items-center text-center">
-      <h1 className="w-full text-center font-editorial text-3xl text-text-primary sm:text-4xl">
+      <h1 className="w-full text-center text-2xl leading-tight sm:text-3xl font-semibold tracking-tight text-balance text-text-primary">
         <T>What went wrong?</T>
       </h1>
       <p className="mt-3 inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 rounded-full border border-hairline bg-subcard px-3.5 py-1 text-xs text-text-secondary">
@@ -45,9 +45,7 @@ export function TriageDraftHero(props: {
             </T>
           </TooltipPopup>
         </Tooltip>
-        <span aria-hidden className="text-text-faint">
-          ·
-        </span>
+        <span aria-hidden className="h-3.5 w-px shrink-0 bg-hairline" />
         <Tooltip>
           <TooltipTrigger
             render={

@@ -1196,6 +1196,38 @@ function deriveTurnFolds(input: {
     }
   }
 
+  const DURATION_SENTINEL = "\u0000DURATION\u0000";
+  let workedForParts: readonly [string, string] | null | undefined;
+  let continuedForParts: readonly [string, string] | null | undefined;
+  const formatWorkedFor = (duration: string): string => {
+    if (workedForParts === undefined) {
+      const rendered = input.resolve(msg("Worked for {duration}", { duration: DURATION_SENTINEL }));
+      const idx = rendered.indexOf(DURATION_SENTINEL);
+      workedForParts =
+        idx >= 0 && rendered.indexOf(DURATION_SENTINEL, idx + DURATION_SENTINEL.length) < 0
+          ? [rendered.slice(0, idx), rendered.slice(idx + DURATION_SENTINEL.length)]
+          : null;
+    }
+    return workedForParts !== null
+      ? `${workedForParts[0]}${duration}${workedForParts[1]}`
+      : input.resolve(msg("Worked for {duration}", { duration }));
+  };
+  const formatContinuedFor = (duration: string): string => {
+    if (continuedForParts === undefined) {
+      const rendered = input.resolve(
+        msg("Continued for {duration}", { duration: DURATION_SENTINEL }),
+      );
+      const idx = rendered.indexOf(DURATION_SENTINEL);
+      continuedForParts =
+        idx >= 0 && rendered.indexOf(DURATION_SENTINEL, idx + DURATION_SENTINEL.length) < 0
+          ? [rendered.slice(0, idx), rendered.slice(idx + DURATION_SENTINEL.length)]
+          : null;
+    }
+    return continuedForParts !== null
+      ? `${continuedForParts[0]}${duration}${continuedForParts[1]}`
+      : input.resolve(msg("Continued for {duration}", { duration }));
+  };
+
   const foldsByAnchorEntryId = new Map<string, TurnFold>();
   for (const [runId, group] of groupsByRunId) {
     if (
@@ -1286,7 +1318,7 @@ function deriveTurnFolds(input: {
         ? resolve(msg("You stopped after {duration}", { duration }))
         : resolve(msg("You stopped this response"))
       : duration
-        ? resolve(msg("Worked for {duration}", { duration }))
+        ? formatWorkedFor(duration)
         : resolve(msg("Worked"));
 
     // The top row keeps the whole turn's time, steers included. Work after a
@@ -1322,9 +1354,7 @@ function deriveTurnFolds(input: {
         entryIds: new Set(entries.map((entry) => entry.id)),
         label:
           segmentMs !== null
-            ? resolve(
-                msg("Continued for {duration}", { duration: formatDuration(segmentMs, resolve) }),
-              )
+            ? formatContinuedFor(formatDuration(segmentMs, resolve))
             : resolve(msg("Continued")),
       });
     }
@@ -2281,13 +2311,13 @@ export function deriveMessagesTimelineRows(
         previous.projectedItem.item.providerTurnId ===
           timelineEntry.projectedItem.item.providerTurnId
       ) {
-        nextRows[nextRows.length - 1] = {
-          ...previous,
-          subagents: [
-            ...(previous.subagents ?? [previous.projectedItem]),
+        if (previous.subagents) {
+          (previous.subagents as OrchestrationV2ProjectedTurnItem[]).push(
             timelineEntry.projectedItem,
-          ],
-        };
+          );
+        } else {
+          previous.subagents = [previous.projectedItem, timelineEntry.projectedItem];
+        }
         continue;
       }
       nextRows.push({

@@ -1,5 +1,10 @@
 import { assert, it } from "@effect/vitest";
-import { classifyCodexManagedError } from "./CodexManagedErrors.ts";
+import {
+  CODEX_MANAGED_BARE_400_DIAGNOSTIC_MESSAGE,
+  classifyCodexManagedError,
+  isCodexManagedBare400Error,
+  isCodexManagedBare400Payload,
+} from "./CodexManagedErrors.ts";
 it("maps streamed failures to safe actionable messages and reconnect decisions", () => {
   assert.deepEqual(
     classifyCodexManagedError({
@@ -107,4 +112,90 @@ it("reads sharing codes from structured errors and exact turn details", () => {
   ]) {
     assert.deepInclude(classifyCodexManagedError(value), { code, usageLimit: true });
   }
+});
+
+it("detects managed bare HTTP 400 JSON shapes precisely", () => {
+  const bareJson = JSON.stringify({
+    status: 400,
+    error: { message: "Bad request", type: null, code: null, param: null },
+  });
+  for (const match of [
+    { status: 400, error: { message: "Bad request", type: null, code: null, param: null } },
+    { status: 400, error: {} },
+    bareJson,
+    JSON.stringify({
+      type: "error",
+      status: 400,
+      error: { message: "Bad request", type: null, code: null, param: null },
+    }),
+    'unexpected status 400 Bad Request: {"error":{"message":"Bad request","type":null,"code":null,"param":null}}',
+    'HTTP status 400: {"error":{"message":"Bad request"}} (request_id=req_123)',
+    {
+      message: "unexpected status 400 Bad Request",
+      additionalDetails: '{"error":{"message":"Bad request","type":null,"code":null,"param":null}}',
+    },
+    { message: "Request failed", additionalDetails: bareJson },
+  ]) {
+    assert.isTrue(isCodexManagedBare400Payload(match));
+  }
+
+  for (const nonMatch of [
+    undefined,
+    "unexpected status 400 Bad Request",
+    'unexpected status 400 Bad Request: {"foo":"bar"}',
+    {
+      status: 400,
+      error: { message: "Bad request", code: "invalid_request", type: null, param: null },
+    },
+    {
+      status: 400,
+      error: { message: "Bad request", type: "invalid_request_error", code: null, param: null },
+    },
+    { status: 400, error: { message: "Bad request", param: "model", type: null, code: null } },
+    { status: 401, error: { message: "Unauthorized", type: null, code: null, param: null } },
+    { status: 500, error: { message: "Internal error", type: null, code: null, param: null } },
+    {
+      message:
+        'unexpected status 400 Bad Request: {"error":{"code":"subscription_sharing_invalid_user"}}',
+    },
+  ]) {
+    assert.isFalse(isCodexManagedBare400Payload(nonMatch));
+  }
+
+  assert.isTrue(
+    isCodexManagedBare400Error({
+      setupMode: "managed",
+      willRetry: false,
+      codexErrorInfo: "other",
+      error: { message: bareJson },
+    }),
+  );
+  assert.isFalse(
+    isCodexManagedBare400Error({
+      setupMode: "local",
+      willRetry: false,
+      codexErrorInfo: "other",
+      error: { message: bareJson },
+    }),
+  );
+  assert.isFalse(
+    isCodexManagedBare400Error({
+      setupMode: "managed",
+      willRetry: true,
+      codexErrorInfo: "other",
+      error: { message: bareJson },
+    }),
+  );
+  assert.isFalse(
+    isCodexManagedBare400Error({
+      setupMode: "managed",
+      willRetry: false,
+      codexErrorInfo: "serverOverloaded",
+      error: { message: bareJson },
+    }),
+  );
+  assert.strictEqual(
+    CODEX_MANAGED_BARE_400_DIAGNOSTIC_MESSAGE,
+    "OpenAI Token Sharing returned HTTP 400 after credential verification/refresh. This may be caused by high account concurrency or model channel restrictions; try lowering concurrency or signing in with the local Codex CLI.",
+  );
 });

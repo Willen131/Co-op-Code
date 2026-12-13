@@ -154,7 +154,7 @@ function ThemeLibraryCard({
         render={
           <div
             className={cn(
-              "cursor-pointer overflow-hidden rounded-2xl border border-hairline bg-card transition-colors hover:bg-subcard",
+              "cursor-pointer overflow-hidden rounded-xl border border-hairline bg-card transition-[border-color,background-color,box-shadow,scale] duration-150 ease-snappy hover:border-border-strong hover:bg-subcard active:scale-99 motion-reduce:transition-none",
               isActive && "border-border-strong bg-subcard ring-1 ring-inset ring-text-primary/40",
             )}
             data-theme-library-card={theme.id}
@@ -735,7 +735,7 @@ export function ThemeLibrary({
   );
 
   const renderModeTiles = () => (
-    <div className="space-y-3 rounded-2xl border border-hairline bg-card p-3">
+    <div className="space-y-3 rounded-xl border border-hairline bg-card p-3">
       <div
         aria-label={gt("Appearance mode")}
         className="grid w-full grid-cols-3 gap-1 rounded-full bg-track p-1 dark:bg-chassis dark:ring-1 dark:ring-inset dark:ring-hairline"
@@ -754,7 +754,7 @@ export function ThemeLibrary({
               }
               aria-pressed={isActive}
               className={cn(
-                "flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3 text-xs transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                "flex h-8 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3 text-xs transition-[color,background-color,box-shadow,scale] duration-150 ease-snappy outline-none active:scale-97 motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                 isActive
                   ? "bg-float-pill font-medium text-text-primary shadow-float-pill dark:ring-1 dark:ring-inset dark:ring-border-strong"
                   : "font-medium text-text-muted hover:text-text-primary",
@@ -1035,7 +1035,7 @@ export function ThemeLibrary({
                 const checkboxId = `remove-theme-${customTheme.id}`;
                 return (
                   <label
-                    className="group relative flex min-h-28 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-transparent bg-subcard p-3 has-checked:border-accent-border has-checked:bg-accent-soft hover:bg-track"
+                    className="group relative flex min-h-28 cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-transparent bg-subcard p-3 transition-[border-color,background-color,scale] duration-150 ease-snappy has-checked:border-accent-border has-checked:bg-accent-soft hover:bg-track not-has-checked:hover:border-border-strong active:scale-99 motion-reduce:transition-none"
                     htmlFor={checkboxId}
                     key={customTheme.id}
                   >

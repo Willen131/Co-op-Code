@@ -4,7 +4,10 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeCrypto from "node:crypto";
-import { EnvironmentId, ProviderInstanceId } from "@coop-code/contracts";
+import * as Option from "effect/Option";
+import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
+import * as Semaphore from "effect/Semaphore";
+import { EnvironmentId, ProviderInstanceId, ProviderSetupError } from "@coop-code/contracts";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -17,7 +20,8 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import { makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
 import * as Protocol from "./CodexManagedTokenProtocol.ts";
 
-const MAX_CONNECTIONS = 32;
+type Auth = Effect.Success<ReturnType<typeof makeCodexChatGptAuth>>;
+const MAX_CONNECTIONS = 64;
 const MAX_JOBS = 16;
 // Stay below macOS's 104-byte and Linux's 108-byte sockaddr_un limits, including NUL.
 const UNIX_SOCKET_PATH_BYTES = 100;
@@ -36,6 +40,15 @@ export class CodexManagedTokenBroker extends Context.Service<
   CodexManagedTokenBroker,
   {
     readonly endpoint: Effect.Effect<string, BrokerStartError>;
+    readonly forceRefresh: (
+      instanceId: string,
+      profileKey: string,
+      failedTokenHash: string,
+    ) => Effect.Effect<
+      Effect.Success<ReturnType<Auth["forceRefresh"]>>,
+      ProviderSetupError | BrokerStartError
+    >;
+    readonly invalidate: (instanceId: string, profileKey?: string) => Effect.Effect<void>;
     readonly awaitIdle: Effect.Effect<void>;
   }
 >()("@coop-code/server/provider/CodexManagedTokenBroker") {}
@@ -100,14 +113,56 @@ const acquireListener = Effect.gen(function* () {
           await NodeFSP.rmdir(owned.directory).catch(() => undefined);
       }),
   );
+  const permits = yield* Semaphore.make(MAX_JOBS);
+  const context = yield* Effect.context<Effect.Services<ReturnType<typeof makeCodexChatGptAuth>>>();
+  const create = Effect.fn("CodexManagedTokenBroker.createAuth")(function* (
+    instanceId: ProviderInstanceId,
+  ) {
+    // Only persisted instances may allocate a controller for the listener lifetime.
+    const store = yield* ProviderCredentialStore.make("codex-chatgpt", instanceId);
+    const unavailable = new ProviderSetupError({
+      instanceId,
+      operation: "access",
+      detail: "The ChatGPT connection is unavailable.",
+    });
+    if (Option.isNone(yield* store.get.pipe(Effect.mapError(() => unavailable))))
+      return yield* unavailable;
+    return yield* makeCodexChatGptAuth({ instanceId });
+  }, Effect.provideContext(context));
+  const byInstance = new Map<string, ReturnType<typeof create>>();
+  const authFor = Effect.fn("CodexManagedTokenBroker.authFor")(function* (id: string) {
+    const existing = byInstance.get(id);
+    if (existing) return yield* existing;
+    const shared = yield* Effect.cached(create(ProviderInstanceId.make(id)));
+    byInstance.set(id, shared);
+    return yield* shared.pipe(
+      Effect.onExit((exit) =>
+        Effect.sync(() => {
+          if (Exit.isFailure(exit) && byInstance.get(id) === shared) byInstance.delete(id);
+        }),
+      ),
+    );
+  });
+  const invalidate = Effect.fn("CodexManagedTokenBroker.invalidate")(function* (
+    id: string,
+    key?: string,
+  ) {
+    const shared = byInstance.get(id);
+    if (shared)
+      yield* shared.pipe(
+        Effect.flatMap((auth) => auth.invalidate(key)),
+        Effect.ignore,
+      );
+  });
+  const forceRefresh = Effect.fn("CodexManagedTokenBroker.forceRefresh")(function* (
+    id: string,
+    key: string,
+    hash: string,
+  ) {
+    return yield* (yield* authFor(id)).forceRefresh(hash, key);
+  });
   const jobs = yield* FiberSet.make<void>();
-  const runJob =
-    yield* FiberSet.runtime(jobs)<
-      Exclude<
-        Effect.Services<ReturnType<typeof makeCodexChatGptAuth>>,
-        import("effect/Scope").Scope
-      >
-    >();
+  const runJob = yield* FiberSet.runtime(jobs)();
   const connections = yield* FiberSet.make<void>();
   const runConnection = yield* FiberSet.runtime(connections)();
   const sockets = new Set<NodeNet.Socket>();
@@ -143,20 +198,15 @@ const acquireListener = Effect.gen(function* () {
           Protocol.REQUEST_BYTES,
           Protocol.SOCKET_IDLE_MS,
         ).pipe(Effect.flatMap(decode));
-        if (closing || admitted >= MAX_JOBS || request.environmentId !== environmentId) return;
+        if (closing || admitted >= MAX_CONNECTIONS || request.environmentId !== environmentId)
+          return;
         admitted++;
         transferred = true;
         runJob(
           Effect.scoped(
             Effect.gen(function* () {
-              const auth = yield* makeCodexChatGptAuth({
-                instanceId: request.instanceId,
-                expectedProfileKey: request.profileKey,
-              });
-              // Retire abandoned permit waits; access saves a started rotation before honoring interruption.
-              const credentials = yield* auth.access.pipe(
-                Effect.timeout(Protocol.COMMAND_TIMEOUT_MS),
-              );
+              const auth = yield* authFor(request.instanceId);
+              const credentials = yield* auth.brokerAccess(request.profileKey);
               yield* Protocol.writeFrame(
                 socket,
                 encodeResponse({ token: credentials.accessToken }),
@@ -164,6 +214,8 @@ const acquireListener = Effect.gen(function* () {
               );
             }),
           ).pipe(
+            permits.withPermit,
+            Effect.timeout(Protocol.COMMAND_TIMEOUT_MS),
             Effect.ignoreCause,
             Effect.ensuring(
               Effect.sync(() => {
@@ -205,7 +257,12 @@ const acquireListener = Effect.gen(function* () {
     return Effect.sync(() => server.off("error", onError));
   });
   if (platform !== "win32") yield* io(() => NodeFSP.chmod(owned.endpoint, 0o600));
-  return { endpoint: owned.endpoint, awaitIdle: FiberSet.awaitEmpty(jobs) };
+  return {
+    forceRefresh,
+    invalidate,
+    endpoint: owned.endpoint,
+    awaitIdle: FiberSet.awaitEmpty(jobs),
+  };
 });
 const make = Effect.gen(function* () {
   const scope = yield* Scope.fork(yield* Effect.scope);
@@ -215,11 +272,17 @@ const make = Effect.gen(function* () {
     return CodexManagedTokenBroker.of({
       endpoint: Effect.fail(acquired.failure),
       awaitIdle: Effect.void,
+      invalidate: Effect.fn("CodexManagedTokenBroker.invalidate")(() => Effect.void),
+      forceRefresh: Effect.fn("CodexManagedTokenBroker.forceRefresh")(() =>
+        Effect.fail(acquired.failure),
+      ),
     });
   }
   return CodexManagedTokenBroker.of({
     endpoint: Effect.succeed(acquired.success.endpoint),
     awaitIdle: acquired.success.awaitIdle,
+    invalidate: acquired.success.invalidate,
+    forceRefresh: acquired.success.forceRefresh,
   });
 });
 export const layer = Layer.effect(CodexManagedTokenBroker, make);

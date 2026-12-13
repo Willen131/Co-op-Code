@@ -6,7 +6,7 @@ import type * as React from "react";
 import { cn } from "~/lib/utils";
 
 const buttonVariants = cva(
-  "[--control-icon-color:currentColor] [&_svg]:-mx-0.5 relative inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-full border font-medium text-base outline-none transition-[color,background-color,border-color,opacity,box-shadow,scale] [&:not([aria-haspopup]):not(:disabled):not([aria-disabled=true])]:will-change-[scale] [&:active:not([aria-haspopup])]:scale-[0.97] before:pointer-events-none before:absolute before:inset-0 before:rounded-full pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 aria-disabled:cursor-not-allowed aria-disabled:opacity-64 sm:text-sm [&_svg:not([class*='text-'])]:text-[var(--control-icon-color)] [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4 [&_svg]:pointer-events-none [&_svg]:shrink-0",
+  "[--control-icon-color:currentColor] [&_svg]:-mx-0.5 relative inline-flex shrink-0 cursor-pointer items-center justify-center gap-2 whitespace-nowrap rounded-full border font-medium text-base outline-none transition-[color,background-color,border-color,opacity,box-shadow,scale] duration-100 ease-snappy motion-reduce:transition-none [&:not([aria-haspopup]):not(:disabled):not([aria-disabled=true])]:will-change-[scale] [&:active:not([aria-haspopup])]:scale-[0.97] before:pointer-events-none before:absolute before:inset-0 before:rounded-full pointer-coarse:after:absolute pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background disabled:pointer-events-none disabled:opacity-64 aria-disabled:cursor-not-allowed aria-disabled:opacity-64 sm:text-sm [&_svg:not([class*='text-'])]:text-[var(--control-icon-color)] [&_svg:not([class*='size-'])]:size-4.5 sm:[&_svg:not([class*='size-'])]:size-4 [&_svg]:pointer-events-none [&_svg]:shrink-0",
   {
     defaultVariants: {
       size: "default",
@@ -43,6 +43,12 @@ const buttonVariants = cva(
       variant: {
         default:
           "border-transparent bg-cta text-cta-fg [:hover,[data-pressed]]:opacity-92 [:active,[data-pressed]]:opacity-85",
+        chip: "[--control-icon-color:var(--text-muted)] rounded-full border-hairline bg-canvas text-text-secondary before:rounded-full [:hover]:border-border-strong [:hover]:bg-subcard [:hover]:text-foreground aria-pressed:border-transparent aria-pressed:bg-chip-active aria-pressed:text-chip-active-fg aria-pressed:[--control-icon-color:var(--emerald-bright)] data-pressed:border-transparent data-pressed:bg-chip-active data-pressed:text-chip-active-fg",
+        chipActive:
+          "[--control-icon-color:var(--emerald-bright)] rounded-full border-transparent bg-chip-active text-chip-active-fg before:rounded-full [:hover,[data-pressed]]:opacity-92",
+        cta: "rounded-full border-transparent bg-cta text-cta-fg before:rounded-full [:hover,[data-pressed]]:bg-cta-hover",
+        "cta-accent":
+          "[--control-icon-color:var(--cta-accent-fg)] rounded-full border-transparent bg-cta text-cta-accent-fg before:rounded-full [:hover,[data-pressed]]:bg-cta-hover",
         destructive:
           "border-destructive bg-destructive text-white [:hover,[data-pressed]]:bg-destructive/90",
         "destructive-outline":

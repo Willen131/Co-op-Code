@@ -211,7 +211,7 @@ function SidebarUtilityItem({
               data-slot="sidebar-menu-button"
               aria-label={label}
               onClick={onClick}
-              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-text-secondary outline-hidden transition-colors hover:bg-track hover:text-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-float-pill active:shadow-float-pill [&>svg]:size-4 [&>svg]:shrink-0"
+              className="inline-flex size-8 cursor-pointer items-center justify-center rounded-full text-text-secondary outline-hidden transition-[background-color,color,scale] duration-100 ease-snappy active:scale-95 motion-reduce:transition-none hover:bg-sidebar-row-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-sidebar-row-active [&>svg]:size-4 [&>svg]:shrink-0"
             >
               {icon}
             </button>
@@ -268,7 +268,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
               data-sidebar="menu-button"
               data-slot="sidebar-menu-button"
               onClick={handleBackClick}
-              className="inline-flex h-8 w-full cursor-pointer items-center gap-2 rounded-full px-3 text-sm font-medium text-text-secondary outline-hidden transition-colors hover:bg-track hover:text-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-float-pill active:shadow-float-pill [&>svg]:size-4 [&>svg]:shrink-0"
+              className="inline-flex h-8 w-full cursor-pointer items-center gap-2 rounded-full px-3 text-sm font-medium text-text-secondary outline-hidden transition-[background-color,color,scale] duration-100 ease-snappy active:scale-99 motion-reduce:transition-none hover:bg-sidebar-row-hover hover:text-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring active:bg-sidebar-row-active [&>svg]:size-4 [&>svg]:shrink-0"
             >
               <ArrowLeftIcon />
               <span>

@@ -157,7 +157,7 @@ function StopGenerationButton({
         render={
           <button
             type="button"
-            className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-destructive text-primary-foreground transition-opacity enabled:hover:opacity-90 focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default disabled:opacity-64 motion-reduce:transition-none [&_svg]:pointer-events-none"
+            className="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full bg-cta text-cta-fg transition-colors duration-120 enabled:hover:bg-cta-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:cursor-default disabled:opacity-64 motion-reduce:transition-none [&_svg]:pointer-events-none"
             onPointerDown={preserveComposerFocusOnPointerDown ? preventPointerFocus : undefined}
             disabled={!canOperateThread || isStopDisabled}
             onClick={() => {
@@ -425,7 +425,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
     <button
       type={showResume ? "button" : "submit"}
       className={cn(
-        "relative isolate flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-cta text-cta-fg transition-opacity enabled:cursor-pointer enabled:hover:opacity-90 focus-visible:outline-2 focus-visible:outline-ring disabled:pointer-events-none disabled:bg-track disabled:text-text-faint motion-reduce:transition-none [&_svg]:pointer-events-none",
+        "relative isolate flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-full bg-cta text-cta-fg transition-colors duration-120 enabled:cursor-pointer enabled:hover:bg-cta-hover focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:pointer-events-none disabled:bg-track disabled:text-text-faint motion-reduce:transition-none [&_svg]:pointer-events-none",
         stageBackdropVariant && "enabled:hover:brightness-110",
       )}
       {...pointerFocusProps}

@@ -1,9 +1,10 @@
-import { ProjectId } from "@coop-code/contracts";
+import { isMemoryScopeEnabled, ProjectId } from "@coop-code/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
   appendCard,
   buildMemoryExportFilename,
+  buildMemoryScopeEnabledPatch,
   buildProjectMemoryExportFilename,
   cardsToMarkdown,
   computeProjectMemoryBudget,
@@ -104,5 +105,20 @@ describe("ProjectMemoriesSettingsPanel.logic", () => {
     expect(isLargeMemoryCapacityTier(32_768)).toBe(true);
     expect(computeProjectMemoryBudget("a".repeat(5_000), 8_192).status).toBe("normal");
     expect(trimMemoryToMaxBytes("- line one\n- line two overflow\n", 14)).toBe("- line one");
+
+    const settings = {
+      globalMemoryEnabled: false,
+      projectMemoryEnabled: { [p1]: false },
+    };
+    expect(isMemoryScopeEnabled(undefined, { kind: "global" })).toBe(true);
+    expect(isMemoryScopeEnabled(settings, { kind: "global" })).toBe(false);
+    expect(isMemoryScopeEnabled(settings, { kind: "project", projectId: p1 })).toBe(false);
+    expect(isMemoryScopeEnabled(settings, { kind: "project", projectId: p2 })).toBe(true);
+    expect(buildMemoryScopeEnabledPatch({ kind: "global" }, false)).toEqual({
+      globalMemoryEnabled: false,
+    });
+    expect(buildMemoryScopeEnabledPatch({ kind: "project", projectId: p1 }, false)).toEqual({
+      projectMemoryEnabled: { [p1]: false },
+    });
   });
 });

@@ -44,7 +44,7 @@ export function FoldedSettingsSection({
               className="flex min-h-7 items-start justify-between gap-4 px-3 sm:px-4"
             >
               <h2>
-                <CollapsibleTrigger className="flex min-h-7 items-center gap-2 rounded-md text-sm font-normal text-foreground/70 outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
+                <CollapsibleTrigger className="flex min-h-7 items-center gap-2 rounded-md text-sm font-medium text-text-secondary outline-none hover:text-text-primary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
                   {title}
                   <ChevronRightIcon
                     aria-hidden
@@ -75,13 +75,15 @@ export function FoldedSettingsSection({
             <ChevronRightIcon
               aria-hidden
               className={cn(
-                "size-4 shrink-0 text-muted-foreground transition-transform duration-150 motion-reduce:transition-none",
+                "size-4 shrink-0 text-text-muted transition-transform duration-150 motion-reduce:transition-none",
                 open && "rotate-90",
               )}
             />
-            <span className="shrink-0 text-sm font-medium">{title}</span>
+            <span className="shrink-0 text-sm font-medium text-text-primary">{title}</span>
             {summary ? (
-              <span className="min-w-0 truncate text-xs text-muted-foreground">{summary}</span>
+              <span className="min-w-0 truncate text-xs text-text-muted tabular-nums">
+                {summary}
+              </span>
             ) : null}
           </CollapsibleTrigger>
           {control ? (
@@ -89,10 +91,10 @@ export function FoldedSettingsSection({
           ) : null}
         </div>
         {!open && collapsedContent ? (
-          <div className="border-t border-border/50 empty:hidden">{collapsedContent}</div>
+          <div className="border-t border-hairline empty:hidden">{collapsedContent}</div>
         ) : null}
         <CollapsiblePanel>
-          <div className="border-t border-border/50 *:not-first:border-t *:not-first:border-border/50">
+          <div className="border-t border-hairline *:not-first:border-t *:not-first:border-hairline">
             {children}
           </div>
         </CollapsiblePanel>

@@ -1,11 +1,23 @@
 import { assert, describe, it } from "@effect/vitest";
-import type { OrchestrationV2PlanStep } from "@coop-code/contracts";
+import {
+  MessageId,
+  NodeId,
+  PlanId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
+  type OrchestrationV2PlanArtifact,
+  type OrchestrationV2PlanStep,
+  type OrchestrationV2Run,
+} from "@coop-code/contracts";
+import * as DateTime from "effect/DateTime";
 
 import {
   arePlanStepSnapshotsEqual,
   mergePlanChannelSteps,
   normalizeAcpPlanChannelEntries,
   normalizePlanChannelFromToolItem,
+  resolveTodoPlanMergeBaseline,
 } from "./planChannelNormalizer.ts";
 
 describe("planChannelNormalizer", () => {
@@ -224,6 +236,193 @@ describe("planChannelNormalizer", () => {
         { id: "3", text: "Wire ingestor", status: "running" },
         { id: "4", text: "Add tests", status: "pending" },
       ],
+    );
+  });
+
+  it("normalizes update_steps with skipped filtering and failed status mapping", () => {
+    const result = normalizePlanChannelFromToolItem({
+      toolName: "update_steps",
+      input: {
+        explanation: "Stage 2A",
+        steps: [
+          { title: "Inspect", status: "done" },
+          { text: "Skip obsolete", status: "skipped" },
+          { content: "Run check", status: "failed" },
+          { step: "Handle err", status: "error" },
+          { title: "Stop early", status: "interrupted" },
+          { title: "Follow up", status: "in_progress" },
+        ],
+      },
+    });
+    assert.isNotNull(result);
+    assert.equal(result?.channel, "update_steps");
+    assert.equal(result?.tool, "update_steps");
+    assert.equal(result?.mode, "replace");
+    assert.equal(result?.explanation, "Stage 2A");
+    assert.deepEqual(result?.steps, [
+      { id: "1", text: "Inspect", status: "completed" },
+      { id: "3", text: "Run check", status: "failed" },
+      { id: "4", text: "Handle err", status: "failed" },
+      { id: "5", text: "Stop early", status: "failed" },
+      { id: "6", text: "Follow up", status: "running" },
+    ]);
+
+    const fallbackPlan = normalizePlanChannelFromToolItem({
+      toolName: "update_steps",
+      input: { plan: [{ step: "Fallback step", status: "pending" }] },
+    });
+    assert.deepEqual(fallbackPlan?.steps, [{ id: "1", text: "Fallback step", status: "pending" }]);
+
+    const allSkipped = normalizePlanChannelFromToolItem({
+      toolName: "update_steps",
+      input: {
+        steps: [
+          { title: "Drop A", status: "skipped" },
+          { title: "Drop B", status: "cancelled" },
+        ],
+      },
+    });
+    assert.isNotNull(allSkipped);
+    assert.equal(allSkipped?.channel, "update_steps");
+    assert.deepEqual(allSkipped?.steps, []);
+  });
+
+  it("resolves cross-run merge baseline within freshContext boundary and excludes settled/rolled_back/superseded plans", () => {
+    const now = DateTime.makeUnsafe("2026-12-12T00:00:00Z");
+    const threadId = ThreadId.make("thread:baseline");
+    const instanceId = ProviderInstanceId.make("codex");
+    const makeRun = (
+      ordinal: number,
+      overrides: Partial<OrchestrationV2Run> = {},
+    ): OrchestrationV2Run => ({
+      id: RunId.make(`run:${ordinal}`),
+      threadId,
+      ordinal,
+      providerInstanceId: instanceId,
+      modelSelection: { instanceId, model: "gpt-5.4" },
+      providerThreadId: null,
+      userMessageId: MessageId.make(`msg:${ordinal}`),
+      rootNodeId: NodeId.make(`node:${ordinal}`),
+      activeAttemptId: null,
+      status: "completed",
+      requestedAt: now,
+      startedAt: now,
+      completedAt: now,
+      checkpointId: null,
+      contextHandoffId: null,
+      ...overrides,
+    });
+    const makePlan = (
+      id: string,
+      runId: RunId,
+      steps: ReadonlyArray<OrchestrationV2PlanStep>,
+      overrides: Partial<Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }>> = {},
+    ): Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }> => ({
+      id: PlanId.make(id),
+      threadId,
+      runId,
+      nodeId: NodeId.make(`plan-node:${id}`),
+      kind: "todo_list",
+      status: "active",
+      steps: [...steps],
+      ...overrides,
+    });
+
+    const run1 = makeRun(1);
+    const run2 = makeRun(2, { status: "running", completedAt: null });
+    const plan1 = makePlan(
+      "p1",
+      run1.id,
+      [
+        { id: "1", text: "Step 1", status: "completed" },
+        { id: "2", text: "Step 2", status: "pending" },
+      ],
+      { explanation: "Carry over" },
+    );
+
+    const merged = resolveTodoPlanMergeBaseline({
+      mode: "merge",
+      plans: [plan1],
+      runs: [run1, run2],
+      currentRunId: run2.id,
+    });
+    assert.isUndefined(merged.currentRunPlan);
+    assert.equal(merged.baselinePlan?.id, plan1.id);
+    assert.equal(merged.explanation, "Carry over");
+    assert.equal(merged.existingSteps?.length, 2);
+
+    const replaced = resolveTodoPlanMergeBaseline({
+      mode: "replace",
+      plans: [plan1],
+      runs: [run1, run2],
+      currentRunId: run2.id,
+    });
+    assert.isUndefined(replaced.baselinePlan);
+
+    const freshCurrent = makeRun(2, { freshContext: true, status: "running", completedAt: null });
+    assert.isUndefined(
+      resolveTodoPlanMergeBaseline({
+        mode: "merge",
+        plans: [plan1],
+        runs: [run1, freshCurrent],
+        currentRunId: freshCurrent.id,
+      }).baselinePlan,
+    );
+
+    const freshBoundary = makeRun(2, { freshContext: true });
+    const run3 = makeRun(3, { status: "running", completedAt: null });
+    assert.isUndefined(
+      resolveTodoPlanMergeBaseline({
+        mode: "merge",
+        plans: [plan1],
+        runs: [run1, freshBoundary, run3],
+        currentRunId: run3.id,
+      }).baselinePlan,
+    );
+
+    const rolledBackFresh = makeRun(2, { freshContext: true, status: "rolled_back" });
+    assert.equal(
+      resolveTodoPlanMergeBaseline({
+        mode: "merge",
+        plans: [plan1],
+        runs: [run1, rolledBackFresh, run3],
+        currentRunId: run3.id,
+      }).baselinePlan?.id,
+      plan1.id,
+    );
+
+    const rolledBackRun1 = makeRun(1, { status: "rolled_back" });
+    assert.isUndefined(
+      resolveTodoPlanMergeBaseline({
+        mode: "merge",
+        plans: [plan1],
+        runs: [rolledBackRun1, run2],
+        currentRunId: run2.id,
+      }).baselinePlan,
+    );
+
+    const supersededPlan1 = makePlan("p1-sup", run1.id, plan1.steps, { status: "superseded" });
+    assert.isUndefined(
+      resolveTodoPlanMergeBaseline({
+        mode: "merge",
+        plans: [supersededPlan1],
+        runs: [run1, run2],
+        currentRunId: run2.id,
+      }).baselinePlan,
+    );
+
+    const completedRun2 = makeRun(2);
+    const completedPlan2 = makePlan("p2-done", completedRun2.id, [
+      { id: "1", text: "Step 1", status: "completed" },
+      { id: "2", text: "Step 2", status: "completed" },
+    ]);
+    assert.isUndefined(
+      resolveTodoPlanMergeBaseline({
+        mode: "merge",
+        plans: [plan1, completedPlan2],
+        runs: [run1, completedRun2, run3],
+        currentRunId: run3.id,
+      }).baselinePlan,
     );
   });
 });

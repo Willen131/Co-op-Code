@@ -579,6 +579,7 @@ describe("large text preview recovery", () => {
           threadRef={{ environmentId: EnvironmentId.make("test"), threadId: ThreadId.make("test") }}
           absolutePath="/repo/large.txt"
           name="large.txt"
+          sizeBytes={65 * 1024 * 1024}
           delimiter={null}
           workspaceMutationId={mutation}
           revealLine={null}

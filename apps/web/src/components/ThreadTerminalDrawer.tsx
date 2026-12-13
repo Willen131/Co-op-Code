@@ -1284,7 +1284,7 @@ function TerminalSidebarGroup({
         <button
           type="button"
           className={cn(
-            "flex h-[22px] w-full cursor-pointer items-center gap-1 rounded-lg px-1.5 text-2xs transition-colors",
+            "flex h-6 w-full cursor-pointer items-center gap-1 rounded-lg px-1.5 text-xs transition-colors",
             isGroupActive
               ? "bg-track text-text-primary"
               : "text-text-muted hover:bg-track hover:text-text-primary",
@@ -1293,7 +1293,7 @@ function TerminalSidebarGroup({
         >
           <GroupIcon className="size-3 shrink-0" />
           <span className="min-w-0 flex-1 truncate text-left">{groupLabel}</span>
-          <span className="text-3xs tabular-nums text-text-faint">{terminalCount}</span>
+          <span className="text-xs tabular-nums text-text-faint">{terminalCount}</span>
         </button>
       )}
 
@@ -1314,8 +1314,8 @@ function TerminalSidebarGroup({
               className={cn(
                 "group/tab flex h-6 w-full items-center gap-0.5 rounded-lg pr-2 pl-1.5 text-xs transition-colors",
                 isActive
-                  ? "bg-float-pill text-text-primary shadow-float-pill"
-                  : "text-text-muted hover:bg-track hover:text-text-primary",
+                  ? "bg-sidebar-row-active text-text-primary"
+                  : "text-text-muted hover:bg-sidebar-row-hover hover:text-text-primary",
               )}
             >
               {canOperateTerminal ? (

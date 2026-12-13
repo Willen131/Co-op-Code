@@ -225,11 +225,11 @@ export function DeviceSetup(props: {
         <DeviceHostUpdates state={props.state} environmentId={props.environmentId} />
         {step === 0 ? (
           <section className="space-y-3 text-sm">
-            <h3 className="font-medium">
+            <h3 className="font-semibold text-text-primary">
               <T>Enable the device hub</T>
             </h3>
             <div className="flex items-start justify-between gap-4">
-              <p className="text-muted-foreground">{m(deviceHubDescription)}</p>
+              <p className="text-text-secondary">{m(deviceHubDescription)}</p>
               <Switch
                 checked={enabled}
                 disabled={!canConfigure || busy || pending !== null}
@@ -251,7 +251,7 @@ export function DeviceSetup(props: {
 
         {step === 1 || (step === 0 && enabled && localPlatformsUnavailable) ? (
           <section className={cn("space-y-3 text-sm", step === 0 && "mt-4")}>
-            <h3 className="font-medium">
+            <h3 className="font-semibold text-text-primary">
               <T>Check simulator support</T>
             </h3>
             <DevicePlatformSetup
@@ -270,11 +270,11 @@ export function DeviceSetup(props: {
 
         {step === 2 ? (
           <section className="space-y-3 text-sm">
-            <h3 className="font-medium">
+            <h3 className="font-semibold text-text-primary">
               <T>Allow agent control</T>
             </h3>
             <div className="flex items-start justify-between gap-4">
-              <p className="text-muted-foreground">{m(agentDeviceDescription)}</p>
+              <p className="text-text-secondary">{m(agentDeviceDescription)}</p>
               <Switch
                 checked={props.state.agentAccessEnabled}
                 disabled={!canConfigure || !enabled || busy || pending !== null}
@@ -291,7 +291,10 @@ export function DeviceSetup(props: {
           </section>
         ) : null}
         {props.state.hostStatus === "failed" && props.state.hostStatusDetail ? (
-          <p role="alert" className="mt-3 text-xs text-destructive">
+          <p
+            role="alert"
+            className="mt-3 animate-banner-in rounded-lg bg-error-surface px-3 py-2 text-xs text-destructive-foreground"
+          >
             {props.state.hostStatusDetail}
           </p>
         ) : null}
@@ -312,11 +315,16 @@ export function DeviceSetup(props: {
           </Button>
         )}
         {step < 2 ? (
-          <Button disabled={!ready || pending !== null} onClick={() => setStep(step + 1)}>
+          <Button
+            variant="cta"
+            disabled={!ready || pending !== null}
+            onClick={() => setStep(step + 1)}
+          >
             <T>Continue</T>
           </Button>
         ) : (
           <Button
+            variant="cta"
             disabled={!canConfigure || !ready || pending !== null}
             onClick={() => void update("complete", { onboardingCompleted: true })}
           >
@@ -432,15 +440,18 @@ function PlatformStatus(props: {
   const gt = useGT();
   return (
     <div
-      className={cn("flex gap-2", !props.compact && "rounded-md border border-border/60 px-3 py-2")}
+      className={cn(
+        "flex gap-2",
+        !props.compact && "rounded-lg border border-hairline bg-subcard px-3 py-2",
+      )}
     >
       {props.status.ready ? (
-        <Check className="mt-0.5 size-4 shrink-0 text-success" />
+        <Check className="mt-0.5 size-4 shrink-0 text-emerald-accent" />
       ) : (
-        <CircleAlert className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
+        <CircleAlert className="mt-0.5 size-4 shrink-0 text-text-muted" />
       )}
       <div className={cn(props.compact && props.status.ready && "flex items-center gap-2")}>
-        <p className="font-medium">{props.platform}</p>
+        <p className="font-medium text-text-primary">{props.platform}</p>
         <p className="text-xs text-muted-foreground">
           {props.compact && props.status.ready
             ? gt("Ready", { $context: "platform status" })

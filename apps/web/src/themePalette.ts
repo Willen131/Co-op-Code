@@ -449,20 +449,20 @@ export function getStandardThemeColors(appearance: ThemeAppearance): ThemeColors
   return (standardLightThemeColors ??= decodeThemeColors(COOP_CODE_LIGHT_THEME_COLORS));
 }
 
-// index.css paints the standard theme on warm ivory / charcoal surfaces, unlike the shared
+// index.css paints the standard theme on neutral white / charcoal surfaces, unlike the shared
 // palette mobile uses.
 const STANDARD_WEB_PAINTED_COLORS: Record<ThemeAppearance, Partial<ThemeColors>> = {
   light: {
     canvas: "#ffffff",
     surface: "#ffffff",
     surfaceRaised: "#ffffff",
-    messageSurface: "#f3f2ef",
+    messageSurface: "#f4f4f4",
   },
   dark: {
-    canvas: "#1c1c1a",
-    surface: "#22221f",
-    surfaceRaised: "#22221f",
-    messageSurface: "#292925",
+    canvas: "#1a1a1c",
+    surface: "#212124",
+    surfaceRaised: "#212124",
+    messageSurface: "#27272b",
   },
 };
 

@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off globalFetchInEffect:off - Local mock OAuth server validates the browser callback boundary.
 import * as NodeNet from "node:net";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Scope from "effect/Scope";
 import * as ServerConfig from "../config.ts";
@@ -22,7 +23,16 @@ import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
-import { makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
+import { effectiveMargin, hashCodexAccessToken, makeCodexChatGptAuth } from "./CodexChatGptAuth.ts";
+
+it.each([
+  [undefined, 180_000],
+  [30_000, 60_000],
+  [400_000, 100_000],
+  [3_600_000, 180_000],
+] as const)("uses the refresh margin for lifetime %s", (lifetime, expected) => {
+  assert.equal(effectiveMargin(lifetime), expected);
+});
 
 const assertSameCallback = (actual: string | null, expected: string | null) => {
   const left = new URL(actual!);
@@ -59,8 +69,13 @@ const makeHarnessFor = Effect.fnUntraced(function* (
     const signature = NodeCrypto.sign("sha256", Buffer.from(signingInput), privateKey);
     return `${signingInput}.${signature.toString("base64url")}`;
   };
+  let reads = 0;
   const secrets = ServerSecretStore.ServerSecretStore.of({
-    get: (name) => Effect.sync(() => Option.fromUndefinedOr(bytes.get(name))),
+    get: (name) =>
+      Effect.sync(() => {
+        reads++;
+        return Option.fromUndefinedOr(bytes.get(name));
+      }),
     set: (name, value) =>
       Effect.sync(() => {
         bytes.set(name, value);
@@ -278,6 +293,7 @@ const makeHarnessFor = Effect.fnUntraced(function* (
   });
   return {
     auth,
+    reads: () => reads,
     jwksRequests: () => jwksRequests,
     rotateSigningKey: () => {
       signingKey = signingKeyFor("rotated");
@@ -725,7 +741,38 @@ it.effect(
         assert.strictEqual(records[0].accessToken, "access-1");
         assert.strictEqual(records[1].refreshToken, "refresh-1");
         assert.isNull(h.exchanges[1]?.get("scope"));
+        assert.equal(records[0].lifetimeMs, 3_600_000);
+        const failedHash = hashCodexAccessToken(records[0].accessToken);
+        const store = yield* ProviderCredentialStore.make("codex-chatgpt", instanceId).pipe(
+          Effect.provideService(ServerSecretStore.ServerSecretStore, h.secrets),
+        );
+        const blocked = {
+          ...records[0],
+          earliestRefreshAt: (yield* Clock.currentTimeMillis) + 1000,
+        };
+        yield* store.set(new TextEncoder().encode(JSON.stringify(blocked)));
+        assert.deepEqual(yield* h.auth.forceRefresh(failedHash), {
+          refreshed: false,
+          reason: "earliest_refresh_at",
+          credentials: blocked,
+        });
+        yield* TestClock.adjust("1 second");
+        const rotated = yield* h.auth.forceRefresh(failedHash);
+        assert.isTrue(rotated.refreshed);
+        assert.isTrue((yield* h.auth.forceRefresh(failedHash)).refreshed);
+        const current = hashCodexAccessToken(rotated.credentials.accessToken);
+        assert.deepEqual(yield* h.auth.forceRefresh(current), {
+          refreshed: false,
+          reason: "cooldown",
+          credentials: rotated.credentials,
+        });
+        assert.strictEqual(h.refreshes(), 2);
+        yield* TestClock.adjust("60 seconds");
+        assert.isTrue((yield* h.auth.forceRefresh(current)).refreshed);
+        const key = yield* h.auth.profileKey(records[0]);
+        yield* h.auth.brokerAccess(key);
         yield* h.auth.controller.logout(Effect.void);
+        assert.equal((yield* h.auth.brokerAccess(key).pipe(Effect.flip)).operation, "access");
         assert.isTrue(Option.isNone(yield* h.auth.read));
       }),
     ),
@@ -1705,6 +1752,10 @@ it.effect("a running session renews its bound profile but refuses a replacement 
       assert.deepEqual(renewed[0], renewed[1]);
       assert.equal(yield* h.auth.profileKey(renewed[0]), profileKey);
 
+      yield* first.brokerAccess(profileKey);
+      const reads = h.reads();
+      yield* first.brokerAccess(profileKey);
+      assert.equal(h.reads(), reads);
       // Reconnecting the same account replaces its sign-in identity, too.
       yield* h.reconnectProfile("oaiapp_test");
       yield* h.phase("succeeded");
@@ -1712,7 +1763,7 @@ it.effect("a running session renews its bound profile but refuses a replacement 
       assert.equal(replacement.clientId, renewed[0].clientId);
       assert.equal(replacement.subject, renewed[0].subject);
       yield* h.seedExpired;
-      assert.equal((yield* first.access.pipe(Effect.flip)).operation, "access");
+      assert.equal((yield* first.brokerAccess(profileKey).pipe(Effect.flip)).operation, "access");
       assert.equal(h.refreshes(), 1);
       yield* h.auth.revoke;
       assert.equal((yield* second.access.pipe(Effect.flip)).operation, "access");
@@ -1761,7 +1812,7 @@ const makeRenewalBroker = Effect.gen(function* () {
       return HttpClientResponse.fromWeb(
         request,
         Response.json({
-          access_token: "renewed-access",
+          access_token: refreshTokens.length === 1 ? "renewed-access" : "next-access",
           refresh_token: "rotated-refresh",
           expires_in: 3600,
           token_type: "Bearer",
@@ -1880,12 +1931,31 @@ it.live("the private broker refuses another environment, instance, or sign-in pr
       );
       yield* h.broker.awaitIdle;
       assert.deepEqual(h.refreshTokens, []);
-      const client = yield* brokerClient(h.endpoint, h.request);
-      assert.deepEqual(JSON.parse(yield* Effect.promise(() => client.response)), {
-        token: "renewed-access",
+      const responses = yield* Effect.all(
+        Array.from({ length: 10 }, () =>
+          brokerClient(h.endpoint, h.request).pipe(
+            Effect.flatMap((client) => Effect.promise(() => client.response)),
+          ),
+        ),
+        { concurrency: "unbounded" },
+      );
+      for (const response of responses)
+        assert.deepEqual(JSON.parse(response), { token: "renewed-access" });
+      const rotated = yield* h.broker.forceRefresh(
+        instanceId,
+        h.request.profileKey,
+        hashCodexAccessToken("renewed-access"),
+      );
+      assert.isTrue(rotated.refreshed);
+      const next = yield* brokerClient(h.endpoint, h.request);
+      assert.deepEqual(JSON.parse(yield* Effect.promise(() => next.response)), {
+        token: "next-access",
       });
+      yield* h.auth.revoke;
+      const loggedOut = yield* brokerClient(h.endpoint, h.request);
+      assert.equal(yield* Effect.promise(() => loggedOut.response), "");
       yield* h.broker.awaitIdle;
-      assert.deepEqual(h.refreshTokens, ["single-use-refresh"]);
+      assert.deepEqual(h.refreshTokens, ["single-use-refresh", "rotated-refresh"]);
     }),
   ),
 );

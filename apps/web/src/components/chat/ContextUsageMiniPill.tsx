@@ -4,11 +4,14 @@ export const CONTEXT_USAGE_COLOR_NORMAL = "var(--emerald-accent)";
 export const CONTEXT_USAGE_COLOR_WARNING = "var(--warning)";
 export const CONTEXT_USAGE_COLOR_CRITICAL = "var(--error)";
 
+export type ContextUsageTone = "normal" | "warning" | "critical";
+
 export interface ContextUsagePillModel {
   readonly hasRatio: boolean;
   readonly ratio: number;
   readonly percent: number;
   readonly label: string;
+  readonly tone: ContextUsageTone;
   readonly fillColor: string;
   readonly fillWidthCss: string;
   readonly fillMinWidthPx: number;
@@ -47,6 +50,7 @@ export function computeContextUsagePill(
       ratio: 0,
       percent: 0,
       label: fallbackLabel,
+      tone: "normal",
       fillColor: CONTEXT_USAGE_COLOR_NORMAL,
       fillWidthCss: "0%",
       fillMinWidthPx: 0,
@@ -56,10 +60,11 @@ export function computeContextUsagePill(
 
   const ratio = Math.min(1, Math.max(0, safeUsed / maxTokens));
   const percent = Math.round(ratio * 100);
+  const tone: ContextUsageTone = ratio >= 0.85 ? "critical" : ratio >= 0.65 ? "warning" : "normal";
   const fillColor =
-    ratio > 0.9
+    tone === "critical"
       ? CONTEXT_USAGE_COLOR_CRITICAL
-      : ratio > 0.75
+      : tone === "warning"
         ? CONTEXT_USAGE_COLOR_WARNING
         : CONTEXT_USAGE_COLOR_NORMAL;
   const hasFill = safeUsed > 0;
@@ -69,6 +74,7 @@ export function computeContextUsagePill(
     ratio,
     percent,
     label: `${percent}%`,
+    tone,
     fillColor,
     fillWidthCss: hasFill ? `${(ratio * 100).toFixed(1)}%` : "0%",
     fillMinWidthPx: hasFill ? 8 : 0,

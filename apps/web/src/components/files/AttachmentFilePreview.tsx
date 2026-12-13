@@ -373,7 +373,7 @@ export function AttachmentFilePreview(props: {
       onError={() => setError(gt("Unable to load audio."))}
     />
   ) : kind === "video" ? (
-    <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-muted/30 p-4">
+    <div className="flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-subcard p-4">
       <video
         controls
         playsInline

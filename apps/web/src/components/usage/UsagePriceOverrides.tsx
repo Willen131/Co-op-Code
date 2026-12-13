@@ -375,7 +375,7 @@ export function UsagePriceOverrides({
             </p>
           ) : (
             <>
-              <div className="min-w-0 overflow-hidden rounded-xl border border-border">
+              <div className="min-w-0 overflow-hidden rounded-xl border border-hairline">
                 <Table className="min-w-180 table-fixed" aria-label={gt("Custom model prices")}>
                   <colgroup>
                     <col className="w-[22%]" />
@@ -621,10 +621,7 @@ export function UsagePriceOverrides({
             </>
           )}
           {attempt ? (
-            <div
-              role="status"
-              className="grid gap-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-xs wrap-anywhere"
-            >
+            <div role="status" className="grid gap-2 rounded-xl bg-tray p-4 text-xs wrap-anywhere">
               {attempt.destinations.map((destination) => {
                 const result = attempt.results.get(destination.environmentId);
                 return (
@@ -667,6 +664,7 @@ export function UsagePriceOverrides({
               </Button>
             ) : null}
             <Button
+              variant="cta"
               disabled={
                 pending ||
                 (!hasChanges && failedDestinations.length === 0) ||

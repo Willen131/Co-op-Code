@@ -175,32 +175,116 @@ function stripClaudeContextWindowSuffix(value: string): string {
   return value.replace(/\[[^\]]*\]$/, "").trim();
 }
 
+function extractClaudeContextWindowSuffix(value: string): string {
+  return /\[[^\]]*\]$/.exec(value.trim())?.[0] ?? "";
+}
+
+function isBuiltInCatalogModel(catalog: ClaudeModelCatalog, rawId: string): boolean {
+  const base = stripClaudeContextWindowSuffix(rawId);
+  if (!base) return false;
+  const candidates = new Set<string>();
+  const addCandidate = (value: string) => {
+    const trimmed = value.trim();
+    if (!trimmed) return;
+    candidates.add(trimmed.toLowerCase());
+    const undated = trimmed.replace(/-\d{8}$/, "");
+    if (undated && undated !== trimmed && /^claude-/i.test(undated)) {
+      candidates.add(undated.toLowerCase());
+    }
+  };
+  addCandidate(base);
+  const undecorated = stripClaudeBackendDecoration(base);
+  if (undecorated !== base && /^claude-/i.test(undecorated)) {
+    addCandidate(undecorated);
+  }
+  return catalog.models.some(({ model }) => {
+    if (model.isCustom) return false;
+    if (candidates.has(model.slug.toLowerCase())) return true;
+    return model.aliases?.some((alias) => candidates.has(alias.toLowerCase())) ?? false;
+  });
+}
+
+function isGenericMappedDisplayName(
+  catalog: ClaudeModelCatalog,
+  displayName: string,
+  rawValue: string,
+): boolean {
+  const lowered = displayName.toLowerCase();
+  const valueBase = stripClaudeContextWindowSuffix(rawValue).toLowerCase();
+  if (
+    lowered === "default" ||
+    lowered.startsWith("default ") ||
+    lowered.startsWith("default(") ||
+    lowered === valueBase ||
+    CLAUDE_CODE_FAMILY_ALIASES.has(lowered)
+  ) {
+    return true;
+  }
+  const builtIn = resolveClaudeCatalogModel(catalog, valueBase);
+  return (
+    builtIn !== undefined &&
+    !builtIn.model.isCustom &&
+    (lowered === builtIn.model.name.toLowerCase() ||
+      lowered === builtIn.model.shortName?.toLowerCase() ||
+      lowered === builtIn.model.slug.toLowerCase())
+  );
+}
+
 export function claudeReportedModels(
   catalog: ClaudeModelCatalog,
   customModels: ReadonlyArray<CustomModelSetting>,
   reported: ReadonlyArray<ClaudeModelInfo> | undefined,
 ): ReadonlyArray<ServerProviderModel> {
   if (!reported?.length) return [];
-  const known = new Set(
-    [
-      ...catalog.models.flatMap(({ model }) => [model.slug, ...(model.aliases ?? [])]),
-      ...readCustomModelEntries(customModels).map((entry) => entry.slug),
-    ].map((id) => stripClaudeContextWindowSuffix(id).toLowerCase()),
+  const knownCustomBases = new Set(
+    readCustomModelEntries(customModels)
+      .map((entry) => stripClaudeContextWindowSuffix(entry.slug).toLowerCase())
+      .filter((id) => id.length > 0),
   );
-  const models: Array<ServerProviderModel> = [];
+  const seenReportedBases = new Set<string>();
+  const directEntries: Array<ClaudeModelInfo> = [];
+  const mappedAliasEntries: Array<ClaudeModelInfo> = [];
+  const defaultEntries: Array<ClaudeModelInfo> = [];
   for (const info of reported) {
-    const slug = info.value.trim();
-    // `default` is Claude Code's pointer at its own default model, not a model.
-    if (!slug || slug === "default") continue;
-    const ids = [slug, info.resolvedModel ?? ""]
-      .map((id) => stripClaudeContextWindowSuffix(id).toLowerCase())
-      .filter((id) => id.length > 0);
-    if (ids.some((id) => known.has(id))) continue;
-    for (const id of ids) known.add(id);
+    const rawValue = info.value.trim();
+    if (rawValue.toLowerCase() === "default") defaultEntries.push(info);
+    else if (isBuiltInCatalogModel(catalog, rawValue)) mappedAliasEntries.push(info);
+    else directEntries.push(info);
+  }
+  const models: Array<ServerProviderModel> = [];
+  for (const info of [...directEntries, ...mappedAliasEntries, ...defaultEntries]) {
+    const rawValue = info.value.trim();
+    const rawResolved = info.resolvedModel?.trim() ?? "";
+    if (!rawValue && !rawResolved) continue;
+    const valueIsDefault = rawValue.toLowerCase() === "default";
+    const valueIsBuiltIn = !valueIsDefault && isBuiltInCatalogModel(catalog, rawValue);
+    const resolvedIsBuiltIn = rawResolved.length > 0 && isBuiltInCatalogModel(catalog, rawResolved);
+    let slug: string;
+    let mappedFromBuiltInOrDefault = false;
+    if (valueIsDefault || valueIsBuiltIn) {
+      if (!rawResolved || resolvedIsBuiltIn) continue;
+      const valueSuffix = extractClaudeContextWindowSuffix(rawValue);
+      const resolvedSuffix = extractClaudeContextWindowSuffix(rawResolved);
+      slug = !resolvedSuffix && valueSuffix ? `${rawResolved}${valueSuffix}` : rawResolved;
+      mappedFromBuiltInOrDefault = true;
+    } else {
+      if (resolvedIsBuiltIn) continue;
+      slug = rawValue;
+    }
+    const baseId = stripClaudeContextWindowSuffix(slug).toLowerCase();
+    if (!baseId || knownCustomBases.has(baseId) || seenReportedBases.has(baseId)) continue;
+    seenReportedBases.add(baseId);
+    const rawDisplayName = info.displayName.trim();
+    const name =
+      rawDisplayName &&
+      (!mappedFromBuiltInOrDefault ||
+        !isGenericMappedDisplayName(catalog, rawDisplayName, rawValue))
+        ? rawDisplayName
+        : slug;
     const efforts = info.supportsEffort ? (info.supportedEffortLevels ?? []) : [];
     models.push({
       slug,
-      name: info.displayName.trim() || slug,
+      name,
       isCustom: false,
       capabilities: {
         optionDescriptors: efforts.length
@@ -218,6 +302,39 @@ export function claudeReportedModels(
             ]
           : [],
       },
+    });
+  }
+  return models;
+}
+
+export function claudeEnvMappedModels(
+  catalog: ClaudeModelCatalog,
+  customModels: ReadonlyArray<CustomModelSetting>,
+  existingModels: ReadonlyArray<Pick<ServerProviderModel, "slug">>,
+  envModels: ReadonlyArray<string | undefined>,
+): ReadonlyArray<ServerProviderModel> {
+  if (envModels.length === 0) return [];
+  const knownBases = new Set(
+    [
+      ...readCustomModelEntries(customModels).map((entry) => entry.slug),
+      ...existingModels.map((model) => model.slug),
+    ]
+      .map((id) => stripClaudeContextWindowSuffix(id).toLowerCase())
+      .filter((id) => id.length > 0),
+  );
+  const models: Array<ServerProviderModel> = [];
+  for (const rawModel of envModels) {
+    const slug = rawModel?.trim() ?? "";
+    if (!slug || slug.toLowerCase() === "default") continue;
+    if (isBuiltInCatalogModel(catalog, slug)) continue;
+    const baseId = stripClaudeContextWindowSuffix(slug).toLowerCase();
+    if (!baseId || knownBases.has(baseId)) continue;
+    knownBases.add(baseId);
+    models.push({
+      slug,
+      name: slug,
+      isCustom: false,
+      capabilities: EMPTY_CAPABILITIES,
     });
   }
   return models;
@@ -261,9 +378,9 @@ export function withClaudeCodeModelRoutes(
     if (reported.value === "default") continue;
     const wireModel = stripClaudeContextWindowSuffix(reported.resolvedModel ?? reported.value);
     const firstPartyModel = stripClaudeBackendDecoration(wireModel);
-    if (firstPartyModel === wireModel) continue;
+    if (firstPartyModel === wireModel || !/^claude-/i.test(firstPartyModel)) continue;
     const entry = resolveClaudeCatalogModel(catalog, firstPartyModel);
-    if (!entry || apiModels.has(entry.model.slug)) continue;
+    if (!entry || entry.model.isCustom || apiModels.has(entry.model.slug)) continue;
     apiModels.set(entry.model.slug, stripClaudeContextWindowSuffix(reported.value));
   }
   if (apiModels.size === 0) return catalog;
@@ -284,12 +401,15 @@ export function resolveClaudeReportedModelSlug(
   catalog: ClaudeModelCatalog,
   reported: string,
 ): string {
-  return (
-    (
-      resolveClaudeCatalogModel(catalog, reported) ??
-      resolveClaudeCatalogModel(catalog, reported.replace(/-\d{8}$/, ""))
-    )?.model.slug ?? reported
-  );
+  const direct = resolveClaudeCatalogModel(catalog, reported);
+  if (direct) return direct.model.slug;
+  const trimmed = reported.trim();
+  const undated = trimmed.replace(/-\d{8}$/, "");
+  if (undated !== trimmed && /^claude-/i.test(undated)) {
+    const builtIn = resolveClaudeCatalogModel(catalog, undated);
+    if (builtIn && !builtIn.model.isCustom) return builtIn.model.slug;
+  }
+  return reported;
 }
 
 export function getClaudeCatalogModelCapabilities(
@@ -547,15 +667,20 @@ export function resolveClaudeCatalogApiModelId(
 ): string {
   const entry = resolveClaudeCatalogModel(catalog, modelSelection.model);
   const slug = entry?.apiModel ?? entry?.model.slug ?? modelSelection.model;
+  if (!entry || entry.model.isCustom) return slug;
   const descriptors = getProviderOptionDescriptors({
-    caps: entry?.model.capabilities ?? EMPTY_CAPABILITIES,
+    caps: entry.model.capabilities ?? EMPTY_CAPABILITIES,
     selections: modelSelection.options,
   });
-  for (const [optionId, suffixes] of Object.entries(entry?.runtime.modelSuffixes ?? {})) {
+  for (const [optionId, suffixes] of Object.entries(entry.runtime.modelSuffixes ?? {})) {
     const value = getProviderOptionCurrentValue(
       descriptors.find((descriptor) => descriptor.id === optionId),
     );
-    if (typeof value === "string" && suffixes[value]) return `${slug}${suffixes[value]}`;
+    if (typeof value === "string" && suffixes[value]) {
+      return slug.toLowerCase().endsWith(suffixes[value].toLowerCase())
+        ? slug
+        : `${slug}${suffixes[value]}`;
+    }
   }
   return slug;
 }

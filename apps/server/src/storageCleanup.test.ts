@@ -703,6 +703,7 @@ const annexWorktree = Effect.fnUntraced(function* (
   yield* fixture.fs.symlink(target, gitFile);
   expect((yield* fixture.fs.lstat(gitFile)).type).toBe("SymbolicLink");
   expect(yield* fixture.fs.realPath(gitFile)).toBe(target);
+  return target;
 });
 
 const runCleanupTest = <A, E>(
@@ -2187,7 +2188,8 @@ describe("orphan worktree reports", () => {
             "orphan",
           );
           yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "orphan", orphan]);
-          if (location === "annexed") yield* annexWorktree(fixture, orphan);
+          const annexedAdmin =
+            location === "annexed" ? yield* annexWorktree(fixture, orphan) : undefined;
           const sizes = yield* Effect.forEach(
             // Links are not measured, and the annexed `.git` is one.
             (yield* fixture.fs.readDirectory(orphan)).filter(
@@ -2217,9 +2219,27 @@ describe("orphan worktree reports", () => {
           expect(report.bytesFreed).toBe(0);
           expect(yield* fixture.fs.readFileString(`${orphan}/tracked.txt`)).toBe("original\n");
           expect(yield* fixture.fs.readFileString(`${outside}/external`)).toBe("outside data");
-          expect(
-            (yield* fixture.command(orphan, ["rev-parse", "--is-inside-work-tree"])).stdout.trim(),
-          ).toBe("true");
+          // Win32 collapses `.git\..` before traversing the symlink, so bind GIT_DIR explicitly.
+          const revParseArgs =
+            annexedAdmin !== undefined && (yield* HostProcess.isWindows)
+              ? [
+                  "--git-dir",
+                  annexedAdmin,
+                  "--work-tree",
+                  orphan,
+                  "rev-parse",
+                  "--is-inside-work-tree",
+                ]
+              : ["rev-parse", "--is-inside-work-tree"];
+          expect((yield* fixture.command(orphan, revParseArgs)).stdout.trim()).toBe("true");
+          if (annexedAdmin !== undefined) {
+            expect((yield* fixture.fs.lstat(fixture.path.join(orphan, ".git"))).type).toBe(
+              "SymbolicLink",
+            );
+            expect(yield* fixture.fs.realPath(fixture.path.join(orphan, ".git"))).toBe(
+              annexedAdmin,
+            );
+          }
         }),
       ),
   );

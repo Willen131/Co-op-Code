@@ -629,7 +629,7 @@ function Toasts({ position }: { position: ToastPosition }) {
           return (
             <Toast.Root
               className={cn(
-                "absolute z-[calc(9999-var(--toast-index))] w-full overflow-visible select-none border border-border-strong bg-card text-foreground shadow-modal [transition:transform_.22s_cubic-bezier(.22,1,.36,1),opacity_.16s,height_.15s] motion-reduce:transition-none",
+                "absolute z-[calc(9999-var(--toast-index))] w-full overflow-visible select-none border border-border-strong bg-card text-foreground shadow-modal [transition:transform_.22s_var(--ease-snappy),opacity_.16s_var(--ease-snappy),height_.15s_var(--ease-snappy)] motion-reduce:transition-none",
                 isCompactPill ? "rounded-full" : "rounded-2xl",
                 "data-[position*=right]:right-0 data-[position*=right]:left-auto",
                 "data-[position*=left]:right-auto data-[position*=left]:left-0",
@@ -781,7 +781,10 @@ function AnchoredToasts() {
               >
                 <Toast.Root
                   className={cn(
-                    "relative overflow-visible border border-border-strong bg-card text-balance text-foreground text-xs shadow-modal transition-[scale,opacity] data-ending-style:scale-98 data-starting-style:scale-98 data-ending-style:opacity-0 data-starting-style:opacity-0",
+                    "relative overflow-visible border text-balance text-xs shadow-modal transition-[scale,opacity,translate] duration-160 ease-snappy data-ending-style:duration-100 data-ending-style:scale-98 data-ending-style:opacity-0 data-starting-style:opacity-0 motion-reduce:transition-none",
+                    tooltipStyle
+                      ? "border-transparent bg-cta text-cta-fg data-starting-style:translate-y-1 data-starting-style:scale-92"
+                      : "border-border-strong bg-card text-foreground data-starting-style:scale-98",
                     isCompactPill ? "rounded-full" : "rounded-2xl",
                   )}
                   data-slot="toast-popup"

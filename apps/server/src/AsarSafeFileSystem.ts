@@ -19,6 +19,7 @@ const errorTag = (code: unknown): PlatformError.SystemErrorTag => {
     case "ELOOP":
       return "BadResource";
     case "EBUSY":
+    case "ENOTEMPTY":
       return "Busy";
     default:
       return "Unknown";

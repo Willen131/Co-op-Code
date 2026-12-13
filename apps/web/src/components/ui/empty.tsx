@@ -12,13 +12,19 @@ const emptySizeClassName = {
 function Empty({
   className,
   size = "default",
+  variant = "default",
   ...props
-}: React.ComponentProps<"div"> & { size?: keyof typeof emptySizeClassName }) {
+}: React.ComponentProps<"div"> & {
+  size?: keyof typeof emptySizeClassName;
+  variant?: "default" | "recessed";
+}) {
   return (
     <div
       className={cn(
         "flex min-w-0 flex-1 flex-col items-center justify-center text-balance text-center",
         emptySizeClassName[size],
+        variant === "recessed" &&
+          "min-h-0 gap-2 rounded-xl border border-transparent bg-tray p-8 md:p-10 [&_[data-slot=empty-title]]:text-sm [&_[data-slot=empty-title]]:font-semibold [&_[data-slot=empty-description]]:text-xs [&_[data-slot=empty-description]]:text-text-secondary",
         className,
       )}
       data-slot="empty"

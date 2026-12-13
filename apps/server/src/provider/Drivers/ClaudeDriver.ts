@@ -260,13 +260,15 @@ export const ClaudeDriver: ProviderDriver<
             : Duration.zero,
       },
     );
-    const capabilitiesCacheKey = yield* makeClaudeCapabilitiesCacheKey(
+    const resolveCapabilities = makeClaudeCapabilitiesCacheKey(
       effectiveConfig,
       stateDir,
       processEnv,
-    );
-    const resolveCapabilities = Cache.get(capabilitiesProbeCache, capabilitiesCacheKey).pipe(
+    ).pipe(
+      Effect.flatMap((cacheKey) => Cache.get(capabilitiesProbeCache, cacheKey)),
       Effect.map((result) => result.capabilities),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
     );
 
     const checkProvider = catalogService.refreshInBackground.pipe(

@@ -64,7 +64,7 @@ module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => 
     );
     result = spawnSync(executable, [runner], { env, encoding: "utf8", timeout: 120000 });
   } finally {
-    fs.rmSync(state, { recursive: true, force: true });
+    fs.rmSync(state, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   }
   if (result.status !== 0)
     throw new Error(`Server compile cache generation failed: ${result.error || result.stderr}`);

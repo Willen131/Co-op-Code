@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - OAuth loopback listener uses Node APIs.
+import * as NodeCrypto from "node:crypto";
 import * as NodeHttp from "node:http";
 import {
   ProviderSetupError,
@@ -31,6 +32,14 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 
 const RESOURCE = "https://api.openai.com/v1";
+const REFRESH_MARGIN_MS = 180_000;
+const FORCE_REFRESH_COOLDOWN_MS = 60_000;
+export const effectiveMargin = (lifetimeMs?: number) =>
+  lifetimeMs
+    ? Math.min(REFRESH_MARGIN_MS, Math.max(60_000, Math.floor(lifetimeMs * 0.25)))
+    : REFRESH_MARGIN_MS;
+export const hashCodexAccessToken = (token: string) =>
+  NodeCrypto.createHash("sha256").update(token).digest("hex");
 const REQUIRED_SCOPE = "chatgpt.tokens.use.direct";
 const DISCOVERY = "https://auth.openai.com/.well-known/openid-configuration";
 const TokenResponse = Schema.Struct({
@@ -47,6 +56,7 @@ const Record = Schema.Struct({
   accessToken: Schema.String,
   refreshToken: Schema.NullOr(Schema.String),
   expiresAt: Schema.Finite,
+  lifetimeMs: Schema.optionalKey(Schema.Finite),
   earliestRefreshAt: Schema.NullOr(Schema.Finite),
   scopes: Schema.Array(Schema.String),
   subject: Schema.String,
@@ -63,6 +73,11 @@ const sessionLocks = new WeakMap<
   typeof ServerSecretStore.ServerSecretStore.Service,
   Map<string, Semaphore.Semaphore>
 >();
+type BindingState = {
+  cached?: { key: string; record: CodexChatGptCredentials };
+  lastForced?: number;
+};
+const bindings = new WeakMap<Semaphore.Semaphore, BindingState>();
 const Registration = Schema.Struct({
   clientId: Schema.String.check(Schema.isPattern(/^oaiapp_/u)),
   subject: Schema.optionalKey(Schema.String),
@@ -129,6 +144,11 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
   sessionLocks.set(secrets, environmentLocks);
   const lock = environmentLocks.get(store.binding.key) ?? (yield* Semaphore.make(1));
   environmentLocks.set(store.binding.key, lock);
+  const binding: BindingState = bindings.get(lock) ?? {};
+  bindings.set(lock, binding);
+  const invalidate = (key?: string) => {
+    if (key === undefined || binding.cached?.key === key) delete binding.cached;
+  };
   const withSessionLock = <A, E, R>(task: Effect.Effect<A, E, R>) =>
     withChatGptSessionLock(secrets.directory, store.binding.key, options.instanceId, task);
   const environment = yield* ServerEnvironment.ServerEnvironmentIdentity;
@@ -239,6 +259,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
   const writeSessions = (saved: typeof Sessions.Type) =>
     encodeSessions(saved).pipe(
       Effect.flatMap((json) => store.set(new TextEncoder().encode(json))),
+      Effect.tap(() => Effect.sync(() => invalidate())),
       Effect.mapError(() => failure("save", "Could not save the ChatGPT connection.")),
     );
   const readRegistrations = registrationStore.get.pipe(
@@ -330,6 +351,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
         yield* saveRegistration({ ...profile, subject, email });
     }
     yield* clearTokens;
+    invalidate();
   });
   const exchange = Effect.fn("CodexChatGptAuth.exchange")(function* (body: URLSearchParams) {
     const endpoints = yield* discover;
@@ -657,6 +679,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
               issuer: endpoints.issuer,
               refreshToken: tokens.refresh_token ?? null,
               expiresAt: (yield* Clock.currentTimeMillis) + tokens.expires_in * 1000,
+              lifetimeMs: tokens.expires_in * 1000,
               earliestRefreshAt: earliest(tokens.earliest_refresh_at),
               scopes,
               ...identity,
@@ -708,23 +731,25 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
         ),
       )
       .pipe(Effect.map(Hex.encode), Effect.orDie);
-  const access = Effect.gen(function* () {
+  const load = Effect.fn("CodexChatGptAuth.load")(function* (key?: string) {
     const saved = yield* read;
     if (Option.isNone(saved))
       return yield* failure("access", "Sign in with ChatGPT to use managed Codex.");
-    let record = saved.value;
-    if (
-      options.expectedProfileKey !== undefined &&
-      (yield* profileKey(record)) !== options.expectedProfileKey
-    )
+    const record = saved.value;
+    if (key !== undefined && (yield* profileKey(record)) !== key)
       return yield* failure("access", "The ChatGPT connection changed. Start a new session.");
     if (!record.scopes.includes(REQUIRED_SCOPE))
       return yield* failure(
         "sharing",
         "Token sharing is disabled. Sign in with ChatGPT and enable token sharing.",
       );
+    return record;
+  });
+  const renewIfNeeded = Effect.fn("CodexChatGptAuth.renewIfNeeded")(function* (
+    record: CodexChatGptCredentials,
+  ) {
     const now = yield* Clock.currentTimeMillis;
-    if (record.expiresAt - now > 60_000) return record;
+    if (record.expiresAt - now > effectiveMargin(record.lifetimeMs)) return record;
     if (record.earliestRefreshAt !== null && record.earliestRefreshAt > now) {
       if (record.expiresAt > now) return record;
       return yield* failure(
@@ -732,6 +757,9 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
         "ChatGPT cannot renew this connection yet. Try again shortly.",
       );
     }
+    return yield* renew(record);
+  });
+  const renew = Effect.fn("CodexChatGptAuth.renew")(function* (record: CodexChatGptCredentials) {
     if (!record.refreshToken) {
       yield* remove;
       return yield* failure("refresh", "Your ChatGPT connection expired. Sign in again.");
@@ -760,6 +788,7 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
       accessToken: tokens.access_token,
       refreshToken: tokens.refresh_token,
       expiresAt: (yield* Clock.currentTimeMillis) + tokens.expires_in * 1000,
+      lifetimeMs: tokens.expires_in * 1000,
       earliestRefreshAt: earliest(tokens.earliest_refresh_at),
       scopes: tokens.scope.split(/\s+/).filter(Boolean),
     };
@@ -770,8 +799,71 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
         "ChatGPT token sharing is no longer enabled. Sign in again.",
       );
     return record;
-  }).pipe(Effect.uninterruptible, withSessionLock, lock.withPermit);
+  });
+  const access = load(options.expectedProfileKey).pipe(
+    Effect.flatMap(renewIfNeeded),
+    Effect.uninterruptible,
+    withSessionLock,
+    lock.withPermit,
+  );
+  const forceRefresh = Effect.fn("CodexChatGptAuth.forceRefresh")(
+    function* (failedTokenHash: string, key = options.expectedProfileKey) {
+      invalidate();
+      const credentials = yield* load(key);
+      if (hashCodexAccessToken(credentials.accessToken) !== failedTokenHash)
+        return { refreshed: true, credentials } as const;
+      const now = yield* Clock.currentTimeMillis;
+      if (credentials.earliestRefreshAt !== null && now < credentials.earliestRefreshAt)
+        return { refreshed: false, reason: "earliest_refresh_at", credentials } as const;
+      if (binding.lastForced !== undefined && now - binding.lastForced < FORCE_REFRESH_COOLDOWN_MS)
+        return { refreshed: false, reason: "cooldown", credentials } as const;
+      const updated = yield* renew(credentials);
+      binding.lastForced = yield* Clock.currentTimeMillis;
+      return { refreshed: true, credentials: updated } as const;
+    },
+    Effect.uninterruptible,
+    withSessionLock,
+    lock.withPermit,
+  );
+  const cachedRecord = (key: string, now: number) => {
+    const hit = binding.cached;
+    if (
+      hit?.key === key &&
+      hit.record.scopes.includes(REQUIRED_SCOPE) &&
+      hit.record.expiresAt - now > effectiveMargin(hit.record.lifetimeMs)
+    )
+      return hit.record;
+    return undefined;
+  };
+  const readForBroker = Effect.fn("CodexChatGptAuth.readForBroker")(function* (key: string) {
+    return yield* lock.withPermit(
+      Effect.gen(function* () {
+        const refreshed = cachedRecord(key, yield* Clock.currentTimeMillis);
+        if (refreshed) return refreshed;
+        return yield* withSessionLock(
+          Effect.gen(function* () {
+            const record = yield* renewIfNeeded(yield* load(key));
+            binding.cached = { key, record };
+            return record;
+          }).pipe(Effect.uninterruptible),
+        );
+      }),
+    );
+  });
+  const pending = new Map<string, ReturnType<typeof readForBroker>>();
+  const brokerAccess = Effect.fn("CodexChatGptAuth.brokerAccess")(function* (key: string) {
+    const hit = cachedRecord(key, yield* Clock.currentTimeMillis);
+    if (hit) return hit;
+    const running = pending.get(key);
+    if (running) return yield* running;
+    const shared = yield* Effect.cached(
+      readForBroker(key).pipe(Effect.ensuring(Effect.sync(() => pending.delete(key)))),
+    );
+    pending.set(key, shared);
+    return yield* shared;
+  });
   const logout = Effect.gen(function* () {
+    invalidate();
     const credentials = Option.getOrUndefined(yield* read);
     let confirmed = !credentials?.refreshToken;
     if (credentials?.refreshToken) {
@@ -983,6 +1075,11 @@ export const makeCodexChatGptAuth = Effect.fn("makeCodexChatGptAuth")(function* 
     read,
     access,
     profileKey,
+    forceRefresh,
+    brokerAccess,
+    invalidate: Effect.fn("CodexChatGptAuth.invalidate")((key?: string) =>
+      lock.withPermit(Effect.sync(() => invalidate(key))),
+    ),
     exportProfile,
     revoke: lock.withPermit(withSessionLock(remove)),
   };

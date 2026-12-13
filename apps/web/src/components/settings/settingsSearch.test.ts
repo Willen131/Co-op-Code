@@ -410,4 +410,28 @@ describe("movedSettingsPath", () => {
     );
     expect(searchSettings("_global.md 64kb").map((item) => item.id)).toContain("project-memories");
   });
+
+  it("indexes text generation assignments on /settings/providers and gates it by textGeneratorsOnly", () => {
+    expect(searchSettings("text generation assignments")[0]).toMatchObject({
+      id: "text-generation-assignments",
+      to: "/settings/providers",
+    });
+    expect(searchSettings("default text generation model").map((item) => item.id)).toContain(
+      "text-generation-assignments",
+    );
+    const hidden = filterAvailableSettingsSearchItems({
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      hasThreadAutoSettlement: false,
+      hasTextGeneratorsEnvironment: false,
+    });
+    expect(hidden.map((item) => item.id)).not.toContain("text-generation-assignments");
+    const visible = filterAvailableSettingsSearchItems({
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      hasThreadAutoSettlement: false,
+      hasTextGeneratorsEnvironment: true,
+    });
+    expect(visible.map((item) => item.id)).toContain("text-generation-assignments");
+  });
 });

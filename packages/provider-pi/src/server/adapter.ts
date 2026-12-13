@@ -28,6 +28,7 @@ import {
 } from "@coop-code/contracts";
 import { PiSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Option from "effect/Option";
@@ -45,6 +46,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as ProviderHost from "@coop-code/provider-core/server/ProviderHost";
+import { OutputSpeedTracker } from "@coop-code/provider-core/server/OutputSpeedTracker";
 import { providerMessageTextWithAttachmentPaths } from "@coop-code/provider-core/server/attachmentPrompt";
 import { mcpToolPresentation } from "@coop-code/provider-core/server/mcpToolPresentation";
 import * as McpProviderSessions from "@coop-code/provider-core/server/McpProviderSessions";
@@ -337,6 +339,7 @@ type PiCompactionStatus = "running" | "completed" | "failed" | "cancelled";
 interface PiCompactionState {
   readonly nativeItemId: string;
   readonly startedAt: DateTime.Utc;
+  readonly trigger: "auto" | "manual";
 }
 
 interface PiProviderRetryState {
@@ -377,6 +380,7 @@ interface ActivePiTurn {
   promptMayBeCommandOnly: boolean;
   latestCompactionAfterTokens: number | null;
   lastLiveUsedTokens: number | null;
+  readonly outputSpeed: OutputSpeedTracker;
   settleProbeGeneration: number;
   /** An extension may start compaction immediately after Pi emits agent_settled. */
   settleWhenIdle: boolean;
@@ -998,6 +1002,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         stats: unknown,
         fallbackUsedTokens: number | null,
         updatedAt: DateTime.Utc,
+        outputDurationMs?: number,
       ): OrchestrationV2ProviderTurnTokenUsage | undefined => {
         const contextUsage = recordField(stats, "contextUsage");
         const maxTokens = nonNegativeInteger(contextUsage, "contextWindow");
@@ -1016,13 +1021,25 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           ...(inputTokens === undefined ? {} : { inputTokens }),
           ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
           ...(outputTokens === undefined ? {} : { outputTokens }),
+          ...(outputTokens !== undefined &&
+          outputTokens > 0 &&
+          outputDurationMs !== undefined &&
+          outputDurationMs > 0
+            ? { outputDurationMs }
+            : {}),
           updatedAt: DateTime.formatIso(updatedAt),
         };
       };
 
-      const readTokenUsage = (fallbackUsedTokens: number | null, updatedAt: DateTime.Utc) =>
+      const readTokenUsage = (
+        fallbackUsedTokens: number | null,
+        updatedAt: DateTime.Utc,
+        outputDurationMs?: number,
+      ) =>
         request({ type: "get_session_stats" }, 2_000).pipe(
-          Effect.map((stats) => tokenUsageFromStats(stats, fallbackUsedTokens, updatedAt)),
+          Effect.map((stats) =>
+            tokenUsageFromStats(stats, fallbackUsedTokens, updatedAt, outputDurationMs),
+          ),
           Effect.orElseSucceed(() => undefined),
         );
 
@@ -1046,6 +1063,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const inputTokens = nonNegativeInteger(usage, "input");
           const cachedInputTokens = nonNegativeInteger(usage, "cacheRead");
           const outputTokens = nonNegativeInteger(usage, "output");
+          const outputDurationMs = turn.outputSpeed.currentDurationMs();
           const updatedAt = yield* DateTime.now;
           yield* emit({
             type: "provider_turn.updated",
@@ -1059,6 +1077,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 ...(inputTokens === undefined ? {} : { inputTokens }),
                 ...(cachedInputTokens === undefined ? {} : { cachedInputTokens }),
                 ...(outputTokens === undefined ? {} : { outputTokens }),
+                ...(outputTokens !== undefined && outputTokens > 0 && outputDurationMs > 0
+                  ? { outputDurationMs }
+                  : {}),
                 updatedAt: DateTime.formatIso(updatedAt),
               },
             },
@@ -1196,6 +1217,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             completedAt,
             type: "compaction",
             driver: PI_PROVIDER,
+            trigger: compaction.trigger,
             ...details,
           },
         });
@@ -2072,10 +2094,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         for (const messageId of turn.unreadSteers.splice(0)) {
           yield* emitSteerStatus(turn, messageId, interrupted ? "cancelled" : "completed");
         }
+        turn.outputSpeed.endSegment();
         const treeRefs =
           turn.stopTreeRefs !== undefined ? turn.stopTreeRefs : yield* captureTurnTreeRefs();
         const tokenUsage = readUsage
-          ? yield* readTokenUsage(turn.latestCompactionAfterTokens, completedAt)
+          ? yield* readTokenUsage(
+              turn.latestCompactionAfterTokens,
+              completedAt,
+              turn.outputSpeed.currentDurationMs(),
+            )
           : undefined;
         const failure = interrupted ? null : (turn.rejectedPromptFailure ?? turn.failure);
         yield* emit({
@@ -2310,6 +2337,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           case "message_start": {
             const role = recordString(event["message"], "role");
             if (turn !== null && role === "assistant") {
+              turn.outputSpeed.endSegment();
+              turn.outputSpeed.startSegment();
               turn.sawAgentActivity = true;
               turn.messageOrdinal += 1;
             }
@@ -2328,10 +2357,22 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               yield* emitProviderRetry(turn, turn.activeProviderRetry, "completed", recoveredAt);
               turn.activeProviderRetry = null;
             }
-            yield* reportLiveUsage(turn, event["usage"]);
             const delta = event["assistantMessageEvent"];
             const deltaType = recordString(delta, "type");
             const contentIndex = recordNumber(delta, "contentIndex") ?? 0;
+            const deltaText = recordString(delta, "delta") ?? "";
+            if (deltaType === "text_start" || deltaType === "thinking_start") {
+              turn.outputSpeed.endSegment();
+              turn.outputSpeed.startSegment();
+            } else if (
+              (deltaType === "text_delta" || deltaType === "thinking_delta") &&
+              deltaText.length > 0
+            ) {
+              turn.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+            } else if (deltaType === "text_end" || deltaType === "thinking_end") {
+              turn.outputSpeed.endSegment();
+            }
+            yield* reportLiveUsage(turn, event["usage"]);
             if (deltaType === "text_start" || deltaType === "thinking_start") {
               // A provider that reconnects mid-block starts it again; its earlier text is abandoned.
               const restarted = turn.streamItems.get(streamItemId(turn, contentIndex));
@@ -2344,7 +2385,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 deltaType === "text_delta" ? "assistant_message" : "reasoning",
                 contentIndex,
               );
-              item.text += recordString(delta, "delta") ?? "";
+              item.text += deltaText;
               yield* scheduleStreamFlush(turn, item);
               return;
             }
@@ -2367,6 +2408,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             if (turn === null) return;
             const message = event["message"];
             if (recordString(message, "role") !== "assistant") return;
+            turn.outputSpeed.endSegment();
             yield* completeOpenStreamItems(turn);
             const reportedProvider = recordString(message, "provider");
             const reportedModelId = recordString(message, "model");
@@ -2383,6 +2425,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           }
           case "tool_execution_start":
             if (turn !== null) {
+              turn.outputSpeed.endSegment();
               turn.sawAgentActivity = true;
               yield* emitToolItem(turn, event, "start");
             }
@@ -2400,9 +2443,14 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               yield* emitCompaction(turn, turn.activeCompaction, "cancelled");
             }
             const startedAt = yield* DateTime.now;
+            const trigger =
+              event["reason"] === "manual" || turn.manualCompactInFlight
+                ? ("manual" as const)
+                : ("auto" as const);
             const compaction = {
               nativeItemId: compactionNativeItemId(turn),
               startedAt,
+              trigger,
             } satisfies PiCompactionState;
             turn.activeCompaction = compaction;
             yield* emitCompaction(turn, compaction, "running");
@@ -2414,6 +2462,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             const compaction = turn.activeCompaction ?? {
               nativeItemId: compactionNativeItemId(turn),
               startedAt: observedAt,
+              trigger:
+                event["reason"] === "manual" || turn.manualCompactInFlight ? "manual" : "auto",
             };
             turn.activeCompaction = null;
             turn.compactionCancelled = event["aborted"] === true;
@@ -3473,6 +3523,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 compactCommand !== null || (payload?.message.trimStart().startsWith("/") ?? false),
               latestCompactionAfterTokens: null,
               lastLiveUsedTokens: null,
+              outputSpeed: new OutputSpeedTracker(),
               settleProbeGeneration: 0,
               settleWhenIdle: false,
               compactionCancelled: false,

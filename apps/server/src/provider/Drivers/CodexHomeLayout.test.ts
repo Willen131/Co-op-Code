@@ -140,7 +140,9 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           yield* materializeCodexShadowHome(layout);
 
           const sessionsTarget = yield* fileSystem.readLink(path.join(shadowHome, "sessions"));
-          const configTarget = yield* fileSystem.readLink(path.join(shadowHome, "config.toml"));
+          const configTarget = yield* fileSystem.readFileString(
+            path.join(shadowHome, "config.toml"),
+          );
           const mcpOauthLocksTarget = yield* fileSystem.readLink(
             path.join(shadowHome, "mcp-oauth-locks"),
           );
@@ -156,7 +158,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             .pipe(Effect.result);
 
           expect(sessionsTarget).toBe(path.join(sharedHome, "sessions"));
-          expect(configTarget).toBe(path.join(sharedHome, "config.toml"));
+          expect(configTarget).toBe('model = "gpt-5-codex"\n');
           expect(mcpOauthLocksTarget).toBe(path.join(sharedHome, "mcp-oauth-locks"));
           expect(modelsCacheExists).toBe(false);
           expect(authLinkResult._tag).toBe("Failure");
@@ -289,7 +291,9 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
 
           yield* materializeCodexShadowHome(layout);
 
-          const configTarget = yield* fileSystem.readLink(path.join(shadowHome, "config.toml"));
+          const configTarget = yield* fileSystem.readFileString(
+            path.join(shadowHome, "config.toml"),
+          );
           const logLinkResult = yield* fileSystem
             .readLink(path.join(shadowHome, "log"))
             .pipe(Effect.result);
@@ -300,7 +304,7 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
             .readLink(path.join(shadowHome, "tmp"))
             .pipe(Effect.result);
 
-          expect(configTarget).toBe(path.join(sharedHome, "config.toml"));
+          expect(configTarget).toBe('model = "gpt-5-codex"\n');
           expect(logLinkResult._tag).toBe("Failure");
           expect(memoriesLinkResult._tag).toBe("Failure");
           expect(tmpLinkResult._tag).toBe("Failure");
@@ -338,8 +342,8 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           const sharedHome = yield* makeTempDir("coop-codex-shared-");
           const shadowRoot = yield* makeTempDir("coop-codex-shadow-root-");
           const shadowHome = path.join(shadowRoot, "shadow");
-          yield* writeTextFile(path.join(sharedHome, "config.toml"), 'model = "gpt-5-codex"\n');
-          yield* writeTextFile(path.join(shadowHome, "config.toml"), 'model = "local"\n');
+          yield* writeTextFile(path.join(sharedHome, "instructions.md"), "shared");
+          yield* writeTextFile(path.join(shadowHome, "instructions.md"), 'model = "local"\n');
 
           const layout = yield* resolveCodexHomeLayout(
             decodeCodexSettings({
@@ -354,12 +358,12 @@ it.layer(NodeServices.layer)("CodexHomeLayout", (it) => {
           expect(error).toMatchObject({
             sharedHomePath: sharedHome,
             effectiveHomePath: shadowHome,
-            entryName: "config.toml",
-            linkPath: path.join(shadowHome, "config.toml"),
-            targetPath: path.join(sharedHome, "config.toml"),
+            entryName: "instructions.md",
+            linkPath: path.join(shadowHome, "instructions.md"),
+            targetPath: path.join(sharedHome, "instructions.md"),
           });
           expect(error.message).toBe(
-            `Cannot create Codex shadow home entry 'config.toml' because '${path.join(shadowHome, "config.toml")}' already exists and is not a symlink.`,
+            `Cannot create Codex shadow home entry 'instructions.md' because '${path.join(shadowHome, "instructions.md")}' already exists and is not a symlink.`,
           );
         }),
     );

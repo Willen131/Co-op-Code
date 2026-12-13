@@ -1018,25 +1018,26 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
   };
 
   const rowSurfaceClassName = cn(
-    "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-xl text-left outline-none select-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+    "group/sidebar-row relative w-full cursor-pointer overflow-hidden rounded-xl text-left outline-none select-none transition-[background-color,color,scale] duration-100 ease-snappy focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring motion-reduce:transition-none",
+    !props.sortable?.isDragging && "active:scale-99",
     variantAction === "unsettle" &&
       !props.isActive &&
       "[&:not(:hover):not(:focus-within)_*:not(.live-activity-focus_*)]:text-secondary-label",
     props.isActive
-      ? "bg-float-pill shadow-float-pill text-text-primary"
+      ? "bg-sidebar-row-active text-text-primary"
       : isSelected || props.sweepAction !== null
-        ? "bg-float-pill shadow-float-pill text-text-primary"
+        ? "bg-sidebar-row-active text-text-primary"
         : hasUnsentDraft
           ? cn(draftSurfaceClassName, "text-text-primary")
           : shouldRecede
-            ? "text-text-muted hover:bg-track hover:text-text-primary"
-            : "bg-transparent text-text-primary hover:bg-track",
+            ? "text-text-muted hover:bg-sidebar-row-hover hover:text-text-primary"
+            : "bg-transparent text-text-primary hover:bg-sidebar-row-hover",
     shouldRecede &&
       (status === "preparing" || status === "working") &&
       "opacity-70 transition-opacity hover:opacity-100 focus-within:opacity-100 motion-reduce:transition-none",
     isFileDragOver && "ring-1 ring-inset ring-primary/70",
     isFileDragOver && !props.isActive && !isSelected && "bg-track",
-    props.sortable?.isDragging && "bg-float-pill text-text-primary opacity-100 shadow-modal",
+    props.sortable?.isDragging && "bg-popover text-text-primary opacity-100 shadow-modal",
   );
   const sortable = props.sortable;
   const sortableRootProps = sortable
@@ -1064,7 +1065,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     destinationVerb !== null ? (
       <span
         role="status"
-        className="pointer-events-none ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-accent-border bg-accent-soft px-2 text-2xs font-medium text-accent-soft-fg"
+        className="pointer-events-none ml-auto inline-flex h-5 shrink-0 items-center gap-1 rounded-full border border-accent-border bg-accent-soft px-2 text-xs font-medium text-accent-soft-fg"
       >
         {dropVerbBadge[destinationVerb]}
       </span>
@@ -1104,7 +1105,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     (attentionPr ? (
       <button
         type="button"
-        className="min-w-0 truncate text-start text-2xs text-primary hover:underline"
+        className="min-w-0 truncate text-start text-xs text-primary hover:underline"
         onClick={(event) => {
           event.stopPropagation();
           handlePrClick(event, attentionPr.url);
@@ -1115,7 +1116,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
         {reason}
       </button>
     ) : (
-      <span className="min-w-0 truncate text-2xs text-secondary-label">{reason}</span>
+      <span className="min-w-0 truncate text-xs text-secondary-label">{reason}</span>
     ));
 
   const accessibility = resolveSidebarRowAccessibility({
@@ -1977,10 +1978,10 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
                 );
               }}
               className={cn(
-                "group/sidebar-row group/v2-row flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-1 text-left text-sm outline-none transition-colors",
+                "group/sidebar-row group/v2-row flex min-h-9 w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-1 text-left text-sm outline-none transition-[background-color,color,scale] duration-100 ease-snappy active:scale-99 motion-reduce:transition-none",
                 props.isHighlighted || props.isRouteActive
-                  ? "bg-float-pill shadow-float-pill text-text-primary"
-                  : "text-text-muted hover:bg-track hover:text-text-primary",
+                  ? "bg-sidebar-row-active text-text-primary"
+                  : "text-text-muted hover:bg-sidebar-row-hover hover:text-text-primary",
                 isFileDragOver && "ring-1 ring-inset ring-primary/70",
                 isFileDragOver && !props.isRouteActive && "bg-track",
               )}

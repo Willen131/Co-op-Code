@@ -139,6 +139,7 @@ export function completeCodexTurnTokenUsage(
   turnId: string,
   completed: boolean,
   model?: string,
+  outputDurationMs?: number,
 ): TurnTokenUsage {
   const usage = state.byTurnId.get(turnId);
   state.byTurnId.delete(turnId);
@@ -152,6 +153,10 @@ export function completeCodexTurnTokenUsage(
       ...models,
     };
   }
+  const durationMs =
+    outputDurationMs !== undefined && Number.isFinite(outputDurationMs) && outputDurationMs > 0
+      ? Math.floor(outputDurationMs)
+      : undefined;
 
   // Codex counts cache reads and writes inside inputTokens.
   return {
@@ -164,6 +169,7 @@ export function completeCodexTurnTokenUsage(
       : {}),
     outputTokens: usage.outputTokens,
     reasoningTokens: Math.min(usage.outputTokens, usage.reasoningTokens),
+    ...(usage.outputTokens > 0 && durationMs !== undefined ? { outputDurationMs: durationMs } : {}),
     hasSubagents: usage.hasSubagents,
     ...models,
   };

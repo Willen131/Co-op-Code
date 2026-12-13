@@ -1,4 +1,5 @@
 import * as DocumentText from "../../provider/DocumentText.ts";
+import { OutputSpeedTracker } from "@coop-code/provider-core/server/OutputSpeedTracker";
 import {
   compactDynamicToolOutput,
   mcpToolResultOutput,
@@ -289,10 +290,33 @@ function isClaudeEnvTruthy(value: string | undefined): boolean {
   return value !== undefined && ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
 }
 
-function claudeAutoCompactThreshold(autoCompactWindow: string, maxTokens: number | null) {
+function claudeAutoCompactThreshold(
+  autoCompactWindow: string,
+  maxTokens: number | null,
+  autoCompactPctOverride?: number,
+) {
+  if (
+    typeof autoCompactPctOverride === "number" &&
+    Number.isFinite(autoCompactPctOverride) &&
+    autoCompactPctOverride > 0 &&
+    autoCompactPctOverride < 100 &&
+    maxTokens !== null &&
+    maxTokens > 0
+  ) {
+    const pctThreshold = Math.floor((maxTokens * autoCompactPctOverride) / 100);
+    if (pctThreshold > 0 && pctThreshold < maxTokens) {
+      return {
+        autoCompactThreshold: pctThreshold,
+        autoCompactThresholdSource: "config" as const,
+      };
+    }
+  }
   const windowTokens = Number(autoCompactWindow);
   return windowTokens > 0 && (maxTokens === null || windowTokens < maxTokens)
-    ? { autoCompactThreshold: windowTokens - CLAUDE_AUTO_COMPACT_RESERVE_TOKENS }
+    ? {
+        autoCompactThreshold: windowTokens - CLAUDE_AUTO_COMPACT_RESERVE_TOKENS,
+        autoCompactThresholdSource: "protocol" as const,
+      }
     : {};
 }
 
@@ -320,6 +344,8 @@ export function claudeProviderTurnTokenUsage(
   updatedAt: string,
   autoCompactWindow = "",
   requestedAt?: DateTime.Utc,
+  outputDurationMs?: number,
+  autoCompactPctOverride?: number,
 ) {
   const inputTokens = claudeMessageInputTokens(usage);
   const outputTokens = usage.output_tokens;
@@ -336,8 +362,11 @@ export function claudeProviderTurnTokenUsage(
     cachedInputTokens: usage.cache_read_input_tokens ?? 0,
     outputTokens,
     reasoningOutputTokens: 0,
+    ...(outputTokens > 0 && outputDurationMs !== undefined && outputDurationMs > 0
+      ? { outputDurationMs }
+      : {}),
     ...(promptCacheTtlMs === undefined ? {} : { promptCacheTtlMs }),
-    ...claudeAutoCompactThreshold(autoCompactWindow, maxTokens),
+    ...claudeAutoCompactThreshold(autoCompactWindow, maxTokens, autoCompactPctOverride),
     ...(promptCacheExpiresAt === undefined ? {} : { promptCacheExpiresAt }),
     updatedAt,
   };
@@ -4490,6 +4519,10 @@ function parentToolUseIdFromSdkMessage(message: SDKMessage): string | null {
     : null;
 }
 
+function isClaudeSidechainMessage(message: SDKMessage): boolean {
+  return Reflect.get(message, "isSidechain") === true;
+}
+
 const CLAUDE_NO_STANDING_GRANT_OPTIONS = [
   { decision: "decline", label: "Decline" },
   { decision: "accept", label: "Approve" },
@@ -5168,6 +5201,7 @@ interface ActiveClaudeTurnContext {
   readonly queryPolicy: ClaudeRuntimeQueryPolicy;
   readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly autoCompactWindow: string;
+  readonly autoCompactPctOverride?: number | undefined;
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
   nativeMessageCursor: string | null;
@@ -5228,6 +5262,7 @@ interface ActiveClaudeTurnContext {
     requestedAt?: DateTime.Utc;
     usage: ClaudeMessageUsage | null;
   } | null;
+  readonly outputSpeed: OutputSpeedTracker;
   compactionTokens: number | undefined;
   readonly toolCalls: Map<string, ActiveClaudeToolCall>;
   // A successful status can precede the boundary that supplies its token counts.
@@ -5560,16 +5595,29 @@ function claudeTodoSteps(input: unknown): ReadonlyArray<OrchestrationV2PlanStep>
         : "";
     if (text.length === 0) return [];
     const nativeStatus = Reflect.get(todo, "status");
+    const normalizedStatus =
+      typeof nativeStatus === "string" ? nativeStatus.trim().toLowerCase() : "";
+    if (
+      normalizedStatus === "cancelled" ||
+      normalizedStatus === "canceled" ||
+      normalizedStatus === "skipped"
+    ) {
+      return [];
+    }
     return [
       {
         id: `todo-${index}`,
         text,
         status:
-          nativeStatus === "completed"
+          normalizedStatus === "completed"
             ? "completed"
-            : nativeStatus === "in_progress"
+            : normalizedStatus === "in_progress"
               ? "running"
-              : "pending",
+              : normalizedStatus === "failed" ||
+                  normalizedStatus === "error" ||
+                  normalizedStatus === "interrupted"
+                ? "failed"
+                : "pending",
       },
     ];
   });
@@ -5600,14 +5648,25 @@ function claudeFocusRequestedPanePlugin(message: SDKMessage): string | null {
   return claudeTaskString(pane, "plugin") ?? paneId;
 }
 
+function isClaudeTaskSkippedStatus(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const normalized = value.trim().toLowerCase();
+  return normalized === "cancelled" || normalized === "canceled" || normalized === "skipped";
+}
+
 function claudeTaskStatus(value: unknown): OrchestrationV2PlanStep["status"] | undefined {
-  switch (value) {
+  if (typeof value !== "string") return undefined;
+  switch (value.trim().toLowerCase()) {
     case "pending":
       return "pending";
     case "in_progress":
       return "running";
     case "completed":
       return "completed";
+    case "failed":
+    case "error":
+    case "interrupted":
+      return "failed";
     default:
       return undefined;
   }
@@ -5626,7 +5685,9 @@ function applyClaudeTaskTool(
     for (const task of listed) {
       const id = claudeTaskString(task, "id");
       const text = claudeTaskString(task, "subject");
-      const status = claudeTaskStatus(claudeTaskField(task, "status"));
+      const nativeStatus = claudeTaskField(task, "status");
+      if (isClaudeTaskSkippedStatus(nativeStatus)) continue;
+      const status = claudeTaskStatus(nativeStatus);
       if (id !== undefined && text !== undefined && status !== undefined) {
         next.set(id, { text, status });
       }
@@ -5655,7 +5716,7 @@ function applyClaudeTaskTool(
   const task = id === undefined ? undefined : tasks.get(id);
   if (id === undefined || task === undefined) return undefined;
   const nativeStatus = claudeTaskField(input, "status");
-  if (nativeStatus === "deleted") {
+  if (nativeStatus === "deleted" || isClaudeTaskSkippedStatus(nativeStatus)) {
     const next = new Map(tasks);
     next.delete(id);
     return next;
@@ -5682,7 +5743,7 @@ const decodeClaudeTaskFile = Schema.decodeUnknownOption(
     Schema.Struct({
       id: TrimmedNonEmptyString,
       subject: TrimmedNonEmptyString,
-      status: Schema.Literals(["pending", "in_progress", "completed"]),
+      status: TrimmedNonEmptyString,
       metadata: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
     }),
   ),
@@ -5711,10 +5772,18 @@ const readClaudeTaskList = Effect.fnUntraced(
         .readFileString(path.join(directory, name))
         .pipe(Effect.orElseSucceed(() => ""));
       const task = Option.getOrUndefined(decodeClaudeTaskFile(contents));
-      if (task === undefined || task.metadata?._internal) continue;
+      if (
+        task === undefined ||
+        task.metadata?._internal ||
+        isClaudeTaskSkippedStatus(task.status)
+      ) {
+        continue;
+      }
+      const status = claudeTaskStatus(task.status);
+      if (status === undefined) continue;
       tasks.set(task.id, {
         text: task.subject,
-        status: task.status === "in_progress" ? "running" : task.status,
+        status,
       });
     }
     return tasks;
@@ -6016,6 +6085,23 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
     return "";
   });
 
+  const resolveAutoCompactPctOverride = Effect.fn("ClaudeAdapterV2.resolveAutoCompactPctOverride")(
+    function* (cwd: string | null, launchArgSettings: ClaudeSdkSettings | undefined) {
+      for (const name of ["DISABLE_COMPACT", "DISABLE_AUTO_COMPACT"]) {
+        const value = yield* resolveClaudeEnv(cwd, launchArgSettings, name);
+        if (isClaudeEnvTruthy(value)) return undefined;
+      }
+      const rawPct = yield* resolveClaudeEnv(
+        cwd,
+        launchArgSettings,
+        "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+      );
+      if (rawPct === undefined || rawPct.trim().length === 0) return undefined;
+      const parsed = Number(rawPct.trim());
+      return Number.isFinite(parsed) && parsed > 0 && parsed < 100 ? parsed : undefined;
+    },
+  );
+
   const userInvocableSkills = (cwd: string | null) =>
     discoverClaudeSkills(
       adapterOptions.settings,
@@ -6139,6 +6225,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
         const pdfBudgets = new Map<string, ReturnType<typeof makeClaudeAttachmentBudget>>();
         // MCP app notes already in each native session's history, by key. Cleared when it compacts.
         const deliveredAppContext = new Map<string, ReadonlyMap<string, string>>();
+        const manualResumeCompactionSessions = new Set<string>();
         const latestPlanByKind = yield* Ref.make(new Map<string, OrchestrationV2PlanArtifact>());
         // Claude 5 task tools edit one list per native session, across turns.
         const taskListsByNativeThread = yield* Ref.make(
@@ -6565,7 +6652,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               ? {
                   usedTokens: usage,
                   maxTokens,
-                  ...claudeAutoCompactThreshold(context.autoCompactWindow, maxTokens),
+                  ...claudeAutoCompactThreshold(
+                    context.autoCompactWindow,
+                    maxTokens,
+                    context.autoCompactPctOverride,
+                  ),
                   updatedAt: DateTime.formatIso(now),
                 }
               : claudeProviderTurnTokenUsage(
@@ -6574,6 +6665,8 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   DateTime.formatIso(now),
                   context.autoCompactWindow,
                   context.streamUsage?.requestedAt,
+                  context.outputSpeed.latestStepDurationMs(yield* Clock.currentTimeMillis),
+                  context.autoCompactPctOverride,
                 );
           if (typeof usage !== "number") {
             if (claudeMessageInputTokens(usage) <= 0) return;
@@ -8574,9 +8667,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           };
           const ordinal = yield* resolveItemOrdinal(input.context, projectionNativeItemId);
           const steps = [...(input.steps ?? [])];
-          const todoStatus = steps.every((step) => step.status === "completed")
-            ? "completed"
-            : "active";
+          const todoStatus =
+            steps.length > 0 && steps.every((step) => step.status === "completed")
+              ? "completed"
+              : "active";
           const plan: OrchestrationV2PlanArtifact =
             input.kind === "todo_list"
               ? {
@@ -9760,6 +9854,10 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   failure: null,
                   threadDisposition,
                 };
+          input.context.outputSpeed.endSegment();
+          const outputDurationMs = input.context.outputSpeed.effectiveDurationMs(
+            yield* Clock.currentTimeMillis,
+          );
           yield* Effect.all(
             [
               emitProviderEvent({
@@ -9779,6 +9877,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     input.context.steeredSegmentUsage,
                     {
                       rootModels: input.context.rootModels,
+                      outputDurationMs,
                       ...(input.result === undefined
                         ? {}
                         : {
@@ -11002,6 +11101,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const event = message.event;
             const reasoning = context.reasoning;
             if (event.type === "message_start") {
+              context.outputSpeed.endSegment();
+              context.outputSpeed.startSegment();
+              context.outputSpeed.beginInferenceStep(yield* Clock.currentTimeMillis);
               reasoning.messageId = event.message.id;
               reasoning.streamBlocks.clear();
               context.assistant.streamBlocks.clear();
@@ -11010,12 +11112,16 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 usage === undefined ? null : { messageId: event.message.id, usage };
               if (usage !== undefined) yield* emitContextUsage(context, usage, true);
             } else if (event.type === "message_delta") {
+              context.outputSpeed.endSegment();
               const usage: typeof event.usage | undefined = event.usage;
               const stream = context.streamUsage;
               if (stream?.usage && usage !== undefined) {
                 stream.usage = mergeClaudeStreamUsage(stream.usage, usage);
                 yield* emitContextUsage(context, stream.usage);
               }
+            } else if (event.type === "message_stop") {
+              context.outputSpeed.endSegment();
+              context.outputSpeed.completeInferenceStep(yield* Clock.currentTimeMillis);
             } else if (
               event.type === "content_block_start" &&
               event.content_block.type === "thinking" &&
@@ -11035,6 +11141,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               event.type === "content_block_delta" &&
               event.delta.type === "thinking_delta"
             ) {
+              if (event.delta.thinking.length > 0) {
+                context.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+              }
               const itemId = reasoning.streamBlocks.get(event.index);
               if (itemId !== undefined) {
                 yield* reasoningDeltas.append({
@@ -11066,6 +11175,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 delta: event.content_block.text,
               });
             } else if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
+              if (event.delta.text.length > 0) {
+                context.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+              }
               const itemId = context.assistant.streamBlocks.get(event.index);
               if (itemId !== undefined) {
                 yield* assistantDeltas.append({
@@ -11073,6 +11185,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   itemId,
                   delta: event.delta.text,
                 });
+              }
+            } else if (
+              event.type === "content_block_delta" &&
+              event.delta.type === "input_json_delta"
+            ) {
+              if (event.delta.partial_json.length > 0) {
+                context.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
               }
             } else if (event.type === "content_block_stop") {
               const itemId = reasoning.streamBlocks.get(event.index);
@@ -11287,6 +11406,15 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             if (message.subtype === "status" && context.compaction?.status === "running") return;
             const now = yield* DateTime.now;
             const nativeItemId = message.uuid;
+            const isManualCompactionTurn =
+              isCompactionCommandMessage({ role: "user", ...context.input.message }) ||
+              manualResumeCompactionSessions.has(context.nativeThreadId);
+            const trigger =
+              isManualCompactionTurn ||
+              (message.subtype === "compact_boundary" &&
+                message.compact_metadata.trigger === "manual")
+                ? ("manual" as const)
+                : ("auto" as const);
             const compaction =
               (message.subtype === "compact_boundary" ? context.compaction : null) ??
               ({
@@ -11308,6 +11436,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 ordinal: yield* resolveItemOrdinal(context, nativeItemId),
                 type: "compaction",
                 driver: CLAUDE_PROVIDER,
+                trigger,
                 status: "running",
                 title: "Compacting context",
                 startedAt: now,
@@ -11327,6 +11456,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               });
               return;
             }
+            manualResumeCompactionSessions.delete(context.nativeThreadId);
             const budget = pdfBudgets.get(context.nativeThreadId);
             if (budget !== undefined) {
               // Aggregate persisted usage cannot identify attachments in a
@@ -11357,6 +11487,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               driver: CLAUDE_PROVIDER,
               turnItem: {
                 ...compaction,
+                trigger: compaction.trigger === "manual" ? "manual" : trigger,
                 status: "completed",
                 title: "Context compacted",
                 completedAt: compaction.completedAt ?? now,
@@ -11851,7 +11982,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               );
               continue;
             }
-            if (toolUse.name === "TodoWrite" && parentToolUseIdFromSdkMessage(message) === null) {
+            if (
+              toolUse.name === "TodoWrite" &&
+              parentToolUseIdFromSdkMessage(message) === null &&
+              !isClaudeSidechainMessage(message)
+            ) {
               yield* emitClaudePlanProjection({
                 context,
                 nativeItemId: toolUse.id,
@@ -11941,10 +12076,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 (toolCall.toolName.startsWith("mcp__") ? withoutForgedMcpApp(output) : output),
               completedAt: yield* DateTime.now,
             });
-            // Subagents write to the session's shared task store, so their
-            // task tools update the parent turn's list. Failed or never-run
-            // calls changed nothing.
+            // Keep sidechain subagent task tools isolated from the parent run's plan.
             if (
+              parentToolUseId === null &&
+              toolCall.runId !== null &&
+              !isClaudeSidechainMessage(message) &&
               claudeToolNonExecutionKind(message, toolResult.tool_use_id) === undefined &&
               !isClaudeToolResultError(toolResult) &&
               CLAUDE_TASK_TOOL_NAMES.has(toolCall.toolName)
@@ -13030,6 +13166,12 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 typeof answers === "object" && answers !== null
                   ? Reflect.get(answers, question)
                   : undefined;
+              if (selection === CLAUDE_RESUME_COMPACTION_COMPACT_ANSWER) {
+                const context = yield* Ref.get(activeTurn);
+                if (context !== null) {
+                  manualResumeCompactionSessions.add(context.nativeThreadId);
+                }
+              }
               return {
                 behavior: "completed" as const,
                 result:
@@ -13629,9 +13771,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               turnInput.modelSelection,
               querySession.launchArgSettings,
             );
+            const autoCompactPctOverride = yield* resolveAutoCompactPctOverride(
+              querySession.settingsCwd,
+              querySession.launchArgSettings,
+            );
             const context: ActiveClaudeTurnContext = {
               input: turnInput,
               autoCompactWindow,
+              autoCompactPctOverride,
               queryPolicy: querySession.queryPolicy,
               nativeThreadId,
               nativeTurnId,
@@ -13662,6 +13809,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 blocks: new Map(),
               },
               streamUsage: null,
+              outputSpeed: new OutputSpeedTracker(),
               compactionTokens: undefined,
               toolCalls: new Map(),
               compaction: null,

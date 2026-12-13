@@ -393,7 +393,7 @@ export function NewThreadLinkView({ link }: { readonly link: NewThreadLink }) {
           title={gt("You don't have {repository}", { repository: name })}
           description={gt("Clone it to work on it here, or start without a project.")}
         >
-          <Button size="sm" onClick={() => void cloneRepository(state.repository)}>
+          <Button size="sm" variant="cta" onClick={() => void cloneRepository(state.repository)}>
             {gt("Clone {repository}", { repository: name })}
           </Button>
           <Button size="sm" variant="outline" onClick={openWithoutProject}>
@@ -443,6 +443,7 @@ function PullRequestLinkCheckout({
     >
       <Button
         size="sm"
+        variant="cta"
         disabled={handoff !== null}
         onClick={() =>
           void startHandoff(

@@ -60,7 +60,7 @@ type FromWorker =
       readonly code: number | null;
       readonly signal: NodeJS.Signals | null;
     }
-  | { readonly type: "close"; readonly id: number };
+  | { readonly type: "close"; readonly id: number; readonly forced?: boolean };
 
 // Windows makes a child's stdio pipes inheritable for the length of its CreateProcess, so a child
 // another worker launches meanwhile inherits them and holds the first child's output open. Every
@@ -72,8 +72,9 @@ const workerSource = `
 const { parentPort, threadId, workerData } = require("node:worker_threads");
 const { spawn } = require("node:child_process");
 const { lock } = workerData;
+const isWindows = lock !== undefined;
 const locked = (launch) => {
-  if (lock === undefined) return launch();
+  if (!isWindows) return launch();
   // Wait on the owner compareExchange saw: an unlock after it changes the value, so no wakeup is lost.
   for (let owner; (owner = Atomics.compareExchange(lock, 0, 0, threadId)) !== 0; ) Atomics.wait(lock, 0, owner);
   try {
@@ -105,11 +106,17 @@ parentPort.on("message", (request) => {
     children.set(id, child);
     child.on("spawn", () => post({ type: "spawn", id, pid: child.pid }));
     child.on("error", (error) => post({ type: "error", id, error: serialize(error) }));
-    child.on("exit", (code, signal) => post({ type: "exit", id, code, signal }));
+    child.on("exit", (code, signal) => {
+      post({ type: "exit", id, code, signal });
+      if (isWindows) {
+        child.stdio?.forEach((stream, fd) => {
+          if (fd !== 0) stream?.resume();
+        });
+      }
+    });
     // Output can still arrive after exit; close follows the last of it.
     child.on("close", () => {
-      children.delete(id);
-      post({ type: "close", id });
+      if (children.delete(id)) post({ type: "close", id });
     });
     child.stdio?.forEach((stream, fd) => {
       if (!stream) return;
@@ -148,6 +155,7 @@ parentPort.on("message", (request) => {
       else stream.end(() => post({ type: "finished", id, fd: request.fd }));
       return;
     case "flow":
+      if (isWindows && (child.exitCode !== null || child.signalCode !== null)) return;
       if (request.paused) stream?.pause();
       else stream?.resume();
       return;
@@ -156,7 +164,7 @@ parentPort.on("message", (request) => {
       return;
     case "force-close":
       child.stdio?.forEach((s) => s?.destroy());
-      children.delete(id);
+      if (children.delete(id)) post({ type: "close", id, forced: true });
       return;
     case "kill":
       try {
@@ -286,15 +294,17 @@ class WorkerChild
     this.#finals.clear();
   }
 
+  killDirect(signal: NodeJS.Signals | number): void {
+    if (!this.exited) this.worker.post({ type: "kill", id: this.id, signal });
+  }
+
   kill(signal: NodeJS.Signals | number = "SIGTERM"): boolean {
     if (this.exited) return false;
     this.killed = true;
     if (this.worker.pool.platform === "win32" && this.pid !== undefined) {
-      this.worker.pool.killTree(this.pid, () => {
-        if (!this.exited) this.worker.post({ type: "kill", id: this.id, signal });
-      });
+      this.worker.pool.killTree(this.pid, () => this.killDirect(signal));
     } else {
-      this.worker.post({ type: "kill", id: this.id, signal });
+      this.killDirect(signal);
     }
     return true;
   }
@@ -330,15 +340,18 @@ class WorkerChild
     this.stdin?.on("error", () => {});
     this.stdin?.destroy();
     this.emit("exit", code, signal);
-    if (this.killed && !this.#closed) {
+    if (!this.#closed && (this.killed || this.worker.pool.platform === "win32")) {
+      const graceMs = this.killed ? 100 : 500;
       // @effect-diagnostics-next-line globalTimers:off
       this.#closeGraceTimer = setTimeout(() => {
         this.#closeGraceTimer = undefined;
         if (this.#closed) return;
         this.worker.post({ type: "force-close", id: this.id });
-        this.abandon();
-        this.close();
-      }, 100);
+        if (this.killed) {
+          this.abandon();
+          this.close();
+        }
+      }, graceMs);
       this.#closeGraceTimer.unref();
     }
   }
@@ -467,6 +480,7 @@ class SpawnWorker {
         child.exit(message.code, message.signal);
         break;
       case "close":
+        if (message.forced) child.abandon();
         child.close();
         break;
     }
@@ -556,7 +570,7 @@ class SpawnWorkerPool {
       return;
     }
     let settled = false;
-    let killer: Pick<NodeChildProcess.ChildProcess, "kill"> | undefined;
+    let killer: NodeChildProcess.ChildProcess | WorkerChild | undefined;
     const finish = (killed: boolean) => {
       if (settled) return;
       settled = true;
@@ -568,7 +582,8 @@ class SpawnWorkerPool {
     // @effect-diagnostics-next-line globalTimers:off
     const timer = setTimeout(() => {
       try {
-        killer?.kill("SIGKILL");
+        if (killer instanceof WorkerChild) killer.killDirect("SIGKILL");
+        else killer?.kill("SIGKILL");
       } catch {}
       finish(false);
     }, TASKKILL_TIMEOUT_MS);

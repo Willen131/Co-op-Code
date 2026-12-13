@@ -1,6 +1,5 @@
 import {
   type OrchestrationV2DomainEvent,
-  type OrchestrationV2PlanArtifact,
   OrchestratorMcpFailure,
   ProviderDriverKind,
 } from "@coop-code/contracts";
@@ -10,6 +9,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import * as EventSink from "../../../orchestration-v2/EventSink.ts";
+import { resolveTodoPlanMergeBaseline } from "../../../orchestration-v2/planChannelNormalizer.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import {
   AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX,
@@ -19,8 +19,6 @@ import {
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { type TaskPlanParameters, TaskPlanToolkit } from "./tools.ts";
-
-type TodoListPlan = Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }>;
 
 const ACTIVE_RUN_STATUSES = new Set(["running", "starting", "queued"]);
 
@@ -93,19 +91,29 @@ const publishTaskPlan = Effect.fn("TaskPlanHandlers.publishTaskPlan")(function* 
   const todoItemsByPlanId = new Map(
     records.turnItems.flatMap((item) => (item.type === "todo_list" ? [[item.planId, item]] : [])),
   );
-  const matchingPlans = records.plans.filter(
-    (plan): plan is TodoListPlan => plan.kind === "todo_list" && plan.runId === runId,
-  );
-  const existingPlan =
-    matchingPlans.findLast((plan) =>
+  const { currentRunPlan: existingPlan, baselinePlan } = resolveTodoPlanMergeBaseline({
+    mode: payload.mode,
+    plans: records.plans,
+    runs: records.runs,
+    currentRunId: runId,
+    isAuthoritativePlanId: (planId) =>
       todoItemsByPlanId
-        .get(plan.id)
-        ?.nativeItemRef?.nativeId?.startsWith(AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX),
-    ) ?? matchingPlans.at(-1);
+        .get(planId)
+        ?.nativeItemRef?.nativeId?.startsWith(AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX) === true,
+  });
   const existingTodoItem =
     existingPlan === undefined ? undefined : todoItemsByPlanId.get(existingPlan.id);
 
-  const nextSteps = mergeTodoListSteps(existingPlan?.steps, payload);
+  const explicitStepIndices = new Set<number>();
+  let parsedStepIndex = 0;
+  for (const step of params.steps) {
+    if (step.title.trim().length === 0) continue;
+    if (step.id !== undefined && step.id.trim().length > 0) {
+      explicitStepIndices.add(parsedStepIndex);
+    }
+    parsedStepIndex++;
+  }
+  const nextSteps = mergeTodoListSteps(baselinePlan?.steps, payload, explicitStepIndices);
   const completed = nextSteps.length > 0 && nextSteps.every((step) => step.status === "completed");
   const now = yield* DateTime.now;
   const nativeItemId = `${AUTHORITATIVE_TASK_PLAN_NATIVE_PREFIX}${runId ?? threadId}`;
@@ -137,7 +145,7 @@ const publishTaskPlan = Effect.fn("TaskPlanHandlers.publishTaskPlan")(function* 
     nativeId: nativeItemId,
     strength: "weak" as const,
   };
-  const nextExplanation = payload.explanation ?? existingPlan?.explanation;
+  const nextExplanation = payload.explanation ?? baselinePlan?.explanation;
   const plan = withPlanStepDurations(
     {
       id: planId,
@@ -149,7 +157,7 @@ const publishTaskPlan = Effect.fn("TaskPlanHandlers.publishTaskPlan")(function* 
       steps: nextSteps,
       ...(nextExplanation === undefined ? {} : { explanation: nextExplanation }),
     },
-    existingPlan,
+    baselinePlan,
     now,
   );
   const eventBase = {

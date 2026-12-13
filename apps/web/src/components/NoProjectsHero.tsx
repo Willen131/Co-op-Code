@@ -32,20 +32,27 @@ export function NoProjectsHero() {
           <div className="mx-auto w-full max-w-(--chat-content-max-width) px-6 pt-8 pb-20">
             <EmptyHeader className="max-w-none">
               <EmptyTitle>
-                <h1 className="font-editorial text-3xl text-text-primary sm:text-4xl">
+                <h1 className="animate-surface-in text-2xl leading-tight sm:text-3xl font-semibold tracking-tight text-balance text-text-primary">
                   <T>What should we work on?</T>
                 </h1>
               </EmptyTitle>
               <EmptyDescription>
-                <span className="text-sm text-text-muted">
+                <span
+                  className="block animate-surface-in text-sm text-text-muted"
+                  style={{ animationDelay: "40ms" }}
+                >
                   {scratchTargetEnvironmentId === null
                     ? gt("Add a project to start your first thread.")
                     : gt("Add a project, or start without one.")}
                 </span>
               </EmptyDescription>
-              <div className="mt-6 flex flex-wrap justify-center gap-2.5">
+              <div
+                className="animate-surface-in mt-6 flex flex-wrap justify-center gap-2.5"
+                style={{ animationDelay: "80ms" }}
+              >
                 <Button
                   size="touch-multiline"
+                  variant="cta"
                   className="sm:min-h-11"
                   onClick={() => openCommandPalette({ open: "add-project" })}
                 >

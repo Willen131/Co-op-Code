@@ -380,11 +380,14 @@ export function DraftHeroHeadline({
 
   const heroContent = (
     <>
-      <h1 className="font-editorial text-3xl text-text-primary sm:text-4xl">
+      <h1 className="animate-surface-in text-2xl leading-tight sm:text-3xl font-semibold tracking-tight text-balance text-text-primary">
         <T>What should we work on?</T>
       </h1>
       {hideInlinePickers ? null : (
-        <div className="composer-hero-pill-bar inline-flex max-w-full flex-wrap items-center justify-center gap-1 rounded-full border border-hairline bg-subcard px-1.5 py-1 text-text-secondary">
+        <div
+          className="composer-hero-pill-bar animate-surface-in inline-flex max-w-full flex-wrap items-center justify-center gap-1 rounded-full border border-hairline bg-subcard px-1.5 py-1 text-text-secondary"
+          style={{ animationDelay: "40ms" }}
+        >
           <div className="min-w-0 max-w-full">{projectSelector}</div>
           {environmentControl ? (
             <>
@@ -395,7 +398,12 @@ export function DraftHeroHeadline({
         </div>
       )}
       {orStartWithoutProject ? (
-        <div className="text-xs text-text-muted">{orStartWithoutProject}</div>
+        <div
+          className="animate-surface-in text-xs text-text-muted"
+          style={{ animationDelay: "80ms" }}
+        >
+          {orStartWithoutProject}
+        </div>
       ) : null}
     </>
   );

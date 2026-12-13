@@ -1,4 +1,5 @@
 import { EnvironmentId } from "@coop-code/contracts";
+import { userEvent } from "vite-plus/test/browser";
 import { expect, it } from "vite-plus/test";
 import { render } from "../../../test/render";
 import { TaskProgressCard } from "./TaskProgressCard";
@@ -30,7 +31,9 @@ function buildProgress({
           ? "completed"
           : step.status === "in_progress"
             ? "running"
-            : "pending",
+            : step.status === "failed"
+              ? "failed"
+              : "pending",
     })),
     plan: { steps: planSteps },
     planSteps,
@@ -81,4 +84,67 @@ it("renders Previous plan without a spinner arc once a cross-turn unfinished pla
   expect(screen.container.querySelector("[data-task-plan-spinner-arc]")).toBeNull();
   expect(screen.container.textContent).toContain("Previous plan");
   expect(screen.container.textContent).toContain("Completed 1/4");
+});
+
+it("renders failed steps distinctly without a spinner arc or Not started label", async () => {
+  const failedSteps: readonly TaskPlanItem[] = [
+    { id: "1", title: "Audit logs", status: "completed" },
+    { id: "2", title: "Apply hotfix", status: "failed" },
+    { id: "3", title: "Verify deployment", status: "pending" },
+  ];
+  const progress = buildProgress({
+    status: "completed",
+    planSteps: failedSteps,
+  });
+  await using screen = await render(
+    <TaskProgressCard
+      progress={progress}
+      environmentId={environmentId}
+      onOpenThread={openThread}
+    />,
+  );
+  expect(screen.container.querySelector("[data-task-plan-spinner-arc]")).toBeNull();
+  expect(
+    screen.container.querySelector('[data-task-plan-icon][data-status="failed"]'),
+  ).not.toBeNull();
+  expect(screen.container.textContent).toContain("Apply hotfix");
+  expect(screen.container.textContent).toContain("Failed");
+
+  const trigger = screen.container.querySelector<HTMLButtonElement>(
+    "[data-task-plan-header-trigger]",
+  );
+  expect(trigger).not.toBeNull();
+  await userEvent.click(trigger!);
+
+  const failedTitle = screen.container.querySelector(
+    '[data-task-plan-step-title][data-status="failed"]',
+  );
+  expect(failedTitle?.textContent).toBe("Apply hotfix");
+  const failedRow = failedTitle?.closest("[data-task-plan-step-row]");
+  expect(failedRow?.textContent).toContain("Failed");
+  expect(failedRow?.textContent).not.toContain("Not started");
+  expect(failedRow?.querySelector("[data-task-plan-spinner-arc]")).toBeNull();
+});
+
+it("does not show a failed step as actively running during a live turn", async () => {
+  const progress = buildProgress({
+    status: "running",
+    planSteps: [
+      { id: "1", title: "Inspect", status: "completed" },
+      { id: "2", title: "Build release", status: "failed" },
+    ],
+  });
+  await using screen = await render(
+    <TaskProgressCard
+      progress={progress}
+      environmentId={environmentId}
+      onOpenThread={openThread}
+    />,
+  );
+  expect(screen.container.querySelector("[data-task-plan-spinner-arc]")).toBeNull();
+  expect(
+    screen.container.querySelector('[data-task-plan-icon][data-status="failed"]'),
+  ).not.toBeNull();
+  expect(screen.container.textContent).toContain("Build release");
+  expect(screen.container.textContent).toContain("Failed");
 });

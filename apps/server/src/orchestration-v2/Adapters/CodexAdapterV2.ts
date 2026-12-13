@@ -3,6 +3,7 @@ import * as DocumentText from "../../provider/DocumentText.ts";
 import { brokenRuntimeError } from "../../provider/providerCompatibility.ts";
 import { revertCodexThread } from "../../provider/CodexThreadRevert.ts";
 import { historyResponseItems } from "@coop-code/provider-core/server/handoffBudget";
+import { OutputSpeedTracker } from "@coop-code/provider-core/server/OutputSpeedTracker";
 import { makeProviderTextDeltaCoalescer } from "./ProviderTextDeltaCoalescer.ts";
 import {
   mcpToolPresentation,
@@ -16,7 +17,11 @@ import {
   type CodexTurnTokenUsageState,
 } from "../../provider/CodexTurnTokenUsage.ts";
 import type { CodexEffectiveRuntime } from "../../provider/CodexManagedRuntime.ts";
-import { classifyCodexManagedError } from "../../provider/CodexManagedErrors.ts";
+import {
+  CODEX_MANAGED_BARE_400_DIAGNOSTIC_MESSAGE,
+  classifyCodexManagedError,
+  isCodexManagedBare400Error,
+} from "../../provider/CodexManagedErrors.ts";
 import {
   buildCodexInitializeParams,
   codexAppServerEnvironment,
@@ -79,6 +84,7 @@ import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexSchema from "effect-codex-app-server/schema";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -112,6 +118,8 @@ import {
 import {
   codexHomeLaunchArgs,
   materializeCodexShadowHome,
+  parseCodexAutoCompactTokenLimitFromLaunchArgs,
+  parseCodexAutoCompactTokenLimitFromToml,
   resolveCodexHomeLayout,
 } from "../../provider/Drivers/CodexHomeLayout.ts";
 import {
@@ -207,14 +215,34 @@ export function canReuseCodexContextUsage(previous: ModelSelection, next: ModelS
 export function codexProviderTurnTokenUsage(
   tokenUsage: CodexSchema.V2ThreadTokenUsageUpdatedNotification["tokenUsage"],
   updatedAt: string,
+  outputDurationMs?: number,
+  autoCompactTokenLimit?: number,
 ) {
+  const outputTokens = Math.max(0, tokenUsage.last.outputTokens);
+  const maxTokens = tokenUsage.modelContextWindow ?? null;
+  const validCompactLimit =
+    typeof autoCompactTokenLimit === "number" &&
+    Number.isSafeInteger(autoCompactTokenLimit) &&
+    autoCompactTokenLimit > 0 &&
+    (maxTokens === null || maxTokens <= 0 || autoCompactTokenLimit < maxTokens)
+      ? autoCompactTokenLimit
+      : undefined;
   return {
     usedTokens: Math.max(0, tokenUsage.last.totalTokens),
-    maxTokens: tokenUsage.modelContextWindow ?? null,
+    maxTokens,
     inputTokens: Math.max(0, tokenUsage.last.inputTokens),
     cachedInputTokens: Math.max(0, tokenUsage.last.cachedInputTokens),
-    outputTokens: Math.max(0, tokenUsage.last.outputTokens),
+    outputTokens,
     reasoningOutputTokens: Math.max(0, tokenUsage.last.reasoningOutputTokens),
+    ...(outputTokens > 0 && outputDurationMs !== undefined && outputDurationMs > 0
+      ? { outputDurationMs }
+      : {}),
+    ...(validCompactLimit === undefined
+      ? {}
+      : {
+          autoCompactThreshold: validCompactLimit,
+          autoCompactThresholdSource: "config" as const,
+        }),
     updatedAt,
   };
 }
@@ -599,15 +627,21 @@ function nonEmptyText(value: string | null | undefined, fallback: string): strin
   return trimText(value) ?? fallback;
 }
 
-function codexPlanStepStatus(
-  status: CodexSchema.V2TurnPlanUpdatedNotification__TurnPlanStepStatus,
-): OrchestrationV2PlanStep["status"] {
-  switch (status) {
+export function codexPlanStepStatus(status: string): OrchestrationV2PlanStep["status"] | null {
+  switch (status.trim().toLowerCase()) {
     case "completed":
       return "completed";
-    case "inProgress":
+    case "inprogress":
+    case "in_progress":
+    case "running":
       return "running";
-    case "pending":
+    case "failed":
+      return "failed";
+    case "cancelled":
+    case "canceled":
+    case "skipped":
+      return null;
+    default:
       return "pending";
   }
 }
@@ -1274,11 +1308,17 @@ interface ActiveCodexTurnContext {
   appliedServiceTier?: string;
   capacityRetryAttempt?: number;
   capacityRetryPending?: Deferred.Deferred<ActiveCodexTurnContext | undefined>;
+  preRequestTokenHash?: string;
+  managedBare400RetryAttempted?: boolean;
+  hasTurnSideEffectOrOutput?: boolean;
+  sawWillRetryError?: boolean;
+  managedBare400DiagnosticFailure?: OrchestrationV2ProviderFailure;
   closedCommandItemIds?: ReadonlySet<string>;
   latestProviderFailure?: {
     readonly nativeMessage: string;
     readonly nativeCode: string | null;
     readonly errorInfo?: CodexErrorInfo | null;
+    readonly isManagedBare400?: boolean;
     readonly failure: OrchestrationV2ProviderFailure;
   };
   readonly nativeStartReady?: Deferred.Deferred<void>;
@@ -1296,8 +1336,10 @@ interface ActiveCodexTurnContext {
   readonly rootNodeId: OrchestrationV2ExecutionNode["id"];
   readonly subagent: CodexSubagentThreadContext | null;
   readonly startedAt: DateTime.Utc;
-  readonly runningCompactionItemIds: Set<string>;
+  readonly runningCompactions: Map<string, number | undefined>;
   readonly runningWebSearchItems: Map<string, CodexWebSearchItem>;
+  readonly outputSpeed: OutputSpeedTracker;
+  activeOutputItemId: string | null;
   // Modern approval requests omit paths; keep the kinds without retaining patch bodies.
   readonly fileChangeKindsByItem: Map<string, CodexFileChangeKinds>;
   readonly messagePhases: Map<string, "commentary" | "partial_answer" | "final_answer">;
@@ -1883,7 +1925,10 @@ export type CodexAdapterV2DriverEnv =
 
 export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapterV2")(function* (
   { instanceId, environment, enabled, config }: ProviderAdapterDriverCreateInput<CodexSettings>,
-  hooks: Pick<CodexAdapterV2Options, "resolveRuntime" | "compatibility" | "models"> = {},
+  hooks: Pick<
+    CodexAdapterV2Options,
+    "resolveRuntime" | "compatibility" | "models" | "managedAuthRecovery"
+  > = {},
 ) {
   const clientFactory = yield* CodexAppServerClientFactory;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
@@ -1930,6 +1975,17 @@ export const createCodexAdapterV2 = Effect.fn("CodexAdapterV2.createCodexAdapter
   });
 });
 
+export interface CodexManagedAuthRecovery {
+  readonly readActiveTokenHash: (profileKey: string) => Effect.Effect<string | undefined>;
+  readonly forceRefresh: (
+    profileKey: string,
+    failedTokenHash: string,
+  ) => Effect.Effect<
+    | { readonly refreshed: true; readonly tokenHash?: string }
+    | { readonly refreshed: false; readonly reason: string }
+  >;
+}
+
 export interface CodexAdapterV2Options {
   readonly instanceId: ProviderInstanceId;
   readonly settings: CodexSettings;
@@ -1938,6 +1994,7 @@ export interface CodexAdapterV2Options {
   /** The provider's published models, read per turn for catalog defaults. */
   readonly models?: Effect.Effect<ReadonlyArray<ServerProviderModel>>;
   readonly resolveRuntime?: Effect.Effect<CodexEffectiveRuntime, ProviderSetupError, Scope.Scope>;
+  readonly managedAuthRecovery?: CodexManagedAuthRecovery;
   readonly compatibility?: (
     version: string,
   ) => Effect.Effect<ServerProviderCompatibilityAdvisory | undefined>;
@@ -1990,12 +2047,36 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                     }),
                 ),
               );
+        const effectiveSettings = resolvedRuntime?.config ?? adapterOptions.settings;
+        const isManagedSetup = effectiveSettings.setupMode === "managed";
+        const managedProfileKey = resolvedRuntime?.revision ?? "";
+        const preRequestTokenHashes = new WeakMap<
+          ProviderAdapter.ProviderAdapterV2TurnInput,
+          string
+        >();
+        const manualCompactTurnInputs = new WeakSet<ProviderAdapter.ProviderAdapterV2TurnInput>();
+        const autoCompactLimitByNativeThreadId = new Map<string, number>();
+        const launchArgAutoCompactLimit = parseCodexAutoCompactTokenLimitFromLaunchArgs(
+          effectiveSettings.launchArgs,
+        );
+        const configuredCodexHome =
+          effectiveSettings.homePath.trim() || adapterOptions.environment.CODEX_HOME?.trim() || "";
+        const tomlAutoCompactLimit =
+          launchArgAutoCompactLimit === undefined && configuredCodexHome.length > 0
+            ? yield* fileSystem
+                .readFileString(`${configuredCodexHome.replace(/[\\/]+$/u, "")}/config.toml`)
+                .pipe(
+                  Effect.map(parseCodexAutoCompactTokenLimitFromToml),
+                  Effect.orElseSucceed(() => undefined),
+                )
+            : undefined;
+        const fallbackAutoCompactLimit = launchArgAutoCompactLimit ?? tomlAutoCompactLimit;
         const client = yield* clientFactory.open({
           instanceId: adapterOptions.instanceId,
           threadId: input.threadId,
           providerSessionId: input.providerSessionId,
           runtimePolicy: input.runtimePolicy,
-          settings: resolvedRuntime?.config ?? adapterOptions.settings,
+          settings: effectiveSettings,
           environment: resolvedRuntime?.environment ?? adapterOptions.environment,
         });
         const codexZone = codexTimeZone(resolvedRuntime?.environment ?? adapterOptions.environment);
@@ -2152,7 +2233,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const activeTurns = yield* Ref.make(new Map<string, ActiveCodexTurnContext>());
         // Codex reports MCP startup on thread start, usually before the turn context exists.
         const mcpStartupFailures = new Map<string, Map<string, string>>();
-        const turnTokenUsageByThread = new Map<string, CodexTurnTokenUsageState>();
+        const turnTokenUsageByThread = new Map<
+          string,
+          CodexTurnTokenUsageState & { lastContextTokens?: number | null }
+        >();
         const usageStateForThread = (nativeThreadId: string) => {
           let state = turnTokenUsageByThread.get(nativeThreadId);
           if (!state) {
@@ -2317,7 +2401,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const continuedRuns = new Map<ProviderTurnId, Array<ActiveCodexTurnContext>>();
         const capacityContinuations = new Map<
           string,
-          { readonly context: ActiveCodexTurnContext; readonly retry: ActiveCodexProviderRetry }
+          { readonly context: ActiveCodexTurnContext; readonly retry?: ActiveCodexProviderRetry }
         >();
         const goalActivations = new Map<string, { stopped: boolean }>();
         // Held runs must not complete while Stop resolves its target.
@@ -2524,8 +2608,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             driver: CODEX_PROVIDER,
             nativeTurnId: input.nativeTurnId,
           });
+          const preRequestTokenHash = preRequestTokenHashes.get(input.turnInput);
           const context: ActiveCodexTurnContext = {
             ...(input.waitForNativeStart ? { nativeStartReady: yield* Deferred.make<void>() } : {}),
+            ...(preRequestTokenHash === undefined ? {} : { preRequestTokenHash }),
             input: input.turnInput,
             projectionAppThread: input.turnInput.appThread,
             projectionThreadId: input.turnInput.threadId,
@@ -2543,17 +2629,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             itemPositions: new Map(),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
-            runningCompactionItemIds: new Set(),
+            runningCompactions: new Map(),
             runningWebSearchItems: new Map(),
+            outputSpeed: new OutputSpeedTracker(),
+            activeOutputItemId: null,
           };
           const nativeThreadId = input.turnInput.providerThread.nativeThreadRef?.nativeId;
           const continuation =
             nativeThreadId == null ? undefined : capacityContinuations.get(nativeThreadId);
           if (continuation !== undefined) {
             context.capacityRetryAttempt = continuation.context.capacityRetryAttempt ?? 0;
-            yield* Ref.update(providerRetries, (current) =>
-              new Map(current).set(providerTurnId, continuation.retry),
-            );
+            if (continuation.context.managedBare400RetryAttempted === true) {
+              context.managedBare400RetryAttempted = true;
+            }
+            if (continuation.retry !== undefined) {
+              const retry = continuation.retry;
+              yield* Ref.update(providerRetries, (current) =>
+                new Map(current).set(providerTurnId, retry),
+              );
+            }
             const turns = continuedRuns.get(continuation.context.providerTurnId) ?? [
               continuation.context,
             ];
@@ -2565,6 +2659,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
           }
           beginTurnTokenUsage(context);
+          context.outputSpeed.beginInferenceStep(DateTime.toEpochMillis(input.startedAt));
           endSessionApprovalsOnModeChange(context);
           yield* Ref.update(activeTurns, (current) => {
             const updated = new Map(current);
@@ -3174,10 +3269,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               itemPositions: new Map(),
               fileChangeKindsByItem: new Map(),
               messagePhases: new Map(),
-              runningCompactionItemIds: new Set(),
+              runningCompactions: new Map(),
               runningWebSearchItems: new Map(),
+              outputSpeed: new OutputSpeedTracker(),
+              activeOutputItemId: null,
             };
             beginTurnTokenUsage(activeContext);
+            activeContext.outputSpeed.beginInferenceStep(DateTime.toEpochMillis(turn.startedAt));
             endSessionApprovalsOnModeChange(activeContext);
             yield* Ref.update(activeTurns, (current) => {
               const updated = new Map(current);
@@ -3918,6 +4016,18 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           reasoningParts.set(key, { turnId, nativeItemId, stream, index });
           return key;
         };
+        const recordOutputDelta = (
+          context: ActiveCodexTurnContext,
+          itemId: string,
+          nowMs: number,
+        ) => {
+          if (context.activeOutputItemId !== itemId) {
+            context.outputSpeed.endSegment();
+            context.outputSpeed.startSegment();
+            context.activeOutputItemId = itemId;
+          }
+          context.outputSpeed.recordDelta(nowMs);
+        };
         const appendReasoning = Effect.fn("CodexAdapterV2.appendReasoning")(function* (
           payload: { turnId: string; itemId: string; delta: string },
           stream: "summary" | "content",
@@ -3925,6 +4035,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         ) {
           const context = yield* awaitActiveTurn(payload.turnId);
           if (context === undefined || payload.delta.length === 0) return;
+          recordOutputDelta(context, payload.itemId, yield* Clock.currentTimeMillis);
           yield* completeProviderRetry(context, yield* DateTime.now);
           const itemId = reasoningPartKey(payload.turnId, payload.itemId, stream, index);
           // Reserve positions before delayed flushes so later tools stay after them.
@@ -3961,6 +4072,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const context = yield* awaitActiveTurn(update.turnId);
               if (context === undefined) {
                 return;
+              }
+              if (update.text.length > 0) {
+                context.hasTurnSideEffectOrOutput = true;
               }
               const finalAnswerItem = (yield* Ref.get(finalAnswerItemIdsByTurn))
                 .get(update.turnId)
@@ -4906,6 +5020,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           Effect.gen(function* () {
             const context = (yield* Ref.get(activeTurns)).get(payload.turnId);
             if (context !== undefined) {
+              if (payload.delta.length > 0) {
+                context.hasTurnSideEffectOrOutput = true;
+                recordOutputDelta(context, payload.itemId, yield* Clock.currentTimeMillis);
+              }
               yield* completeProviderRetry(context, yield* DateTime.now);
             }
             yield* agentMessageDeltas.append({
@@ -4923,6 +5041,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               (yield* Ref.get(activeTurns)).get(payload.turnId) ??
               (yield* Ref.get(settledTurns)).get(payload.turnId);
             if (context === undefined) return;
+            context.hasTurnSideEffectOrOutput = true;
             yield* emitProviderEvent({
               type: "command_output.delta",
               driver: CODEX_PROVIDER,
@@ -4949,6 +5068,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (context === undefined) {
               return;
             }
+            if (payload.delta.length > 0) {
+              context.hasTurnSideEffectOrOutput = true;
+            }
             yield* completeProviderRetry(context, yield* DateTime.now);
             yield* planDeltas.append({
               turnId: payload.turnId,
@@ -4965,16 +5087,24 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             yield* completeProviderRetry(context, yield* DateTime.now);
-            const steps = payload.plan.map((step, index) => ({
-              id: `step-${index + 1}`,
-              text: nonEmptyText(step.step, `Step ${index + 1}`),
-              status: codexPlanStepStatus(step.status),
-            }));
+            const steps: Array<OrchestrationV2PlanStep> = [];
+            for (const [index, step] of payload.plan.entries()) {
+              const status = codexPlanStepStatus(step.status);
+              if (status === null) continue;
+              steps.push({
+                id: `step-${index + 1}`,
+                text: nonEmptyText(step.step, `Step ${index + 1}`),
+                status,
+              });
+            }
             const explanation = trimText(payload.explanation);
             const artifacts = yield* buildTodoListArtifacts({
               context,
               nativeItemId: `turn-plan:${payload.turnId}`,
-              status: "active",
+              status:
+                steps.length > 0 && steps.every((step) => step.status === "completed")
+                  ? "completed"
+                  : "active",
               // Each update is a complete snapshot; nothing later completes the item.
               completed: true,
               ...(explanation === undefined ? {} : { explanation }),
@@ -5001,15 +5131,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
 
         yield* client.handleServerNotification("thread/tokenUsage/updated", (payload) =>
           Effect.gen(function* () {
-            accumulateCodexTurnTokenUsage(
-              usageStateForThread(payload.threadId),
-              payload.turnId,
-              payload.tokenUsage,
-            );
+            const usageState = usageStateForThread(payload.threadId);
+            accumulateCodexTurnTokenUsage(usageState, payload.turnId, payload.tokenUsage);
             const context = yield* awaitActiveTurn(payload.turnId);
-            if (context === undefined) {
+            if (context?.providerThread.nativeThreadRef?.nativeId !== payload.threadId) {
               return;
             }
+            const usedTokens = payload.tokenUsage.last.totalTokens;
+            if (!Number.isSafeInteger(usedTokens) || usedTokens < 0) return;
+            usageState.lastContextTokens = usedTokens;
             const now = yield* DateTime.now;
             yield* emitProviderEvent({
               type: "provider_turn.updated",
@@ -5032,6 +5162,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 tokenUsage: codexProviderTurnTokenUsage(
                   payload.tokenUsage,
                   DateTime.formatIso(now),
+                  context.outputSpeed.latestStepDurationMs(yield* Clock.currentTimeMillis),
+                  autoCompactLimitByNativeThreadId.get(payload.threadId) ??
+                    fallbackAutoCompactLimit,
                 ),
               },
             });
@@ -5202,12 +5335,19 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
             const notificationCode = codexErrorInfoCode(payload.error.codexErrorInfo);
             if (!payload.willRetry) {
+              const isManagedBare400 = isCodexManagedBare400Error({
+                setupMode: effectiveSettings.setupMode,
+                willRetry: payload.willRetry,
+                codexErrorInfo: payload.error.codexErrorInfo,
+                error: payload.error,
+              });
               context.latestProviderFailure = {
                 nativeMessage: payload.error.message,
                 nativeCode: notificationCode,
                 ...(payload.error.codexErrorInfo === undefined
                   ? {}
                   : { errorInfo: payload.error.codexErrorInfo }),
+                ...(isManagedBare400 ? { isManagedBare400: true } : {}),
                 failure: withCodexManagedFailure(
                   makeProviderFailure({
                     message: payload.error.additionalDetails?.trim() || payload.error.message,
@@ -5222,6 +5362,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               };
               return;
             }
+            context.sawWillRetryError = true;
             const updatedAt = yield* DateTime.now;
             const previous = (yield* Ref.get(providerRetries)).get(context.providerTurnId);
             const progress = parseCodexRetryProgress(payload.error.message);
@@ -5302,8 +5443,38 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             nativeItemId,
             updatedAt,
           );
-          if (status === "running") context.runningCompactionItemIds.add(nativeItemId);
-          else context.runningCompactionItemIds.delete(nativeItemId);
+          const nativeThreadId = context.providerThread.nativeThreadRef?.nativeId;
+          const usageState = usageStateForThread(
+            nativeThreadId ?? String(context.providerThread.id),
+          );
+          const usedTokens =
+            usageState.lastContextTokens === undefined
+              ? context.providerThread.contextUsage?.usedTokens
+              : usageState.lastContextTokens;
+          const beforeTokenCount =
+            context.runningCompactions.get(nativeItemId) ??
+            (usedTokens != null && Number.isSafeInteger(usedTokens) && usedTokens >= 0
+              ? usedTokens
+              : undefined);
+          if (status === "running") context.runningCompactions.set(nativeItemId, beforeTokenCount);
+          else context.runningCompactions.delete(nativeItemId);
+          if (status === "completed") {
+            usageState.lastContextTokens = null;
+            const thread =
+              (nativeThreadId != null && rootProviderThreads.get(nativeThreadId)) ||
+              context.providerThread;
+            if (thread.contextUsage != null) {
+              const cleared = { ...thread, contextUsage: null, updatedAt };
+              if (nativeThreadId != null && context.subagent === null) {
+                rootProviderThreads.set(nativeThreadId, cleared);
+              }
+              yield* emitProviderEvent({
+                type: "provider_thread.updated",
+                driver: CODEX_PROVIDER,
+                providerThread: cleared,
+              });
+            }
+          }
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver: CODEX_PROVIDER,
@@ -5322,6 +5493,12 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ordinal,
               type: "compaction",
               driver: CODEX_PROVIDER,
+              ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
+              trigger:
+                manualCompactTurnInputs.has(context.input) ||
+                /^\/compact(?:\s|$)/i.test(context.input.message.text.trim())
+                  ? "manual"
+                  : "auto",
               status,
               title:
                 status === "running"
@@ -5376,6 +5553,15 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             if (context === undefined) {
               return;
             }
+            if (payload.item.type === "agentMessage") {
+              if (payload.item.text.length > 0) context.hasTurnSideEffectOrOutput = true;
+            } else if (
+              payload.item.type !== "userMessage" &&
+              payload.item.type !== "reasoning" &&
+              payload.item.type !== "contextCompaction"
+            ) {
+              context.hasTurnSideEffectOrOutput = true;
+            }
 
             if (payload.item.type === "contextCompaction") {
               yield* emitCompactionItem(
@@ -5406,6 +5592,17 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             }
 
             yield* completeProviderRetry(context, yield* DateTime.now);
+            if (payload.item.type === "agentMessage" || payload.item.type === "reasoning") {
+              context.outputSpeed.endSegment();
+              context.outputSpeed.startSegment();
+              context.activeOutputItemId = payload.item.id;
+            } else {
+              if (context.activeOutputItemId !== null) {
+                context.outputSpeed.endSegment();
+                context.activeOutputItemId = null;
+              }
+              context.outputSpeed.completeInferenceStep(yield* Clock.currentTimeMillis);
+            }
             if (payload.item.type !== "reasoning") {
               yield* resolveItemPosition(
                 context,
@@ -5543,6 +5740,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             if (payload.item.type === "collabAgentToolCall" && payload.item.tool !== "spawnAgent") {
+              (yield* Ref.get(activeTurns))
+                .get(payload.turnId)
+                ?.outputSpeed.beginInferenceStep(yield* Clock.currentTimeMillis);
               yield* updateSubagentStates({ item: payload.item });
               return;
             }
@@ -5551,6 +5751,41 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               return;
             }
             const { context, settled } = resolved;
+            if (!settled) {
+              if (payload.item.type === "agentMessage") {
+                if (
+                  payload.item.text.length > 0 ||
+                  (payload.item.delivery === "async" && (payload.item.questions?.length ?? 0) > 0)
+                ) {
+                  context.hasTurnSideEffectOrOutput = true;
+                }
+              } else if (
+                payload.item.type !== "userMessage" &&
+                payload.item.type !== "reasoning" &&
+                payload.item.type !== "contextCompaction"
+              ) {
+                context.hasTurnSideEffectOrOutput = true;
+              }
+            }
+
+            if (
+              payload.item.type === "reasoning" ||
+              payload.item.type === "agentMessage" ||
+              context.activeOutputItemId === payload.item.id
+            ) {
+              context.outputSpeed.endSegment();
+              context.activeOutputItemId = null;
+            }
+            if (!settled) {
+              if (payload.item.type === "agentMessage") {
+                context.outputSpeed.completeInferenceStep(yield* Clock.currentTimeMillis);
+              } else if (
+                payload.item.type === "userMessage" ||
+                (payload.item.type !== "reasoning" && payload.item.type !== "contextCompaction")
+              ) {
+                context.outputSpeed.beginInferenceStep(yield* Clock.currentTimeMillis);
+              }
+            }
 
             if (payload.item.type === "reasoning") {
               yield* completeReasoning(payload.turnId, payload.item);
@@ -6383,24 +6618,27 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 failureCode != null &&
                 !codexTerminalErrorNeedsEvidence(input.failureErrorInfo, failureCode);
               let failure =
-                previousFailure !== undefined &&
-                (input.failureMessage === undefined ||
-                  input.failureMessage === previousFailure.nativeMessage) &&
-                (failureCode === undefined || failureCode === previousFailure.nativeCode) &&
-                (!completionHasClass || previousFailure.failure.class === failureClass)
-                  ? previousFailure.failure
-                  : withCodexManagedFailure(
-                      makeProviderFailure({
-                        message: input.failureMessage,
-                        code: failureCode,
-                        class: failureClass,
-                      }),
-                      input.failureMessage,
-                    );
+                input.context.managedBare400DiagnosticFailure !== undefined
+                  ? input.context.managedBare400DiagnosticFailure
+                  : previousFailure !== undefined &&
+                      (input.failureMessage === undefined ||
+                        input.failureMessage === previousFailure.nativeMessage) &&
+                      (failureCode === undefined || failureCode === previousFailure.nativeCode) &&
+                      (!completionHasClass || previousFailure.failure.class === failureClass)
+                    ? previousFailure.failure
+                    : withCodexManagedFailure(
+                        makeProviderFailure({
+                          message: input.failureMessage,
+                          code: failureCode,
+                          class: failureClass,
+                        }),
+                        input.failureMessage,
+                      );
               const retry = input.providerRetry;
               const notification = input.context.latestProviderFailure;
               // Codex 0.164 reports an exhausted stream error as `other` with the same details.
               if (
+                input.context.managedBare400DiagnosticFailure === undefined &&
                 codexTerminalErrorNeedsEvidence(input.failureErrorInfo, failure.code) &&
                 failure.class === "provider_error" &&
                 (notification === undefined ||
@@ -6789,7 +7027,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 if (part.turnId === input.nativeTurnId) reasoningParts.delete(key);
               }
               // Failed compaction can end the turn without item/completed.
-              for (const nativeItemId of input.context.runningCompactionItemIds) {
+              for (const nativeItemId of input.context.runningCompactions.keys()) {
                 yield* emitCompactionItem(
                   input.context,
                   nativeItemId,
@@ -6815,6 +7053,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 nativeThreadId != null &&
                 (goalsByNativeThread.get(nativeThreadId)?.status === "active" ||
                   (activation !== undefined && !activation.stopped));
+              input.context.outputSpeed.endSegment();
+              input.context.activeOutputItemId = null;
               const executedModel = reportedTurnModel(nativeThreadId ?? "", input.nativeTurnId);
               const completedTurn: OrchestrationV2ProviderTurn = {
                 id: input.context.providerTurnId,
@@ -6839,6 +7079,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   input.nativeTurnId,
                   input.status === "completed",
                   executedModel,
+                  input.context.outputSpeed.effectiveDurationMs(yield* Clock.currentTimeMillis),
                 ),
                 ...(executedModel === undefined ? {} : { model: executedModel }),
               };
@@ -7269,6 +7510,137 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           );
         });
 
+        const retryManagedBare400Failure = Effect.fn("CodexAdapterV2.retryManagedBare400Failure")(
+          function* (
+            terminal: Parameters<typeof finalizeCodexTurn>[0] & {
+              readonly failureAdditionalDetails?: string;
+            },
+          ) {
+            const context = terminal.context;
+            if (terminal.status !== "failed" || context.subagent !== null || !isManagedSetup) {
+              return false;
+            }
+            const matchedBare400 =
+              context.latestProviderFailure?.isManagedBare400 === true ||
+              (context.latestProviderFailure === undefined &&
+                context.sawWillRetryError !== true &&
+                isCodexManagedBare400Error({
+                  setupMode: effectiveSettings.setupMode,
+                  willRetry: false,
+                  codexErrorInfo: terminal.failureErrorInfo,
+                  error: {
+                    message: terminal.failureMessage,
+                    additionalDetails: terminal.failureAdditionalDetails,
+                  },
+                }));
+            if (!matchedBare400) return false;
+            const setDiagnosticFailure = () => {
+              context.managedBare400DiagnosticFailure = makeProviderFailure({
+                message: CODEX_MANAGED_BARE_400_DIAGNOSTIC_MESSAGE,
+                code:
+                  (terminal.failureErrorInfo == null
+                    ? context.latestProviderFailure?.nativeCode
+                    : codexErrorInfoCode(terminal.failureErrorInfo)) ?? "other",
+                class: "provider_error",
+              });
+            };
+            const logBare400Warning = (refreshOutcome: string) =>
+              Effect.logWarning("orchestration-v2.codex-managed-bare-400", {
+                instanceId: adapterOptions.instanceId,
+                model: context.input.modelSelection.model,
+                refreshOutcome,
+              });
+            const decision = yield* turnTerminalizationPermit.withPermits(1)(
+              Effect.gen(function* () {
+                if (
+                  (yield* Ref.get(activeTurns)).get(terminal.nativeTurnId) !== context ||
+                  context.capacityRetryPending !== undefined
+                )
+                  return { action: "already_handled" as const };
+                if ((yield* Ref.get(interruptingNativeTurns)).has(terminal.nativeTurnId)) {
+                  return { action: "fail_now" as const };
+                }
+                if (context.managedBare400RetryAttempted === true) {
+                  return { action: "diagnostic_fail" as const, outcome: "retry_failed" };
+                }
+                if (context.hasTurnSideEffectOrOutput === true) {
+                  return { action: "fail_now" as const };
+                }
+                const recovery = adapterOptions.managedAuthRecovery;
+                const failedTokenHash = context.preRequestTokenHash;
+                if (recovery === undefined || failedTokenHash === undefined) {
+                  return {
+                    action: "diagnostic_fail" as const,
+                    outcome: recovery === undefined ? "recovery_unavailable" : "missing_token_hash",
+                  };
+                }
+                const pending = yield* Deferred.make<ActiveCodexTurnContext | undefined>();
+                context.capacityRetryPending = pending;
+                context.managedBare400RetryAttempted = true;
+                return { action: "refresh_and_retry" as const, recovery, failedTokenHash, pending };
+              }),
+            );
+            if (decision.action === "already_handled") return true;
+            if (decision.action === "fail_now") return false;
+            if (decision.action === "diagnostic_fail") {
+              yield* logBare400Warning(decision.outcome);
+              setDiagnosticFailure();
+              return false;
+            }
+            yield* Effect.gen(function* () {
+              const refreshResult = yield* decision.recovery.forceRefresh(
+                managedProfileKey,
+                decision.failedTokenHash,
+              );
+              if (!refreshResult.refreshed) {
+                yield* logBare400Warning(refreshResult.reason);
+                setDiagnosticFailure();
+                yield* finalizeCodexTurn(terminal);
+                return;
+              }
+              const nativeThreadId = yield* getNativeThreadId(context.providerThread);
+              const claimed = yield* turnTerminalizationPermit.withPermits(1)(
+                Effect.gen(function* () {
+                  if (
+                    (yield* Ref.get(activeTurns)).get(terminal.nativeTurnId) !== context ||
+                    goalStops.has(nativeThreadId) ||
+                    (yield* Ref.get(interruptingNativeTurns)).has(terminal.nativeTurnId)
+                  )
+                    return false;
+                  capacityContinuations.set(nativeThreadId, { context });
+                  yield* finalizeCodexTurn({ ...terminal, continueRun: true });
+                  return true;
+                }),
+              );
+              if (!claimed) return;
+              yield* startNativeTurn(
+                { ...context.input, providerTurnOrdinal: context.providerTurnOrdinal + 1 },
+                [],
+              ).pipe(
+                Effect.catch(() =>
+                  Effect.gen(function* () {
+                    if (yield* Deferred.isDone(decision.pending)) return;
+                    yield* logBare400Warning("retry_start_failed");
+                    setDiagnosticFailure();
+                    yield* Deferred.succeed(decision.pending, undefined);
+                    yield* turnTerminalizationPermit.withPermits(1)(
+                      emitOrDeferRootTerminal(terminal),
+                    );
+                  }),
+                ),
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    if (capacityContinuations.get(nativeThreadId)?.context === context) {
+                      capacityContinuations.delete(nativeThreadId);
+                    }
+                  }),
+                ),
+              );
+            }).pipe(Effect.forkIn(scope, { startImmediately: true }));
+            return true;
+          },
+        );
+
         yield* client.handleServerNotification("turn/completed", (payload) =>
           Effect.gen(function* () {
             const compacted = yield* Ref.modify(threadsAwaitingContextRestore, (current) => {
@@ -7301,12 +7673,20 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                 ? {}
                 : {
                     failureMessage: payload.turn.error.message,
+                    ...(payload.turn.error.additionalDetails == null
+                      ? {}
+                      : { failureAdditionalDetails: payload.turn.error.additionalDetails }),
                     ...(payload.turn.error.codexErrorInfo == null
                       ? {}
                       : { failureErrorInfo: payload.turn.error.codexErrorInfo }),
                   }),
             };
-            if (!(yield* retryCapacityFailure(terminal))) yield* finalizeCodexTurn(terminal);
+            if (
+              !(yield* retryManagedBare400Failure(terminal)) &&
+              !(yield* retryCapacityFailure(terminal))
+            ) {
+              yield* finalizeCodexTurn(terminal);
+            }
           }),
         );
 
@@ -7338,8 +7718,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             itemPositions: new Map(),
             fileChangeKindsByItem: new Map(),
             messagePhases: new Map(),
-            runningCompactionItemIds: new Set(),
+            runningCompactions: new Map(),
             runningWebSearchItems: new Map(),
+            outputSpeed: new OutputSpeedTracker(),
+            activeOutputItemId: null,
           };
           const providerTurn = {
             id: context.providerTurnId,
@@ -7515,14 +7897,25 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const threadId = yield* getNativeThreadId(turnInput.providerThread);
             const mcpSession = yield* mcpSessions.read(turnInput.threadId);
             const models = adapterOptions.models === undefined ? [] : yield* adapterOptions.models;
-            const configuredReasoningSummary = yield* client
+            const readConfig = yield* client
               .request("config/read", { cwd: turnInput.runtimePolicy.cwd, includeLayers: false })
               .pipe(
-                Effect.map((response) => response.config.model_reasoning_summary ?? undefined),
+                Effect.map((response) => response.config),
                 Effect.catch(() =>
                   Effect.logDebug("Codex config read failed.").pipe(Effect.as(undefined)),
                 ),
               );
+            const configuredReasoningSummary = readConfig?.model_reasoning_summary ?? undefined;
+            const rpcAutoCompactLimit = readConfig?.model_auto_compact_token_limit;
+            if (
+              typeof rpcAutoCompactLimit === "number" &&
+              Number.isSafeInteger(rpcAutoCompactLimit) &&
+              rpcAutoCompactLimit > 0
+            ) {
+              autoCompactLimitByNativeThreadId.set(threadId, rpcAutoCompactLimit);
+            } else if (readConfig !== undefined && rpcAutoCompactLimit === null) {
+              autoCompactLimitByNativeThreadId.delete(threadId);
+            }
             const turnStartParams = yield* buildCodexTurnStartParams({
               cyberAccess: codexCyberAccess(models, turnInput.modelSelection.model),
               nativeThreadId: threadId,
@@ -7539,6 +7932,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               ...(turnInput.appContext === undefined ? {} : { appContext: turnInput.appContext }),
               ...(configuredReasoningSummary === undefined ? {} : { configuredReasoningSummary }),
             });
+            if (isManagedSetup && adapterOptions.managedAuthRecovery !== undefined) {
+              const activeTokenHash =
+                yield* adapterOptions.managedAuthRecovery.readActiveTokenHash(managedProfileKey);
+              if (activeTokenHash !== undefined) {
+                preRequestTokenHashes.set(turnInput, activeTokenHash);
+              }
+            }
             yield* Ref.update(pendingRootTurns, (current) => {
               const updated = new Map(current);
               updated.set(threadId, turnInput);
@@ -8036,6 +8436,7 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           compactThread: Effect.fn("CodexAdapterV2.compactThread")(
             function* (turnInput) {
               const threadId = yield* getNativeThreadId(turnInput.providerThread);
+              manualCompactTurnInputs.add(turnInput);
               yield* Ref.update(pendingRootTurns, (current) =>
                 new Map(current).set(threadId, turnInput),
               );

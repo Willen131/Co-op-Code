@@ -317,6 +317,17 @@ describe("summarizeToolGroup", () => {
 });
 
 describe("resolvePlanToolWorkEntrySummary", () => {
+  it.each(["update_steps", "Run update_steps"])("summarizes failed steps for %s", (label) => {
+    expect(
+      resolvePlanToolWorkEntrySummary({
+        itemType: "dynamic_tool",
+        label,
+        toolTitle: label,
+        toolData: { arguments: { steps: [{ title: "Compile", status: "failed" }] } },
+      }),
+    ).toBe("Compile (0/1)");
+  });
+
   it("resolves normalized toolSummary for prefixed task_plan and todo work entries", () => {
     expect(
       resolvePlanToolWorkEntrySummary({

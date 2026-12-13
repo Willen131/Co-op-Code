@@ -1744,6 +1744,7 @@ describe("MuseAdapterV2", () => {
       yield* Deferred.await(offered);
       yield* fake.emit("turn/completed", { turnId: "background-wake", terminal: "completed" });
       yield* harness.runtime.compactThread!(yield* turnInput(harness.providerThread, 2));
+      yield* fake.emit("session/contextUsage", { usedTokens: 120_000, windowTokens: 160_000 });
       yield* fake.emit("item/completed", {
         item: {
           itemId: "manual-compact",
@@ -1757,6 +1758,31 @@ describe("MuseAdapterV2", () => {
       const terminal = yield* harness.takeEvent("turn.terminal");
       assert.strictEqual(terminal.runOrdinal, 2);
       assert.strictEqual(terminal.status, "completed");
+      const compact = harness.allEvents
+        .flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [event.turnItem]
+            : [],
+        )
+        .at(-1);
+      assert.equal(compact?.beforeTokenCount, 120_000);
+      assert.isUndefined(compact?.afterTokenCount);
+      assert.isNull(
+        harness.allEvents.findLast((event) => event.type === "provider_thread.updated")
+          ?.providerThread.contextUsage,
+      );
+      assert.isUndefined(
+        harness.allEvents.findLast((event) => event.type === "provider_turn.updated")?.providerTurn
+          .tokenUsage,
+      );
+      yield* fake.emit("session/contextUsage", { usedTokens: 32_000, windowTokens: 160_000 });
+      const refreshed = yield* harness.takeEvent("provider_turn.updated");
+      assert.equal(refreshed.providerTurn.providerThreadId, harness.providerThread.id);
+      assert.equal(refreshed.providerTurn.tokenUsage?.usedTokens, 32_000);
+      assert.equal(
+        refreshed.providerTurn.tokenUsage?.updatedAt,
+        DateTime.formatIso(yield* DateTime.now),
+      );
       assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
@@ -1902,6 +1928,33 @@ describe("MuseAdapterV2", () => {
             event.plan.status === "completed",
         ),
       );
+      yield* fake.emit("session/todoListChanged", {
+        items: [
+          { text: "Skipped step", status: "skipped" },
+          { text: "Failed step", status: "failed" },
+        ],
+      });
+      const failedUpdate = yield* harness.takeEvent(
+        "plan.updated",
+        (event) =>
+          event.plan.kind === "todo_list" &&
+          event.plan.steps.some((step) => step.status === "failed"),
+      );
+      assert.strictEqual(failedUpdate.plan.status, "active");
+      if (failedUpdate.plan.kind === "todo_list") {
+        assert.deepStrictEqual(
+          failedUpdate.plan.steps.map(({ text, status }) => ({ text, status })),
+          [{ text: "Failed step", status: "failed" }],
+        );
+      }
+      yield* fake.emit("session/todoListChanged", {
+        items: [{ text: "Only cancelled", status: "cancelled" }],
+      });
+      const emptyUpdate = yield* harness.takeEvent(
+        "plan.updated",
+        (event) => event.plan.kind === "todo_list" && event.plan.steps.length === 0,
+      );
+      assert.strictEqual(emptyUpdate.plan.status, "active");
       assert.isFalse(
         harness.allEvents.some(
           (event) => event.type === "turn_item.updated" && event.turnItem.type === "dynamic_tool",

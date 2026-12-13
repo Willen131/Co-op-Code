@@ -20,6 +20,7 @@ import {
   globalIdleCompaction,
   isSecretReference,
   type SecretReference,
+  textGeneratorForSelection,
   withIdleCompaction,
 } from "@coop-code/contracts";
 import * as Cache from "effect/Cache";
@@ -526,10 +527,11 @@ function resolveTextGenerationProvider(
   const selection = settings.textGenerationModelSelection;
   return isModelSelectionProviderEnabled(settings, selection) &&
     selectionSupportsTextGeneration(settings, selection) &&
-    isDriverAllowed(
-      settings.providerInstances[selection.instanceId]?.driver ??
-        ProviderDriverKind.make(selection.instanceId),
-    )
+    (textGeneratorForSelection(settings, selection.instanceId) !== undefined ||
+      isDriverAllowed(
+        settings.providerInstances[selection.instanceId]?.driver ??
+          ProviderDriverKind.make(selection.instanceId),
+      ))
     ? settings
     : fallbackTextGenerationProvider(settings, isDriverAllowed);
 }
@@ -546,7 +548,11 @@ function fallbackTextGenerationProvider(
       resolveProviderInstanceEnabled(
         settings.providerInstances[instanceId] ?? { driver, config: {} },
       ),
-    { defaultModelSelection: settings.defaultModelSelection },
+    {
+      defaultModelSelection: settings.defaultModelSelection,
+      textGenerators: settings.textGenerators,
+      allowTextGenerators: true,
+    },
   );
   return fallback === null ? settings : { ...settings, textGenerationModelSelection: fallback };
 }

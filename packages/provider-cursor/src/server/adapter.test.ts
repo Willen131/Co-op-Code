@@ -327,6 +327,189 @@ describe("CursorAdapterV2", () => {
       ),
   );
 
+  it.effect(
+    "completes Cursor todo_list plans only for non-empty completed steps and maps skipped/failed",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const workspace = yield* fileSystem.makeTempDirectoryScoped({ prefix: "cursor-v2-todos-" });
+        const instanceId = ProviderInstanceId.make("cursor");
+        const threadId = ThreadId.make("cursor-todos-thread");
+        const modelSelection = { instanceId, model: "composer-2.5" };
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: workspace,
+        });
+        const adapter = yield* makeCursorAdapterV2({
+          instanceId,
+          environment: { HOME: workspace },
+        }).pipe(
+          Effect.provideService(CursorAgentSdk.CursorAgentSdkRunner, {
+            assertComplete: Effect.void,
+            open: () =>
+              Effect.succeed({
+                agentId: "native-cursor-todos",
+                listMessages: Effect.succeed([]),
+                close: Effect.void,
+                send: (input) =>
+                  Effect.gen(function* () {
+                    const todoUpdates: ReadonlyArray<InteractionUpdate> = [
+                      {
+                        type: "tool-call-started",
+                        modelCallId: "mc-1",
+                        callId: "todos-done",
+                        toolCall: {
+                          type: "updateTodos",
+                          args: {
+                            todos: [{ content: "Ship fix", status: "completed" as const }],
+                          },
+                        },
+                      },
+                      {
+                        type: "tool-call-completed",
+                        modelCallId: "mc-1",
+                        callId: "todos-done",
+                        toolCall: {
+                          type: "updateTodos",
+                          args: {
+                            todos: [
+                              { content: "Ship fix", status: "completed" as const },
+                              { content: "Skipped", status: "skipped" as never },
+                            ],
+                          },
+                        },
+                      },
+                      {
+                        type: "tool-call-completed",
+                        modelCallId: "mc-2",
+                        callId: "todos-empty",
+                        toolCall: {
+                          type: "updateTodos",
+                          args: {
+                            todos: [{ content: "Dropped", status: "cancelled" as const }],
+                          },
+                        },
+                      },
+                      {
+                        type: "tool-call-completed",
+                        modelCallId: "mc-3",
+                        callId: "todos-failed",
+                        toolCall: {
+                          type: "updateTodos",
+                          args: {
+                            todos: [
+                              { content: "Done", status: "completed" as const },
+                              { content: "Broke", status: "failed" as never },
+                            ],
+                          },
+                        },
+                      },
+                    ];
+                    for (const update of todoUpdates) yield* input.onDelta!(update);
+                    return {
+                      agentId: "native-cursor-todos",
+                      runId: "native-cursor-todos-run",
+                      wait: Effect.succeed({
+                        id: "native-cursor-todos-run",
+                        requestId: "native-request",
+                        status: "finished" as const,
+                        model: { id: "composer-2.5" },
+                        durationMs: 1,
+                      }),
+                      cancel: Effect.void,
+                    };
+                  }).pipe(Effect.orDie),
+              }),
+          }),
+          Effect.provide(TestProviderHost.layer({ cwd: workspace })),
+        );
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("cursor-todos-session"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const now = yield* DateTime.now;
+        yield* runtime.startTurn({
+          threadId,
+          providerThread,
+          modelSelection,
+          runtimePolicy,
+          runId: RunId.make("cursor-todos-run"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("cursor-todos-attempt"),
+          rootNodeId: NodeId.make("cursor-todos-root"),
+          appThread: {
+            id: threadId,
+            projectId: ProjectId.make("cursor-todos-project"),
+            createdBy: "user",
+            creationSource: "web",
+            title: "Cursor todos",
+            providerInstanceId: instanceId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: providerThread.id,
+            lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
+            forkedFrom: null,
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+          message: {
+            messageId: MessageId.make("cursor-todos-message"),
+            createdBy: "user",
+            creationSource: "web",
+            text: "Track todos.",
+            attachments: [],
+          },
+        });
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+        );
+        const plans = events.flatMap((event) =>
+          event.type === "plan.updated" && event.plan.kind === "todo_list" ? [event.plan] : [],
+        );
+        assert.deepEqual(
+          plans.map((plan) => ({
+            status: plan.status,
+            steps: plan.steps.map(({ text, status }) => ({ text, status })),
+          })),
+          [
+            { status: "draft", steps: [{ text: "Ship fix", status: "completed" }] },
+            { status: "completed", steps: [{ text: "Ship fix", status: "completed" }] },
+            { status: "active", steps: [] },
+            {
+              status: "active",
+              steps: [
+                { text: "Done", status: "completed" },
+                { text: "Broke", status: "failed" },
+              ],
+            },
+          ],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(NodeServices.layer, IdAllocator.layer, McpProviderSessions.layer),
+        ),
+      ),
+  );
+
   it.effect.each([
     {
       reason: "the SDK's detailed plan usage limit code",

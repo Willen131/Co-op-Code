@@ -241,7 +241,7 @@ function UsageChartTooltip({
   return (
     <div
       ref={tooltipRef}
-      className="pointer-events-none absolute z-10 w-max max-w-full min-w-[min(9rem,100%)] rounded-xl border border-border-strong bg-card px-3 py-2 text-xs wrap-anywhere shadow-modal"
+      className="pointer-events-none absolute z-10 w-max max-w-full min-w-[min(9rem,100%)] rounded-xl border border-border-strong bg-popover px-3 py-2 tabular-nums text-xs wrap-anywhere shadow-modal"
       style={{
         left: "var(--usage-tooltip-left, 0px)",
         top: "var(--usage-tooltip-top, 0px)",
@@ -271,7 +271,7 @@ function UsageChartTooltip({
           </div>
         );
       })}
-      <div className="mt-1 flex items-center justify-between gap-3 border-t border-border pt-1">
+      <div className="mt-1 flex items-center justify-between gap-3 border-t border-hairline pt-1">
         <span className="text-muted-foreground">
           <T>Total</T>
         </span>
@@ -448,14 +448,14 @@ export function UsageProviderChart({
       : formatPeriod(period);
 
   return (
-    <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-border/70 bg-muted/20 p-3">
+    <div className="flex min-w-0 flex-col gap-2 rounded-xl border border-hairline bg-subcard p-4">
       <div className="flex gap-2">
         <div aria-hidden className="relative h-56 w-14 shrink-0">
           {scale.labeled
             ? scale.ticks.map((tick) => (
                 <span
                   key={tick}
-                  className="absolute right-0 -translate-y-1/2 text-2xs text-muted-foreground tabular-nums"
+                  className="absolute right-0 -translate-y-1/2 text-xs text-muted-foreground tabular-nums"
                   style={{ top: `${(toY(tick) / VIEW_HEIGHT) * 100}%` }}
                 >
                   {tick === 0 ? "0" : format(tick)}
@@ -515,7 +515,7 @@ export function UsageProviderChart({
 
       <div
         aria-hidden
-        className="flex justify-between gap-1 pl-16 text-2xs text-muted-foreground tabular-nums"
+        className="flex justify-between gap-1 pl-16 text-xs text-muted-foreground tabular-nums"
       >
         <span>{periods[0] === undefined ? "" : formatPeriod(periods[0])}</span>
         <span>

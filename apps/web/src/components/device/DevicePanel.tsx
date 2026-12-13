@@ -301,12 +301,12 @@ export function DevicePanel(props: {
                 )}
               >
                 {grouped.length === 0 ? (
-                  <div className="flex w-full max-w-sm flex-col items-center gap-3 rounded-2xl bg-subcard px-8 py-7 text-center">
+                  <div className="flex w-full max-w-sm flex-col items-center gap-3 rounded-xl bg-tray px-8 py-7 text-center">
                     <span className="flex size-10 items-center justify-center rounded-full border border-hairline bg-canvas text-text-secondary">
                       <Smartphone className="size-4.5" strokeWidth={1.75} />
                     </span>
                     <p
-                      className="max-h-32 w-full overflow-y-auto whitespace-pre-line break-words text-sm leading-relaxed text-text-muted"
+                      className="max-h-32 w-full overflow-y-auto whitespace-pre-line break-words text-sm leading-relaxed text-text-secondary"
                       tabIndex={state.hostStatus === "failed" ? 0 : undefined}
                     >
                       {state.hostStatus === "failed"
@@ -319,7 +319,7 @@ export function DevicePanel(props: {
                   <div className="w-full space-y-5 text-left">
                     {grouped.map((group) => (
                       <section key={group.platform} className="space-y-2.5">
-                        <div className="flex items-center gap-2 px-1 text-xs font-medium tracking-wide text-text-muted">
+                        <div className="flex items-center gap-2 px-1 text-xs font-medium text-text-muted">
                           <Smartphone className="size-3.5 shrink-0" />
                           <h3>
                             {group.platform === "ios"
@@ -327,7 +327,7 @@ export function DevicePanel(props: {
                               : gt("Android Emulators")}
                           </h3>
                         </div>
-                        <div className="flex flex-col gap-2 rounded-2xl bg-subcard p-2">
+                        <div className="flex flex-col gap-1.5 rounded-xl border border-hairline bg-subcard p-1.5">
                           {group.devices.map((device) => (
                             <div
                               key={deviceKey(device)}

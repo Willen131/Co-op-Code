@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vite-plus/test";
 
-import { act, render } from "../../../test/render";
+import { act, render, stubGlobal } from "../../../test/render";
 import { createComposerImageThumbnail } from "../../lib/imageCompression";
 import { ComposerImageThumbnail } from "./ComposerImageThumbnail";
 
@@ -10,6 +10,8 @@ it("keeps a native preview available after thumbnail generation has failed", asy
   canvas.height = 2;
   const blob = await new Promise<Blob>((resolve) => canvas.toBlob((blob) => resolve(blob!)));
   const file = new File([blob], "screenshot.png", { type: "image/png" });
+  // Thumbnail generation prefers a Web Worker; force the main-thread fallback so the spy applies.
+  using _worker = stubGlobal("Worker", undefined);
   using _bitmap = vi
     .spyOn(window, "createImageBitmap")
     .mockRejectedValue(new Error("Thumbnail decoder unavailable"));

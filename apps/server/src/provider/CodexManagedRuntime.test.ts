@@ -130,8 +130,8 @@ it.live.each(
               path.join(sharedHome, "sessions"),
             );
             assert.equal(
-              yield* fs.readLink(path.join(effective.config.homePath, "config.toml")),
-              path.join(sharedHome, "config.toml"),
+              yield* fs.readFileString(path.join(effective.config.homePath, "config.toml")),
+              "# shared config\n",
             );
             assert.isFalse(yield* fs.exists(path.join(effective.config.homePath, "auth.json")));
           }
@@ -140,6 +140,7 @@ it.live.each(
           assert.isUndefined(effective.environment.OPENAI_BASE_URL);
           assert.isUndefined(effective.environment.COOP_CODE_CODEX_LAUNCH_ARGS);
           const args = codexAppServerArgs(effective.config.launchArgs);
+          assert.include(args, 'openai_base_url="https://api.openai.com/v1"');
           assert.include(args, 'model_provider="openai_token_sharing"');
           const provider = args.find((arg) =>
             arg.startsWith("model_providers.openai_token_sharing="),
@@ -182,6 +183,9 @@ it.live.each(
             const saved = Option.getOrThrow(yield* runtime.auth.read);
             const expired = yield* encodeJson({ ...saved, expiresAt: 0 });
             yield* store.set(new TextEncoder().encode(expired));
+            assert.equal((yield* runHelper).stdout, "dummy-owned-access");
+            const broker = yield* CodexManagedTokenBroker.CodexManagedTokenBroker;
+            yield* broker.invalidate(instanceId, effective.revision);
             assert.deepEqual(yield* runHelper, { stdout: "renewed-access", stderr: "", code: 0 });
             assert.equal(renewals, 1);
             assert.equal(
@@ -190,6 +194,7 @@ it.live.each(
             );
             assert.equal((yield* runtime.resolve).revision, effective.revision);
             const replaced = yield* encodeJson({ ...saved, subject: "replacement-user" });
+            yield* runtime.auth.revoke;
             yield* store.set(new TextEncoder().encode(replaced));
             const refused = yield* runHelper;
             assert.equal(refused.code, 1);

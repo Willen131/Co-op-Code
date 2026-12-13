@@ -1033,6 +1033,27 @@ describe("ClaudeAdapterV2 context usage", () => {
       DateTime.makeUnsafe("2026-08-29T00:00:00.000Z"),
     );
     assert.strictEqual(usage.promptCacheExpiresAt, "2026-08-29T00:05:00.000Z");
+
+    const protocolThreshold = ClaudeAdapterV2.claudeProviderTurnTokenUsage(
+      { input_tokens: 1_000, output_tokens: 100 },
+      200_000,
+      "2026-08-29T00:03:00.000Z",
+      "150000",
+    );
+    assert.strictEqual(protocolThreshold.autoCompactThreshold, 117_000);
+    assert.strictEqual(protocolThreshold.autoCompactThresholdSource, "protocol");
+
+    const pctOverrideThreshold = ClaudeAdapterV2.claudeProviderTurnTokenUsage(
+      { input_tokens: 1_000, output_tokens: 100 },
+      200_000,
+      "2026-08-29T00:03:00.000Z",
+      "150000",
+      undefined,
+      undefined,
+      75,
+    );
+    assert.strictEqual(pctOverrideThreshold.autoCompactThreshold, 150_000);
+    assert.strictEqual(pctOverrideThreshold.autoCompactThresholdSource, "config");
   });
 });
 
@@ -10623,6 +10644,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       environment: { DISABLE_AUTO_COMPACT: "1" },
       threshold: undefined,
     },
+    {
+      autoCompactWindow: "",
+      model: "claude-sonnet-4-6",
+      environment: { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "75" },
+      threshold: 150_000,
+    },
   ])(
     "ignores stale snapshots after compaction and reports threshold $autoCompactWindow for $model",
     ({
@@ -10706,6 +10733,16 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           ),
           [threshold, threshold, threshold],
         );
+        const autoCompaction = harness.events.find(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        );
+        assert.isDefined(autoCompaction);
+        if (
+          autoCompaction?.type === "turn_item.updated" &&
+          autoCompaction.turnItem.type === "compaction"
+        ) {
+          assert.equal(autoCompaction.turnItem.trigger, "auto");
+        }
       }).pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -11092,6 +11129,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           assert.equal(compaction.turnItem.beforeTokenCount, 1500);
           assert.equal(compaction.turnItem.afterTokenCount, 400);
           assert.equal(compaction.turnItem.status, "completed");
+          assert.equal(compaction.turnItem.trigger, "manual");
         }
         const watermark = harness.events.find(
           (event) =>
@@ -11120,6 +11158,54 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             cacheCreationTokens: 0,
             otherUsage: { inputTokens: 0, outputTokens: 0 },
           });
+        }
+
+        // Idle-recovery queued `/compact` must also mark trigger: "manual" even if metadata says "auto".
+        const idleCompactInput = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now,
+          attemptId: RunAttemptId.make("claude-idle-compact-attempt"),
+          text: "/compact",
+          attachments: [],
+        });
+        yield* harness.runtime.startTurn({
+          ...idleCompactInput,
+          providerTurnOrdinal: 2,
+          message: {
+            ...idleCompactInput.message,
+            createdBy: "agent",
+            creationSource: "provider",
+            text: "/compact",
+          },
+        });
+        yield* Queue.offer(
+          harness.sdkMessages,
+          claudeSdkFrame({
+            type: "system",
+            subtype: "compact_boundary",
+            compact_metadata: { trigger: "auto", pre_tokens: 210_000, post_tokens: 18_000 },
+            uuid: "00000000-0000-4000-8000-000000000203",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({
+            uuid: "00000000-0000-4000-8000-000000000204",
+            result: "Compacted idle conversation.",
+          }),
+        );
+        yield* Queue.take(harness.terminalReceipts);
+        const idleCompaction = harness.events.findLast(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        );
+        assert.isDefined(idleCompaction);
+        if (
+          idleCompaction?.type === "turn_item.updated" &&
+          idleCompaction.turnItem.type === "compaction"
+        ) {
+          assert.equal(idleCompaction.turnItem.trigger, "manual");
         }
       }).pipe(
         Effect.scoped,
@@ -12299,8 +12385,8 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         yield* harness.call(updateTask({ taskId: "1", status: "deleted" }));
         assert.equal((yield* harness.finishTurn()).status, "completed");
         assert.deepEqual(
-          harness.plans().map((plan) => plan.steps),
-          [[]],
+          harness.plans().map((plan) => ({ status: plan.status, steps: plan.steps })),
+          [{ status: "active", steps: [] }],
         );
       }).pipe(
         Effect.scoped,
@@ -12349,6 +12435,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         { id: "task-4", text: "Done", status: "completed" },
       ]);
       assert.deepEqual(plans[3]?.steps, []);
+      assert.equal(plans[3]?.status, "active");
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -12362,7 +12449,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
-  it.effect("applies subagent task tools to the parent turn's shared task list", () =>
+  it.effect("isolates sidechain subagent task tools from overwriting the parent run's plan", () =>
     Effect.gen(function* () {
       const harness = yield* makeTaskToolHarness;
       yield* harness.startTurn();
@@ -12371,35 +12458,27 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       const child = { parentToolUseId: "tool-parent-agent" };
       yield* harness.call(updateTask({ taskId: "1", status: "completed" }), child);
       yield* harness.call(createTask("2", "Child task"), child);
-      yield* harness.call(
-        {
-          name: "TaskUpdate",
-          input: { taskId: "2", status: "completed" },
-          output: {
-            success: false,
-            taskId: "2",
-            updatedFields: [],
-            error: "Tests must pass before completing.",
-          },
+      yield* harness.call({ name: "TaskList", input: {}, output: { tasks: [] } }, child);
+      yield* harness.call({
+        name: "TaskUpdate",
+        input: { taskId: "1", status: "completed" },
+        output: {
+          success: false,
+          taskId: "1",
+          updatedFields: [],
+          error: "Tests must pass before completing.",
         },
-        child,
-      );
-      yield* harness.call(updateTask({ taskId: "2", status: "in_progress" }), {
-        ...child,
-        isError: true,
       });
+      yield* harness.call(updateTask({ taskId: "1", status: "in_progress" }), { isError: true });
       // A cancelled call never ran, even without `is_error`.
-      yield* harness.call(updateTask({ taskId: "2", status: "completed" }), {
-        ...child,
+      yield* harness.call(updateTask({ taskId: "1", status: "completed" }), {
         nonExecutionKind: "cancelled",
       });
       yield* harness.finishTurn();
       const plans = harness.plans();
-      assert.lengthOf(plans, 3);
-      assert.equal(new Set(plans.map((plan) => plan.id)).size, 1);
+      assert.lengthOf(plans, 1);
       assert.deepEqual(plans.at(-1)?.steps, [
-        { id: "task-1", text: "Main task", status: "completed" },
-        { id: "task-2", text: "Child task", status: "pending" },
+        { id: "task-1", text: "Main task", status: "pending" },
       ]);
     }).pipe(
       Effect.scoped,
@@ -12468,6 +12547,128 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         ),
       ),
     ),
+  );
+
+  it.effect(
+    "filters skipped/cancelled statuses, maps failed statuses, and keeps empty lists active",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeTaskToolHarness;
+        yield* harness.startTurn();
+        yield* harness.call({
+          name: "TaskList",
+          input: {},
+          output: {
+            tasks: [
+              { id: "1", subject: "Done", status: "completed", blockedBy: [] },
+              { id: "2", subject: "Skip", status: "skipped" as never, blockedBy: [] },
+              { id: "3", subject: "Cancel", status: "canceled" as never, blockedBy: [] },
+              { id: "4", subject: "Boom", status: "failed" as never, blockedBy: [] },
+              { id: "5", subject: "Err", status: "error" as never, blockedBy: [] },
+              { id: "6", subject: "Stop", status: "interrupted" as never, blockedBy: [] },
+            ],
+          },
+        });
+        yield* harness.call(updateTask({ taskId: "4", status: "skipped" as never }));
+        yield* harness.call(updateTask({ taskId: "5", status: "cancelled" as never }));
+        yield* harness.call(updateTask({ taskId: "6", status: "canceled" as never }));
+        yield* harness.finishTurn();
+
+        const plans = harness.plans();
+        assert.deepEqual(plans[0]?.steps, [
+          { id: "task-1", text: "Done", status: "completed" },
+          { id: "task-4", text: "Boom", status: "failed" },
+          { id: "task-5", text: "Err", status: "failed" },
+          { id: "task-6", text: "Stop", status: "failed" },
+        ]);
+        assert.equal(plans[0]?.status, "active");
+        assert.deepEqual(plans.at(-1)?.steps, [
+          { id: "task-1", text: "Done", status: "completed" },
+        ]);
+        assert.equal(plans.at(-1)?.status, "completed");
+
+        const todoHarness = yield* makeWakeHarness;
+        const now = yield* DateTime.now;
+        yield* todoHarness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: todoHarness.threadId,
+            providerThread: todoHarness.providerThread,
+            now,
+            attemptId: RunAttemptId.make("attempt-claude-todo-statuses"),
+            text: "Track todos.",
+            attachments: [],
+          }),
+        );
+        yield* Queue.offer(
+          todoHarness.sdkMessages,
+          claudeSdkFrame({
+            type: "assistant",
+            message: {
+              model: "claude-sonnet-4-6",
+              id: "msg_00000000-0000-4000-8000-000000000801",
+              type: "message",
+              role: "assistant",
+              content: [
+                {
+                  type: "tool_use",
+                  id: "tool-todo-statuses",
+                  name: "TodoWrite",
+                  input: {
+                    todos: [
+                      { content: "Done", status: "completed" },
+                      { content: "Skip", status: "skipped" },
+                      { content: "Cancel", status: "canceled" },
+                      { content: "Err", status: "error" },
+                    ],
+                  },
+                },
+                {
+                  type: "tool_use",
+                  id: "tool-todo-all-skipped",
+                  name: "TodoWrite",
+                  input: { todos: [{ content: "Skip", status: "skipped" }] },
+                },
+              ],
+              stop_reason: "tool_use",
+              stop_sequence: null,
+              usage: {
+                input_tokens: 1,
+                output_tokens: 1,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 0,
+              },
+            },
+            parent_tool_use_id: null,
+            uuid: "00000000-0000-4000-8000-000000000801",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        yield* Queue.offer(
+          todoHarness.sdkMessages,
+          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000802", result: "Done." }),
+        );
+        yield* Queue.take(todoHarness.terminalReceipts);
+        const todoPlans = todoHarness.events.flatMap((event) =>
+          event.type === "plan.updated" && event.plan.kind === "todo_list" ? [event.plan] : [],
+        );
+        assert.deepEqual(todoPlans[0]?.steps, [
+          { id: "todo-0", text: "Done", status: "completed" },
+          { id: "todo-3", text: "Err", status: "failed" },
+        ]);
+        assert.equal(todoPlans[0]?.status, "active");
+        assert.deepEqual(todoPlans.at(-1)?.steps, []);
+        assert.equal(todoPlans.at(-1)?.status, "active");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
   );
 
   it.effect("resolves API retries on resumed assistant activity", () =>

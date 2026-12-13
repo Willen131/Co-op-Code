@@ -286,7 +286,7 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
                 {/* oxlint-disable-next-line coop/no-untranslated-copy -- git command name */}
                 <span>git clone</span>
                 <span className="flex w-full items-center">
-                  <span className="h-px flex-1 bg-border" />
+                  <span className="h-px flex-1 bg-hairline" />
                   <ArrowRightIcon className="-ms-1 size-3.5" aria-hidden />
                 </span>
                 <span>
@@ -425,7 +425,7 @@ function AddProjectToMachineDialog({ request }: { request: AddProjectToMachineRe
                         : gt("No ignored files to copy.")}
                   </p>
                 ) : (
-                  <div className="max-h-52 overflow-y-auto rounded-md border">
+                  <div className="max-h-52 overflow-y-auto rounded-xl border border-hairline bg-subcard">
                     {files.map((file) => (
                       <IgnoredFileRow
                         key={file.path}
@@ -520,7 +520,7 @@ function IgnoredFileRow({
   const gt = useGT();
   const tooLarge = file.byteLength > COPYABLE_FILE_MAX_BYTES;
   return (
-    <label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-sm not-last:border-b has-disabled:cursor-not-allowed has-disabled:opacity-64">
+    <label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-sm not-last:border-b not-last:border-hairline has-disabled:cursor-not-allowed has-disabled:opacity-64">
       <Checkbox
         checked={checked}
         disabled={tooLarge || disabled}

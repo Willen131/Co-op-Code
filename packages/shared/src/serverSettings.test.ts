@@ -20,6 +20,7 @@ import {
   applyServerSettingsPatch,
   fallbackTextGenerationModelSelection,
   modelPreferencesMigrationPatch,
+  resolveEffectiveTextGenerationAssignment,
   resolveModelPreferences,
   isModelSelectionProviderEnabled,
   parsePersistedServerObservabilitySettings,
@@ -87,6 +88,44 @@ describe("fallbackTextGenerationModelSelection", () => {
       (instanceId) => instanceId === configured,
     );
     expect(fallback?.instanceId).toBe(configured);
+  });
+
+  it("prefers an enabled text generator with defaultModel over coding agents unless disallowed", () => {
+    const deepseekId = ProviderInstanceId.make("deepseek");
+    const textGenerators = {
+      [ProviderInstanceId.make("disabled_gen")]: {
+        kind: "openaiCompatible" as const,
+        baseUrl: "https://disabled.example/v1",
+        defaultModel: "ignored-model",
+        apiKey: "",
+        enabled: false,
+      },
+      [ProviderInstanceId.make("no_default_gen")]: {
+        kind: "openaiCompatible" as const,
+        baseUrl: "https://nodefault.example/v1",
+        apiKey: "",
+        enabled: true,
+      },
+      [deepseekId]: {
+        kind: "openaiCompatible" as const,
+        baseUrl: "https://api.deepseek.com",
+        defaultModel: "deepseek-chat",
+        apiKey: "",
+        enabled: true,
+      },
+    };
+    expect(
+      fallbackTextGenerationModelSelection({}, (instanceId) => instanceId === "claudeAgent", {
+        textGenerators,
+        allowTextGenerators: true,
+      }),
+    ).toEqual({ instanceId: deepseekId, model: "deepseek-chat" });
+    expect(
+      fallbackTextGenerationModelSelection({}, (instanceId) => instanceId === "claudeAgent", {
+        textGenerators,
+        allowTextGenerators: false,
+      }),
+    ).toEqual({ instanceId: "claudeAgent", model: "claude-haiku-5-5" });
   });
 });
 
@@ -235,13 +274,17 @@ describe("serverSettings helpers", () => {
     const secondProjectId = ProjectId.make("second-project");
     const firstUpdate = applyServerSettingsPatch(DEFAULT_SERVER_SETTINGS, {
       defaultAutoPull: true,
+      globalMemoryEnabled: false,
       projectAutoPullOverrides: { [firstProjectId]: false },
       projectAgentBrowserAccessOverrides: { [firstProjectId]: false },
+      projectMemoryEnabled: { [firstProjectId]: false },
     });
     const secondUpdate = applyServerSettingsPatch(firstUpdate, {
       projectAutoPullOverrides: { [secondProjectId]: false },
       projectAgentBrowserAccessOverrides: { [secondProjectId]: false },
+      projectMemoryEnabled: { [secondProjectId]: false },
     });
+    expect(secondUpdate.globalMemoryEnabled).toBe(false);
     expect(secondUpdate.projectAutoPullOverrides).toEqual({
       [firstProjectId]: false,
       [secondProjectId]: false,
@@ -250,17 +293,27 @@ describe("serverSettings helpers", () => {
       [firstProjectId]: false,
       [secondProjectId]: false,
     });
+    expect(secondUpdate.projectMemoryEnabled).toEqual({
+      [firstProjectId]: false,
+      [secondProjectId]: false,
+    });
 
     const reset = applyServerSettingsPatch(secondUpdate, {
+      globalMemoryEnabled: true,
       projectAutoPullOverrides: { [firstProjectId]: null },
       projectAgentBrowserAccessOverrides: { [firstProjectId]: null },
+      projectMemoryEnabled: { [firstProjectId]: null },
     });
+    expect(reset.globalMemoryEnabled).toBe(true);
     expect(reset.projectAutoPullOverrides[firstProjectId]).toBeUndefined();
     expect(reset.projectAgentBrowserAccessOverrides[firstProjectId]).toBeUndefined();
+    expect(reset.projectMemoryEnabled[firstProjectId]).toBeUndefined();
     expect(reset.projectAutoPullOverrides[secondProjectId]).toBe(false);
     expect(reset.projectAgentBrowserAccessOverrides[secondProjectId]).toBe(false);
+    expect(reset.projectMemoryEnabled[secondProjectId]).toBe(false);
     expect(secondUpdate.projectAutoPullOverrides[firstProjectId]).toBe(false);
     expect(secondUpdate.projectAgentBrowserAccessOverrides[firstProjectId]).toBe(false);
+    expect(secondUpdate.projectMemoryEnabled[firstProjectId]).toBe(false);
   });
 
   it("parses lenient persisted settings JSON and trims observability URLs", () => {
@@ -450,7 +503,8 @@ describe("serverSettings helpers", () => {
     const on = settings(true);
     expect(resolveSourceControlWriterModelSelection(on, [], null)).toBe(selection);
     expect(resolveSpeechPostProcessingModelSelection(on, [])).toBe(selection);
-    expect(resolveReviewGuideModelSelection(on, [], null)).toBe(selection);
+    // Review guides never route to a text generator even when explicitly or indirectly selected.
+    expect(resolveReviewGuideModelSelection(on, [], null)).toBe(on.textGenerationModelSelection);
     expect(
       resolveReviewGuideModelSelection(
         { ...on, sourceControlWriterModelSelection: null },
@@ -1095,5 +1149,88 @@ describe("resolveSpeechPostProcessingModelSelection", () => {
       applyServerSettingsPatch(pinned, { speechPostProcessingModelSelection: null })
         .speechPostProcessingModelSelection,
     ).toBeNull();
+  });
+});
+
+describe("resolveEffectiveTextGenerationAssignment", () => {
+  it("falls back pure text tasks to enabled textGenerator defaultModel while keeping review guides on coding agents", () => {
+    const deepseekId = ProviderInstanceId.make("deepseek");
+    const codexId = ProviderInstanceId.make("codex");
+    const settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: {
+        [codexId]: {
+          driver: ProviderDriverKind.make("codex"),
+          enabled: false,
+          config: {},
+        },
+      },
+      textGenerators: {
+        [deepseekId]: {
+          kind: "openaiCompatible" as const,
+          label: "DeepSeek",
+          baseUrl: "https://api.deepseek.com",
+          defaultModel: "deepseek-chat",
+          apiKey: "secret",
+          enabled: true,
+        },
+      },
+    };
+    const deepseekSelection = { instanceId: deepseekId, model: "deepseek-chat" };
+    const claudeFallback = {
+      instanceId: ProviderInstanceId.make("claudeAgent"),
+      model: "claude-haiku-5-5",
+    };
+
+    expect(resolveSourceControlWriterModelSelection(settings, undefined, null)).toEqual(
+      deepseekSelection,
+    );
+    expect(resolveSpeechPostProcessingModelSelection(settings, undefined)).toEqual(
+      deepseekSelection,
+    );
+    expect(resolveReviewGuideModelSelection(settings, undefined, null)).toEqual(claudeFallback);
+
+    expect(resolveEffectiveTextGenerationAssignment(settings, "default")).toMatchObject({
+      effective: deepseekSelection,
+      followsDefault: false,
+      isFallback: true,
+    });
+    expect(resolveEffectiveTextGenerationAssignment(settings, "sourceControl")).toMatchObject({
+      effective: deepseekSelection,
+      followsDefault: true,
+      isFallback: true,
+    });
+    expect(
+      resolveEffectiveTextGenerationAssignment(settings, "speechPostProcessing"),
+    ).toMatchObject({
+      effective: deepseekSelection,
+      followsDefault: true,
+      isFallback: true,
+    });
+    expect(resolveEffectiveTextGenerationAssignment(settings, "reviewGuide")).toMatchObject({
+      effective: claudeFallback,
+      followsDefault: true,
+      isFallback: true,
+    });
+
+    // When textGenerationModelSelection explicitly targets DeepSeek, review guides still isolate to Claude.
+    const explicitDeepSeek = {
+      ...settings,
+      textGenerationModelSelection: deepseekSelection,
+    };
+    expect(resolveReviewGuideModelSelection(explicitDeepSeek, undefined, null)).toEqual(
+      claudeFallback,
+    );
+    expect(resolveEffectiveTextGenerationAssignment(explicitDeepSeek, "default")).toMatchObject({
+      effective: deepseekSelection,
+      isFallback: false,
+    });
+    expect(resolveEffectiveTextGenerationAssignment(explicitDeepSeek, "reviewGuide")).toMatchObject(
+      {
+        effective: claudeFallback,
+        followsDefault: true,
+        isFallback: true,
+      },
+    );
   });
 });

@@ -18,6 +18,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import {
   bufferShellLiveStream,
+  coalesceShellApplicationEvents,
   composeShellStreamWithEnrichment,
   dedupeShellEnrichment,
   omitIdleSubagentShells,
@@ -26,6 +27,7 @@ import {
   shellStreamItemsFromResumeSnapshot,
   shouldPublishShellApplicationEvent,
   skipUnchangedThreadShells,
+  type ShellApplicationEvent,
 } from "./ShellStream.ts";
 
 const emptyShellSnapshot = {
@@ -661,4 +663,61 @@ describe("skipUnchangedThreadShells", () => {
       expect(sent).not.toContain(skippedLatestSeq);
     }),
   );
+});
+
+describe("coalesceShellApplicationEvents", () => {
+  const threadEvent = (
+    threadId: string,
+    sequence: number,
+    acknowledgesCommand?: boolean,
+  ): ShellApplicationEvent =>
+    (acknowledgesCommand === undefined
+      ? { sequence, event: { threadId: ThreadId.make(threadId) } }
+      : {
+          sequence,
+          event: { threadId: ThreadId.make(threadId) },
+          acknowledgesCommand,
+        }) as unknown as ShellApplicationEvent;
+
+  it("preserves first-appearance order when duplicate sequences tie in fallback sort", () => {
+    const coalesced = coalesceShellApplicationEvents([
+      threadEvent("t1", 1),
+      threadEvent("t2", 2),
+      threadEvent("t2", 3),
+      threadEvent("t1", 3),
+    ]);
+    expect(
+      coalesced.map((item) =>
+        "aggregateKind" in item ? item.aggregateId : `${item.event.threadId}:${item.sequence}`,
+      ),
+    ).toEqual(["t1:3", "t2:3"]);
+
+    const reversed = coalesceShellApplicationEvents([
+      threadEvent("t2", 1),
+      threadEvent("t1", 2),
+      threadEvent("t1", 3),
+      threadEvent("t2", 3),
+    ]);
+    expect(
+      reversed.map((item) =>
+        "aggregateKind" in item ? item.aggregateId : `${item.event.threadId}:${item.sequence}`,
+      ),
+    ).toEqual(["t2:3", "t1:3"]);
+  });
+
+  it("retains acknowledgesCommand:true when folded into a later false event and ignores false-only events", () => {
+    const coalesced = coalesceShellApplicationEvents([
+      threadEvent("t1", 1, true),
+      threadEvent("t1", 2, false),
+      threadEvent("t2", 3, false),
+      threadEvent("t2", 4),
+      threadEvent("t3", 5, false),
+      threadEvent("t3", 6, true),
+    ]);
+    expect(coalesced).toEqual([
+      { sequence: 2, event: { threadId: ThreadId.make("t1") }, acknowledgesCommand: true },
+      { sequence: 4, event: { threadId: ThreadId.make("t2") } },
+      { sequence: 6, event: { threadId: ThreadId.make("t3") }, acknowledgesCommand: true },
+    ]);
+  });
 });

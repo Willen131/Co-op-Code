@@ -39,6 +39,7 @@ import {
   ProviderDriverKind,
   type ProviderInstanceId,
   type ProviderThreadId,
+  type RuntimeMode,
   type ServerProvider,
   type ScopedProjectRef,
   type ScopedThreadRef,
@@ -342,6 +343,21 @@ export function resolveDraftHeroState(input: {
     !input.hasTimelineEntries &&
     !input.isWorking &&
     !input.draftHeroDockRequested
+  );
+}
+
+export function shouldOfferEnableAutoMode(input: {
+  canOperateThread: boolean;
+  runtimeMode: RuntimeMode;
+  supportedRuntimeModes: ReadonlyArray<RuntimeMode> | undefined;
+  autoModeDenied: boolean;
+}): boolean {
+  return (
+    input.canOperateThread &&
+    input.runtimeMode !== "auto" &&
+    input.runtimeMode !== "full-access" &&
+    Boolean(input.supportedRuntimeModes?.includes("auto")) &&
+    !input.autoModeDenied
   );
 }
 

@@ -21,6 +21,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import { createModelCapabilities } from "@coop-code/shared/model";
 import { envTrampoline, supportsEnvChdir } from "@coop-code/shared/envTrampoline";
 import * as HostProcess from "@coop-code/shared/HostProcess";
+import { fromLenientJson } from "@coop-code/shared/schemaJson";
 import * as SpawnWorker from "../process/SpawnWorker.ts";
 import { resolveSpawnCommand } from "@coop-code/shared/shell";
 import {
@@ -50,6 +51,7 @@ import {
   claudeSignedOutMessage,
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
+  resolveClaudeHomePath,
 } from "./Drivers/ClaudeHome.ts";
 import {
   customClaudeApiEndpointHost,
@@ -64,6 +66,7 @@ import {
   type ClaudeEffortCapSource,
   type ClaudeEffortLevel,
   type ClaudeModelCatalog,
+  claudeEnvMappedModels,
   claudeReportedModels,
   formatClaudeVersionUpgradeMessage,
   resolveClaudeModelsForVersion,
@@ -74,6 +77,71 @@ import {
 const DEFAULT_CLAUDE_MODEL_CAPABILITIES: ModelCapabilities = createModelCapabilities({
   optionDescriptors: [],
 });
+
+const CLAUDE_MODEL_ENV_KEYS = [
+  "ANTHROPIC_MODEL",
+  "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+  "ANTHROPIC_DEFAULT_FABLE_MODEL",
+] as const;
+
+const decodeClaudeSettingsRawEnv = Schema.decodeUnknownEffect(
+  fromLenientJson(
+    Schema.Struct({
+      env: Schema.optional(Schema.Record(Schema.String, Schema.Unknown)),
+    }),
+  ),
+);
+
+const readClaudeConfiguredModelEnvValues = Effect.fn("readClaudeConfiguredModelEnvValues")(
+  function* (
+    claudeSettings: Pick<ClaudeSettings, "homePath">,
+    cwd: string | undefined,
+    environment: NodeJS.ProcessEnv,
+  ): Effect.fn.Return<ReadonlyArray<string>, never, FileSystem.FileSystem | Path.Path> {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const homePath = yield* resolveClaudeHomePath(claudeSettings, environment);
+    const merged: Partial<Record<(typeof CLAUDE_MODEL_ENV_KEYS)[number], string>> = {};
+    for (const key of CLAUDE_MODEL_ENV_KEYS) {
+      const value = environment[key];
+      if (typeof value === "string") {
+        merged[key] = value.trim();
+      }
+    }
+    const trimmedCwd = cwd?.trim();
+    const settingsPaths = [
+      path.join(homePath, "settings.json"),
+      ...(trimmedCwd
+        ? [
+            path.join(trimmedCwd, ".claude", "settings.json"),
+            path.join(trimmedCwd, ".claude", "settings.local.json"),
+          ]
+        : []),
+    ];
+    for (const settingsPath of settingsPaths) {
+      const contents = yield* fileSystem
+        .readFileString(settingsPath)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (contents === undefined) continue;
+      const parsed = yield* decodeClaudeSettingsRawEnv(contents).pipe(
+        Effect.orElseSucceed(() => undefined),
+      );
+      if (!parsed?.env) continue;
+      for (const key of CLAUDE_MODEL_ENV_KEYS) {
+        const value = parsed.env[key];
+        if (typeof value === "string") {
+          merged[key] = value.trim();
+        }
+      }
+    }
+    return CLAUDE_MODEL_ENV_KEYS.flatMap((key) => {
+      const value = merged[key];
+      return value ? [value] : [];
+    });
+  },
+);
 
 function claudeProviderModels(
   builtInModels: ReadonlyArray<ServerProviderModel>,
@@ -751,12 +819,29 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
   const probeFailure =
     probeResult && Result.isFailure(probeResult) ? probeResult.failure : undefined;
+  const reportedModels = claudeReportedModels(
+    modelCatalog,
+    claudeSettings.customModels,
+    capabilities?.models,
+  );
+  const configuredEnvModels = yield* readClaudeConfiguredModelEnvValues(
+    claudeSettings,
+    cwd,
+    resolvedEnvironment,
+  );
+  const envMappedModels = claudeEnvMappedModels(
+    modelCatalog,
+    claudeSettings.customModels,
+    reportedModels,
+    configuredEnvModels,
+  );
   const models = capClaudeCatalogEffort(
     modelCatalog,
     claudeProviderModels(
       [
         ...resolveClaudeModelsForVersion(modelCatalog, parsedVersion),
-        ...claudeReportedModels(modelCatalog, claudeSettings.customModels, capabilities?.models),
+        ...reportedModels,
+        ...envMappedModels,
       ],
       claudeSettings.customModels,
     ),

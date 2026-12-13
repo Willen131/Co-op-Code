@@ -224,16 +224,18 @@ export function DesktopWebLinkCoordinator() {
       activeThread && activeThreadRef
         ? readProject(scopeProjectRef(activeThreadRef.environmentId, activeThread.projectId))
         : null;
-    const commitThreadRef =
+    const targetThreadRef =
       activeThread &&
-      sourceControlClients.parseCommitUrl(url, activeProject?.repositoryIdentity?.provider) !== null
+      (sourceControlClients.parseChangeRequestUrl(url) !== null ||
+        sourceControlClients.parseCommitUrl(url, activeProject?.repositoryIdentity?.provider) !==
+          null)
         ? activeThreadRef
         : undefined;
     // A commit the thread's workspace lacks continues here, after its lookup.
     const openUnavailableCommit = () => {
       queueRef.current = queueRef.current.then(() => openInBrowser(url)).catch(() => undefined);
     };
-    if (openChangeRequest(externalClick, url, commitThreadRef, undefined, openUnavailableCommit))
+    if (openChangeRequest(externalClick, url, targetThreadRef, undefined, openUnavailableCommit))
       return;
     await openInBrowser(url);
   });

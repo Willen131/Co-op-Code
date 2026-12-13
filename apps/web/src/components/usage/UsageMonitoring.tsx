@@ -67,7 +67,7 @@ function UsageSnapshotRow({ snapshot }: { snapshot: UsageSnapshot }) {
       )
     : null;
   return (
-    <div className="min-w-0 space-y-3 rounded-xl border border-border/70 bg-muted/20 p-3 wrap-anywhere">
+    <div className="min-w-0 space-y-3 rounded-xl border border-hairline bg-subcard p-4 wrap-anywhere">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-medium">{m(USAGE_PROVIDER_NAMES[snapshot.provider])}</span>
         <span className="text-xs text-muted-foreground">{snapshot.source}</span>
@@ -96,7 +96,7 @@ function UsageSnapshotRow({ snapshot }: { snapshot: UsageSnapshot }) {
         );
       })}
       {snapshot.accounts.map(({ id, label, checkedAt, windows, status }) => (
-        <div key={id} className="space-y-2 border-t border-border/60 pt-2">
+        <div key={id} className="space-y-2 border-t border-hairline pt-3">
           {snapshot.accounts.length > 1 && <p className="text-sm">{label}</p>}
           {status === "ok" ? (
             windows.map((window) => (
@@ -184,7 +184,7 @@ function UsageMonitorSection({
           {links.map(([id, dashboard]) => (
             <div
               key={id}
-              className="min-w-0 space-y-3 rounded-xl border border-border/70 bg-muted/20 p-3 wrap-anywhere"
+              className="min-w-0 space-y-3 rounded-xl border border-hairline bg-subcard p-4 wrap-anywhere"
             >
               <p className="font-medium">{dashboard.label}</p>
               <p className="text-xs text-muted-foreground">
@@ -227,7 +227,7 @@ export function UsageMonitoring({
 
   if (snapshots._tag !== "Success") {
     return snapshots._tag === "Failure" ? (
-      <p className="mt-6 rounded-xl border border-error/30 bg-error-surface p-3 text-sm text-error-foreground">
+      <p className="mt-6 animate-banner-in rounded-xl border border-error/30 bg-error-surface p-3 text-sm text-error-foreground">
         {gt("Usage monitoring is unavailable on this environment.")}
       </p>
     ) : (
@@ -252,7 +252,7 @@ export function UsageMonitoring({
       ))}
       {canManage && (
         <Link
-          className="text-sm text-primary hover:underline"
+          className="text-sm font-medium text-emerald-accent underline-offset-4 hover:underline"
           to="/settings/usage-monitor"
           search={{ machine: environmentId }}
         >

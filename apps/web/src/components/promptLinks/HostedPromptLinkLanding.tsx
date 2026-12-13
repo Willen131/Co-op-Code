@@ -178,7 +178,7 @@ function HostedPromptLinkLanding({
         </Alert>
       ) : null}
       {prompt !== null ? (
-        <pre className="mt-5 max-h-72 overflow-auto rounded-lg border border-border bg-background p-3 text-sm whitespace-pre-wrap">
+        <pre className="mt-5 max-h-72 overflow-auto rounded-xl border border-hairline bg-subcard p-4 font-mono text-sm whitespace-pre-wrap text-text-primary">
           {prompt.text}
         </pre>
       ) : null}
@@ -186,7 +186,11 @@ function HostedPromptLinkLanding({
         <p className="mt-3 text-xs text-muted-foreground">{details.join(" · ")}</p>
       ) : null}
       <div className="mt-6 flex flex-wrap gap-2">
-        <Button render={<a href={deepLink} />} onClick={() => onChoose("app", remember)}>
+        <Button
+          variant="cta"
+          render={<a href={deepLink} />}
+          onClick={() => onChoose("app", remember)}
+        >
           {onPhone ? gt("Open in app") : gt("Open in desktop app")}
         </Button>
         {canContinue ? (

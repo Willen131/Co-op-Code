@@ -239,7 +239,7 @@ describe("AddProviderInstanceDialog environment routing", () => {
     expect(settingsHooks.mutate).toHaveBeenCalledWith({
       operation: "create",
       instanceId: "acpRegistry_kilo_code",
-      instance: expect.objectContaining({ accentColor: "#2563eb" }),
+      instance: expect.objectContaining({ accentColor: "#16a34a" }),
     });
   });
 

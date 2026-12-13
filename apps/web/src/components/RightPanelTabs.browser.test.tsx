@@ -287,4 +287,52 @@ describe("device tab rename", () => {
     await userEvent.keyboard("{Enter}");
     expect(onRenameDevice).toHaveBeenCalledExactlyOnceWith(DEVICE_SURFACE.id, "日本語");
   });
+
+  it("sizes tabs like a browser strip: generous when sparse, shrinking proportionally as tabs fill the bar", async () => {
+    const container = document.createElement("div");
+    container.style.cssText = "width: 600px; height: 200px; display: flex";
+    const baseProps = panel(BROWSER_SURFACE).props as RightPanelTabsProps;
+    const fourSurfaces: RightPanelSurface[] = [
+      BROWSER_SURFACE,
+      DIFF_SURFACE,
+      { id: "files", kind: "files" },
+      {
+        id: "terminal:0",
+        kind: "terminal",
+        resourceId: "0",
+        terminalIds: ["0"],
+        activeTerminalId: "0",
+      },
+    ];
+
+    await using screen = await render(
+      <RightPanelTabs {...baseProps} mode="embedded" surfaces={[BROWSER_SURFACE]}>
+        {null}
+      </RightPanelTabs>,
+      { container },
+    );
+
+    const singleTab = screen.container.querySelector<HTMLElement>("[data-active-tab]")!;
+    const singleWidth = singleTab.getBoundingClientRect().width;
+    expect(singleWidth).toBeGreaterThanOrEqual(190);
+    expect(singleWidth).toBeLessThanOrEqual(212);
+
+    await screen.rerender(
+      <RightPanelTabs {...baseProps} mode="embedded" surfaces={fourSurfaces}>
+        {null}
+      </RightPanelTabs>,
+    );
+
+    const viewport = screen.container.querySelector<HTMLElement>(
+      '[data-right-panel-tab-list] [data-slot="scroll-area-viewport"]',
+    )!;
+    const tabs = [...screen.container.querySelectorAll<HTMLElement>("[data-active-tab]")];
+    expect(tabs).toHaveLength(4);
+    expect(viewport.scrollWidth - viewport.clientWidth).toBeLessThanOrEqual(1);
+    for (const tab of tabs) {
+      const width = tab.getBoundingClientRect().width;
+      expect(width).toBeLessThan(singleWidth);
+      expect(width).toBeGreaterThanOrEqual(110);
+    }
+  });
 });

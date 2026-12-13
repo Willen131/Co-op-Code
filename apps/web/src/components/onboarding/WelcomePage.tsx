@@ -95,6 +95,7 @@ import { readCodexSetupMode } from "../settings/CodexSetupSection.logic";
 import { TerminalViewport } from "../ThreadTerminalDrawer";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ACPRegistryIcon } from "../Icons";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Checkbox } from "../ui/checkbox";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
@@ -285,10 +286,10 @@ export function WelcomePage({
               <CoopCodeAppIcon className="size-12 rounded-xl" />
               <ModeSwitch />
             </div>
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+            <h1 className="text-2xl font-semibold tracking-tight text-balance text-text-primary">
               {importOnly ? gt("Import sessions") : <T>Welcome to Co-op Code</T>}
             </h1>
-            <p className="mt-1.5 text-sm text-muted-foreground">
+            <p className="mt-1.5 text-sm text-text-secondary">
               <T>
                 Setting up{" "}
                 <span className="text-foreground">
@@ -297,7 +298,7 @@ export function WelcomePage({
                 .
               </T>
             </p>
-            <div className="mt-10 border-t border-border/60">
+            <div className="mt-10 border-t border-hairline">
               {!importOnly && (
                 <AgentsSection
                   environmentId={environmentId}
@@ -368,7 +369,11 @@ export function WelcomePage({
                     <T>Set up one agent to start.</T>
                   </span>
                 )}
-                <Button disabled={(!agentReady && !importOnly) || isImporting} onClick={start}>
+                <Button
+                  variant="cta"
+                  disabled={(!agentReady && !importOnly) || isImporting}
+                  onClick={start}
+                >
                   {isImporting
                     ? selected.length > 0
                       ? gt("Importing…")
@@ -404,7 +409,7 @@ function WelcomeSection({
   readonly children: ReactNode;
 }) {
   return (
-    <section className="grid gap-x-10 border-b border-border/60 py-4 sm:grid-cols-[6rem_minmax(0,1fr)]">
+    <section className="grid gap-x-10 border-b border-hairline py-4 sm:grid-cols-[6rem_minmax(0,1fr)]">
       <h2 className="text-xs leading-11 text-muted-foreground">{title}</h2>
       <div className="min-w-0">{children}</div>
     </section>
@@ -690,7 +695,7 @@ function AgentsSection({
         </p>
       ))}
       <Collapsible open={showMore} onOpenChange={setMoreOpen}>
-        <CollapsibleTrigger className="group flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left outline-none hover:bg-muted/40 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
+        <CollapsibleTrigger className="group flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left outline-none hover:bg-track focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset">
           <RowIcon>
             <PlusIcon className="size-4" />
           </RowIcon>
@@ -718,7 +723,7 @@ function AgentsSection({
             ))}
           </div>
           {acpAllowed ? (
-            <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 hover:bg-muted/40 focus-within:bg-muted/40">
+            <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 hover:bg-track focus-within:bg-track">
               <RowIcon>
                 <ACPRegistryIcon className="size-4" />
               </RowIcon>
@@ -883,7 +888,7 @@ function ProjectsSection({
     !(selected.length === defaultKeys.length && defaultKeys.every((key) => selectedKeys.has(key)));
   return (
     <WelcomeSection title={gt("Projects")}>
-      <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 py-1 hover:bg-muted/40 focus-within:bg-muted/40">
+      <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 py-1 hover:bg-track focus-within:bg-track">
         <label className="flex min-w-0 flex-1 items-center gap-3">
           <RowIcon>
             <Checkbox
@@ -977,7 +982,7 @@ function ProjectsSection({
       {scan.error !== null ? (
         <div
           role="alert"
-          className="flex items-center justify-between gap-3 pl-8 text-sm text-muted-foreground"
+          className="flex animate-banner-in items-center justify-between gap-3 pl-8 text-sm text-muted-foreground"
         >
           <span>{gt("Could not check projects again. {error}", { error: scan.error })}</span>
           {retry}
@@ -1114,7 +1119,7 @@ function AgentRow({
             getProviderSummary(provider, messages).headline)
           : (brokenMessage ?? getProviderSummary(provider, messages).headline);
   return (
-    <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 py-1 has-[button]:hover:bg-muted/40 focus-within:bg-muted/40">
+    <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 py-1 has-[button]:hover:bg-track focus-within:bg-track">
       <RowIcon>
         <ProviderInstanceIcon
           driverKind={provider.driver}
@@ -1134,10 +1139,10 @@ function AgentRow({
       </div>
       <div className="shrink-0">
         {state === "ready" ? (
-          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-success-foreground">
-            <CheckIcon className="size-3.5" />
+          <Badge variant="emerald">
+            <CheckIcon />
             <T context="agent status">Ready</T>
-          </span>
+          </Badge>
         ) : state === "checking" ? (
           <span className="text-xs text-muted-foreground">
             <T>Checking…</T>
@@ -1270,16 +1275,16 @@ function AgentInstallTerminal({
   return (
     <div
       data-thread-terminal-drawer
-      className="mt-4 overflow-hidden rounded-lg border border-border/70 bg-background text-foreground"
+      className="mt-4 overflow-hidden rounded-xl border border-hairline bg-subcard text-foreground"
     >
-      <div className="flex items-center justify-between border-b border-border/60 bg-background/60 px-3 py-1.5">
-        <span className="text-2xs font-medium text-muted-foreground">
+      <div className="flex items-center justify-between border-b border-hairline bg-tray px-3 py-1.5">
+        <span className="text-xs font-medium text-muted-foreground">
           {!canOperateTerminal ? (
             gt("This connection cannot control terminals.")
           ) : setupState === "writeFailed" ? (
             <T>
               Run{" "}
-              <code className="rounded bg-muted px-1 font-mono">
+              <code className="rounded bg-track px-1 font-mono">
                 <Var>{command}</Var>
               </code>{" "}
               in this terminal.
@@ -1650,7 +1655,7 @@ function ImportCandidateList({
       ))}
       {other.length > 0 ? (
         <Collapsible>
-          <div className="flex min-h-11 items-center gap-2.5 rounded-lg px-3 py-1.5 hover:bg-muted/40 focus-within:bg-muted/40">
+          <div className="flex min-h-11 items-center gap-2.5 rounded-lg px-3 py-1.5 hover:bg-track focus-within:bg-track">
             <Checkbox
               checked={otherSelected === other.length}
               indeterminate={otherSelected > 0 && otherSelected < other.length}
@@ -1717,7 +1722,7 @@ function ImportRepositoryGroup({
   }
   return (
     <Collapsible defaultOpen>
-      <div className="flex min-h-11 items-center gap-2.5 rounded-lg px-3 py-1.5 hover:bg-muted/40 focus-within:bg-muted/40">
+      <div className="flex min-h-11 items-center gap-2.5 rounded-lg px-3 py-1.5 hover:bg-track focus-within:bg-track">
         <Checkbox
           checked={selectedCount === keys.length}
           indeterminate={selectedCount > 0 && selectedCount < keys.length}
@@ -1783,7 +1788,7 @@ function ImportCandidateRow({
   return (
     <label
       className={cn(
-        "flex min-h-11 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-1.5 hover:bg-muted/40 focus-within:bg-muted/40 has-disabled:cursor-default",
+        "flex min-h-11 cursor-pointer items-center gap-2.5 rounded-lg px-3 py-1.5 hover:bg-track focus-within:bg-track has-disabled:cursor-default",
         nested && "ps-9",
       )}
     >
@@ -1869,7 +1874,7 @@ function CliPathSetup() {
   const setup = state?.pathSetup;
   if (!setup) return null;
   return (
-    <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 py-1 has-[button]:hover:bg-muted/40 focus-within:bg-muted/40">
+    <div className="flex min-h-11 items-center gap-3 rounded-lg px-3 py-1 has-[button]:hover:bg-track focus-within:bg-track">
       <RowIcon>
         <TerminalIcon className="size-4" />
       </RowIcon>

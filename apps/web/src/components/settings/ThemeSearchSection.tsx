@@ -414,11 +414,11 @@ export function ThemeSearchSection({
 
       {results ? (
         results.length === 0 ? (
-          <div className="flex min-h-40 flex-col items-center justify-center rounded-2xl border border-dashed text-center">
-            <p className="text-sm font-medium">
+          <div className="flex min-h-40 flex-col items-center justify-center gap-1 rounded-xl bg-tray text-center">
+            <p className="text-sm font-semibold text-text-primary">
               <T>No supported open-source themes found</T>
             </p>
-            <p className="mt-1 text-muted-foreground text-xs">
+            <p className="text-xs text-text-secondary">
               <T>Try a broader search.</T>
             </p>
           </div>
@@ -432,7 +432,7 @@ export function ThemeSearchSection({
               const action = isInstalled ? gt("Update") : gt("Install");
               return (
                 <article
-                  className="group flex min-w-0 flex-col gap-3 rounded-xl border border-border/70 bg-card/60 p-3 transition-colors hover:bg-accent/20"
+                  className="group flex min-w-0 flex-col gap-3 rounded-xl border border-hairline bg-card/60 p-3 transition-colors hover:bg-accent/20"
                   key={extension.id}
                 >
                   <div className="flex min-w-0 gap-3">

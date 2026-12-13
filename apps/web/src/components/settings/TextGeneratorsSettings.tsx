@@ -1,13 +1,14 @@
 import {
   type EnvironmentId,
   isSecretReference,
+  type ModelSelection,
   type ProviderInstanceId,
   type SecretReference,
   type ServerProvider,
   TextGeneratorConfig,
   type TextGeneratorModel,
 } from "@coop-code/contracts";
-import { pickModelSelection } from "@coop-code/shared/model";
+import { createModelSelection, pickModelSelection } from "@coop-code/shared/model";
 import { AsyncResult } from "effect/reactivity";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -30,9 +31,11 @@ import {
   textGeneratorDisplayName,
   textGeneratorPreset,
 } from "../../textGenerators";
-import { getTextGenerationModelOptionsByInstance } from "../../modelSelection";
+import { getTextGenerationModelOptionsByInstance, selectsPlanAgent } from "../../modelSelection";
+import { providerInstanceEntriesFor } from "../../providerInstances";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
 import { ProviderModelPicker } from "../chat/ProviderModelPicker";
+import { TraitsPicker } from "../chat/TraitsPicker";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -42,6 +45,7 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
 } from "../ui/alert-dialog";
+import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "../ui/collapsible";
 import { RefreshIcon } from "../ui/refresh-icon";
@@ -65,6 +69,13 @@ import { WizardFooter, WizardHeader, WizardPanel, WizardPopup } from "../ui/wiza
 import { SecretSourceInput, useSecretSources } from "./SecretSourceInput";
 import { useSearchableSetting } from "./settingsSearch";
 import { SETTINGS_PICKER_TRIGGER_CLASSNAME, SettingsRow, SettingsSection } from "./settingsLayout";
+import {
+  filterReviewGuideProviders,
+  findQuickDefaultTextGeneratorCandidate,
+  pickAutoDefaultModel,
+  type ResolvedTextGenerationAssignmentView,
+  resolveTextGenerationAssignments,
+} from "./textGeneratorsSettings.logic";
 
 const decodeTextGenerator = Schema.decodeUnknownOption(TextGeneratorConfig);
 
@@ -95,6 +106,9 @@ export function TextGeneratorsSettings({
     [ProviderInstanceId, TextGeneratorConfig]
   >;
   const removingConfig = removing === null ? undefined : settings.textGenerators[removing];
+  const quickDefaultCandidate = readOnly
+    ? null
+    : findQuickDefaultTextGeneratorCandidate(settings, providers);
 
   return (
     <>
@@ -137,6 +151,7 @@ export function TextGeneratorsSettings({
                 <span className="block truncate ps-7.5">
                   {config.enabled ? "" : gt("Off · ")}
                   {config.baseUrl.replace(/^https?:\/\//, "")}
+                  {config.defaultModel ? ` · ${config.defaultModel}` : ""}
                 </span>
               }
               control={
@@ -182,7 +197,39 @@ export function TextGeneratorsSettings({
             />
           );
         })}
+        {quickDefaultCandidate !== null ? (
+          <SettingsRow
+            title={gt("Use {name} as your default text generation model", {
+              name: textGeneratorDisplayName(quickDefaultCandidate.config, messages),
+            })}
+            description={gt(
+              "Switch thread titles and general short text generation to {model} with one click.",
+              { model: quickDefaultCandidate.model },
+            )}
+            control={
+              <Button
+                size="xs"
+                variant="default"
+                onClick={() =>
+                  updateSettings({
+                    textGenerationModelSelection: createModelSelection(
+                      quickDefaultCandidate.id,
+                      quickDefaultCandidate.model,
+                    ),
+                  })
+                }
+              >
+                <T>Set as default text generation model</T>
+              </Button>
+            }
+          />
+        ) : null}
       </SettingsSection>
+      <TextGenerationAssignmentsSection
+        environmentId={environmentId}
+        providers={providers}
+        readOnly={readOnly}
+      />
       {editing !== null ? (
         <TextGeneratorWizard
           environmentId={environmentId}
@@ -280,6 +327,11 @@ function TextGeneratorWizard({
   const [preset, setPreset] = useState(TEXT_GENERATOR_PRESETS[0]!);
   const [baseUrl, setBaseUrl] = useState(existing?.baseUrl ?? preset.baseUrl);
   const [label, setLabel] = useState(existing?.label ?? "");
+  const [defaultModel, setDefaultModel] = useState(existing?.defaultModel ?? "");
+  const [fetchedModels, setFetchedModels] = useState<ReadonlyArray<TextGeneratorModel> | null>(
+    null,
+  );
+  const [fetchingModels, setFetchingModels] = useState(false);
   const secretSources = useSecretSources(environmentId);
   const [keyDraft, setKeyDraft] = useState<string | SecretReference>(
     isSecretReference(existing?.apiKey) ? existing.apiKey : "",
@@ -297,10 +349,12 @@ function TextGeneratorWizard({
   const storedKey = typeof existing?.apiKey === "string" ? existing.apiKey : "";
   const apiKey = typeof keyDraft === "string" ? keyDraft.trim() || storedKey : keyDraft;
   const kind = existing?.kind ?? preset.kind;
+  const trimmedDefaultModel = defaultModel.trim();
   const config = decodeTextGenerator({
     kind,
     ...(label.trim() ? { label: label.trim() } : {}),
     baseUrl: baseUrl.trim(),
+    ...(trimmedDefaultModel ? { defaultModel: trimmedDefaultModel } : {}),
     apiKey,
     enabled: existing?.enabled ?? true,
   });
@@ -312,8 +366,23 @@ function TextGeneratorWizard({
     ? textGeneratorDisplayName(config.value, messages)
     : messages(preset.label);
 
+  const fetchModels = async () => {
+    if (!canConnect || fetchingModels || checking) return;
+    const id = savedId ?? newId(preset);
+    setFetchingModels(true);
+    setCheckError(null);
+    const result = await checkTextGeneratorConfig(environmentId, id, config.value);
+    setFetchingModels(false);
+    if ("error" in result) {
+      setCheckError(result.error);
+      return;
+    }
+    setFetchedModels(result.models);
+    setDefaultModel((current) => pickAutoDefaultModel(current, result.models));
+  };
+
   const connect = async () => {
-    if (!canConnect || checking) return;
+    if (!canConnect || checking || fetchingModels) return;
     const id = savedId ?? newId(preset);
     setChecking(true);
     setCheckError(null);
@@ -324,7 +393,13 @@ function TextGeneratorWizard({
       setCheckError(result.error);
       return;
     }
-    onSave(id, config.value);
+    const nextDefaultModel = pickAutoDefaultModel(defaultModel, result.models);
+    setFetchedModels(result.models);
+    setDefaultModel(nextDefaultModel);
+    onSave(
+      id,
+      nextDefaultModel ? { ...config.value, defaultModel: nextDefaultModel } : config.value,
+    );
     setSavedId(id);
     setModelCount(result.models.length);
   };
@@ -371,6 +446,8 @@ function TextGeneratorWizard({
                         setPreset(candidate);
                         setBaseUrl(candidate.baseUrl);
                         setKeyDraft("");
+                        setDefaultModel("");
+                        setFetchedModels(null);
                         setCheckError(null);
                       }}
                     >
@@ -441,6 +518,44 @@ function TextGeneratorWizard({
                     value={label}
                     onChange={(event) => setLabel(event.target.value)}
                   />
+                </div>
+                <div className="grid gap-1.5">
+                  <Label htmlFor="text-generator-default-model">
+                    <T>Default model (optional)</T>
+                  </Label>
+                  <div className="flex items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <Input
+                        id="text-generator-default-model"
+                        placeholder={fetchedModels?.[0]?.id ?? gt("e.g. deepseek-chat")}
+                        value={defaultModel}
+                        onChange={(event) => setDefaultModel(event.target.value)}
+                        spellCheck={false}
+                      />
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={!canConnect || fetchingModels || checking}
+                      onClick={() => void fetchModels()}
+                    >
+                      {fetchingModels ? <Spinner /> : null}
+                      <T>Fetch models</T>
+                    </Button>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    <T>
+                      Used automatically as a fallback when no coding agent is bound for short text
+                      generation.
+                    </T>
+                  </p>
+                  {fetchedModels !== null && fetchedModels.length > 0 ? (
+                    <TextGeneratorModelList
+                      models={fetchedModels}
+                      selected={trimmedDefaultModel || null}
+                      onSelect={(modelId) => setDefaultModel(modelId)}
+                    />
+                  ) : null}
                 </div>
                 {checkError ? (
                   <p role="alert" className="text-sm text-destructive">
@@ -652,7 +767,7 @@ function TextGeneratorModelList({
           onChange={(event) => setQuery(event.target.value)}
         />
       ) : null}
-      <div className="max-h-80 overflow-y-auto rounded-lg border divide-y divide-border/60">
+      <div className="max-h-80 overflow-y-auto rounded-lg border divide-y divide-hairline">
         {shown.length === 0 ? (
           <p className="px-3 py-2 text-sm text-muted-foreground">
             <T>No models match.</T>
@@ -778,5 +893,371 @@ function TextGeneratorModelsDialog({
         </DialogFooter>
       </DialogPopup>
     </Dialog>
+  );
+}
+
+function AssignmentStatusLine({
+  assignment,
+}: {
+  readonly assignment: ResolvedTextGenerationAssignmentView;
+}) {
+  if (assignment.isFallback) {
+    return (
+      <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+        <Badge variant="warning" size="sm">
+          {assignment.effectiveTarget ? (
+            <T>
+              Falls back to: <Var>{assignment.effectiveTarget.providerLabel}</Var> /{" "}
+              <Var>{assignment.effectiveTarget.modelLabel}</Var>
+            </T>
+          ) : (
+            <T>No usable model available</T>
+          )}
+        </Badge>
+      </div>
+    );
+  }
+  if (!assignment.effectiveTarget) return null;
+  return (
+    <span className="mt-1 block text-xs text-muted-foreground">
+      {assignment.followsDefault ? (
+        <T>
+          Follows default · Active: <Var>{assignment.effectiveTarget.providerLabel}</Var> /{" "}
+          <Var>{assignment.effectiveTarget.modelLabel}</Var>
+        </T>
+      ) : (
+        <T>
+          Active: <Var>{assignment.effectiveTarget.providerLabel}</Var> /{" "}
+          <Var>{assignment.effectiveTarget.modelLabel}</Var>
+        </T>
+      )}
+    </span>
+  );
+}
+
+function AssignmentModelControls({
+  environmentId,
+  selection,
+  isTextGenerator,
+  instanceEntries,
+  modelOptionsByInstance,
+  triggerAriaLabel,
+  onSelectionChange,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly selection: ModelSelection;
+  readonly isTextGenerator: boolean;
+  readonly instanceEntries: ReturnType<typeof providerInstanceEntriesFor>;
+  readonly modelOptionsByInstance: ReturnType<typeof getTextGenerationModelOptionsByInstance>;
+  readonly triggerAriaLabel: string;
+  readonly onSelectionChange: (selection: ModelSelection) => void;
+}) {
+  const activeEntry = instanceEntries.find((entry) => entry.instanceId === selection.instanceId);
+  return (
+    <>
+      <ProviderModelPicker
+        environmentId={environmentId}
+        activeInstanceId={selection.instanceId}
+        model={selection.model}
+        lockedProvider={null}
+        instanceEntries={instanceEntries}
+        modelOptionsByInstance={modelOptionsByInstance}
+        triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+        triggerAriaLabel={triggerAriaLabel}
+        onInstanceModelChange={(instanceId, model) =>
+          onSelectionChange(pickModelSelection(selection, instanceId, model))
+        }
+      />
+      {!isTextGenerator && activeEntry ? (
+        <TraitsPicker
+          provider={activeEntry.driverKind}
+          models={activeEntry.models}
+          model={selection.model}
+          modelOptions={selection.options ?? []}
+          allowPromptInjectedEffort={false}
+          includePlanAgent={selectsPlanAgent(selection.options)}
+          triggerClassName={SETTINGS_PICKER_TRIGGER_CLASSNAME}
+          onModelOptionsChange={(options) =>
+            onSelectionChange(createModelSelection(selection.instanceId, selection.model, options))
+          }
+        />
+      ) : null}
+    </>
+  );
+}
+
+function OptionalAssignmentRow({
+  environmentId,
+  settingKey,
+  title,
+  description,
+  assignment,
+  dedicated,
+  selection,
+  isTextGenerator,
+  canEnable,
+  readOnly,
+  instanceEntries,
+  modelOptionsByInstance,
+  triggerAriaLabel,
+  switchAriaLabel,
+  onToggle,
+  onSelectionChange,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly settingKey:
+    | "sourceControlWriterModelSelection"
+    | "reviewGuideModelSelection"
+    | "speechPostProcessingModelSelection";
+  readonly title: string;
+  readonly description: string;
+  readonly assignment: ResolvedTextGenerationAssignmentView;
+  readonly dedicated: boolean;
+  readonly selection: ModelSelection | null;
+  readonly isTextGenerator: boolean;
+  readonly canEnable: boolean;
+  readonly readOnly: boolean;
+  readonly instanceEntries: ReturnType<typeof providerInstanceEntriesFor>;
+  readonly modelOptionsByInstance: ReturnType<typeof getTextGenerationModelOptionsByInstance>;
+  readonly triggerAriaLabel: string;
+  readonly switchAriaLabel: string;
+  readonly onToggle: (checked: boolean) => void;
+  readonly onSelectionChange: (selection: ModelSelection) => void;
+}) {
+  return (
+    <SettingsRow
+      serverScoped
+      settingKeys={[settingKey]}
+      title={title}
+      description={
+        <>
+          <span>{description}</span>
+          <AssignmentStatusLine assignment={assignment} />
+        </>
+      }
+      control={
+        readOnly ? null : (
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {dedicated && selection ? (
+              <AssignmentModelControls
+                environmentId={environmentId}
+                selection={selection}
+                isTextGenerator={isTextGenerator}
+                instanceEntries={instanceEntries}
+                modelOptionsByInstance={modelOptionsByInstance}
+                triggerAriaLabel={triggerAriaLabel}
+                onSelectionChange={onSelectionChange}
+              />
+            ) : null}
+            <Switch
+              checked={dedicated}
+              disabled={!dedicated && !canEnable}
+              onCheckedChange={onToggle}
+              aria-label={switchAriaLabel}
+            />
+          </div>
+        )
+      }
+    />
+  );
+}
+
+function TextGenerationAssignmentsSection({
+  environmentId,
+  providers,
+  readOnly,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly readOnly: boolean;
+}) {
+  const setting = useSearchableSetting();
+  const gt = useGT();
+  const messages = useMessages();
+  const settings = useEnvironmentSettings(environmentId);
+  const updateSettings = useUpdateEnvironmentSettings(environmentId);
+
+  const writerTargets = useTextGenerationTargets({
+    environmentId,
+    settings,
+    providers: providers.filter((provider) => provider.supportsTextGeneration !== false),
+    projectId: null,
+    selections: [
+      settings.textGenerationModelSelection,
+      settings.sourceControlWriterModelSelection,
+      settings.speechPostProcessingModelSelection,
+    ],
+  });
+  const reviewGuideProviders = filterReviewGuideProviders(settings, providers);
+  const reviewGuideEntries = providerInstanceEntriesFor(reviewGuideProviders, settings, null);
+  const allAssignmentProviders = [
+    ...providers.filter((provider) => !Object.hasOwn(settings.textGenerators, provider.instanceId)),
+    ...writerTargets.providers.filter((provider) =>
+      Object.hasOwn(settings.textGenerators, provider.instanceId),
+    ),
+  ];
+  const assignments = resolveTextGenerationAssignments({
+    settings,
+    providers: allAssignmentProviders,
+    textGeneratorName: (config) => textGeneratorDisplayName(config, messages),
+  });
+
+  const defaultSelection = assignments.default.effective ?? settings.textGenerationModelSelection;
+  const sourceControlSelection = settings.sourceControlWriterModelSelection;
+  const reviewGuideSelection = settings.reviewGuideModelSelection;
+  const speechSelection = settings.speechPostProcessingModelSelection;
+  const hasAnyWriterTarget = writerTargets.entries.some(
+    (entry) => entry.enabled && entry.isAvailable,
+  );
+  const hasReviewGuideAgent = assignments.reviewGuide.effective !== null;
+  const isGeneratorId = (instanceId: ProviderInstanceId) =>
+    Object.hasOwn(settings.textGenerators, instanceId);
+
+  return (
+    <SettingsSection {...setting("text-generation-assignments")}>
+      <SettingsRow
+        serverScoped
+        settingKeys={["textGenerationModelSelection"]}
+        title={gt("Default text generation model")}
+        description={
+          <>
+            <span>{gt("Used for thread titles and general short text generation.")}</span>
+            <AssignmentStatusLine assignment={assignments.default} />
+          </>
+        }
+        control={
+          readOnly ? null : !hasAnyWriterTarget ? (
+            <span className="text-sm text-muted-foreground">
+              <T>No text generation providers available.</T>
+            </span>
+          ) : (
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <AssignmentModelControls
+                environmentId={environmentId}
+                selection={defaultSelection}
+                isTextGenerator={isGeneratorId(defaultSelection.instanceId)}
+                instanceEntries={writerTargets.entries}
+                modelOptionsByInstance={getTextGenerationModelOptionsByInstance(
+                  settings,
+                  writerTargets.providers,
+                  defaultSelection.instanceId,
+                  defaultSelection.model,
+                )}
+                triggerAriaLabel={gt("Default text generation model")}
+                onSelectionChange={(next) => updateSettings({ textGenerationModelSelection: next })}
+              />
+            </div>
+          )
+        }
+      />
+
+      <OptionalAssignmentRow
+        environmentId={environmentId}
+        settingKey="sourceControlWriterModelSelection"
+        title={gt("Commit and PR writing model")}
+        description={gt(
+          "Used for commit messages, pull request titles and descriptions, and branch names. Follows the default model when off.",
+        )}
+        assignment={assignments.sourceControl}
+        dedicated={sourceControlSelection !== null}
+        selection={sourceControlSelection}
+        isTextGenerator={
+          sourceControlSelection !== null && isGeneratorId(sourceControlSelection.instanceId)
+        }
+        canEnable={hasAnyWriterTarget}
+        readOnly={readOnly}
+        instanceEntries={writerTargets.entries}
+        modelOptionsByInstance={getTextGenerationModelOptionsByInstance(
+          settings,
+          writerTargets.providers,
+          sourceControlSelection?.instanceId ?? null,
+          sourceControlSelection?.model ?? null,
+        )}
+        triggerAriaLabel={gt("Commit and PR writing model")}
+        switchAriaLabel={gt("Use a separate commit and PR writing model")}
+        onToggle={(checked) =>
+          updateSettings({
+            sourceControlWriterModelSelection: checked
+              ? createModelSelection(
+                  defaultSelection.instanceId,
+                  defaultSelection.model,
+                  defaultSelection.options,
+                )
+              : null,
+          })
+        }
+        onSelectionChange={(next) => updateSettings({ sourceControlWriterModelSelection: next })}
+      />
+
+      <OptionalAssignmentRow
+        environmentId={environmentId}
+        settingKey="reviewGuideModelSelection"
+        title={gt("Review guide model")}
+        description={gt(
+          "Coding agents only (Codex or Claude). Investigates the repository to write pull request guides. Follows the writer or default model when off.",
+        )}
+        assignment={assignments.reviewGuide}
+        dedicated={reviewGuideSelection !== null}
+        selection={reviewGuideSelection}
+        isTextGenerator={false}
+        canEnable={hasReviewGuideAgent}
+        readOnly={readOnly}
+        instanceEntries={reviewGuideEntries}
+        modelOptionsByInstance={getTextGenerationModelOptionsByInstance(
+          settings,
+          reviewGuideProviders,
+          reviewGuideSelection?.instanceId ?? null,
+          reviewGuideSelection?.model ?? null,
+        )}
+        triggerAriaLabel={gt("Review guide model")}
+        switchAriaLabel={gt("Use a separate review guide model")}
+        onToggle={(checked) => {
+          const seed = assignments.reviewGuide.effective;
+          updateSettings({
+            reviewGuideModelSelection:
+              checked && seed
+                ? createModelSelection(seed.instanceId, seed.model, seed.options)
+                : null,
+          });
+        }}
+        onSelectionChange={(next) => updateSettings({ reviewGuideModelSelection: next })}
+      />
+
+      <OptionalAssignmentRow
+        environmentId={environmentId}
+        settingKey="speechPostProcessingModelSelection"
+        title={gt("Voice transcript cleanup model")}
+        description={gt(
+          "Cleans up dictated text before inserting it. Follows the default model when off.",
+        )}
+        assignment={assignments.speechPostProcessing}
+        dedicated={speechSelection !== null}
+        selection={speechSelection}
+        isTextGenerator={speechSelection !== null && isGeneratorId(speechSelection.instanceId)}
+        canEnable={hasAnyWriterTarget}
+        readOnly={readOnly}
+        instanceEntries={writerTargets.entries}
+        modelOptionsByInstance={getTextGenerationModelOptionsByInstance(
+          settings,
+          writerTargets.providers,
+          speechSelection?.instanceId ?? null,
+          speechSelection?.model ?? null,
+        )}
+        triggerAriaLabel={gt("Voice transcript cleanup model")}
+        switchAriaLabel={gt("Use a separate voice transcript cleanup model")}
+        onToggle={(checked) =>
+          updateSettings({
+            speechPostProcessingModelSelection: checked
+              ? createModelSelection(
+                  defaultSelection.instanceId,
+                  defaultSelection.model,
+                  defaultSelection.options,
+                )
+              : null,
+          })
+        }
+        onSelectionChange={(next) => updateSettings({ speechPostProcessingModelSelection: next })}
+      />
+    </SettingsSection>
   );
 }

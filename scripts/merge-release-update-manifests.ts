@@ -117,7 +117,7 @@ export const mergeReleaseUpdateManifestFiles = Effect.fn("mergeReleaseUpdateMani
   },
 );
 
-export const mergeReleaseUpdateManifestsCommand = Command.make(
+const mergeReleaseUpdateManifestsCommand = Command.make(
   "merge-release-update-manifests",
   {
     releaseAssetsDir: Argument.String("release-assets-dir").pipe(

@@ -1550,8 +1550,8 @@ describe("DesktopWindow", () => {
   );
 
   it.effect.each([
-    { dark: false, background: "#F4F3F0", overlay: "#F4F3F0", symbol: "#18181b" },
-    { dark: true, background: "#141413", overlay: "#141413", symbol: "#ecece8" },
+    { dark: false, background: "#F4F4F4", overlay: "#F4F4F4", symbol: "#18181b" },
+    { dark: true, background: "#121213", overlay: "#121213", symbol: "#f1f1f3" },
   ])(
     "keeps Windows controls on the rendered appearance when the native theme repaints (dark=$dark)",
     (appearance) =>
@@ -1578,9 +1578,9 @@ describe("DesktopWindow", () => {
           yield* desktopWindow.syncAppearance;
           yield* desktopWindow.setWindowControlsAppearance(appearance.dark ? "light" : "dark");
           yield* desktopWindow.syncAppearance;
-          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#f4f3f0" });
-          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#f4f3f0" });
-          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#141413" });
+          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#f4f4f4" });
+          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#f4f4f4" });
+          yield* desktopWindow.setWindowControlsAppearance({ backgroundColor: "#121213" });
           yield* desktopWindow.syncAppearance;
         }).pipe(Effect.provide(layer));
 
@@ -1592,16 +1592,16 @@ describe("DesktopWindow", () => {
         assert.lengthOf(vi.mocked(framed.window.setTitleBarOverlay).mock.calls, 0);
         assert.deepEqual(vi.mocked(overlay.window.setBackgroundColor).mock.calls, [
           [appearance.background],
-          [appearance.dark ? "#F4F3F0" : "#141413"],
-          [appearance.dark ? "#F4F3F0" : "#141413"],
-          ["#f4f3f0"],
-          ["#141413"],
-          ["#141413"],
+          [appearance.dark ? "#F4F4F4" : "#121213"],
+          [appearance.dark ? "#F4F4F4" : "#121213"],
+          ["#f4f4f4"],
+          ["#121213"],
+          ["#121213"],
         ]);
         const renderedOverlay = {
-          color: appearance.dark ? "#F4F3F0" : "#141413",
+          color: appearance.dark ? "#F4F4F4" : "#121213",
           height: 38,
-          symbolColor: appearance.dark ? "#18181b" : "#ecece8",
+          symbolColor: appearance.dark ? "#18181b" : "#f1f1f3",
         };
         assert.deepEqual(vi.mocked(overlay.window.setTitleBarOverlay).mock.calls, [
           [
@@ -1613,9 +1613,9 @@ describe("DesktopWindow", () => {
           ],
           [renderedOverlay],
           [renderedOverlay],
-          [{ color: "#f4f3f0", height: 38, symbolColor: "#18181b" }],
-          [{ color: "#141413", height: 38, symbolColor: "#ecece8" }],
-          [{ color: "#141413", height: 38, symbolColor: "#ecece8" }],
+          [{ color: "#f4f4f4", height: 38, symbolColor: "#18181b" }],
+          [{ color: "#121213", height: 38, symbolColor: "#f1f1f3" }],
+          [{ color: "#121213", height: 38, symbolColor: "#f1f1f3" }],
         ]);
       }),
   );
@@ -1818,6 +1818,10 @@ describe("DesktopWindow", () => {
           }
           const webPreferences: Electron.WebPreferences = {
             preload: "/attacker/evil-preload.cjs",
+            sandbox: false,
+            contextIsolation: false,
+            nodeIntegration: true,
+            nodeIntegrationInSubFrames: true,
             webSecurity: false,
             allowRunningInsecureContent: true,
             webviewTag: true,
@@ -1829,6 +1833,10 @@ describe("DesktopWindow", () => {
           });
 
           assert.isFalse(prevented);
+          assert.isTrue(webPreferences.sandbox);
+          assert.isTrue(webPreferences.contextIsolation);
+          assert.isFalse(webPreferences.nodeIntegration);
+          assert.isFalse(webPreferences.nodeIntegrationInSubFrames);
           assert.isTrue(webPreferences.webSecurity);
           assert.isFalse(webPreferences.allowRunningInsecureContent);
           assert.isFalse(webPreferences.webviewTag);

@@ -210,14 +210,29 @@ export function providerModelsFromSettings(
   const entries = readCustomModelEntries(customModels);
   if (entries.length === 0) return builtInModels;
 
-  const nameOverrides = new Map(
-    entries.filter((entry) => entry.name !== entry.slug).map((entry) => [entry.slug, entry.name]),
-  );
+  const entriesBySlug = new Map(entries.map((entry) => [entry.slug, entry]));
   const resolvedBuiltInModels = builtInModels.map((model) => {
-    const name = nameOverrides.get(model.slug);
-    if (!name) return model;
+    const override = entriesBySlug.get(model.slug);
+    if (!override) return model;
+    const hasNameOverride = override.name !== override.slug;
+    if (
+      !hasNameOverride &&
+      override.maxContextTokens === undefined &&
+      override.autoCompactThreshold === undefined
+    ) {
+      return model;
+    }
     const { shortName: _shortName, ...rest } = model;
-    return { ...rest, name };
+    return {
+      ...(hasNameOverride ? rest : model),
+      ...(hasNameOverride ? { name: override.name } : {}),
+      ...(override.maxContextTokens !== undefined
+        ? { maxContextTokens: override.maxContextTokens }
+        : {}),
+      ...(override.autoCompactThreshold !== undefined
+        ? { autoCompactThreshold: override.autoCompactThreshold }
+        : {}),
+    };
   });
   const seen = new Set(resolvedBuiltInModels.map((model) => model.slug));
   const customEntries: ServerProviderModel[] = [];
@@ -232,6 +247,10 @@ export function providerModelsFromSettings(
       name: entry.name,
       isCustom: true,
       capabilities: entry.capabilities ?? customModelCapabilities,
+      ...(entry.maxContextTokens !== undefined ? { maxContextTokens: entry.maxContextTokens } : {}),
+      ...(entry.autoCompactThreshold !== undefined
+        ? { autoCompactThreshold: entry.autoCompactThreshold }
+        : {}),
     });
   }
 

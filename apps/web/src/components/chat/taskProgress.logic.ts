@@ -286,11 +286,11 @@ function isPlanManagementDynamicToolItem(item: PlanDynamicToolInput): boolean {
   return resolvePlanToolName(item) !== null;
 }
 
-function isCancelledTodoEntry(entry: unknown): boolean {
+function isCancelledOrSkippedPlanEntry(entry: unknown): boolean {
   const obj = asRecord(entry);
   if (!obj) return false;
   const status = readString(obj.status)?.toLowerCase();
-  return status === "cancelled" || status === "canceled";
+  return status === "cancelled" || status === "canceled" || status === "skipped";
 }
 
 function sanitizeTodoWriteRecord(
@@ -309,7 +309,7 @@ function sanitizeTodoWriteRecord(
     entries = record.plan;
   }
   if (!key || !entries) return null;
-  const filtered = entries.filter((entry) => !isCancelledTodoEntry(entry));
+  const filtered = entries.filter((entry) => !isCancelledOrSkippedPlanEntry(entry));
   return {
     record: filtered.length === entries.length ? record : { ...record, [key]: filtered },
     hadCancelled: filtered.length < entries.length,
@@ -352,16 +352,41 @@ export function extractTaskPlanToolSummary(
   return explicit ?? formatPlanToolSummary([]);
 }
 
+function normalizeStepTitleKey(title: string): string {
+  return title.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
 function mergeTaskPlanSteps(
   existing: readonly TaskPlanItem[],
   entries: readonly unknown[],
 ): { steps: TaskPlanItem[]; explicitInProgress: number } {
   const steps = [...existing];
+  const indexById = new Map<string, number>();
+  const indexByTitle = new Map<string, number>();
+  const rebuildIndexes = () => {
+    indexById.clear();
+    indexByTitle.clear();
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i]!;
+      if (!indexById.has(step.id)) indexById.set(step.id, i);
+      const key = normalizeStepTitleKey(step.title);
+      if (!indexByTitle.has(key)) indexByTitle.set(key, i);
+    }
+  };
+  rebuildIndexes();
   let explicitInProgress = 0;
+  let nextAutoId = steps.length + 1;
+  const allocateUniqueId = (preferred: string): string => {
+    if (!indexById.has(preferred)) return preferred;
+    while (indexById.has(String(nextAutoId))) nextAutoId++;
+    const allocated = String(nextAutoId);
+    nextAutoId++;
+    return allocated;
+  };
   for (let idx = 0; idx < entries.length; idx++) {
     const obj = asRecord(entries[idx]);
     if (!obj) continue;
-    const id = readId(obj.id) ?? String(idx + 1);
+    const explicitId = readId(obj.id);
     const title =
       readString(obj.title) ??
       readString(obj.text) ??
@@ -369,11 +394,26 @@ function mergeTaskPlanSteps(
       readString(obj.step);
     const detail = readString(obj.detail) ?? readString(obj.description);
     const activeForm = readString(obj.activeForm);
+    const rawStatus = readString(obj.status)?.toLowerCase();
+    const titleKey = title ? normalizeStepTitleKey(title) : undefined;
+    const existingIndex =
+      explicitId !== undefined
+        ? (indexById.get(explicitId) ?? -1)
+        : titleKey !== undefined
+          ? (indexByTitle.get(titleKey) ?? -1)
+          : (indexById.get(String(idx + 1)) ?? -1);
+    if (rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "skipped") {
+      if (existingIndex >= 0) {
+        steps.splice(existingIndex, 1);
+        rebuildIndexes();
+      }
+      continue;
+    }
     const status = normalizeOptionalPlanStepStatus(obj.status);
     if (status === "in_progress") explicitInProgress++;
-    const existingIndex = steps.findIndex((step) => step.id === id);
     if (existingIndex >= 0) {
       const current = steps[existingIndex]!;
+      const titleChanged = title !== undefined && title !== current.title;
       steps[existingIndex] = {
         ...current,
         ...(title ? { title } : {}),
@@ -381,7 +421,10 @@ function mergeTaskPlanSteps(
         ...(activeForm ? { activeForm } : {}),
         ...(status ? { status } : {}),
       };
+      if (titleChanged) rebuildIndexes();
     } else if (title) {
+      const id = explicitId ?? allocateUniqueId(String(idx + 1));
+      const nextIndex = steps.length;
       steps.push({
         id,
         title,
@@ -389,6 +432,10 @@ function mergeTaskPlanSteps(
         ...(detail ? { detail } : {}),
         ...(activeForm ? { activeForm } : {}),
       });
+      if (!indexById.has(id)) indexById.set(id, nextIndex);
+      if (titleKey !== undefined && !indexByTitle.has(titleKey)) {
+        indexByTitle.set(titleKey, nextIndex);
+      }
     }
   }
   return { steps, explicitInProgress };
@@ -417,15 +464,25 @@ function delegateFallbackSteps(items: readonly DynamicToolTurnItem[]): TaskPlanI
   });
 }
 
+function snapshotStepStatuses(steps: readonly TaskPlanItem[]): Map<string, TaskStepStatus> {
+  const map = new Map<string, TaskStepStatus>();
+  for (const step of steps) map.set(step.id, step.status);
+  return map;
+}
+
 function applyPlanToolItem(
   item: DynamicToolTurnItem,
   state: { steps: TaskPlanItem[]; nextTaskCreateId: number },
+  preResolved?: {
+    readonly resolved: PlanDynamicToolView;
+    readonly canonical: CanonicalPlanToolName;
+  },
 ): boolean {
-  const resolved = unwrapPlanDynamicToolItem(item);
-  const canonical =
-    normalizeTaskPlanTool(resolved.toolName) ?? normalizeTaskPlanTool(resolved.title);
+  const resolved = preResolved ? preResolved.resolved : unwrapPlanDynamicToolItem(item);
+  const canonical = preResolved
+    ? preResolved.canonical
+    : (normalizeTaskPlanTool(resolved.toolName) ?? normalizeTaskPlanTool(resolved.title));
   if (!canonical) return false;
-  const prevStatuses = new Map(state.steps.map((step) => [step.id, step.status]));
   if (canonical === "task_plan") {
     const record = mergePlanInputPayloads(resolved.input, resolved.output);
     const rawEntries = record
@@ -443,8 +500,13 @@ function applyPlanToolItem(
       state.steps.length > 0
     ) {
       const parsed = mergeTaskPlanSteps(state.steps, rawEntries);
-      state.steps = parsed.steps;
-      applySequentialCompensation(state.steps, prevStatuses, parsed.explicitInProgress);
+      if (parsed.explicitInProgress === 1) {
+        const prevStatuses = snapshotStepStatuses(state.steps);
+        state.steps = parsed.steps;
+        applySequentialCompensation(state.steps, prevStatuses, 1);
+      } else {
+        state.steps = parsed.steps;
+      }
       return true;
     }
     const payload = extractPlanPayload({
@@ -454,8 +516,17 @@ function applyPlanToolItem(
       output: resolved.output,
     });
     if (!payload) return false;
+    if (payload.steps.length === 0) {
+      if (payload.hadCancelledOrSkipped && state.steps.length > 0) {
+        state.steps = [];
+        return true;
+      }
+      return false;
+    }
+    const prevStatuses =
+      payload.explicitInProgress === 1 ? snapshotStepStatuses(state.steps) : undefined;
     state.steps = [...payload.steps];
-    applySequentialCompensation(state.steps, prevStatuses, payload.explicitInProgress);
+    if (prevStatuses) applySequentialCompensation(state.steps, prevStatuses, 1);
     return true;
   }
   if (canonical === "todowrite") {
@@ -476,11 +547,13 @@ function applyPlanToolItem(
       input: sanitized.record,
     });
     if (!payload) return false;
+    const prevStatuses =
+      payload.explicitInProgress === 1 ? snapshotStepStatuses(state.steps) : undefined;
     state.steps = [...payload.steps];
-    applySequentialCompensation(state.steps, prevStatuses, payload.explicitInProgress);
+    if (prevStatuses) applySequentialCompensation(state.steps, prevStatuses, 1);
     return true;
   }
-  if (canonical === "update_plan") {
+  if (canonical === "update_plan" || canonical === "update_steps") {
     const payload = extractPlanPayload({
       toolName: resolved.toolName,
       title: resolved.title,
@@ -488,8 +561,17 @@ function applyPlanToolItem(
       output: resolved.output,
     });
     if (!payload) return false;
+    if (payload.steps.length === 0) {
+      if (payload.hadCancelledOrSkipped && state.steps.length > 0) {
+        state.steps = [];
+        return true;
+      }
+      return false;
+    }
+    const prevStatuses =
+      payload.explicitInProgress === 1 ? snapshotStepStatuses(state.steps) : undefined;
     state.steps = [...payload.steps];
-    applySequentialCompensation(state.steps, prevStatuses, payload.explicitInProgress);
+    if (prevStatuses) applySequentialCompensation(state.steps, prevStatuses, 1);
     return true;
   }
   const record = mergePlanInputPayloads(resolved.input);
@@ -512,17 +594,15 @@ function applyPlanToolItem(
     const detail = rawDetail && rawDetail !== title ? rawDetail : undefined;
     const activeForm = readString(record.activeForm);
     const status = normalizePlanStepStatus(record.status);
-    state.steps = [
-      ...state.steps,
-      {
-        id,
-        title,
-        status,
-        ...(detail ? { detail } : {}),
-        ...(activeForm ? { activeForm } : {}),
-      },
-    ];
-    applySequentialCompensation(state.steps, prevStatuses, status === "in_progress" ? 1 : 0);
+    const prevStatuses = status === "in_progress" ? snapshotStepStatuses(state.steps) : undefined;
+    state.steps.push({
+      id,
+      title,
+      status,
+      ...(detail ? { detail } : {}),
+      ...(activeForm ? { activeForm } : {}),
+    });
+    if (prevStatuses) applySequentialCompensation(state.steps, prevStatuses, 1);
     return true;
   }
   if (canonical === "taskupdate") {
@@ -530,8 +610,14 @@ function applyPlanToolItem(
     if (!rawId) return false;
     const normalizedId = rawId.startsWith("#") ? rawId.slice(1) : rawId;
     const index = state.steps.findIndex((step) => step.id === rawId || step.id === normalizedId);
-    if (readString(record.status)?.toLowerCase() === "deleted") {
-      if (index >= 0) state.steps = state.steps.filter((_, i) => i !== index);
+    const rawTaskStatus = readString(record.status)?.toLowerCase();
+    if (
+      rawTaskStatus === "deleted" ||
+      rawTaskStatus === "cancelled" ||
+      rawTaskStatus === "canceled" ||
+      rawTaskStatus === "skipped"
+    ) {
+      if (index >= 0) state.steps.splice(index, 1);
       return true;
     }
     if (index < 0) return false;
@@ -539,28 +625,24 @@ function applyPlanToolItem(
     const title = readString(record.subject) ?? readString(record.title);
     const detail = readString(record.description) ?? readString(record.detail);
     const activeForm = readString(record.activeForm);
-    state.steps = state.steps.map((step, i) =>
-      i === index
-        ? {
-            ...step,
-            ...(title ? { title } : {}),
-            ...(detail ? { detail } : {}),
-            ...(activeForm ? { activeForm } : {}),
-            ...(explicitStatus ? { status: explicitStatus } : {}),
-          }
-        : step,
-    );
-    applySequentialCompensation(
-      state.steps,
-      prevStatuses,
-      explicitStatus === "in_progress" ? 1 : 0,
-    );
+    const prevStatuses =
+      explicitStatus === "in_progress" ? snapshotStepStatuses(state.steps) : undefined;
+    const step = state.steps[index]!;
+    state.steps[index] = {
+      ...step,
+      ...(title ? { title } : {}),
+      ...(detail ? { detail } : {}),
+      ...(activeForm ? { activeForm } : {}),
+      ...(explicitStatus ? { status: explicitStatus } : {}),
+    };
+    if (prevStatuses) applySequentialCompensation(state.steps, prevStatuses, 1);
     return true;
   }
   return false;
 }
 
 export interface DeriveTaskPlanStateInput {
+  readonly baseSteps?: readonly TaskPlanItem[];
   readonly turnItems?: readonly ThreadStructureTurnItem[];
   readonly planSteps?: readonly OrchestrationV2PlanStep[];
   readonly runStatus?: TaskProgressStatus | null;
@@ -592,23 +674,76 @@ function assistantItemHasFinalText(
   return item.textOmitted === true || item.status === "completed";
 }
 
+function orderTurnItemsByTimestamp(items: readonly ThreadStructureTurnItem[] | undefined): {
+  readonly items: readonly ThreadStructureTurnItem[];
+  readonly times: readonly number[];
+} {
+  if (!items || items.length === 0) return { items: [], times: [] };
+  const n = items.length;
+  if (n === 1) return { items, times: [turnItemTimestamp(items[0]!)] };
+  const times = new Array<number>(n);
+  let sorted = true;
+  let prevTime = -Infinity;
+  let prevOrdinal = -Infinity;
+  for (let i = 0; i < n; i++) {
+    const item = items[i]!;
+    const time = turnItemTimestamp(item);
+    times[i] = time;
+    if (sorted && (time < prevTime || (time === prevTime && item.ordinal < prevOrdinal))) {
+      sorted = false;
+    }
+    prevTime = time;
+    prevOrdinal = item.ordinal;
+  }
+  if (sorted) return { items, times };
+  if (n <= 16) {
+    const sortedItems = items.slice();
+    for (let i = 1; i < n; i++) {
+      const curItem = sortedItems[i]!;
+      const curTime = times[i]!;
+      let j = i - 1;
+      while (j >= 0) {
+        const jTime = times[j]!;
+        if (jTime < curTime || (jTime === curTime && sortedItems[j]!.ordinal <= curItem.ordinal)) {
+          break;
+        }
+        sortedItems[j + 1] = sortedItems[j]!;
+        times[j + 1] = jTime;
+        j -= 1;
+      }
+      sortedItems[j + 1] = curItem;
+      times[j + 1] = curTime;
+    }
+    return { items: sortedItems, times };
+  }
+  const order = new Array<number>(n);
+  for (let i = 0; i < n; i++) order[i] = i;
+  order.sort((a, b) => times[a]! - times[b]! || items[a]!.ordinal - items[b]!.ordinal);
+  const sortedItems = new Array<ThreadStructureTurnItem>(n);
+  const sortedTimes = new Array<number>(n);
+  for (let i = 0; i < n; i++) {
+    const idx = order[i]!;
+    sortedItems[i] = items[idx]!;
+    sortedTimes[i] = times[idx]!;
+  }
+  return { items: sortedItems, times: sortedTimes };
+}
+
 export function deriveTaskPlanState(input: DeriveTaskPlanStateInput): TaskPlanState {
-  const sortedItems = input.turnItems
-    ? input.turnItems.toSorted((a, b) => {
-        const aTime = turnItemTimestamp(a);
-        const bTime = turnItemTimestamp(b);
-        return aTime - bTime || a.ordinal - b.ordinal;
-      })
-    : [];
-  const state = { steps: [] as TaskPlanItem[], nextTaskCreateId: 1 };
-  let hasExplicitPlan = false;
+  const { items: sortedItems, times: sortedTimes } = orderTurnItemsByTimestamp(input.turnItems);
+  const state = {
+    steps: input.baseSteps ? [...input.baseSteps] : ([] as TaskPlanItem[]),
+    nextTaskCreateId: 1,
+  };
+  let hasExplicitPlan = state.steps.length > 0;
   let latestPlanItemAt = -Infinity;
   let latestUpdatedAt = input.updatedAt;
   let inferredStreaming = false;
   let inferredAssistantText = false;
   const delegateItems: DynamicToolTurnItem[] = [];
 
-  for (const item of sortedItems) {
+  for (let i = 0; i < sortedItems.length; i++) {
+    const item = sortedItems[i]!;
     if (item.type === "assistant_message") {
       if (item.streaming) inferredStreaming = true;
       else if (assistantItemHasFinalText(item)) {
@@ -625,7 +760,7 @@ export function deriveTaskPlanState(input: DeriveTaskPlanStateInput): TaskPlanSt
       if (item.steps.length > 0) {
         state.steps = applyOrchestrationPlanSteps(state.steps, item.steps);
         hasExplicitPlan = true;
-        const itemAt = DateTime.toEpochMillis(item.updatedAt);
+        const itemAt = sortedTimes[i]!;
         latestPlanItemAt = Math.max(latestPlanItemAt, itemAt);
         latestUpdatedAt = Math.max(latestUpdatedAt ?? -Infinity, itemAt);
       }
@@ -633,10 +768,13 @@ export function deriveTaskPlanState(input: DeriveTaskPlanStateInput): TaskPlanSt
     }
     if (item.type === "dynamic_tool") {
       if (isSidechainPlanItem(item)) continue;
-      if (isPlanManagementDynamicToolItem(item)) {
-        if (applyPlanToolItem(item, state)) {
+      const resolved = unwrapPlanDynamicToolItem(item);
+      const canonical =
+        normalizeTaskPlanTool(resolved.toolName) ?? normalizeTaskPlanTool(resolved.title);
+      if (canonical !== null) {
+        if (applyPlanToolItem(item, state, { resolved, canonical })) {
           hasExplicitPlan = true;
-          const itemAt = DateTime.toEpochMillis(item.updatedAt);
+          const itemAt = sortedTimes[i]!;
           latestPlanItemAt = Math.max(latestPlanItemAt, itemAt);
           latestUpdatedAt = Math.max(latestUpdatedAt ?? -Infinity, itemAt);
         }
@@ -894,17 +1032,15 @@ function visibleActivity(item: Activity, visibility: ToolCallVisibility) {
 function currentRunActivity(items: readonly Activity[]) {
   let latest: Activity | null = null;
   let highestPriority = -1;
+  let latestUpdatedAt = -Infinity;
   for (const item of items) {
     const priority = item.status === "running" ? 2 : isTaskInProgress(item.status) ? 1 : 0;
-    if (
-      priority < highestPriority ||
-      (latest &&
-        priority === highestPriority &&
-        DateTime.toEpochMillis(item.updatedAt) < DateTime.toEpochMillis(latest.updatedAt))
-    )
-      continue;
+    if (priority < highestPriority) continue;
+    const updatedAt = DateTime.toEpochMillis(item.updatedAt);
+    if (latest && priority === highestPriority && updatedAt < latestUpdatedAt) continue;
     latest = item;
     highestPriority = priority;
+    latestUpdatedAt = updatedAt;
   }
   return latest;
 }
@@ -920,42 +1056,99 @@ interface Snapshot {
 }
 
 function planSnapshots(work: RunWork) {
-  const plans = new Map(work.plans.map((plan) => [plan.id, plan]));
-  const rows = work.snapshots.toSorted(
-    (a, b) =>
-      DateTime.toEpochMillis(a.updatedAt) - DateTime.toEpochMillis(b.updatedAt) ||
-      a.ordinal - b.ordinal,
-  );
-  const latestRows = new Map(rows.map((row) => [row.planId, row]));
-  const snapshots: Snapshot[] = rows.map((row) => {
-    const plan = plans.get(row.planId);
+  const plans = work.plans.length > 0 ? new Map(work.plans.map((plan) => [plan.id, plan])) : null;
+  const rawSnapshots = work.snapshots;
+  const count = rawSnapshots.length;
+  let rows: readonly Todo[] = rawSnapshots;
+  const ats = new Array<number>(count);
+  let sorted = true;
+  let prevAt = -Infinity;
+  let prevOrdinal = -Infinity;
+  for (let i = 0; i < count; i++) {
+    const row = rawSnapshots[i]!;
+    const at = DateTime.toEpochMillis(row.updatedAt);
+    ats[i] = at;
+    if (sorted && (at < prevAt || (at === prevAt && row.ordinal < prevOrdinal))) {
+      sorted = false;
+    }
+    prevAt = at;
+    prevOrdinal = row.ordinal;
+  }
+  let sortedAts: number[] = ats;
+  if (!sorted) {
+    if (count <= 16) {
+      const orderedRows = rawSnapshots.slice();
+      for (let i = 1; i < count; i++) {
+        const curRow = orderedRows[i]!;
+        const curAt = ats[i]!;
+        let j = i - 1;
+        while (j >= 0) {
+          const jAt = ats[j]!;
+          if (jAt < curAt || (jAt === curAt && orderedRows[j]!.ordinal <= curRow.ordinal)) {
+            break;
+          }
+          orderedRows[j + 1] = orderedRows[j]!;
+          ats[j + 1] = jAt;
+          j -= 1;
+        }
+        orderedRows[j + 1] = curRow;
+        ats[j + 1] = curAt;
+      }
+      rows = orderedRows;
+    } else {
+      const order = new Array<number>(count);
+      for (let i = 0; i < count; i++) order[i] = i;
+      order.sort(
+        (a, b) => ats[a]! - ats[b]! || rawSnapshots[a]!.ordinal - rawSnapshots[b]!.ordinal,
+      );
+      const orderedRows = new Array<Todo>(count);
+      sortedAts = new Array<number>(count);
+      for (let i = 0; i < count; i++) {
+        const idx = order[i]!;
+        orderedRows[i] = rawSnapshots[idx]!;
+        sortedAts[i] = ats[idx]!;
+      }
+      rows = orderedRows;
+    }
+  }
+  const latestRowIndex = plans !== null ? new Map<Plan["id"], number>() : null;
+  if (latestRowIndex !== null) {
+    for (let i = 0; i < count; i++) {
+      latestRowIndex.set(rows[i]!.planId, i);
+    }
+  }
+  const snapshots = new Array<Snapshot>(count);
+  for (let i = 0; i < count; i++) {
+    const row = rows[i]!;
+    const at = sortedAts[i]!;
+    const plan = plans?.get(row.planId);
     const matches =
-      plan &&
-      latestRows.get(row.planId) === row &&
+      plan !== undefined &&
+      latestRowIndex!.get(row.planId) === i &&
       plan.nodeId === row.nodeId &&
       plan.steps.length === row.steps.length &&
       plan.steps.every(
-        (step, i) =>
-          step.id === row.steps[i]?.id &&
-          step.status === row.steps[i]?.status &&
-          step.text === row.steps[i]?.text,
+        (step, stepIdx) =>
+          step.id === row.steps[stepIdx]?.id &&
+          step.status === row.steps[stepIdx]?.status &&
+          step.text === row.steps[stepIdx]?.text,
       );
-    if (matches) plans.delete(plan.id);
-    return {
+    if (matches) plans!.delete(plan.id);
+    snapshots[i] = {
       planId: row.planId,
       superseded: plan?.status === "superseded",
       row,
       ...(matches ? { plan } : {}),
       steps: matches ? plan.steps : row.steps,
       nodeId: row.nodeId,
-      at: DateTime.toEpochMillis(row.updatedAt),
+      at,
     };
-  });
-  if (!plans.size) return snapshots;
+  }
+  if (!plans || !plans.size) return snapshots;
   for (const plan of plans.values()) {
     // A newer plan event may arrive before its turn item. Only explicit anchors date those steps.
-    const previous = latestRows.get(plan.id);
-    let at = previous ? DateTime.toEpochMillis(previous.updatedAt) : -Infinity;
+    const previousIdx = latestRowIndex!.get(plan.id);
+    let at = previousIdx !== undefined ? sortedAts[previousIdx]! : -Infinity;
     for (const step of plan.steps) {
       if (step.status !== "pending" && step.durationAnchorAt) {
         at = Math.max(at, Date.parse(step.durationAnchorAt) + (step.durationMs ?? 0));
@@ -1075,11 +1268,13 @@ function stepRecords(
   }
   if (!edges.length) return records;
   edges.sort((a, b) => a.at - b.at);
-  const activities = work.activities
-    .flatMap((item) =>
-      item.startedAt ? [{ item, at: DateTime.toEpochMillis(item.startedAt) }] : [],
-    )
-    .sort((a, b) => a.at - b.at || a.item.ordinal - b.item.ordinal);
+  const activities: Array<{ readonly item: Activity; readonly at: number }> = [];
+  for (const item of work.activities) {
+    if (item.startedAt) {
+      activities.push({ item, at: DateTime.toEpochMillis(item.startedAt) });
+    }
+  }
+  activities.sort((a, b) => a.at - b.at || a.item.ordinal - b.item.ordinal);
   const active = new Map<string | null, Set<StepWindow>>();
   let competing = 0;
   let edgeIndex = 0;
@@ -1135,6 +1330,21 @@ function stepRecords(
     else records.set(stepId!, [item]);
   }
   return records;
+}
+
+function isMergeOnlyPlanToolItem(item: DynamicToolTurnItem): boolean {
+  const resolved = unwrapPlanDynamicToolItem(item);
+  const canonical =
+    normalizeTaskPlanTool(resolved.toolName) ?? normalizeTaskPlanTool(resolved.title);
+  if (canonical === "taskupdate") return true;
+  if (canonical !== "task_plan") return false;
+  const record = mergePlanInputPayloads(resolved.input, resolved.output);
+  return readString(record?.mode)?.toLowerCase() === "merge";
+}
+
+function hasAuthoritativePlanInWork(work: RunWork): boolean {
+  if (work.plans.length > 0 || work.snapshots.length > 0) return true;
+  return work.planToolItems.some((item) => !isMergeOnlyPlanToolItem(item));
 }
 
 export function indexTaskProgress(
@@ -1278,9 +1488,89 @@ export function indexTaskProgress(
   }
   const wakeParents = new Map(messageSummary.wakeParents);
   const parentRun = new Map<RunId, RunId>();
+  const mergeBaseRun = new Map<RunId, RunId>();
   const indexedRuns = new Set<RunId>();
   const continuedRuns = new Set<RunId>();
   const planContext = new Map<RunId, RunId>();
+  const snapshotsCache = new Map<RunWork, Snapshot[]>();
+  const cachedPlanSnapshots = (work: RunWork) => {
+    let cached = snapshotsCache.get(work);
+    if (!cached) {
+      cached = planSnapshots(work);
+      snapshotsCache.set(work, cached);
+    }
+    return cached;
+  };
+  const authoritativeCache = new Map<RunWork, boolean>();
+  const cachedHasAuthoritativePlan = (work: RunWork) => {
+    let cached = authoritativeCache.get(work);
+    if (cached === undefined) {
+      cached = hasAuthoritativePlanInWork(work);
+      authoritativeCache.set(work, cached);
+    }
+    return cached;
+  };
+  const mergeStepsAfterRunCache = new Map<RunId, readonly TaskPlanItem[] | undefined>();
+  const resolveBaseStepsForMergeRun = (startOwner: Owner): readonly TaskPlanItem[] | undefined => {
+    let cursor =
+      typeof startOwner === "string"
+        ? (parentRun.get(startOwner) ?? mergeBaseRun.get(startOwner))
+        : undefined;
+    if (cursor === undefined) return undefined;
+    if (mergeStepsAfterRunCache.has(cursor)) return mergeStepsAfterRunCache.get(cursor);
+    const visited: Array<{ readonly runId: RunId; readonly mergeItems?: DynamicToolTurnItem[] }> =
+      [];
+    const seenRuns = new Set<RunId>();
+    let baseSteps: readonly TaskPlanItem[] | undefined;
+    while (cursor !== undefined) {
+      if (seenRuns.has(cursor)) break;
+      seenRuns.add(cursor);
+      if (mergeStepsAfterRunCache.has(cursor)) {
+        baseSteps = mergeStepsAfterRunCache.get(cursor);
+        break;
+      }
+      const candidateRun = runs.get(cursor);
+      if (candidateRun?.status === "rolled_back") {
+        mergeStepsAfterRunCache.set(cursor, undefined);
+        break;
+      }
+      const member = byRun.get(cursor);
+      if (
+        member &&
+        (member.plans.length || member.snapshots.length || member.planToolItems.length)
+      ) {
+        if (cachedHasAuthoritativePlan(member)) {
+          const snap = cachedPlanSnapshots(member).findLast((s) => !s.superseded);
+          const derived = deriveTaskPlanState({
+            turnItems: [...member.snapshots, ...member.planToolItems],
+            ...(snap?.steps ? { planSteps: snap.steps } : {}),
+            runStatus: candidateRun?.status ?? null,
+            isStreaming: member.streaming,
+            hasFinalAssistantText: member.hasFinalAssistantText,
+            ...(snap && Number.isFinite(snap.at) ? { updatedAt: snap.at } : {}),
+          }).steps;
+          const result = derived.some((step) => step.status !== "completed") ? derived : undefined;
+          mergeStepsAfterRunCache.set(cursor, result);
+          baseSteps = result;
+          break;
+        }
+        visited.push({ runId: cursor, mergeItems: member.planToolItems });
+      } else {
+        visited.push({ runId: cursor });
+      }
+      if (candidateRun?.freshContext) break;
+      cursor = parentRun.get(cursor) ?? mergeBaseRun.get(cursor);
+    }
+    let acc = baseSteps;
+    for (let i = visited.length - 1; i >= 0; i--) {
+      const entry = visited[i]!;
+      if (acc && entry.mergeItems) {
+        acc = deriveTaskPlanState({ baseSteps: acc, turnItems: entry.mergeItems }).steps;
+      }
+      mergeStepsAfterRunCache.set(entry.runId, acc);
+    }
+    return acc;
+  };
   let lastPlan: RunId | undefined;
   for (const run of source.runs) {
     if (run.freshContext) lastPlan = undefined;
@@ -1298,9 +1588,15 @@ export function indexTaskProgress(
     indexedRuns.add(run.id);
     const work = byRun.get(run.id);
     if (work && (work.plans.length || work.snapshots.length || work.planToolItems.length)) {
-      const currentSnapshot = planSnapshots(work).findLast((s) => !s.superseded);
+      const isAuthoritative = cachedHasAuthoritativePlan(work);
+      if (!parent && lastPlan && !isAuthoritative) {
+        mergeBaseRun.set(run.id, lastPlan);
+      }
+      const currentSnapshot = cachedPlanSnapshots(work).findLast((s) => !s.superseded);
+      const mergeBaseSteps = isAuthoritative ? undefined : resolveBaseStepsForMergeRun(run.id);
       const hasIncomplete = work.planToolItems.length
         ? deriveTaskPlanState({
+            ...(mergeBaseSteps ? { baseSteps: mergeBaseSteps } : {}),
             turnItems: [...work.snapshots, ...work.planToolItems],
             ...(currentSnapshot?.steps ? { planSteps: currentSnapshot.steps } : {}),
             runStatus: run.status,
@@ -1365,7 +1661,7 @@ export function indexTaskProgress(
       planWork = byRun.get(previous);
     }
     const isPreviousPlan = Boolean(previous) && (!isTurnRunning || historical);
-    const snapshots = planWork && planSnapshots(planWork);
+    const snapshots = planWork && cachedPlanSnapshots(planWork);
     const current =
       snapshots?.findLast((s) => !s.superseded) ?? (historical ? snapshots?.at(-1) : undefined);
     const planTurnItems = planWork
@@ -1375,7 +1671,12 @@ export function indexTaskProgress(
           ...chain.flatMap((member) => member.delegateItems),
         ]
       : chain.flatMap((member) => member.delegateItems);
+    const mergeBaseSteps =
+      planWork && planOwner !== undefined && !cachedHasAuthoritativePlan(planWork)
+        ? resolveBaseStepsForMergeRun(planOwner)
+        : undefined;
     const rawPlan = deriveTaskPlanState({
+      ...(mergeBaseSteps ? { baseSteps: mergeBaseSteps } : {}),
       turnItems: planTurnItems,
       ...(current?.steps ? { planSteps: current.steps } : {}),
       runStatus: isPreviousPlan ? null : effectiveStatus,

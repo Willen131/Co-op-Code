@@ -284,7 +284,7 @@ export function QueuedRunsControl({
               aria-posinset={position + 1}
               aria-setsize={items.length}
               aria-current={isEditing ? "true" : undefined}
-              className="group/queued flex w-full flex-col items-end gap-1"
+              className="group/queued flex w-full animate-step-in flex-col items-end gap-1"
             >
               <QueuedMessage
                 environmentId={props.environmentId}
@@ -440,7 +440,7 @@ export function QueuedRunsControl({
             <ChevronDownIcon
               aria-hidden
               className={cn(
-                "size-3.5 transition-transform duration-150 motion-reduce:transition-none",
+                "size-3.5 transition-transform duration-200 ease-spring-like motion-reduce:transition-none",
                 showAll && "rotate-180",
               )}
             />
@@ -514,7 +514,7 @@ function QueuedMessage(props: {
       {/* Dashed and unfilled: a turn that has not been sent yet. */}
       <div
         className={cn(
-          "flex min-w-0 max-w-[80%] flex-col rounded-2xl border border-dashed text-sm",
+          "flex min-w-0 max-w-[80%] flex-col rounded-2xl border border-dashed text-sm transition-[border-color,color,background-color] duration-200 ease-spring-like group-hover/queued:bg-subcard motion-reduce:transition-none",
           props.isEditing
             ? "border-primary/60 text-foreground"
             : attribution === "guest"

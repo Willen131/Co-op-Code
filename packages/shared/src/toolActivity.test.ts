@@ -53,6 +53,17 @@ describe("toolActivity", () => {
   });
 
   it("formats normalized plan tool summaries instead of raw prefixed names", () => {
+    for (const name of ["update_steps", "Run update_steps"]) {
+      const input = { steps: [{ title: "Compile", status: "failed" }] };
+      expect(dynamicToolTitle(name, input)).toBe("Compile (0/1)");
+      expect(
+        deriveToolActivityPresentation({
+          itemType: "dynamic_tool_call",
+          title: name,
+          data: { rawInput: input },
+        }),
+      ).toEqual({ summary: "Compile (0/1)" });
+    }
     expect(
       dynamicToolTitle("Run mcp_coop-code_task_plan", {
         steps: [

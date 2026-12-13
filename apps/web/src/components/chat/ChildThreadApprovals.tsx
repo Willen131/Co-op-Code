@@ -24,14 +24,14 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
   return (
     <section
       aria-label={gt("Approval from {title}", { title: entry.title })}
-      className="rounded-lg border border-border bg-background p-3 text-xs"
+      className="rounded-lg border border-hairline bg-subcard p-3 text-xs"
     >
       <p className="mb-2 font-medium">
         <T>
           Approval needed from <Var>{entry.title}</Var>
         </T>
       </p>
-      <pre className="max-h-64 overflow-auto rounded-lg border border-border bg-muted/30 px-3 py-2.5 font-mono text-sm whitespace-pre-wrap select-text wrap-anywhere">
+      <pre className="max-h-64 overflow-auto rounded-lg border border-hairline bg-tray px-3 py-2.5 font-mono text-sm whitespace-pre-wrap select-text wrap-anywhere">
         {approval.detail || approval.requestKind}
       </pre>
       {approval.appName ? <p className="mt-2 text-muted-foreground">{approval.appName}</p> : null}

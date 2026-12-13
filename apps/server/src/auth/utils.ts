@@ -8,7 +8,6 @@ import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as NodeCrypto from "node:crypto";
 import * as NodeNet from "node:net";
 import { normalizeHostname } from "@coop-code/shared/hostClassification";
-import * as Mac from "effect/crypto/Mac";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Result from "effect/Result";
 
@@ -86,7 +85,10 @@ export function timingSafeEqualBase64Url(left: string, right: string): boolean {
   return (
     Result.isSuccess(leftBytes) &&
     Result.isSuccess(rightBytes) &&
-    Mac.timingSafeEqual(leftBytes.success, rightBytes.success)
+    NodeCrypto.timingSafeEqual(
+      NodeCrypto.createHash("sha256").update(leftBytes.success).digest(),
+      NodeCrypto.createHash("sha256").update(rightBytes.success).digest(),
+    )
   );
 }
 

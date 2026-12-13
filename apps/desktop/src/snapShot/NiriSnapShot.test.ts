@@ -3,7 +3,10 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, expect, it as test, vi } from "vite-plus/test";
+
+// oxlint-disable-next-line coop/no-global-process-runtime -- Windows net.Server cannot listen on POSIX Unix socket file paths.
+const it = test.skipIf(NodeOS.platform() === "win32");
 
 vi.mock("electron", () => ({
   nativeImage: {

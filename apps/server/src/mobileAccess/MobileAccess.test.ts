@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off - Windows directory junctions exercise the native file-sharing boundary.
 import * as NodeFSP from "node:fs/promises";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as FileSystem from "effect/FileSystem";
@@ -163,6 +164,35 @@ it.effect("applies desktop project and folder changes to each read", () =>
       ))._tag,
     ).toBe("Failure");
     yield* mobile.command({ action: "project", path: null });
+    expect((yield* mobile.fileAccess).roots).toEqual([]);
+  }).pipe(Effect.provide([layer, NodeServices.layer])),
+);
+
+it.effect("handles missing addFolder paths cleanly and revokes unnormalized folder paths", () =>
+  Effect.gen(function* () {
+    const mobile = yield* MobileAccess.MobileAccess;
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const extra = path.resolve(yield* fs.makeTempDirectoryScoped());
+    const missing = path.join(root, "does-not-exist");
+
+    const failed = yield* mobile.command({ action: "addFolder", path: missing });
+    expect(failed.problem).toBe("requestFailed");
+    expect(failed.folders).toEqual([]);
+
+    const added = yield* mobile.command({ action: "addFolder", path: extra });
+    expect(added.problem).toBeUndefined();
+    expect(added.folders).toEqual([extra]);
+
+    yield* mobile.command({ action: "fileMode", mode: "folders" });
+    expect((yield* mobile.fileAccess).roots).toEqual([extra]);
+
+    const platform = yield* HostProcess.Platform;
+    const unnormalized = platform === "win32" ? `${extra.replaceAll("\\", "/")}/` : `${extra}/`;
+    const removed = yield* mobile.command({ action: "removeFolder", path: unnormalized });
+    expect(removed.problem).toBeUndefined();
+    expect(removed.folders).toEqual([]);
     expect((yield* mobile.fileAccess).roots).toEqual([]);
   }).pipe(Effect.provide([layer, NodeServices.layer])),
 );

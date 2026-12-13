@@ -151,7 +151,7 @@ describe("fsRetry & model capabilities probing", () => {
           Effect.scoped(
             spawner
               .spawn(
-                ChildProcess.make(process.execPath, ["-e", "setTimeout(() => {}, 1800)"], {
+                ChildProcess.make(process.execPath, ["-e", "setTimeout(() => {}, 4500)"], {
                   windowsHide: true,
                 }),
               )
@@ -172,12 +172,12 @@ describe("fsRetry & model capabilities probing", () => {
           ),
       });
 
-      // Install takes 1200ms while probe timeout is 1000ms; decoupled phases must succeed.
+      // Install exceeds the probe timeout, so only decoupled phases succeed.
       const result = yield* probeAcpRegistryConfiguration({
         instanceId,
         settings: decodeSettings({ agentId: "slow-agent" }),
         cwd: dir,
-        environment: { ...process.env, COOP_CODE_ACP_REGISTRY_PROBE_TIMEOUT_MS: "1500" },
+        environment: { ...process.env, COOP_CODE_ACP_REGISTRY_PROBE_TIMEOUT_MS: "4000" },
         cacheDir: dir,
       }).pipe(Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog));
 

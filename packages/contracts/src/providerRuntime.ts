@@ -27,6 +27,14 @@ export function isToolLifecycleItemType(value: string): value is ToolLifecycleIt
   return TOOL_LIFECYCLE_ITEM_TYPES.includes(value as ToolLifecycleItemType);
 }
 
+export const AutoCompactThresholdSource = Schema.Literals([
+  "override",
+  "protocol",
+  "config",
+  "observed",
+]);
+export type AutoCompactThresholdSource = typeof AutoCompactThresholdSource.Type;
+
 export const ThreadTokenUsageSnapshot = Schema.Struct({
   usedTokens: NonNegativeInt,
   totalProcessedTokens: Schema.optional(NonNegativeInt),
@@ -44,6 +52,7 @@ export const ThreadTokenUsageSnapshot = Schema.Struct({
   durationMs: Schema.optional(NonNegativeInt),
   compactsAutomatically: Schema.optional(Schema.Boolean),
   autoCompactThreshold: Schema.optional(PositiveInt),
+  autoCompactThresholdSource: Schema.optional(AutoCompactThresholdSource),
   cost: Schema.optional(
     Schema.Struct({
       amount: Schema.Number.check(Schema.isFinite()),
@@ -59,6 +68,8 @@ const TurnTokenUsageCommonFields = {
   cachedInputTokens: Schema.optional(NonNegativeInt),
   cacheCreationTokens: Schema.optional(NonNegativeInt),
   reasoningTokens: Schema.optional(NonNegativeInt),
+  outputDurationMs: Schema.optional(NonNegativeInt),
+  autoCompactThresholdSource: Schema.optional(AutoCompactThresholdSource),
   hasSubagents: Schema.Boolean,
   // Native model ids the provider reported for the main agent's work. Absent means unknown.
   models: Schema.optional(Schema.Array(TrimmedNonEmptyStringSchema)),

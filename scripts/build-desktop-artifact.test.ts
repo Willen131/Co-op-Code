@@ -69,6 +69,7 @@ import {
   ReleasePackageManifestError,
   releasePackageFiles,
 } from "./update-release-package-versions.ts";
+import { cliArchiveTarCommand } from "@coop-code/shared/cliRelease";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import { testNodeServices } from "@coop-code/shared/testing/nodeServices";
 import { symlinksSupported } from "@coop-code/shared/testing/symlinks";
@@ -103,8 +104,12 @@ const makeLinuxCliArchiveFixture = Effect.fn("test.makeLinuxCliArchiveFixture")(
     yield* fs.writeFileString(memberPath, member);
   }
   const archivePath = path.join(input.root, `${input.stem}.tar.gz`);
+  const tarCommand = cliArchiveTarCommand(
+    HostProcess.Platform.defaultValue(),
+    HostProcess.Environment.defaultValue(),
+  );
   const tar = yield* spawner.spawn(
-    ChildProcess.make("tar", ["-czf", archivePath, "-C", contentRoot, "."], {
+    ChildProcess.make(tarCommand, ["-czf", archivePath, "-C", contentRoot, "."], {
       stdin: "ignore",
       stdout: "ignore",
       stderr: "pipe",

@@ -27,7 +27,7 @@ it.live("records editor arguments and refuses model calls using the host shims",
       spawner
         .spawn(
           windows
-            ? ChildProcess.make("cmd.exe", ["/d", "/c", name + ".cmd", ...args], { cwd: bin })
+            ? ChildProcess.make("cmd.exe", ["/d", "/c", `.\\${name}.cmd`, ...args], { cwd: bin })
             : ChildProcess.make(path.join(bin, name), args, { cwd: bin }),
         )
         .pipe(Effect.flatMap((child) => child.exitCode));

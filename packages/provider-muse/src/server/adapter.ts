@@ -29,6 +29,7 @@ import { AgentScope } from "@coop-code/shared/AgentScope";
 import { getModelSelectionStringOptionValue } from "@coop-code/shared/model";
 import { formatDuration } from "@coop-code/shared/orchestrationTiming";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -40,6 +41,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import * as ProviderHost from "@coop-code/provider-core/server/ProviderHost";
+import { OutputSpeedTracker } from "@coop-code/provider-core/server/OutputSpeedTracker";
 import * as McpProviderSession from "@coop-code/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@coop-code/provider-core/server/McpProviderSessions";
 import { buildRuntimeInstructions } from "@coop-code/provider-core/server/runtimeInstructions";
@@ -223,6 +225,7 @@ interface ActiveTurn {
   readonly nativeId: string;
   readonly joined: Set<string>;
   readonly items: Map<string, MuseItem>;
+  readonly compactions: Map<string, { beforeTokenCount: number | undefined; completed: boolean }>;
   readonly ordinals: Map<string, number>;
   readonly started: Map<string, DateTime.Utc>;
   readonly dirty: Set<string>;
@@ -234,6 +237,8 @@ interface ActiveTurn {
   flushScheduled: boolean;
   interruptRequested: boolean;
   compact: boolean;
+  readonly outputSpeed: OutputSpeedTracker;
+  activeOutputItemId: string | null;
 }
 
 interface MuseRetryRow {
@@ -843,10 +848,32 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         } else if (item.kind === "reasoning") {
           turnItem = { ...base, type: "reasoning", text, streaming };
         } else if (item.kind === "compaction") {
+          const usedTokens = thread?.contextUsage?.usedTokens;
+          const compaction = turn.compactions.get(item.itemId) ?? {
+            beforeTokenCount:
+              usedTokens !== undefined && Number.isSafeInteger(usedTokens) && usedTokens >= 0
+                ? usedTokens
+                : undefined,
+            completed: false,
+          };
+          turn.compactions.set(item.itemId, compaction);
+          if (status === "completed" && !compaction.completed) {
+            compaction.completed = true;
+            const { tokenUsage: _previousUsage, ...cleared } = turn.providerTurn;
+            turn.providerTurn = cleared;
+            if (thread?.contextUsage != null) yield* updateThread({ contextUsage: null });
+          }
           turnItem = {
             ...base,
             type: "compaction",
             driver: MUSE_PROVIDER,
+            ...(compaction.beforeTokenCount === undefined
+              ? {}
+              : { beforeTokenCount: compaction.beforeTokenCount }),
+            trigger:
+              turn.compact || /^\/compact(?:\s|$)/i.test(turn.input.message.text.trim())
+                ? "manual"
+                : "auto",
             summary: text || item.reason,
           };
         } else {
@@ -1498,8 +1525,25 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               return;
             const previous = turn.items.get(item.itemId);
             if (previous && previous.revision >= item.revision) return;
-            if (method === "item/started" && MODEL_OUTPUT_KINDS.has(item.kind))
-              yield* settleRetries(turn, "completed");
+            if (method === "item/started") {
+              if (MODEL_OUTPUT_KINDS.has(item.kind)) yield* settleRetries(turn, "completed");
+              if (item.kind === "agentMessage" || item.kind === "reasoning") {
+                turn.outputSpeed.endSegment();
+                turn.outputSpeed.startSegment();
+                turn.activeOutputItemId = item.itemId;
+              } else if (turn.activeOutputItemId !== null) {
+                turn.outputSpeed.endSegment();
+                turn.activeOutputItemId = null;
+              }
+            } else if (
+              method === "item/completed" &&
+              (item.kind === "agentMessage" ||
+                item.kind === "reasoning" ||
+                turn.activeOutputItemId === item.itemId)
+            ) {
+              turn.outputSpeed.endSegment();
+              turn.activeOutputItemId = null;
+            }
             turn.items.set(item.itemId, item);
             turn.dirty.delete(item.itemId);
             yield* publishItem(turn, item);
@@ -1534,6 +1578,18 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
               }
             }
             if (item === previous) return;
+            if (
+              delta.delta.length > 0 &&
+              (previous.kind === "agentMessage" || previous.kind === "reasoning") &&
+              (field === "text" || field.startsWith("summary."))
+            ) {
+              if (turn.activeOutputItemId !== delta.itemId) {
+                turn.outputSpeed.endSegment();
+                turn.outputSpeed.startSegment();
+                turn.activeOutputItemId = delta.itemId;
+              }
+              turn.outputSpeed.recordDelta(yield* Clock.currentTimeMillis);
+            }
             turn.items.set(item.itemId, item);
             turn.dirty.add(item.itemId);
             if (!turn.flushScheduled) {
@@ -1550,8 +1606,11 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             const result = yield* decode(MuseTurnCompleted, params);
             // A joined Muse turn ending does not end this run; its own turn does.
             if (result.turnId !== turn.nativeId) break;
+            turn.outputSpeed.endSegment();
+            turn.activeOutputItemId = null;
             if (result.usage) {
               const usage = result.usage;
+              const outputDurationMs = turn.outputSpeed.currentDurationMs();
               turn.providerTurn = {
                 ...turn.providerTurn,
                 turnTokenUsage: {
@@ -1565,6 +1624,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                   ...(usage.cacheWriteTokens === undefined
                     ? {}
                     : { cacheCreationTokens: usage.cacheWriteTokens }),
+                  ...(usage.outputTokens > 0 && outputDurationMs > 0 ? { outputDurationMs } : {}),
                 },
               };
             }
@@ -1590,6 +1650,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           case "approval/resolved":
           case "userInput/requested":
           case "userInput/settled":
+            if (method === "approval/requested" || method === "userInput/requested") {
+              turn.outputSpeed.endSegment();
+              turn.activeOutputItemId = null;
+            }
             yield* handleRequestEvent(method, params, turn);
             break;
           case "session/tokenUsage": {
@@ -1597,6 +1661,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
             yield* settleRetries(turn, "completed");
             const previous = turn.providerTurn.turnTokenUsage;
             const contextUsage = thread?.contextUsage;
+            const outputDurationMs = turn.outputSpeed.currentDurationMs();
+            const totalOutputTokens = (previous?.outputTokens ?? 0) + usage.usage.outputTokens;
             turn.providerTurn = {
               ...turn.providerTurn,
               ...(contextUsage
@@ -1608,6 +1674,9 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                       outputTokens: usage.usage.outputTokens,
                       cachedInputTokens: usage.usage.cacheReadTokens ?? usage.usage.cachedTokens,
                       reasoningOutputTokens: usage.usage.reasoningTokens,
+                      ...(usage.usage.outputTokens > 0 && outputDurationMs > 0
+                        ? { outputDurationMs }
+                        : {}),
                       updatedAt: DateTime.formatIso(yield* DateTime.now),
                     },
                   }
@@ -1617,7 +1686,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 usageStatus: "partial",
                 hasSubagents: [...turn.items.values()].some((item) => item.kind === "subagent"),
                 inputTokens: (previous?.inputTokens ?? 0) + usage.promptTokens,
-                outputTokens: (previous?.outputTokens ?? 0) + usage.usage.outputTokens,
+                outputTokens: totalOutputTokens,
                 cachedInputTokens:
                   (previous?.cachedInputTokens ?? 0) +
                   (usage.usage.cacheReadTokens ?? usage.usage.cachedTokens),
@@ -1629,6 +1698,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                         (previous?.cacheCreationTokens ?? 0) + (usage.usage.cacheWriteTokens ?? 0),
                     }),
                 reasoningTokens: (previous?.reasoningTokens ?? 0) + usage.usage.reasoningTokens,
+                ...(totalOutputTokens > 0 && outputDurationMs > 0 ? { outputDurationMs } : {}),
               },
             };
             yield* emit({
@@ -1640,18 +1710,34 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           }
           case "session/todoListChanged": {
             const todo = yield* decode(MuseTodoList, params);
-            const steps: ReadonlyArray<OrchestrationV2PlanStep> = todo.items
-              .filter((item) => item.text.trim() && item.status !== "cancelled")
-              .map((item, index) => ({
-                id: `${turn.nativeId}:todo:${index}`,
-                text: item.text.trim(),
-                status:
-                  item.status === "completed"
-                    ? "completed"
-                    : item.status === "inProgress"
-                      ? "running"
-                      : "pending",
-              }));
+            const steps: ReadonlyArray<OrchestrationV2PlanStep> = todo.items.flatMap(
+              (item, index) => {
+                const text = item.text.trim();
+                const status = item.status.trim().toLowerCase();
+                if (
+                  !text ||
+                  status === "cancelled" ||
+                  status === "canceled" ||
+                  status === "skipped"
+                ) {
+                  return [];
+                }
+                return [
+                  {
+                    id: `${turn.nativeId}:todo:${index}`,
+                    text,
+                    status:
+                      status === "completed"
+                        ? "completed"
+                        : status === "inprogress" || status === "in_progress"
+                          ? "running"
+                          : status === "failed" || status === "error" || status === "interrupted"
+                            ? "failed"
+                            : "pending",
+                  },
+                ];
+              },
+            );
             const time = yield* DateTime.now;
             const base = baseItem(turn, "todo", time);
             const planId =
@@ -1678,7 +1764,10 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 runId: turn.input.runId,
                 nodeId: base.nodeId,
                 kind: "todo_list",
-                status: steps.every((step) => step.status === "completed") ? "completed" : "active",
+                status:
+                  steps.length > 0 && steps.every((step) => step.status === "completed")
+                    ? "completed"
+                    : "active",
                 steps,
               },
             });
@@ -2137,6 +2226,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           nativeId,
           joined: new Set(),
           items: new Map(),
+          compactions: new Map(),
           ordinals: new Map(),
           started: new Map(),
           dirty: new Set(),
@@ -2147,6 +2237,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           flushScheduled: false,
           interruptRequested: false,
           compact,
+          outputSpeed: new OutputSpeedTracker(),
+          activeOutputItemId: null,
         };
         yield* Effect.gen(function* () {
           thread = turnInput.providerThread;

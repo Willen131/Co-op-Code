@@ -5,6 +5,7 @@ import { Globe, History, RadioTower } from "lucide-react";
 
 import type { BrowserHistoryEntry } from "~/browserHistoryStore";
 import { DiscoveryList } from "../ui/discovery-list";
+import { Empty, EmptyDescription, EmptyMedia, EmptyTitle } from "../ui/empty";
 
 import { PreviewLocalServerCard } from "./PreviewLocalServerCard";
 import { PreviewRecentUrlCard } from "./PreviewRecentUrlCard";
@@ -35,31 +36,31 @@ export function PreviewEmptyState({
 
   if (servers.length === 0 && recents.length === 0) {
     return (
-      <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-canvas px-6 py-10 text-center">
-        <div className="flex max-w-sm flex-col items-center gap-3 rounded-2xl bg-subcard px-8 py-7">
-          <span className="flex size-10 items-center justify-center rounded-full border border-hairline bg-canvas text-text-secondary">
-            <Globe className="size-4.5" strokeWidth={1.75} />
-          </span>
-          <h2 className="font-medium text-base text-text-primary">
+      <div className="flex min-h-0 flex-1 animate-surface-in flex-col items-center justify-center bg-canvas p-6">
+        <Empty variant="recessed" className="w-full max-w-sm flex-none">
+          <EmptyMedia variant="icon">
+            <Globe strokeWidth={1.75} />
+          </EmptyMedia>
+          <EmptyTitle>
             <T>No preview yet</T>
-          </h2>
-          <p className="text-sm leading-relaxed text-text-muted">
+          </EmptyTitle>
+          <EmptyDescription>
             <T>
               Type a URL above, or run a dev script. Local servers this thread starts will show up
               here automatically.
             </T>
-          </p>
-        </div>
+          </EmptyDescription>
+        </Empty>
       </div>
     );
   }
 
   return (
     <div className="scrollbar-gutter-both flex h-full min-h-0 overflow-y-auto bg-canvas px-5 py-8">
-      <div className="mx-auto flex w-full max-w-xl flex-col gap-5">
+      <div className="mx-auto flex w-full max-w-xl animate-surface-in flex-col gap-5">
         {recents.length > 0 ? (
-          <div className="flex flex-col gap-3 rounded-2xl bg-subcard p-3.5">
-            <div className="flex items-center gap-2 px-1 text-xs font-medium tracking-wide text-text-muted">
+          <div className="flex flex-col gap-3 rounded-xl border border-hairline bg-subcard p-3">
+            <div className="flex items-center gap-2 px-1 text-xs font-medium text-text-muted">
               <History className="size-3.5 shrink-0" />
               <h2>
                 <T>Recently used</T>
@@ -79,8 +80,8 @@ export function PreviewEmptyState({
           </div>
         ) : null}
         {servers.length > 0 ? (
-          <div className="flex flex-col gap-3 rounded-2xl bg-subcard p-3.5">
-            <div className="flex items-center gap-2 px-1 text-xs font-medium tracking-wide text-text-muted">
+          <div className="flex flex-col gap-3 rounded-xl border border-hairline bg-subcard p-3">
+            <div className="flex items-center gap-2 px-1 text-xs font-medium text-text-muted">
               <RadioTower className="size-3.5 shrink-0" />
               <h2>
                 <T>Local servers</T>

@@ -592,7 +592,7 @@ function EnabledThreadPullRequestsPanel({ threadRef }: { threadRef: ScopedThread
           drawDistance={440}
           className="min-h-0 flex-1 overscroll-contain p-2.5"
         />
-        <footer className="flex items-center justify-between border-t border-hairline bg-canvas px-3 py-2 text-2xs text-text-muted">
+        <footer className="flex items-center justify-between border-t border-hairline bg-canvas px-3 py-2 text-xs tabular-nums text-text-muted">
           <span>
             {linkCount > 0
               ? gt(

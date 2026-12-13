@@ -201,6 +201,13 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --inset-shadow-control-highlight: 0 1px rgb(255 255 255 / 16%);
   --inset-shadow-control-pressed: 0 1px rgb(0 0 0 / 8%);
   --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+  --ease-snappy: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-spring-like: cubic-bezier(0.22, 1, 0.36, 1);
+  /* One-shot entrances: play once with fill both, never loop. */
+  --animate-surface-in: surface-in 200ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  --animate-banner-in: banner-in 180ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  --animate-popover-in: popover-in 140ms cubic-bezier(0.23, 1, 0.32, 1) both;
+  --animate-step-in: surface-in 180ms cubic-bezier(0.23, 1, 0.32, 1) both;
   /* The composer's elevation: crisp hairline shadow on light & warm charcoal dark. */
   --shadow-composer: var(--od-shadow-composer-card);
   --shadow-composer-dark: var(--od-shadow-composer-card);
@@ -296,7 +303,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --color-sidebar-row-active: var(--sidebar-row-active);
   --color-sidebar-row-selected: var(--sidebar-row-selected);
   --color-sidebar-border: var(--contrast-sidebar-border);
-  /* OpenDesign Warm Editorial Minimalism semantic tokens */
+  /* OpenDesign Neutral Precision semantic tokens */
   --color-chassis: var(--bg-chassis);
   --color-canvas: var(--bg-canvas);
   --color-tray: var(--bg-tray);
@@ -318,6 +325,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --color-accent-border: var(--accent-border);
   --color-cta: var(--cta-bg);
   --color-cta-fg: var(--cta-fg);
+  --color-cta-hover: var(--cta-hover);
+  --color-cta-accent-fg: var(--cta-accent-fg);
+  --color-chip-active: var(--chip-active-bg);
+  --color-chip-active-fg: var(--chip-active-fg);
+  --color-emerald-bright: var(--emerald-bright);
+  --color-popover-surface: var(--bg-popover);
   --color-switch-on: var(--switch-on);
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
@@ -325,6 +338,25 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --radius-xl: calc(var(--radius) + 4px);
   --radius-2xl: calc(var(--radius) + 8px);
   --radius-3xl: calc(var(--radius) + 12px);
+  @keyframes surface-in {
+    from {
+      opacity: 0;
+      translate: 0 6px;
+    }
+  }
+  @keyframes banner-in {
+    from {
+      opacity: 0;
+      translate: 0 -5px;
+    }
+  }
+  @keyframes popover-in {
+    from {
+      opacity: 0;
+      scale: 0.95;
+      translate: 0 -3px;
+    }
+  }
   @keyframes skeleton {
     /* The single loading-bar breath used by every skeleton: one opacity pulse
        per container, stepped so however many bars sit under it, the compositor
@@ -461,12 +493,12 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
 }
 
 @utility dialog-backdrop {
-  background: rgb(24 24 27 / 22%);
+  background: var(--bg-backdrop);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 
   @variant dark {
-    background: rgb(0 0 0 / 56%);
+    background: var(--bg-backdrop);
     &[data-slot="alert-dialog-backdrop"] {
       background: rgb(0 0 0 / 60%);
     }
@@ -474,18 +506,30 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
 }
 
 @utility dropdown-glass {
-  background: var(--bg-card);
+  background: var(--bg-popover);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
   border: 1px solid var(--border-strong);
   box-shadow: var(--od-shadow-modal);
 }
 
+/* Legacy alias: editorial headings now share the interface sans stack. */
 @utility font-editorial {
-  font-family: var(--font-serif);
-  font-weight: 500;
-  font-synthesis-weight: none;
+  font-family: var(--font-sans);
+  font-weight: 600;
   letter-spacing: -0.015em;
+  text-wrap: balance;
+}
+
+@utility composer-scroll-shield {
+  inset-inline-end: var(--app-scrollbar-width, 0px);
+  background: linear-gradient(
+    to bottom,
+    transparent 0px,
+    color-mix(in oklab, var(--background) 76%, transparent) 12px,
+    var(--background) 24px,
+    var(--background) 100%
+  );
 }
 
 @utility topbar-scroll-fade {
@@ -567,6 +611,27 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
       color-mix(in srgb, var(--stage-fade) 96%, transparent) 85%,
       var(--stage-fade) 93%
     );
+  }
+}
+
+/* Compositor-only top fade for scroll containers; no blur. */
+@utility scroll-edge-top-fade {
+  -webkit-mask-image: linear-gradient(to bottom, transparent, #000 28px);
+  mask-image: linear-gradient(to bottom, transparent, #000 28px);
+
+  @media (prefers-reduced-transparency: reduce) {
+    -webkit-mask-image: none;
+    mask-image: none;
+  }
+}
+
+/* Entrances only decorate; layout transforms stay untouched. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-surface-in,
+  .animate-banner-in,
+  .animate-popover-in,
+  .animate-step-in {
+    animation: none;
   }
 }
 
@@ -1104,30 +1169,37 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
 :root {
   color-scheme: light;
   --radius: 0.5rem;
-  /* OpenDesign Warm Editorial Minimalism (Light) */
-  --bg-chassis: #f4f3f0;
+  /* OpenDesign Neutral Precision (Light) */
+  --bg-chassis: #f4f4f4;
   --bg-canvas: #ffffff;
-  --bg-tray: #f2f1ee;
+  --bg-tray: #ededed;
   --bg-composer: #ffffff;
   --bg-card: #ffffff;
-  --bg-subcard: #f7f6f3;
-  --bg-track: #eae9e5;
-  --bg-track-hover: #e2e1dc;
+  --bg-subcard: #fafafa;
+  --bg-track: #ededed;
+  --bg-track-hover: #e6e6e6;
   --bg-float-pill: #ffffff;
-  --bg-user-bubble: #f3f2ef;
+  --bg-user-bubble: #f4f4f4;
+  --bg-popover: #ffffff;
+  --bg-backdrop: rgba(0, 0, 0, 0.28);
   --border-hairline: rgba(0, 0, 0, 0.065);
-  --border-strong: rgba(0, 0, 0, 0.105);
+  --border-strong: rgba(0, 0, 0, 0.11);
   --text-primary: #18181b;
-  --text-secondary: #3f3f46;
+  --text-secondary: #404046;
   --text-muted: #71717a;
   --text-faint: #a1a1aa;
   --emerald-accent: #16a34a;
-  --accent-soft: #ecfdf5;
+  --emerald-bright: #22c55e;
+  --accent-soft: #e6f5ec;
   --accent-soft-fg: #15803d;
-  --accent-border: rgba(22, 163, 74, 0.22);
+  --accent-border: #b7e4c7;
   --cta-bg: #18181b;
-  --cta-fg: #4ade80;
-  --switch-on: #18181b;
+  --cta-fg: #ffffff;
+  --cta-hover: #27272a;
+  --cta-accent-fg: #22c55e;
+  --chip-active-bg: #18181b;
+  --chip-active-fg: #ffffff;
+  --switch-on: #22c55e;
   --od-shadow-float-pill: 0 1px 2px rgba(0, 0, 0, 0.06);
   --od-shadow-composer-card: 0 1px 2px rgba(0, 0, 0, 0.05);
   --od-shadow-modal: 0 12px 32px -8px rgba(0, 0, 0, 0.1), 0 1px 3px rgba(0, 0, 0, 0.05);
@@ -1145,7 +1217,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --foreground: var(--text-primary);
   --card: var(--bg-card);
   --card-foreground: var(--text-primary);
-  --popover: var(--bg-card);
+  --popover: var(--bg-popover);
   --popover-foreground: var(--text-primary);
   --primary: var(--emerald-accent);
   --primary-foreground: #ffffff;
@@ -1160,7 +1232,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --message-foreground: var(--text-primary);
   --message-action: var(--cta-bg);
   --message-action-foreground: var(--cta-fg);
-  --message-action-hover: #27272a;
+  --message-action-hover: var(--cta-hover);
   --accent: var(--bg-track);
   --accent-foreground: var(--text-primary);
   --error: var(--color-red-500);
@@ -1191,9 +1263,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
   --sidebar-foreground: var(--text-primary);
   --sidebar-muted-foreground: var(--text-muted);
   --sidebar-control-surface: var(--bg-track);
-  --sidebar-row-hover: var(--bg-track);
-  --sidebar-row-active: var(--bg-float-pill);
-  --sidebar-row-selected: var(--bg-float-pill);
+  --sidebar-row-hover: #eaeaea;
+  --sidebar-row-active: #e6e6e6;
+  --sidebar-row-selected: #e6e6e6;
   --sidebar-border: var(--border-hairline);
   --sidebar-stage-fade: var(--bg-chassis);
   --code-background: var(--bg-subcard);
@@ -1205,43 +1277,50 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
 
   @variant dark {
     color-scheme: dark;
-    /* Co-op Warm Charcoal (Dark) */
-    --bg-chassis: #141413;
-    --bg-canvas: #1c1c1a;
-    --bg-tray: #161614;
-    --bg-composer: #232320;
-    --bg-card: #22221f;
-    --bg-subcard: #171715;
-    --bg-track: rgba(255, 255, 255, 0.055);
-    --bg-track-hover: rgba(255, 255, 255, 0.09);
-    --bg-float-pill: #2c2c28;
-    --bg-user-bubble: #292925;
-    --border-hairline: rgba(255, 255, 255, 0.065);
-    --border-strong: rgba(255, 255, 255, 0.11);
-    --text-primary: #ecece8;
-    --text-secondary: #b8b7b0;
-    --text-muted: #85847d;
-    --text-faint: #5e5d58;
+    /* OpenDesign Neutral Precision (Dark) */
+    --bg-chassis: #121213;
+    --bg-canvas: #1a1a1c;
+    --bg-tray: #27272b;
+    --bg-composer: #212124;
+    --bg-card: #212124;
+    --bg-subcard: #1d1d20;
+    --bg-track: #27272b;
+    --bg-track-hover: #2e2e33;
+    --bg-float-pill: #2a2a2f;
+    --bg-user-bubble: #27272b;
+    --bg-popover: #26262a;
+    --bg-backdrop: rgba(0, 0, 0, 0.56);
+    --border-hairline: rgba(255, 255, 255, 0.075);
+    --border-strong: rgba(255, 255, 255, 0.13);
+    --text-primary: #f1f1f3;
+    --text-secondary: #b4b4bc;
+    --text-muted: #85858f;
+    --text-faint: #5c5c66;
     --emerald-accent: #22c55e;
-    --accent-soft: rgba(34, 197, 94, 0.13);
+    --emerald-bright: #4ade80;
+    --accent-soft: rgba(34, 197, 94, 0.14);
     --accent-soft-fg: #4ade80;
     --accent-border: rgba(34, 197, 94, 0.28);
-    --cta-bg: #ecece8;
-    --cta-fg: #141413;
+    --cta-bg: #f1f1f3;
+    --cta-fg: #121213;
+    --cta-hover: #dcdce0;
+    --cta-accent-fg: #15803d;
+    --chip-active-bg: #f1f1f3;
+    --chip-active-fg: #121213;
     --switch-on: #22c55e;
     --od-shadow-float-pill: 0 1px 2px rgba(0, 0, 0, 0.32);
     --od-shadow-composer-card: 0 1px 2px rgba(0, 0, 0, 0.3);
-    --od-shadow-modal: 0 18px 44px -12px rgba(0, 0, 0, 0.5), 0 1px 3px rgba(0, 0, 0, 0.32);
+    --od-shadow-modal: 0 12px 32px -8px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.28);
 
     --background: var(--bg-canvas);
     --surface-raised: var(--bg-card);
     --foreground: var(--text-primary);
     --card: var(--bg-card);
     --card-foreground: var(--text-primary);
-    --popover: var(--bg-card);
+    --popover: var(--bg-popover);
     --popover-foreground: var(--text-primary);
     --primary: var(--emerald-accent);
-    --primary-foreground: #141413;
+    --primary-foreground: #121213;
     --secondary: var(--bg-subcard);
     --secondary-foreground: var(--text-secondary);
     --muted: var(--bg-subcard);
@@ -1252,7 +1331,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
     --message-surface: var(--bg-user-bubble);
     --message-action: var(--cta-bg);
     --message-action-foreground: var(--cta-fg);
-    --message-action-hover: #dcdcd6;
+    --message-action-hover: var(--cta-hover);
     --error: color-mix(in srgb, var(--color-red-500) 90%, var(--color-white));
     --error-foreground: var(--color-red-300);
     --tool-error-icon: #fca5a5;
@@ -1271,9 +1350,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(coop-mob
     --update-foreground: var(--accent-soft-fg);
     --sidebar: var(--bg-chassis);
     --sidebar-control-surface: var(--bg-track);
-    --sidebar-row-hover: var(--bg-track);
-    --sidebar-row-active: var(--bg-float-pill);
-    --sidebar-row-selected: var(--bg-float-pill);
+    --sidebar-row-hover: #222226;
+    --sidebar-row-active: #2a2a2f;
+    --sidebar-row-selected: #2a2a2f;
     --sidebar-stage-fade: var(--bg-chassis);
     --code-background: var(--bg-subcard);
     --terminal-background: var(--bg-subcard);

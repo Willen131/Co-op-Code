@@ -5,8 +5,10 @@ import {
 } from "@coop-code/contracts";
 import type {
   OrchestrationV2DomainEvent,
+  OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadTelemetry,
   OrchestrationV2TurnItem,
 } from "@coop-code/contracts";
 import {
@@ -270,8 +272,53 @@ type MutableProjection = {
 type ProjectionArrayField = {
   [
     K in keyof OrchestrationV2ThreadProjection
-  ]: OrchestrationV2ThreadProjection[K] extends ReadonlyArray<unknown> ? K : never;
+  ]-?: OrchestrationV2ThreadProjection[K] extends ReadonlyArray<unknown> ? K : never;
 }[keyof OrchestrationV2ThreadProjection];
+
+const EMPTY_THREAD_TELEMETRY: OrchestrationV2ThreadTelemetry = {
+  turnCount: 0,
+  stepCount: 0,
+  totalInputTokens: 0,
+  totalCachedInputTokens: 0,
+  totalOutputTokens: 0,
+  totalOutputDurationMs: 0,
+  timedOutputTokens: 0,
+  compactionCount: 0,
+  subagentInputTokens: 0,
+  subagentCachedInputTokens: 0,
+  subagentOutputTokens: 0,
+  subagentCount: 0,
+};
+
+function isActiveTelemetryStatus(status: string): boolean {
+  return (
+    status === "idle" ||
+    status === "pending" ||
+    status === "starting" ||
+    status === "running" ||
+    status === "waiting"
+  );
+}
+
+function toNonNegativeInt(value: number | null | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+}
+
+function providerTurnTelemetryUsage(turn: OrchestrationV2ProviderTurn) {
+  const source =
+    turn.turnTokenUsage?.outputTokens !== undefined ? turn.turnTokenUsage : turn.tokenUsage;
+  const outputTokens = toNonNegativeInt(source?.outputTokens);
+  const rawDurationMs = toNonNegativeInt(source?.outputDurationMs);
+  const outputDurationMs = outputTokens > 0 ? rawDurationMs : 0;
+  const timedOutputTokens = outputTokens > 0 && outputDurationMs > 0 ? outputTokens : 0;
+  return {
+    inputTokens: toNonNegativeInt(source?.inputTokens),
+    cachedInputTokens: toNonNegativeInt(source?.cachedInputTokens),
+    outputTokens,
+    outputDurationMs,
+    timedOutputTokens,
+  };
+}
 
 type ProjectionElement<K extends ProjectionArrayField> =
   OrchestrationV2ThreadProjection[K] extends ReadonlyArray<infer T> ? T : never;
@@ -627,19 +674,66 @@ function applyEventStep(
     case "provider-turn.updated": {
       const batch = touch();
       const index = findLastEntityIndex(batch.draft.providerTurns, event.payload.id);
-      const tokenUsage =
-        event.payload.tokenUsage ??
-        (index === -1 ? undefined : batch.draft.providerTurns[index]?.tokenUsage);
-      upsertEntityInDraft(
-        batch,
-        OWNED_PROVIDER_TURNS,
-        "providerTurns",
-        {
-          ...event.payload,
-          ...(tokenUsage === undefined ? {} : { tokenUsage }),
-        },
-        index,
-      );
+      const prev = index === -1 ? undefined : batch.draft.providerTurns[index];
+      const tokenUsage = event.payload.tokenUsage ?? prev?.tokenUsage;
+      const turnTokenUsage = event.payload.turnTokenUsage ?? prev?.turnTokenUsage;
+      const next: OrchestrationV2ProviderTurn = {
+        ...event.payload,
+        ...(tokenUsage === undefined ? {} : { tokenUsage }),
+        ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
+      };
+      upsertEntityInDraft(batch, OWNED_PROVIDER_TURNS, "providerTurns", next, index);
+      const prevFinished = prev !== undefined && !isActiveTelemetryStatus(prev.status);
+      const nextFinished = !isActiveTelemetryStatus(next.status);
+      if (nextFinished) {
+        const base = batch.draft.telemetry ?? EMPTY_THREAD_TELEMETRY;
+        const nextUsage = providerTurnTelemetryUsage(next);
+        if (!prevFinished) {
+          let turnSteps = 0;
+          for (const item of batch.draft.turnItems) {
+            if (item.type !== "user_message" && item.providerTurnId === next.id) {
+              turnSteps += 1;
+            }
+          }
+          batch.draft.telemetry = {
+            ...base,
+            turnCount: base.turnCount + 1,
+            stepCount: base.stepCount + turnSteps,
+            totalInputTokens: base.totalInputTokens + nextUsage.inputTokens,
+            totalCachedInputTokens: base.totalCachedInputTokens + nextUsage.cachedInputTokens,
+            totalOutputTokens: base.totalOutputTokens + nextUsage.outputTokens,
+            totalOutputDurationMs: base.totalOutputDurationMs + nextUsage.outputDurationMs,
+            timedOutputTokens:
+              toNonNegativeInt(base.timedOutputTokens) + nextUsage.timedOutputTokens,
+          };
+        } else {
+          const prevUsage = providerTurnTelemetryUsage(prev);
+          const dInput = nextUsage.inputTokens - prevUsage.inputTokens;
+          const dCached = nextUsage.cachedInputTokens - prevUsage.cachedInputTokens;
+          const dOutput = nextUsage.outputTokens - prevUsage.outputTokens;
+          const dDuration = nextUsage.outputDurationMs - prevUsage.outputDurationMs;
+          const dTimedOutput = nextUsage.timedOutputTokens - prevUsage.timedOutputTokens;
+          if (
+            dInput !== 0 ||
+            dCached !== 0 ||
+            dOutput !== 0 ||
+            dDuration !== 0 ||
+            dTimedOutput !== 0
+          ) {
+            batch.draft.telemetry = {
+              ...base,
+              totalInputTokens: Math.max(0, base.totalInputTokens + dInput),
+              totalCachedInputTokens: Math.max(0, base.totalCachedInputTokens + dCached),
+              totalOutputTokens: Math.max(0, base.totalOutputTokens + dOutput),
+              totalOutputDurationMs: Math.max(0, base.totalOutputDurationMs + dDuration),
+              timedOutputTokens: Math.max(
+                0,
+                toNonNegativeInt(base.timedOutputTokens) + dTimedOutput,
+              ),
+            };
+          }
+        }
+      }
       return batch;
     }
     case "runtime-request.updated": {
@@ -682,6 +776,49 @@ function applyEventStep(
           batch.turnItemsReplacedIndex === -1 || batch.turnItemsReplacedIndex === itemIndex
             ? itemIndex
             : -2;
+      }
+      if (payload.type !== "user_message") {
+        let incrementStep = false;
+        if (payload.providerTurnId !== null) {
+          if (itemIndex === -1) {
+            const turnIndex = findLastEntityIndex(
+              batch.draft.providerTurns,
+              payload.providerTurnId,
+            );
+            if (
+              turnIndex !== -1 &&
+              !isActiveTelemetryStatus(batch.draft.providerTurns[turnIndex]!.status)
+            ) {
+              incrementStep = true;
+            }
+          }
+        } else {
+          const prevFinished = previous !== undefined && !isActiveTelemetryStatus(previous.status);
+          const nextFinished = !isActiveTelemetryStatus(payload.status);
+          if (!prevFinished && nextFinished) {
+            incrementStep = true;
+          }
+        }
+        if (incrementStep) {
+          const base = batch.draft.telemetry ?? EMPTY_THREAD_TELEMETRY;
+          batch.draft.telemetry = { ...base, stepCount: base.stepCount + 1 };
+        }
+      }
+      if (payload.type === "compaction" || previous?.type === "compaction") {
+        const wasCompletedCompaction =
+          previous?.type === "compaction" && previous.status === "completed";
+        const isCompletedCompaction =
+          payload.type === "compaction" && payload.status === "completed";
+        if (wasCompletedCompaction !== isCompletedCompaction) {
+          const base = batch.draft.telemetry ?? EMPTY_THREAD_TELEMETRY;
+          batch.draft.telemetry = {
+            ...base,
+            compactionCount: Math.max(
+              0,
+              toNonNegativeInt(base.compactionCount) + (isCompletedCompaction ? 1 : -1),
+            ),
+          };
+        }
       }
       // Only interrupt requests can change another item's visibility.
       if (payload.type === "run_interrupt_request" || previous?.type === "run_interrupt_request") {

@@ -1,6 +1,7 @@
 import type { ModelPreferences } from "@coop-code/contracts/settings";
 import {
   DEFAULT_MODEL_BY_PROVIDER,
+  DEFAULT_SERVER_SETTINGS,
   DEFAULT_TEXT_GENERATION_MODEL,
   DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER,
   defaultInstanceIdForDriver,
@@ -11,6 +12,7 @@ import {
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
   resolveTextGenerationSelectionEnabled,
+  type TextGeneratorConfig,
   textGeneratorForSelection,
   isProviderTextGenerationCapable,
   type ModelSelection,
@@ -72,12 +74,41 @@ const TEXT_GENERATION_FALLBACK_DRIVERS = [
   "antigravity",
 ].map((driver) => ProviderDriverKind.make(driver));
 
-/** Configured instances come after every default instance, so they only win when no default qualifies. */
+const REVIEW_GUIDE_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set(
+  ["codex", "claudeAgent"].map((driver) => ProviderDriverKind.make(driver)),
+);
+
+const ACP_REGISTRY_DRIVER = ProviderDriverKind.make("acpRegistry");
+
+/** Enabled text generators with a defaultModel outrank coding-agent defaults when allowed. */
 export function fallbackTextGenerationModelSelection(
   providerInstances: ServerSettings["providerInstances"],
   isEnabled: (instanceId: ProviderInstanceId, driver: ProviderDriverKind, model: string) => boolean,
-  options?: { readonly defaultModelSelection?: ModelSelection | null },
+  options?: {
+    readonly defaultModelSelection?: ModelSelection | null;
+    readonly textGenerators?: ServerSettings["textGenerators"];
+    readonly allowTextGenerators?: boolean;
+    readonly isTextGeneratorEnabled?: (
+      instanceId: ProviderInstanceId,
+      config: TextGeneratorConfig,
+      model: string,
+    ) => boolean;
+  },
 ): ModelSelection | null {
+  if (options?.allowTextGenerators !== false && options?.textGenerators !== undefined) {
+    for (const [rawId, config] of Object.entries(options.textGenerators)) {
+      if (!config.enabled) continue;
+      const model = config.defaultModel?.trim();
+      if (!model || config.baseUrl.trim().length === 0) continue;
+      const instanceId = ProviderInstanceId.make(rawId);
+      if (
+        options.isTextGeneratorEnabled === undefined ||
+        options.isTextGeneratorEnabled(instanceId, config, model)
+      ) {
+        return createModelSelection(instanceId, model);
+      }
+    }
+  }
   const threadDefault = options?.defaultModelSelection;
   // The thread default's custom model wins on its instance; the driver default still serves when that model is unusable.
   const selectionsFor = (instanceId: ProviderInstanceId, driver: ProviderDriverKind) => {
@@ -116,20 +147,133 @@ function defaultTextGenerationModel(driver: ProviderDriverKind): string {
   );
 }
 
+function isProviderSnapshotUsableForText(
+  provider: ServerProvider | undefined,
+  model?: string,
+): boolean {
+  if (!provider) return false;
+  if (
+    provider.enabled !== true ||
+    !isProviderAvailable(provider) ||
+    !isProviderTextGenerationCapable(provider)
+  ) {
+    return false;
+  }
+  if (
+    provider.status === "error" &&
+    (!provider.installed || provider.auth?.status === "unauthenticated")
+  ) {
+    return false;
+  }
+  if (
+    model !== undefined &&
+    provider.models?.find((candidate) => candidate.slug === model)?.supportsTextGeneration === false
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** A text generator, or a provider whose snapshot can generate text; no snapshots trusts settings. */
 function isTextGenerationTargetUsable(
   settings: ServerSettings,
   providers: ReadonlyArray<ServerProvider> | undefined,
   instanceId: ProviderInstanceId,
+  model?: string,
 ): boolean {
   if (providers === undefined || textGeneratorForSelection(settings, instanceId) !== undefined) {
     return true;
   }
   const provider = providers.find((candidate) => candidate.instanceId === instanceId);
+  return isProviderSnapshotUsableForText(provider, model);
+}
+
+function driverForInstanceId(
+  settings: Pick<ServerSettings, "providerInstances">,
+  providers: ReadonlyArray<ServerProvider> | undefined,
+  instanceId: ProviderInstanceId,
+): ProviderDriverKind {
   return (
-    provider?.enabled === true &&
-    isProviderAvailable(provider) &&
-    isProviderTextGenerationCapable(provider)
+    settings.providerInstances[instanceId]?.driver ??
+    providers?.find((candidate) => candidate.instanceId === instanceId)?.driver ??
+    ProviderDriverKind.make(instanceId)
+  );
+}
+
+function isPureTextSelectionUsable(
+  settings: ServerSettings,
+  providers: ReadonlyArray<ServerProvider> | undefined,
+  projectId: ProjectId | null,
+  selection: ModelSelection | null | undefined,
+): selection is ModelSelection {
+  if (!selection || selection.model.trim().length === 0) return false;
+  if (!resolveTextGenerationSelectionEnabled(settings, projectId, selection.instanceId)) {
+    return false;
+  }
+  if (textGeneratorForSelection(settings, selection.instanceId) !== undefined) {
+    return true;
+  }
+  if (settings.providerInstances[selection.instanceId]?.driver === ACP_REGISTRY_DRIVER) {
+    return false;
+  }
+  return isTextGenerationTargetUsable(settings, providers, selection.instanceId, selection.model);
+}
+
+function isReviewGuideSelectionUsable(
+  settings: ServerSettings,
+  providers: ReadonlyArray<ServerProvider> | undefined,
+  projectId: ProjectId | null,
+  selection: ModelSelection | null | undefined,
+): selection is ModelSelection {
+  if (!selection || selection.model.trim().length === 0) return false;
+  if (textGeneratorForSelection(settings, selection.instanceId) !== undefined) return false;
+  if (!REVIEW_GUIDE_DRIVERS.has(driverForInstanceId(settings, providers, selection.instanceId))) {
+    return false;
+  }
+  if (!resolveProjectProviderInstanceEnabled(settings, projectId, selection.instanceId)) {
+    return false;
+  }
+  return isTextGenerationTargetUsable(settings, providers, selection.instanceId, selection.model);
+}
+
+function resolveDefaultTextGenerationTarget(
+  settings: ServerSettings,
+  providers: ReadonlyArray<ServerProvider> | undefined,
+  projectId: ProjectId | null,
+): { readonly effective: ModelSelection | null; readonly isFallback: boolean } {
+  const configured = settings.textGenerationModelSelection;
+  if (isPureTextSelectionUsable(settings, providers, projectId, configured)) {
+    return { effective: configured, isFallback: false };
+  }
+  const fallback = fallbackTextGenerationModelSelection(
+    settings.providerInstances,
+    (instanceId, _driver, model) =>
+      resolveProjectProviderInstanceEnabled(settings, projectId, instanceId) &&
+      isTextGenerationTargetUsable(settings, providers, instanceId, model),
+    {
+      defaultModelSelection: settings.defaultModelSelection,
+      textGenerators: settings.textGenerators,
+      allowTextGenerators: true,
+    },
+  );
+  return { effective: fallback, isFallback: true };
+}
+
+function fallbackReviewGuideModelSelection(
+  settings: ServerSettings,
+  providers: ReadonlyArray<ServerProvider> | undefined,
+  projectId: ProjectId | null,
+): ModelSelection | null {
+  return fallbackTextGenerationModelSelection(
+    settings.providerInstances,
+    (instanceId, driver, model) =>
+      REVIEW_GUIDE_DRIVERS.has(driver) &&
+      resolveProjectProviderInstanceEnabled(settings, projectId, instanceId) &&
+      isTextGenerationTargetUsable(settings, providers, instanceId, model),
+    {
+      defaultModelSelection: settings.defaultModelSelection,
+      allowTextGenerators: false,
+    },
   );
 }
 
@@ -139,11 +283,13 @@ export function resolveSourceControlWriterModelSelection(
   projectId: ProjectId | null,
 ): ModelSelection {
   const selection = settings.sourceControlWriterModelSelection;
-  return selection &&
-    resolveTextGenerationSelectionEnabled(settings, projectId, selection.instanceId) &&
-    isTextGenerationTargetUsable(settings, providers, selection.instanceId)
-    ? selection
-    : settings.textGenerationModelSelection;
+  if (isPureTextSelectionUsable(settings, providers, projectId, selection)) {
+    return selection;
+  }
+  return (
+    resolveDefaultTextGenerationTarget(settings, providers, projectId).effective ??
+    settings.textGenerationModelSelection
+  );
 }
 
 export function resolveReviewGuideModelSelection(
@@ -151,14 +297,43 @@ export function resolveReviewGuideModelSelection(
   providers: ReadonlyArray<ServerProvider> | undefined,
   projectId: ProjectId | null,
 ): ModelSelection {
-  const selection = settings.reviewGuideModelSelection;
-  // Text generators cannot investigate a checkout, so they never write review guides.
-  return selection &&
-    textGeneratorForSelection(settings, selection.instanceId) === undefined &&
-    resolveProjectProviderInstanceEnabled(settings, projectId, selection.instanceId) &&
-    isTextGenerationTargetUsable(settings, providers, selection.instanceId)
-    ? selection
-    : resolveSourceControlWriterModelSelection(settings, providers, projectId);
+  // Text generators cannot investigate a checkout, so review guides stay on coding agents.
+  if (
+    isReviewGuideSelectionUsable(settings, providers, projectId, settings.reviewGuideModelSelection)
+  ) {
+    return settings.reviewGuideModelSelection;
+  }
+  const writer = resolveSourceControlWriterModelSelection(settings, providers, projectId);
+  if (isReviewGuideSelectionUsable(settings, providers, projectId, writer)) {
+    return writer;
+  }
+  if (
+    isReviewGuideSelectionUsable(
+      settings,
+      providers,
+      projectId,
+      settings.textGenerationModelSelection,
+    )
+  ) {
+    return settings.textGenerationModelSelection;
+  }
+  const fallback = fallbackReviewGuideModelSelection(settings, providers, projectId);
+  if (fallback !== null) return fallback;
+  if (
+    providers !== undefined &&
+    isReviewGuideSelectionUsable(
+      settings,
+      undefined,
+      projectId,
+      settings.textGenerationModelSelection,
+    )
+  ) {
+    return settings.textGenerationModelSelection;
+  }
+  return (
+    fallbackReviewGuideModelSelection(settings, undefined, projectId) ??
+    DEFAULT_SERVER_SETTINGS.textGenerationModelSelection
+  );
 }
 
 /** Transcript cleanup follows the text generation model unless its own usable model is set. */
@@ -167,11 +342,114 @@ export function resolveSpeechPostProcessingModelSelection(
   providers?: ReadonlyArray<ServerProvider>,
 ): ModelSelection {
   const selection = settings.speechPostProcessingModelSelection;
-  return selection &&
-    isModelSelectionProviderEnabled(settings, selection) &&
-    isTextGenerationTargetUsable(settings, providers, selection.instanceId)
-    ? selection
-    : settings.textGenerationModelSelection;
+  if (isPureTextSelectionUsable(settings, providers, null, selection)) {
+    return selection;
+  }
+  return (
+    resolveDefaultTextGenerationTarget(settings, providers, null).effective ??
+    settings.textGenerationModelSelection
+  );
+}
+
+export type TextGenerationAssignmentKind =
+  | "default"
+  | "sourceControl"
+  | "reviewGuide"
+  | "speechPostProcessing";
+
+export interface EffectiveTextGenerationAssignment {
+  readonly kind: TextGenerationAssignmentKind;
+  readonly configured: ModelSelection | null;
+  readonly effective: ModelSelection | null;
+  readonly followsDefault: boolean;
+  readonly isFallback: boolean;
+}
+
+export function resolveEffectiveTextGenerationAssignment(
+  settings: ServerSettings,
+  kind: TextGenerationAssignmentKind,
+  options?: {
+    readonly providers?: ReadonlyArray<ServerProvider> | undefined;
+    readonly projectId?: ProjectId | null | undefined;
+  },
+): EffectiveTextGenerationAssignment {
+  const providers = options?.providers;
+  const projectId = options?.projectId ?? null;
+  if (kind === "default") {
+    const resolved = resolveDefaultTextGenerationTarget(settings, providers, projectId);
+    return {
+      kind,
+      configured: settings.textGenerationModelSelection,
+      effective: resolved.effective,
+      followsDefault: false,
+      isFallback: resolved.isFallback,
+    };
+  }
+  if (kind === "sourceControl" || kind === "speechPostProcessing") {
+    const effectiveProjectId = kind === "speechPostProcessing" ? null : projectId;
+    const configured =
+      kind === "sourceControl"
+        ? settings.sourceControlWriterModelSelection
+        : settings.speechPostProcessingModelSelection;
+    if (configured === null) {
+      const resolved = resolveDefaultTextGenerationTarget(settings, providers, effectiveProjectId);
+      return {
+        kind,
+        configured: null,
+        effective: resolved.effective,
+        followsDefault: true,
+        isFallback: resolved.isFallback,
+      };
+    }
+    if (isPureTextSelectionUsable(settings, providers, effectiveProjectId, configured)) {
+      return { kind, configured, effective: configured, followsDefault: false, isFallback: false };
+    }
+    const resolved = resolveDefaultTextGenerationTarget(settings, providers, effectiveProjectId);
+    return {
+      kind,
+      configured,
+      effective: resolved.effective,
+      followsDefault: false,
+      isFallback: true,
+    };
+  }
+  const configured = settings.reviewGuideModelSelection;
+  if (configured !== null) {
+    if (isReviewGuideSelectionUsable(settings, providers, projectId, configured)) {
+      return { kind, configured, effective: configured, followsDefault: false, isFallback: false };
+    }
+    const writer = resolveSourceControlWriterModelSelection(settings, providers, projectId);
+    const effective = isReviewGuideSelectionUsable(settings, providers, projectId, writer)
+      ? writer
+      : isReviewGuideSelectionUsable(
+            settings,
+            providers,
+            projectId,
+            settings.textGenerationModelSelection,
+          )
+        ? settings.textGenerationModelSelection
+        : fallbackReviewGuideModelSelection(settings, providers, projectId);
+    return { kind, configured, effective, followsDefault: false, isFallback: true };
+  }
+  const inherited = resolveSourceControlWriterModelSelection(settings, providers, projectId);
+  if (isReviewGuideSelectionUsable(settings, providers, projectId, inherited)) {
+    return {
+      kind,
+      configured: null,
+      effective: inherited,
+      followsDefault: true,
+      isFallback: false,
+    };
+  }
+  const effective = isReviewGuideSelectionUsable(
+    settings,
+    providers,
+    projectId,
+    settings.textGenerationModelSelection,
+  )
+    ? settings.textGenerationModelSelection
+    : fallbackReviewGuideModelSelection(settings, providers, projectId);
+  return { kind, configured: null, effective, followsDefault: true, isFallback: true };
 }
 
 export interface PersistedServerObservabilitySettings {
@@ -408,6 +686,7 @@ export function applyServerSettingsPatch(
     sourceControlHosts: sourceControlHostsPatch,
     usagePriceOverrides: usagePriceOverridesPatch,
     usageModelAliases: usageModelAliasesPatch,
+    projectMemoryEnabled: projectMemoryEnabledPatch,
     // Entry replacement: deepMerge would keep keys the client meant to clear.
     projectSettingsOverrides: projectSettingsOverridesPatch,
     projectAgentBrowserAccessOverrides: _legacyBrowserAccess,
@@ -631,6 +910,17 @@ export function applyServerSettingsPatch(
       ? { quotaCooldownMinutes: patch.quotaCooldownMinutes }
       : {}),
     ...(patch.memoryMaxBytes !== undefined ? { memoryMaxBytes: patch.memoryMaxBytes } : {}),
+    ...(patch.globalMemoryEnabled !== undefined
+      ? { globalMemoryEnabled: patch.globalMemoryEnabled }
+      : {}),
+    ...(projectMemoryEnabledPatch !== undefined
+      ? {
+          projectMemoryEnabled: mergeSettingsEntries(
+            current.projectMemoryEnabled,
+            projectMemoryEnabledPatch,
+          ),
+        }
+      : {}),
     ...(usageLimitSourcesPatch !== undefined
       ? {
           usageLimitSources: mergeSettingsEntries(

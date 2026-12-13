@@ -1732,6 +1732,27 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
           : upd.status === "failed" || upd.status === "cancelled"
             ? ("failed" as const)
             : ("inProgress" as const);
+      const readTokenCount = (record: unknown, ...keys: ReadonlyArray<string>) => {
+        if (!isRecord(record)) return undefined;
+        for (const key of keys) {
+          const value = record[key];
+          if (typeof value === "number" && Number.isFinite(value) && value >= 0) {
+            return Math.floor(value);
+          }
+        }
+        return undefined;
+      };
+      const readTrigger = (record: unknown): "auto" | "manual" | undefined =>
+        isRecord(record) && (record.trigger === "auto" || record.trigger === "manual")
+          ? record.trigger
+          : undefined;
+      const beforeTokens =
+        readTokenCount(upd, "beforeTokenCount", "preTokens", "tokensBefore", "pre_tokens") ??
+        readTokenCount(upd._meta, "beforeTokenCount", "preTokens", "tokensBefore", "pre_tokens");
+      const afterTokens =
+        readTokenCount(upd, "afterTokenCount", "postTokens", "tokensAfter", "post_tokens") ??
+        readTokenCount(upd._meta, "afterTokenCount", "postTokens", "tokensAfter", "post_tokens");
+      const trigger = readTrigger(upd) ?? readTrigger(upd._meta);
       const toolCall = makeToolCallState({
         toolCallId: `acp-compaction:${upd.compactionId}`,
         title: "Compact context",
@@ -1742,12 +1763,18 @@ export function parseSessionUpdateEvent(params: EffectAcpSchema.SessionNotificat
       });
       if (toolCall !== undefined) {
         // Summary and error are independent patches; null clears only its own field.
+        const extraData = {
+          ...(upd.error === undefined ? {} : { compactionError: upd.error }),
+          ...(beforeTokens === undefined ? {} : { compactionBeforeTokens: beforeTokens }),
+          ...(afterTokens === undefined ? {} : { compactionAfterTokens: afterTokens }),
+          ...(trigger === undefined ? {} : { compactionTrigger: trigger }),
+        };
         events.push({
           _tag: "ToolCallUpdated",
           toolCall:
-            upd.error === undefined
+            Object.keys(extraData).length === 0
               ? toolCall
-              : { ...toolCall, data: { ...toolCall.data, compactionError: upd.error } },
+              : { ...toolCall, data: { ...toolCall.data, ...extraData } },
           rawPayload: params,
         });
       }

@@ -109,7 +109,7 @@ function resolveToolRawOutput(
     return resolvedItem.steps
       .map(
         (step) =>
-          `${step.status === "completed" ? "✓" : step.status === "running" ? "◉" : "○"} ${step.text}`,
+          `${step.status === "completed" ? "✓" : step.status === "running" ? "◉" : step.status === "failed" ? "✕" : "○"} ${step.text}`,
       )
       .join("\n");
   }

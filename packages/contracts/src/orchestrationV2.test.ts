@@ -13,6 +13,7 @@ import {
 import {
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
+  OrchestrationV2PlanStep,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
@@ -43,8 +44,17 @@ const decodeOrchestrationV2ProviderThread = Schema.decodeUnknownSync(Orchestrati
 const decodeOrchestrationV2ProviderCapabilities = Schema.decodeUnknownSync(
   OrchestrationV2ProviderCapabilities,
 );
+const decodeOrchestrationV2PlanStep = Schema.decodeUnknownSync(OrchestrationV2PlanStep);
+const encodeOrchestrationV2PlanStep = Schema.encodeSync(OrchestrationV2PlanStep);
 
 describe("orchestration V2 contracts", () => {
+  it("round trips failed plan steps", () => {
+    const step = { id: "1", text: "Build", status: "failed" };
+    const decoded = decodeOrchestrationV2PlanStep(step);
+    expect(decoded).toEqual(step);
+    expect(encodeOrchestrationV2PlanStep(decoded)).toEqual(step);
+  });
+
   it("decodes thread event types from a newer server as skippable items", () => {
     const decodeWireItems = Schema.decodeUnknownSync(
       Schema.toCodecJson(Schema.Array(OrchestrationV2RpcSchemas.subscribeThread.output)),

@@ -52,6 +52,7 @@ import {
   TerminalSquare,
   Volume2Icon,
   VolumeOffIcon,
+  X,
 } from "lucide-react";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
@@ -88,7 +89,6 @@ import {
 } from "~/components/ui/menu";
 import { useBrowserDefaults } from "~/browser/browserDefaults";
 import { ScrollArea } from "~/components/ui/scroll-area";
-import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 import { useTheme } from "~/hooks/useTheme";
 import { useDeviceState } from "~/state/device";
 import type { PreviewPanelInlineSize } from "~/hooks/usePreviewPanelInlineSize";
@@ -498,10 +498,10 @@ function RightPanelEmptyState(props: {
       )}
     >
       <div className="w-full max-w-xs py-6">
-        <h3 className="mb-3 px-2 text-center text-xs font-medium tracking-wide text-text-muted">
+        <h3 className="mb-3 px-2 text-center text-xs font-medium text-text-muted">
           <T>Open a surface</T>
         </h3>
-        <div className="flex flex-col gap-1 rounded-2xl bg-subcard p-2">
+        <div className="flex flex-col gap-0.5 rounded-xl border border-hairline bg-subcard p-1.5">
           {actions.map((action) =>
             action.available ? (
               <div
@@ -518,8 +518,8 @@ function RightPanelEmptyState(props: {
                   type="button"
                   onClick={action.onClick}
                   className={cn(
-                    "flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-xl px-3 text-left text-sm text-text-primary transition-colors group-hover:bg-float-pill group-hover:shadow-float-pill",
-                    isHighlighted(action) && "bg-float-pill shadow-float-pill",
+                    "flex h-9 w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 text-left text-sm text-text-primary transition-[background-color,scale] duration-150 ease-snappy group-hover:bg-track active:scale-99 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-ring",
+                    isHighlighted(action) && "bg-track",
                   )}
                 >
                   {actionIcon(action, "size-4 text-text-secondary")}
@@ -573,7 +573,7 @@ function RightPanelEmptyState(props: {
                   <div
                     tabIndex={0}
                     aria-disabled="true"
-                    className="flex h-9 w-full cursor-default items-center gap-2.5 rounded-xl px-3 text-left text-sm text-text-muted opacity-75"
+                    className="flex h-9 w-full cursor-default items-center gap-2.5 rounded-lg px-3 text-left text-sm text-text-muted opacity-75"
                   >
                     {actionIcon(action, "size-4 text-text-muted")}
                     <span className="min-w-0 flex-1 truncate">{messages(action.label)}</span>
@@ -973,7 +973,7 @@ function RightPanelTab(
   const sideChatState = sideChatTabState(sideChatShell);
   const content = (
     <>
-      <PanelTabCloseButton label={gt("Close {title}", { title })} onClick={() => onClose(surface)}>
+      <span className="relative flex size-4 shrink-0 items-center justify-center">
         <SurfaceIcon
           surface={surface}
           previewCapturedUrl={props.previewCapturedUrl}
@@ -987,7 +987,7 @@ function RightPanelTab(
             aria-hidden
           />
         ) : null}
-      </PanelTabCloseButton>
+      </span>
       {audio === "none" || !audioRuntimeTabId ? null : (
         <Tooltip>
           <TooltipTrigger
@@ -1021,7 +1021,7 @@ function RightPanelTab(
       {props.renaming ? (
         <input
           aria-label={gt("Device tab name")}
-          className="w-24 min-w-0 rounded-full bg-canvas px-1.5 outline-none ring-1 ring-inset ring-ring"
+          className="min-w-0 flex-1 rounded-md bg-canvas px-1.5 outline-none ring-1 ring-inset ring-ring"
           defaultValue={title}
           ref={(element) => {
             element?.focus();
@@ -1047,7 +1047,7 @@ function RightPanelTab(
                 onDoubleClick={() => {
                   if (surface.kind === "device" && props.canRename) onStartRename(surface.id);
                 }}
-                className="cursor-pointer flex min-w-0 items-center"
+                className="flex h-full min-w-0 flex-1 cursor-pointer items-center text-left"
                 aria-label={
                   sideChatState === null
                     ? undefined
@@ -1075,6 +1075,23 @@ function RightPanelTab(
           </TooltipPopup>
         </Tooltip>
       )}
+      <button
+        type="button"
+        aria-label={gt("Close {title}", { title })}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          onClose(surface);
+        }}
+        className={cn(
+          "flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm text-text-muted transition-[opacity,background-color,color] duration-150 ease-snappy hover:bg-track hover:text-text-primary focus-visible:opacity-100 focus-visible:outline-2 focus-visible:outline-ring motion-reduce:transition-none",
+          props.active
+            ? "opacity-75 hover:opacity-100"
+            : "opacity-0 group-hover/tab:opacity-75 hover:opacity-100",
+        )}
+      >
+        <X className="size-3" />
+      </button>
     </>
   );
   return (
@@ -1088,11 +1105,11 @@ function RightPanelTab(
       ref={setNodeRef}
       style={{ transform: CSS.Translate.toString(transform), transition }}
       className={cn(
-        "cursor-pointer group/tab flex h-7 max-w-36 shrink-0 items-center gap-1 rounded-full border pr-2.5 pl-1.5 text-xs transition-colors",
+        "cursor-pointer group/tab flex h-8 min-w-22 max-w-52 flex-1 items-center gap-2 rounded-lg border px-2.5 text-xs transition-[color,background-color,scale] duration-150 ease-snappy active:scale-98 motion-reduce:transition-none",
         props.ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
         props.active
-          ? "border-hairline bg-float-pill font-medium text-text-primary shadow-float-pill"
-          : "border-transparent bg-transparent text-text-muted hover:bg-track hover:text-text-primary",
+          ? "border-transparent bg-sidebar-row-active font-medium text-text-primary"
+          : "border-transparent bg-transparent text-text-muted hover:bg-sidebar-row-hover hover:text-text-primary",
         isDragging && "relative z-10",
       )}
     >
@@ -1389,6 +1406,10 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
 
     const content = viewport.firstElementChild;
     const stopObserving = observeResize(content ? [viewport, content] : viewport, update);
+    const mutationObserver = content ? new MutationObserver(update) : null;
+    if (content && mutationObserver) {
+      mutationObserver.observe(content, { childList: true });
+    }
     viewport.addEventListener("scroll", update, { passive: true });
     viewport.addEventListener("wheel", handleWheel, { passive: false });
     update();
@@ -1396,6 +1417,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
     return () => {
       tabListRef.current = null;
       stopObserving();
+      mutationObserver?.disconnect();
       viewport.removeEventListener("scroll", update);
       viewport.removeEventListener("wheel", handleWheel);
     };
@@ -1451,7 +1473,7 @@ export function RightPanelTabs(props: RightPanelTabsProps) {
           )}
           data-right-panel-tab-list
         >
-          <div className="flex h-full w-max min-w-full items-center gap-1">
+          <div className="flex h-full w-full items-center gap-1">
             <SortableTabList surfaces={props.surfaces} onMove={props.onMoveSurface}>
               {props.surfaces.map((surface) => {
                 const previewTabId = previewTabIdOf(surface, props.previewSessions);

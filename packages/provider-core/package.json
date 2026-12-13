@@ -99,6 +99,10 @@
       "types": "./src/server/orchestrationInstructions.ts",
       "import": "./src/server/orchestrationInstructions.ts"
     },
+    "./server/OutputSpeedTracker": {
+      "types": "./src/server/OutputSpeedTracker.ts",
+      "import": "./src/server/OutputSpeedTracker.ts"
+    },
     "./server/pathExpansion": {
       "types": "./src/server/pathExpansion.ts",
       "import": "./src/server/pathExpansion.ts"

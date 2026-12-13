@@ -1,6 +1,10 @@
 import { historyResponseItems } from "@coop-code/provider-core/server/handoffBudget";
 import { makeProviderFailure } from "@coop-code/provider-core/server/failure";
 import {
+  parseCodexAutoCompactTokenLimitFromLaunchArgs,
+  parseCodexAutoCompactTokenLimitFromToml,
+} from "../../provider/Drivers/CodexHomeLayout.ts";
+import {
   makeProviderTextDeltaCoalescer,
   type ProviderTextDeltaUpdate,
 } from "./ProviderTextDeltaCoalescer.ts";
@@ -49,6 +53,7 @@ import { toolOutputImages } from "@coop-code/shared/toolOutput";
 import { resolveAttachmentPathById } from "../../attachmentStore.ts";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -77,6 +82,7 @@ import type * as ProviderContinuationRequests from "@coop-code/provider-core/ser
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
+import { CODEX_MANAGED_BARE_400_DIAGNOSTIC_MESSAGE } from "../../provider/CodexManagedErrors.ts";
 import * as CodexAdapterV2 from "./CodexAdapterV2.ts";
 import { withCodexReplayChildMetadata } from "./CodexAdapterV2.testkit.ts";
 import * as CodexAdapterV2Testkit from "./CodexAdapterV2.testkit.ts";
@@ -122,6 +128,44 @@ describe("CodexAdapterV2 context usage", () => {
       reasoningOutputTokens: 1_000,
       updatedAt: "2026-08-29T00:00:00.000Z",
     });
+
+    assert.equal(
+      parseCodexAutoCompactTokenLimitFromToml(
+        "# comment\nmodel_auto_compact_token_limit = 150_000 # inline\n[profiles.x]\nmodel_auto_compact_token_limit = 99_000\n",
+      ),
+      150_000,
+    );
+    assert.equal(
+      parseCodexAutoCompactTokenLimitFromLaunchArgs(
+        '-c model_auto_compact_token_limit=180000 --config "model_auto_compact_token_limit=165_000"',
+      ),
+      165_000,
+    );
+
+    const withConfiguredCompactLimit = CodexAdapterV2.codexProviderTurnTokenUsage(
+      {
+        total: {
+          totalTokens: 180_000,
+          inputTokens: 160_000,
+          cachedInputTokens: 20_000,
+          outputTokens: 20_000,
+          reasoningOutputTokens: 5_000,
+        },
+        last: {
+          totalTokens: 50_000,
+          inputTokens: 45_000,
+          cachedInputTokens: 10_000,
+          outputTokens: 5_000,
+          reasoningOutputTokens: 1_000,
+        },
+        modelContextWindow: 200_000,
+      },
+      "2026-08-29T00:00:00.000Z",
+      undefined,
+      165_000,
+    );
+    assert.equal(withConfiguredCompactLimit.autoCompactThreshold, 165_000);
+    assert.equal(withConfiguredCompactLimit.autoCompactThresholdSource, "config");
   });
 });
 
@@ -1532,6 +1576,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     promptSuggestions: Effect.Effect<boolean> = Effect.succeed(false),
     onNotification: (method: string) => Effect.Effect<void> = () => Effect.void,
     models?: CodexAdapterV2.CodexAdapterV2Options["models"],
+    adapterOverrides: Partial<
+      Pick<
+        CodexAdapterV2.CodexAdapterV2Options,
+        "settings" | "resolveRuntime" | "managedAuthRecovery"
+      >
+    > = {},
   ) =>
     Effect.gen(function* () {
       const fileSystem = yield* FileSystem.FileSystem;
@@ -1591,10 +1641,16 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       };
       const adapter = yield* CodexAdapterV2.makeCodexAdapterV2({
         instanceId: CodexAdapterV2.CODEX_DEFAULT_INSTANCE_ID,
-        settings: DEFAULT_CODEX_SETTINGS,
+        settings: adapterOverrides.settings ?? DEFAULT_CODEX_SETTINGS,
         environment: {},
         clientFactory,
         ...(models ? { models } : {}),
+        ...(adapterOverrides.resolveRuntime
+          ? { resolveRuntime: adapterOverrides.resolveRuntime }
+          : {}),
+        ...(adapterOverrides.managedAuthRecovery
+          ? { managedAuthRecovery: adapterOverrides.managedAuthRecovery }
+          : {}),
         digest: yield* Digest.Digest,
         fileSystem,
         idAllocator,
@@ -3803,6 +3859,27 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         "delegate_task",
       );
       const entries = codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "work" });
+      const usageFrame = (totalTokens: number) => {
+        const last = {
+          totalTokens,
+          inputTokens: totalTokens - 5,
+          cachedInputTokens: 2,
+          outputTokens: 5,
+          reasoningOutputTokens: 1,
+        };
+        return {
+          type: "emit_inbound" as const,
+          label: "usage",
+          frame: {
+            method: "thread/tokenUsage/updated",
+            params: {
+              threadId: nativeThreadId,
+              turnId: nativeTurnId,
+              tokenUsage: { total: last, last, modelContextWindow: 200_000 },
+            },
+          },
+        };
+      };
       const transcript = makeCodexReplayTranscript({
         scenario: "restore-context",
         entries: [
@@ -3813,6 +3890,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             frame: { id: 3, method: "turn/start", params },
           },
           ...entries.slice(6),
+          usageFrame(150_000),
           {
             type: "emit_inbound",
             label: "compacted",
@@ -3825,6 +3903,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               },
             },
           },
+          usageFrame(35_000),
           {
             type: "emit_inbound",
             label: "done",
@@ -3923,6 +4002,30 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         ["item/completed", "turn/completed", "thread/inject_items"],
         "restored Coop context while the compacting native turn was still running",
       );
+      const autoCompactionItem = harness.events.findLast(
+        (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+      );
+      assert.isDefined(autoCompactionItem);
+      if (
+        autoCompactionItem?.type === "turn_item.updated" &&
+        autoCompactionItem.turnItem.type === "compaction"
+      ) {
+        assert.equal(autoCompactionItem.turnItem.trigger, "auto");
+        assert.equal(autoCompactionItem.turnItem.beforeTokenCount, 150_000);
+        assert.isUndefined(autoCompactionItem.turnItem.afterTokenCount);
+        const updated = harness.events.findLast(
+          (event) => event.type === "provider_turn.updated" && event.providerTurn.tokenUsage,
+        );
+        assert.isTrue(updated?.type === "provider_turn.updated");
+        if (updated?.type === "provider_turn.updated") {
+          assert.equal(updated.providerTurn.providerThreadId, harness.providerThread.id);
+          assert.equal(updated.providerTurn.tokenUsage?.usedTokens, 35_000);
+          assert.equal(
+            updated.providerTurn.tokenUsage?.updatedAt,
+            DateTime.formatIso(autoCompactionItem.turnItem.updatedAt),
+          );
+        }
+      }
     }).pipe(
       Effect.provide(
         Layer.mergeAll(
@@ -3988,7 +4091,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       yield* harness.runtime.compactThread!(
         makeCodexTestTurnInput({
           threadId: harness.threadId,
-          providerThread: harness.providerThread,
+          providerThread: { ...harness.providerThread, contextUsage: { usedTokens: 155_000 } },
           now: yield* DateTime.now,
           attemptId: RunAttemptId.make("compact-attempt"),
           text: "/compact",
@@ -4004,7 +4107,20 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         items.map((entry) => entry.status),
         ["running", "completed"],
       );
+      assert.deepEqual(
+        items.map((entry) => entry.trigger),
+        ["manual", "manual"],
+      );
       assert.equal(items[0]?.id, items[1]?.id);
+      assert.deepEqual(
+        items.map((entry) => entry.beforeTokenCount),
+        [155_000, 155_000],
+      );
+      assert.isUndefined(items[1]?.afterTokenCount);
+      assert.isNull(
+        harness.events.findLast((event) => event.type === "provider_thread.updated")?.providerThread
+          .contextUsage,
+      );
       assert.equal(harness.terminalEvents()[0]?.status, "completed");
     }).pipe(
       Effect.provide(
@@ -12305,6 +12421,634 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             ["file-change", "file-change"],
             ["file-read", "file-read"],
           ],
+        );
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+  });
+
+  describe("todo_list plan status and managed bare-400 recovery", () => {
+    const bare400Message = JSON.stringify({
+      status: 400,
+      error: { message: "Bad request", type: null, code: null, param: null },
+    });
+    const managedSettings = { ...DEFAULT_CODEX_SETTINGS, setupMode: "managed" as const };
+    const bare400FailureFrames = (
+      nativeThreadId: string,
+      nativeTurnId: string,
+      overrides?: {
+        readonly willRetry?: boolean;
+        readonly message?: string;
+        readonly code?: string;
+      },
+    ): Array<CodexReplay.CodexAppServerReplayEntry> => {
+      const error = {
+        message: overrides?.message ?? bare400Message,
+        codexErrorInfo: overrides?.code ?? "other",
+      };
+      return [
+        {
+          type: "emit_inbound",
+          frame: {
+            method: "error",
+            params: {
+              threadId: nativeThreadId,
+              turnId: nativeTurnId,
+              willRetry: overrides?.willRetry ?? false,
+              error,
+            },
+          },
+        },
+        {
+          type: "emit_inbound",
+          frame: {
+            method: "turn/completed",
+            params: {
+              threadId: nativeThreadId,
+              turn: {
+                ...makeCodexReplayTurn({ id: nativeTurnId, status: "failed" }),
+                error,
+              },
+            },
+          },
+        },
+      ];
+    };
+    const retryTurnStartFrames = (
+      nativeThreadId: string,
+      nativeTurnId: string,
+      requestId = 4,
+    ): Array<CodexReplay.CodexAppServerReplayEntry> => [
+      {
+        type: "expect_outbound",
+        frame: {
+          id: requestId,
+          method: "turn/start",
+          params: {
+            threadId: nativeThreadId,
+            input: [],
+            cwd: "/workspace",
+            model: "gpt-5.4",
+            approvalPolicy: "never",
+            approvalsReviewer: "user",
+            sandboxPolicy: { type: "dangerFullAccess" },
+            summary: "auto",
+            collaborationMode: { mode: "default", settings: { model: "gpt-5.4" } },
+          },
+        },
+      },
+      {
+        type: "emit_inbound",
+        frame: {
+          id: requestId,
+          result: { turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }) },
+        },
+      },
+      {
+        type: "emit_inbound",
+        frame: {
+          method: "turn/started",
+          params: {
+            threadId: nativeThreadId,
+            turn: makeCodexReplayTurn({ id: nativeTurnId, status: "inProgress" }),
+          },
+        },
+      },
+    ];
+
+    it.effect("marks todo_list completed only when non-empty and all steps completed", () =>
+      Effect.gen(function* () {
+        assert.strictEqual(CodexAdapterV2.codexPlanStepStatus("failed"), "failed");
+        assert.isNull(CodexAdapterV2.codexPlanStepStatus("cancelled"));
+        assert.isNull(CodexAdapterV2.codexPlanStepStatus("canceled"));
+        assert.isNull(CodexAdapterV2.codexPlanStepStatus("skipped"));
+        const nativeThreadId = "native-todo-status";
+        const nativeTurnId = "turn-todo-status";
+        const transcript = makeCodexReplayTranscript({
+          scenario: "todo-list-status",
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Plan it." }),
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/plan/updated",
+                params: { threadId: nativeThreadId, turnId: nativeTurnId, plan: [] },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/plan/updated",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  plan: [
+                    { step: "First", status: "completed" },
+                    { step: "Second", status: "inProgress" },
+                  ],
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/plan/updated",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  plan: [
+                    { step: "First", status: "completed" },
+                    { step: "Second", status: "completed" },
+                  ],
+                },
+              },
+            },
+            {
+              type: "emit_inbound",
+              frame: {
+                method: "turn/completed",
+                params: {
+                  threadId: nativeThreadId,
+                  turn: makeCodexReplayTurn({ id: nativeTurnId, status: "completed" }),
+                },
+              },
+            },
+          ],
+        });
+        const harness = yield* makeCodexReplayHarness(transcript);
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("todo-list-status"),
+            text: "Plan it.",
+          }),
+        );
+        yield* harness.firstTerminal;
+        const planStatuses = harness.events
+          .filter(
+            (
+              event,
+            ): event is Extract<ProviderAdapter.ProviderAdapterV2Event, { type: "plan.updated" }> =>
+              event.type === "plan.updated" && event.plan.kind === "todo_list",
+          )
+          .map((event) => event.plan.status);
+        assert.deepEqual(planStatuses, ["active", "active", "completed"]);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+
+    it.effect(
+      "retries once in the same turn on managed bare-400 with zero side effects and succeeds",
+      () =>
+        Effect.gen(function* () {
+          const nativeThreadId = "native-bare400-ok";
+          const firstTurnId = "turn-bare400-ok-0";
+          const retryTurnId = "turn-bare400-ok-1";
+          const refreshCalls: Array<{
+            readonly profileKey: string;
+            readonly failedTokenHash: string;
+          }> = [];
+          const requests: Array<string> = [];
+          let activeHash = "hash-before-refresh";
+          const transcript = makeCodexReplayTranscript({
+            scenario: "managed-bare400-retry-ok",
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId: firstTurnId,
+                prompt: "Hello.",
+              }),
+              ...bare400FailureFrames(nativeThreadId, firstTurnId),
+              ...retryTurnStartFrames(nativeThreadId, retryTurnId),
+              {
+                type: "emit_inbound",
+                frame: {
+                  method: "turn/completed",
+                  params: {
+                    threadId: nativeThreadId,
+                    turn: makeCodexReplayTurn({ id: retryTurnId, status: "completed" }),
+                  },
+                },
+              },
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            undefined,
+            (method) => Effect.sync(() => void requests.push(method)),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            {
+              settings: managedSettings,
+              managedAuthRecovery: {
+                readActiveTokenHash: () => Effect.succeed(activeHash),
+                forceRefresh: (profileKey, failedTokenHash) =>
+                  Effect.sync(() => {
+                    refreshCalls.push({ profileKey, failedTokenHash });
+                    activeHash = "hash-after-refresh";
+                    return { refreshed: true as const, tokenHash: activeHash };
+                  }),
+              },
+            },
+          );
+          yield* harness.runtime.startTurn(
+            makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make("managed-bare400-ok"),
+              text: "Hello.",
+            }),
+          );
+          yield* harness.firstTerminal;
+          assert.deepEqual(refreshCalls, [
+            { profileKey: "", failedTokenHash: "hash-before-refresh" },
+          ]);
+          assert.lengthOf(
+            requests.filter((method) => method === "turn/start"),
+            2,
+          );
+          assert.lengthOf(harness.terminalEvents(), 1);
+          assert.strictEqual(harness.terminalEvents()[0]?.status, "completed");
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+    );
+
+    it.effect("stops after one retry when the retried turn also returns bare-400", () => {
+      const warnings: Array<unknown> = [];
+      const logger = Logger.make(({ logLevel, message }) => {
+        if (logLevel === "Warn") warnings.push(message);
+      });
+      return Effect.gen(function* () {
+        const nativeThreadId = "native-bare400-twice";
+        const firstTurnId = "turn-bare400-twice-0";
+        const retryTurnId = "turn-bare400-twice-1";
+        let refreshCount = 0;
+        const requests: Array<string> = [];
+        const transcript = makeCodexReplayTranscript({
+          scenario: "managed-bare400-retry-twice",
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId: firstTurnId, prompt: "Hello." }),
+            ...bare400FailureFrames(nativeThreadId, firstTurnId),
+            ...retryTurnStartFrames(nativeThreadId, retryTurnId),
+            ...bare400FailureFrames(nativeThreadId, retryTurnId),
+          ],
+        });
+        const harness = yield* makeCodexReplayHarness(
+          transcript,
+          undefined,
+          (method) => Effect.sync(() => void requests.push(method)),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          {
+            settings: managedSettings,
+            managedAuthRecovery: {
+              readActiveTokenHash: () => Effect.succeed("hash-1"),
+              forceRefresh: () =>
+                Effect.sync(() => {
+                  refreshCount++;
+                  return { refreshed: true as const, tokenHash: "hash-2" };
+                }),
+            },
+          },
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("managed-bare400-twice"),
+            text: "Hello.",
+          }),
+        );
+        yield* harness.firstTerminal;
+        assert.strictEqual(refreshCount, 1);
+        assert.lengthOf(
+          requests.filter((method) => method === "turn/start"),
+          2,
+        );
+        const terminal = harness.terminalEvents()[0];
+        assert.strictEqual(terminal?.status, "failed");
+        assert.strictEqual(terminal?.failure?.message, CODEX_MANAGED_BARE_400_DIAGNOSTIC_MESSAGE);
+        assert.isNotEmpty(warnings);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+            Logger.layer([logger], { mergeWithExisting: false }),
+          ),
+        ),
+      );
+    });
+
+    it.effect.each(["commandExecution", "fileChange", "mcpToolCall", "assistantDelta"] as const)(
+      "does not retry managed bare-400 after %s",
+      (sideEffect) =>
+        Effect.gen(function* () {
+          const nativeThreadId = `native-bare400-se-${sideEffect}`;
+          const nativeTurnId = `turn-bare400-se-${sideEffect}`;
+          let refreshCount = 0;
+          const requests: Array<string> = [];
+          const sideEffectFrame: CodexReplay.CodexAppServerReplayEntry =
+            sideEffect === "assistantDelta"
+              ? {
+                  type: "emit_inbound",
+                  frame: {
+                    method: "item/agentMessage/delta",
+                    params: {
+                      threadId: nativeThreadId,
+                      turnId: nativeTurnId,
+                      itemId: "msg-1",
+                      delta: "Partial answer",
+                    },
+                  },
+                }
+              : {
+                  type: "emit_inbound",
+                  frame: {
+                    method: "item/started",
+                    params: {
+                      threadId: nativeThreadId,
+                      turnId: nativeTurnId,
+                      startedAtMs: 1_782_622_400_000,
+                      item:
+                        sideEffect === "commandExecution"
+                          ? {
+                              type: "commandExecution",
+                              id: "cmd-1",
+                              command: "echo hi",
+                              cwd: "/workspace",
+                              commandActions: [],
+                              status: "inProgress",
+                            }
+                          : sideEffect === "fileChange"
+                            ? {
+                                type: "fileChange",
+                                id: "fc-1",
+                                changes: [{ path: "a.ts", kind: { type: "update" }, diff: "" }],
+                                status: "inProgress",
+                              }
+                            : {
+                                type: "mcpToolCall",
+                                id: "mcp-1",
+                                server: "srv",
+                                tool: "act",
+                                arguments: {},
+                                status: "inProgress",
+                              },
+                    },
+                  },
+                };
+          const transcript = makeCodexReplayTranscript({
+            scenario: `managed-bare400-se-${sideEffect}`,
+            entries: [
+              ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Do work." }),
+              sideEffectFrame,
+              ...bare400FailureFrames(nativeThreadId, nativeTurnId),
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            undefined,
+            (method) => Effect.sync(() => void requests.push(method)),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            {
+              settings: managedSettings,
+              managedAuthRecovery: {
+                readActiveTokenHash: () => Effect.succeed("hash-se"),
+                forceRefresh: () =>
+                  Effect.sync(() => {
+                    refreshCount++;
+                    return { refreshed: true as const };
+                  }),
+              },
+            },
+          );
+          yield* harness.runtime.startTurn(
+            makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make(`managed-bare400-se-${sideEffect}`),
+              text: "Do work.",
+            }),
+          );
+          yield* harness.firstTerminal;
+          assert.strictEqual(refreshCount, 0);
+          assert.lengthOf(
+            requests.filter((method) => method === "turn/start"),
+            1,
+          );
+          assert.strictEqual(harness.terminalEvents()[0]?.status, "failed");
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+    );
+
+    it.effect.each(["cooldown", "earliest_refresh_at"] as const)(
+      "fails immediately with diagnostic message and redacts secrets when forceRefresh returns %s",
+      (reason) => {
+        const warnings: Array<unknown> = [];
+        const logger = Logger.make(({ logLevel, message }) => {
+          if (logLevel === "Warn") warnings.push(message);
+        });
+        return Effect.gen(function* () {
+          const nativeThreadId = `native-bare400-${reason}`;
+          const nativeTurnId = `turn-bare400-${reason}`;
+          const requests: Array<string> = [];
+          const secretAccessToken = "sk-secret-access-token-do-not-log";
+          const transcript = makeCodexReplayTranscript({
+            scenario: `managed-bare400-${reason}`,
+            entries: [
+              ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Hello." }),
+              ...bare400FailureFrames(nativeThreadId, nativeTurnId),
+            ],
+          });
+          const harness = yield* makeCodexReplayHarness(
+            transcript,
+            undefined,
+            (method) => Effect.sync(() => void requests.push(method)),
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            undefined,
+            {
+              settings: managedSettings,
+              managedAuthRecovery: {
+                readActiveTokenHash: () => Effect.succeed("sha256-of-token"),
+                forceRefresh: () => Effect.succeed({ refreshed: false as const, reason }),
+              },
+            },
+          );
+          yield* harness.runtime.startTurn(
+            makeCodexTestTurnInput({
+              threadId: harness.threadId,
+              providerThread: harness.providerThread,
+              now: yield* DateTime.now,
+              attemptId: RunAttemptId.make(`managed-bare400-${reason}`),
+              text: "Hello.",
+            }),
+          );
+          yield* harness.firstTerminal;
+          assert.lengthOf(
+            requests.filter((method) => method === "turn/start"),
+            1,
+          );
+          const terminal = harness.terminalEvents()[0];
+          assert.strictEqual(terminal?.status, "failed");
+          assert.strictEqual(terminal?.failure?.message, CODEX_MANAGED_BARE_400_DIAGNOSTIC_MESSAGE);
+          const serializedWarnings = JSON.stringify(warnings);
+          assert.include(serializedWarnings, "orchestration-v2.codex-managed-bare-400");
+          assert.include(serializedWarnings, reason);
+          assert.notInclude(serializedWarnings, secretAccessToken);
+          assert.notInclude(serializedWarnings, "accessToken");
+          assert.notInclude(serializedWarnings, "refreshToken");
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Logger.layer([logger], { mergeWithExisting: false }),
+            ),
+          ),
+        );
+      },
+    );
+
+    it.effect.each([
+      {
+        name: "structured-error-code",
+        settings: managedSettings,
+        willRetry: false,
+        message: JSON.stringify({
+          status: 400,
+          error: { message: "Invalid model", code: "model_not_found", type: null, param: null },
+        }),
+      },
+      {
+        name: "non-managed-setup",
+        settings: DEFAULT_CODEX_SETTINGS,
+        willRetry: false,
+        message: bare400Message,
+      },
+      {
+        name: "will-retry-true",
+        settings: managedSettings,
+        willRetry: true,
+        message: bare400Message,
+      },
+    ] as const)("leaves non-bare-400 failure untouched: $name", (scenario) =>
+      Effect.gen(function* () {
+        const nativeThreadId = `native-nonbare-${scenario.name}`;
+        const nativeTurnId = `turn-nonbare-${scenario.name}`;
+        let refreshCount = 0;
+        const requests: Array<string> = [];
+        const transcript = makeCodexReplayTranscript({
+          scenario: `managed-nonbare-${scenario.name}`,
+          entries: [
+            ...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt: "Hello." }),
+            ...bare400FailureFrames(nativeThreadId, nativeTurnId, {
+              willRetry: scenario.willRetry,
+              message: scenario.message,
+            }),
+          ],
+        });
+        const harness = yield* makeCodexReplayHarness(
+          transcript,
+          undefined,
+          (method) => Effect.sync(() => void requests.push(method)),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          {
+            settings: scenario.settings,
+            managedAuthRecovery: {
+              readActiveTokenHash: () => Effect.succeed("hash-nonbare"),
+              forceRefresh: () =>
+                Effect.sync(() => {
+                  refreshCount++;
+                  return { refreshed: true as const };
+                }),
+            },
+          },
+        );
+        yield* harness.runtime.startTurn(
+          makeCodexTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make(`managed-nonbare-${scenario.name}`),
+            text: "Hello.",
+          }),
+        );
+        yield* harness.firstTerminal;
+        assert.strictEqual(refreshCount, 0);
+        assert.lengthOf(
+          requests.filter((method) => method === "turn/start"),
+          1,
+        );
+        const terminal = harness.terminalEvents()[0];
+        assert.strictEqual(terminal?.status, "failed");
+        assert.notStrictEqual(
+          terminal?.failure?.message,
+          CODEX_MANAGED_BARE_400_DIAGNOSTIC_MESSAGE,
         );
       }).pipe(
         Effect.scoped,

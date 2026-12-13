@@ -132,6 +132,7 @@ describe("Co-op Code orchestration instructions", () => {
       "`TodoWrite`",
       "`TaskCreate`/`TaskUpdate`",
       "`update_plan`",
+      "`update_steps`",
       "`task_plan`",
       "`in_progress`",
       "`completed`",

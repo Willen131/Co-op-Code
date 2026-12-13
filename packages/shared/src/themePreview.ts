@@ -14,7 +14,7 @@ export const STANDARD_THEME_PREVIEW_COLORS: Readonly<Record<ThemeAppearance, The
       messageAction: "#16a34a",
     },
     dark: {
-      canvas: "#1c1c1a",
+      canvas: "#1a1a1c",
       accent: "#22c55e",
       messageAction: "#22c55e",
     },
@@ -41,7 +41,7 @@ export type ThemePreviewRenderSpec = Readonly<{
 export const THEME_PREVIEW_RENDER_SPECS: Readonly<Record<ThemeAppearance, ThemePreviewRenderSpec>> =
   {
     light: {
-      baseTarget: "#f4f3f0",
+      baseTarget: "#f4f4f4",
       baseWeight: 0.55,
       accent: {
         center: [0.76, 0.24],
@@ -58,7 +58,7 @@ export const THEME_PREVIEW_RENDER_SPECS: Readonly<Record<ThemeAppearance, ThemeP
       blurAt56Px: 2,
     },
     dark: {
-      baseTarget: "#141413",
+      baseTarget: "#121213",
       baseWeight: 0.55,
       accent: {
         center: [0.76, 0.24],

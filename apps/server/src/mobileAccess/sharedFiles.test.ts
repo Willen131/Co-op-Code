@@ -23,12 +23,29 @@ describe("mobileAccess sharedFiles sandbox helpers", () => {
   it("filters private and unsafe entry names with isSafeMobileEntryName", () => {
     expect(isSafeMobileEntryName("src")).toBe(true);
     expect(isSafeMobileEntryName("README.md")).toBe(true);
+    expect(isSafeMobileEntryName("common.txt")).toBe(true);
+    expect(isSafeMobileEntryName("clock.ts")).toBe(true);
+    expect(isSafeMobileEntryName("conin.txt")).toBe(true);
     expect(isSafeMobileEntryName(".git")).toBe(false);
     expect(isSafeMobileEntryName(".env")).toBe(false);
     expect(isSafeMobileEntryName("AppData")).toBe(false);
     expect(isSafeMobileEntryName("secrets.json")).toBe(false);
     expect(isSafeMobileEntryName("id_rsa")).toBe(false);
     expect(isSafeMobileEntryName("server.key")).toBe(false);
+    for (const device of [
+      "CONIN$",
+      "conin$.txt",
+      "CONOUT$",
+      "CLOCK$",
+      "COM\u00b9",
+      "COM\u00b2.log",
+      "COM\u00b3",
+      "LPT\u00b9",
+      "LPT\u00b2",
+      "LPT\u00b3.txt",
+    ]) {
+      expect(isSafeMobileEntryName(device)).toBe(false);
+    }
   });
 
   it.live("enforces shared root boundaries in isMobileProjectMutationAllowed", () =>
@@ -217,6 +234,70 @@ describe("mobileAccess sharedFiles sandbox helpers", () => {
         stateDir,
       ).pipe(Effect.flip);
       expect(hardLinkedStat._tag).toBe("SharedFileUnavailable");
+    }).pipe(Effect.scoped),
+  );
+
+  it.live("tolerates a missing stateDir and blocks case-mismatched internal directories", () =>
+    Effect.gen(function* () {
+      const root = yield* Effect.acquireRelease(
+        Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "coop-mobile-sec07-"))),
+        (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true })),
+      );
+      const realRoot = yield* Effect.promise(() => NodeFSP.realpath(root));
+      const sharedRoot = NodePath.join(realRoot, "shared");
+      const missingStateDir = NodePath.join(realRoot, "not-created-yet", "nested", "state");
+      const internalDir = NodePath.join(sharedRoot, "AppState");
+      const internalFile = NodePath.join(internalDir, "token.txt");
+      const visibleFile = NodePath.join(sharedRoot, "hello.txt");
+      yield* Effect.promise(async () => {
+        await NodeFSP.mkdir(internalDir, { recursive: true });
+        await NodeFSP.writeFile(internalFile, "secret-state-token");
+        await NodeFSP.writeFile(visibleFile, "hello");
+      });
+
+      const access = { mode: "folders" as const, roots: [sharedRoot] };
+      const listedWithMissingState = yield* browseSharedFiles(
+        access,
+        { action: "list", root: sharedRoot },
+        missingStateDir,
+      );
+      expect(listedWithMissingState.entries).toEqual([
+        { name: "AppState", directory: true },
+        { name: "hello.txt", directory: false },
+      ]);
+
+      const platform = yield* HostProcess.Platform;
+      const mismatchedStateDir =
+        platform === "win32"
+          ? NodePath.join(
+              sharedRoot.replace(/^[A-Z]:/u, (drive) => drive.toLowerCase()),
+              "APPSTATE",
+            )
+          : internalDir;
+      if (platform === "win32") {
+        expect(mismatchedStateDir).not.toBe(internalDir);
+      }
+
+      const listedWithInternal = yield* browseSharedFiles(
+        access,
+        { action: "list", root: sharedRoot },
+        mismatchedStateDir,
+      );
+      expect(listedWithInternal.entries).toEqual([{ name: "hello.txt", directory: false }]);
+
+      const blockedRead = yield* browseSharedFiles(
+        access,
+        { action: "read", root: sharedRoot, path: "AppState/token.txt" },
+        mismatchedStateDir,
+      ).pipe(Effect.flip);
+      expect(blockedRead._tag).toBe("SharedFileUnavailable");
+
+      const blockedLocate = yield* browseSharedFiles(
+        access,
+        { action: "locate", path: internalFile },
+        mismatchedStateDir,
+      ).pipe(Effect.flip);
+      expect(blockedLocate._tag).toBe("SharedFileUnavailable");
     }).pipe(Effect.scoped),
   );
 });

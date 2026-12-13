@@ -62,7 +62,7 @@ interface FileBrowserPanelProps {
 
 const FILE_BROWSER_TREE_CSS = `${PIERRE_TREE_UNSAFE_CSS}
   :host {
-    --trees-selected-bg-override: var(--bg-float-pill);
+    --trees-selected-bg-override: var(--sidebar-row-active);
     --trees-selected-fg-override: var(--text-primary);
     --trees-bg-muted-override: var(--bg-track);
     --trees-indent-guide-bg-override: var(--border-hairline);
@@ -72,11 +72,11 @@ const FILE_BROWSER_TREE_CSS = `${PIERRE_TREE_UNSAFE_CSS}
     border-radius: var(--radius-lg);
   }
   button[data-item-selected='true'] {
-    background-color: var(--bg-float-pill);
-    box-shadow: var(--od-shadow-float-pill), inset 0 0 0 1px var(--border-hairline);
+    background-color: var(--sidebar-row-active);
+    box-shadow: none;
   }
   button[data-type='item']:enabled:hover:not([data-item-selected='true']) {
-    background-color: var(--bg-track);
+    background-color: var(--sidebar-row-hover);
   }
   button[data-type='item']:enabled:active {
     background-color: var(--bg-track-hover);

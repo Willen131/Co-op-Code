@@ -11,6 +11,7 @@ import {
   type MemoryScope,
   type ProjectId,
   type ProjectMemoryEntry,
+  type ServerSettingsPatch,
 } from "@coop-code/contracts";
 
 export type ProjectMemoryEditorMode = "cards" | "markdown";
@@ -45,6 +46,16 @@ export function parseCustomMemoryCapacityKb(raw: string): number | null {
     return null;
   }
   return bytes;
+}
+
+export function buildMemoryScopeEnabledPatch(
+  scope: MemoryScope,
+  enabled: boolean,
+): ServerSettingsPatch {
+  if (scope.kind === "global") {
+    return { globalMemoryEnabled: enabled };
+  }
+  return { projectMemoryEnabled: { [scope.projectId]: enabled } };
 }
 
 export function resolveSelectedMemoryScope(input: {

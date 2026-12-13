@@ -9,6 +9,7 @@ import {
   mergePlanInputPayloads,
   normalizeAcpPlanEntries,
   normalizePlanToolName,
+  toOrchestrationPlanStepStatus,
 } from "./planToolNormalizer.ts";
 
 describe("planToolNormalizer", () => {
@@ -41,6 +42,16 @@ describe("planToolNormalizer", () => {
     }
 
     expect(normalizePlanToolName("read_file")).toBeNull();
+    for (const name of [
+      "update_steps",
+      "Run update_steps",
+      "Running UPDATE_STEPS",
+      "Call functions.update_steps",
+      "mcp__functions__update_steps",
+    ]) {
+      expect(normalizePlanToolName(name)).toBe("update_steps");
+      expect(isPlanManagementToolName(name)).toBe(true);
+    }
     expect(normalizePlanToolName("my_task_plan")).toBeNull();
     expect(normalizePlanToolName("custom_todowrite")).toBeNull();
     expect(isPlanManagementToolName("Run bash")).toBe(false);
@@ -118,6 +129,7 @@ describe("planToolNormalizer", () => {
   });
 
   it("merges staged payloads and normalizes ACP plan entries", () => {
+    expect(toOrchestrationPlanStepStatus("failed")).toBe("failed");
     const merged = mergePlanInputPayloads({ mode: "replace" }, '{"steps":[{"title":"A"}]}');
     expect(merged).toEqual({ mode: "replace", steps: [{ title: "A" }] });
 
@@ -131,4 +143,44 @@ describe("planToolNormalizer", () => {
     ]);
     expect(formatPlanToolSummary(acpSteps)).toBe("Patch worker (1/2)");
   });
+
+  it.each(["steps", "plan", "todos"])("replaces update_steps from %s", (key) => {
+    const payload = extractPlanPayload({
+      toolName: "Run update_steps",
+      input: {
+        mode: "merge",
+        [key]: [
+          { title: "Skip", status: "skipped" },
+          { text: "Compile", status: "error" },
+          { content: "Test", status: "interrupted" },
+          { step: "Publish", status: "failed" },
+          { title: "Cancel", status: "cancelled" },
+          { title: "Cancel too", status: "canceled" },
+        ],
+      },
+    });
+    expect(payload).toMatchObject({
+      tool: "update_steps",
+      mode: "replace",
+      steps: [
+        { id: "2", title: "Compile", status: "failed" },
+        { id: "3", title: "Test", status: "failed" },
+        { id: "4", title: "Publish", status: "failed" },
+      ],
+    });
+  });
+
+  it.each(["update_steps", "task_plan", "update_plan", "todowrite"])(
+    "distinguishes discarded steps from malformed input for %s",
+    (toolName) => {
+      const extract = (steps: unknown[]) => extractPlanPayload({ toolName, input: { steps } });
+      for (const status of ["skipped", "cancelled", "canceled"]) {
+        expect(extract([{ title: "Ship", status }])).toMatchObject({
+          steps: [],
+          hadCancelledOrSkipped: true,
+        });
+      }
+      expect(extract([{}])).toBeNull();
+    },
+  );
 });

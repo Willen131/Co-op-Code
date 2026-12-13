@@ -195,7 +195,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
       {...navArea}
       role="navigation"
       className={cn(
-        "flex w-60 shrink-0 flex-col border-e border-hairline bg-chassis text-text-primary max-md:w-14",
+        "flex w-60 shrink-0 flex-col bg-chassis text-text-primary max-md:w-14",
         compactSearchOpen &&
           "max-md:absolute max-md:inset-y-0 max-md:start-0 max-md:z-10 max-md:w-full",
       )}
@@ -205,7 +205,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
           <div className="flex flex-col gap-2">
             <div
               className={cn(
-                "flex h-9 items-center gap-2 rounded-xl bg-track px-2.5 py-1.5 text-sm font-medium text-text-muted transition-colors hover:bg-track-hover hover:text-text-primary focus-within:bg-float-pill focus-within:text-text-primary focus-within:shadow-float-pill",
+                "flex h-9 items-center gap-2 rounded-xl bg-track px-2.5 py-1.5 text-sm font-medium text-text-muted transition-colors hover:bg-track-hover hover:text-text-primary focus-within:bg-canvas focus-within:text-text-primary focus-within:ring-1 focus-within:ring-inset focus-within:ring-border-strong",
                 !compactSearchOpen && "max-md:hidden",
               )}
             >
@@ -286,10 +286,10 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                       data-sidebar="menu-button"
                       data-slot="sidebar-menu-button"
                       className={cn(
-                        "flex min-h-10 w-full cursor-pointer items-start rounded-xl px-2.5 py-2 text-left transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                        "flex min-h-10 w-full cursor-pointer items-start rounded-xl px-2.5 py-2 text-left transition-[color,background-color,scale] duration-150 ease-snappy outline-none active:scale-99 motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
                         index === activeResultIndex
-                          ? "bg-float-pill text-text-primary shadow-float-pill"
-                          : "text-text-secondary hover:bg-track hover:text-text-primary",
+                          ? "bg-sidebar-row-active text-text-primary"
+                          : "text-text-secondary hover:bg-sidebar-row-hover hover:text-text-primary",
                       )}
                       onMouseMove={() => setActiveResultIndex(index)}
                       onClick={() => handleSearchResultClick(item)}
@@ -339,11 +339,11 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
                           aria-current={isActive ? "page" : undefined}
                           aria-label={m(category.label)}
                           className={cn(
-                            "flex h-9 w-full cursor-pointer items-center gap-2.5 overflow-hidden rounded-xl px-2.5 py-1.5 text-left text-sm transition-colors outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&>svg]:size-4 [&>svg]:shrink-0",
+                            "flex h-9 w-full cursor-pointer items-center gap-2.5 overflow-hidden rounded-xl px-2.5 py-1.5 text-left text-sm transition-[color,background-color,scale] duration-150 ease-snappy outline-none active:scale-98 motion-reduce:transition-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring [&>svg]:size-4 [&>svg]:shrink-0",
                             !compactSearchOpen && "max-md:justify-center max-md:px-0",
                             isActive
-                              ? "bg-float-pill font-medium text-text-primary shadow-float-pill [&>svg]:text-text-primary"
-                              : "font-medium text-text-muted hover:bg-track hover:text-text-primary [&>svg]:text-text-muted hover:[&>svg]:text-text-primary",
+                              ? "bg-sidebar-row-active font-medium text-text-primary [&>svg]:text-text-primary"
+                              : "font-medium text-text-muted hover:bg-sidebar-row-hover hover:text-text-primary [&>svg]:text-text-muted hover:[&>svg]:text-text-primary",
                           )}
                           onClick={() => handleSectionClick(to)}
                         >
@@ -387,7 +387,7 @@ export function SettingsSubpageNav({ pathname }: { pathname: string }) {
               replace
               aria-current={isCurrent ? "page" : undefined}
               className={cn(
-                "flex-1 rounded-full px-3 py-1.5 text-center text-sm whitespace-nowrap transition-colors focus-visible:outline-2 focus-visible:outline-ring",
+                "flex-1 rounded-full px-3 py-1.5 text-center text-sm whitespace-nowrap transition-[color,background-color,box-shadow,scale] duration-150 ease-snappy active:scale-98 motion-reduce:transition-none focus-visible:outline-2 focus-visible:outline-ring",
                 isCurrent
                   ? "bg-float-pill font-medium text-text-primary shadow-float-pill"
                   : "text-text-muted hover:text-text-primary",

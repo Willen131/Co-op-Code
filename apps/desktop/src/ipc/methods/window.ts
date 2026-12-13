@@ -425,6 +425,119 @@ export const openExternal = DesktopIpc.makeIpcMethod({
 });
 
 const READ_MEDIA_MAX_BYTES = 256 * 1024 * 1024;
+const READ_MEDIA_MAX_REDIRECTS = 5;
+const READ_MEDIA_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const parseHttpMediaUrl = (url: string, base?: URL): URL | null => {
+  const parsed = URL.parse(url, base);
+  if (!parsed || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) {
+    return null;
+  }
+  return parsed;
+};
+
+type MediaReadResult = Schema.Schema.Type<typeof DesktopMediaReadSchema>;
+
+type MediaHopOutcome =
+  | { readonly kind: "redirect"; readonly location: string }
+  | { readonly kind: "result"; readonly value: MediaReadResult | null };
+
+const readHeaderValue = (value: string | ReadonlyArray<string> | undefined): string =>
+  typeof value === "string" ? value : (value?.[0] ?? "");
+
+const requestMediaHop = (
+  url: string,
+  session: Electron.Session,
+  credentials: "include" | "omit",
+  signal: AbortSignal,
+): Promise<MediaHopOutcome> =>
+  new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("Media request aborted."));
+      return;
+    }
+    let settled = false;
+    const request = Electron.net.request({
+      url,
+      session,
+      credentials,
+      redirect: "manual",
+    });
+    const cleanup = () => {
+      signal.removeEventListener("abort", onSignalAbort);
+    };
+    const finish = (outcome: MediaHopOutcome) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    };
+    const onSignalAbort = () => {
+      fail(new Error("Media request aborted."));
+      request.abort();
+    };
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+
+    request.on("redirect", (_statusCode, _method, redirectUrl, responseHeaders) => {
+      // Never followRedirect(): opening a fresh hop lets cross-origin hops switch to credentials:"omit".
+      const location = redirectUrl.trim() || readHeaderValue(responseHeaders.location).trim();
+      finish({ kind: "redirect", location });
+      request.abort();
+    });
+    request.on("response", (response) => {
+      if (settled) return;
+      const status = response.statusCode;
+      if (READ_MEDIA_REDIRECT_STATUSES.has(status)) {
+        const location = readHeaderValue(response.headers.location).trim();
+        finish({ kind: "redirect", location });
+        request.abort();
+        return;
+      }
+      if (status < 100) {
+        finish({ kind: "result", value: null });
+        request.abort();
+        return;
+      }
+      const mimeType = readHeaderValue(response.headers["content-type"]);
+      if (status < 200 || status >= 300) {
+        finish({ kind: "result", value: { status, mimeType, data: new Uint8Array() } });
+        request.abort();
+        return;
+      }
+      // The whole body crosses IPC, so stop before a huge file can exhaust main-process memory.
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      // Electron requires attaching 'end' before 'data' on IncomingMessage.
+      response.on("end", () => {
+        finish({ kind: "result", value: { status, mimeType, data: Buffer.concat(chunks, size) } });
+      });
+      response.on("aborted", () => {
+        fail(new Error("Media response aborted."));
+      });
+      response.on("error", fail);
+      response.on("data", (chunk) => {
+        if (settled) return;
+        size += chunk.byteLength;
+        if (size > READ_MEDIA_MAX_BYTES) {
+          chunks.length = 0;
+          finish({ kind: "result", value: { status: 413, mimeType, data: new Uint8Array() } });
+          request.abort();
+          return;
+        }
+        chunks.push(chunk);
+      });
+    });
+    request.on("abort", () => {
+      fail(new Error("Media request aborted."));
+    });
+    request.on("error", fail);
+    request.end();
+  });
 
 // No URL field: media URLs can carry signed query tokens.
 class MediaReadError extends Schema.TaggedError<MediaReadError>()("MediaReadError", {
@@ -439,35 +552,42 @@ export const readMedia = DesktopIpc.makeIpcMethod({
   result: Schema.NullOr(DesktopMediaReadSchema),
   handler: Effect.fn("desktop.ipc.window.readMedia")(function* (url, event) {
     const window = yield* (yield* ElectronWindow.ElectronWindow).main;
+    const initialUrl = parseHttpMediaUrl(url);
     if (
       event === undefined ||
       Option.isNone(window) ||
       window.value.webContents.id !== event.sender.id ||
-      !/^https?:$/.test(URL.parse(url)?.protocol ?? "")
+      initialUrl === null
     ) {
       return null;
     }
     const session = window.value.webContents.session;
     return yield* Effect.tryPromise({
-      try: async () => {
-        // Like an <img>, send the session's cookies.
-        const response = await session.fetch(url, { credentials: "include" });
-        const mimeType = response.headers.get("content-type") ?? "";
-        if (!response.ok || !response.body) {
-          await response.body?.cancel();
-          return { status: response.status, mimeType, data: new Uint8Array() };
-        }
-        // The whole body crosses IPC, so stop before a huge file can exhaust main-process memory.
-        const chunks: Uint8Array[] = [];
-        let size = 0;
-        for await (const chunk of response.body) {
-          size += chunk.byteLength;
-          if (size > READ_MEDIA_MAX_BYTES) {
-            return { status: 413, mimeType, data: new Uint8Array() };
+      try: async (signal) => {
+        let currentUrl = initialUrl;
+        let sameOriginChain = true;
+        for (let redirects = 0; ; redirects++) {
+          // Electron's session.fetch rejects on redirect:"manual"; net.request exposes each hop safely.
+          const hop = await requestMediaHop(
+            currentUrl.href,
+            session,
+            sameOriginChain ? "include" : "omit",
+            signal,
+          );
+          if (hop.kind === "result") {
+            return hop.value;
           }
-          chunks.push(chunk);
+          if (redirects >= READ_MEDIA_MAX_REDIRECTS) {
+            return null;
+          }
+          const nextUrl =
+            hop.location.length === 0 ? null : parseHttpMediaUrl(hop.location, currentUrl);
+          if (nextUrl === null) {
+            return null;
+          }
+          sameOriginChain = sameOriginChain && nextUrl.origin === initialUrl.origin;
+          currentUrl = nextUrl;
         }
-        return { status: response.status, mimeType, data: Buffer.concat(chunks) };
       },
       catch: (cause) => new MediaReadError({ message: "Could not read media.", cause }),
     }).pipe(Effect.orElseSucceed(() => null));

@@ -72,8 +72,8 @@ export function SidebarTopControls({
                 aria-label={gt("New thread")}
                 onClick={onNewThread}
                 className={cn(
-                  "inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-sm font-medium text-text-primary transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring",
-                  newThreadActive ? "bg-float-pill shadow-float-pill" : "hover:bg-track",
+                  "inline-flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-sm font-medium text-text-primary transition-[background-color,color,scale] duration-100 ease-snappy active:scale-97 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
+                  newThreadActive ? "bg-sidebar-row-active" : "hover:bg-sidebar-row-hover",
                 )}
               />
             }
@@ -91,7 +91,7 @@ export function SidebarTopControls({
               data-sidebar-view-option=""
               aria-pressed={layoutMode === "project_tree"}
               onClick={() => onLayoutModeChange("project_tree")}
-              className="focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               {gt("Projects", { $context: "sidebar view mode" })}
             </button>
@@ -100,7 +100,7 @@ export function SidebarTopControls({
               data-sidebar-view-option=""
               aria-pressed={layoutMode === "status_stream"}
               onClick={() => onLayoutModeChange("status_stream")}
-              className="focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              className="focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               {gt("Stream", { $context: "sidebar view mode" })}
             </button>
@@ -112,7 +112,7 @@ export function SidebarTopControls({
                   type="button"
                   aria-label={gt("Add project")}
                   onClick={onNewProject}
-                  className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-text-muted transition-colors hover:bg-track hover:text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+                  className="inline-flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-text-muted transition-[background-color,color,scale] duration-100 ease-snappy active:scale-95 motion-reduce:transition-none hover:bg-sidebar-row-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 />
               }
             >
@@ -156,7 +156,7 @@ export function SidebarTopControls({
                 onClearSearch();
                 searchInputRef.current?.focus();
               }}
-              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-text-muted transition-colors hover:bg-track-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+              className="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-full text-text-muted transition-colors hover:bg-track-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
               <XIcon className="size-3.5" strokeWidth={1.75} aria-hidden />
             </button>
@@ -170,7 +170,7 @@ export function SidebarTopControls({
         onClick={() => {
           if (isMobile) setOpenMobile(false);
         }}
-        className="group/customize inline-flex h-8 w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-sm font-medium text-text-secondary transition-colors hover:bg-track hover:text-text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-ring"
+        className="group/customize inline-flex h-8 w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-sm font-medium text-text-secondary transition-[background-color,color,scale] duration-100 ease-snappy active:scale-99 motion-reduce:transition-none hover:bg-sidebar-row-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
       >
         <Settings2Icon
           className="size-4 shrink-0 text-text-muted transition-colors group-hover/customize:text-current"

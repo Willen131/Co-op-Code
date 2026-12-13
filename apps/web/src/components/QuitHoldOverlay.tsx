@@ -64,7 +64,7 @@ export function QuitHoldOverlay() {
       role="status"
       className="pointer-events-none fixed inset-x-0 top-[22%] z-100 flex justify-center"
     >
-      <div className="rounded-full bg-foreground/95 px-8 py-4 text-2xl font-bold text-background shadow-xl">
+      <div className="rounded-full border border-border-strong bg-popover px-6 py-3 text-base font-semibold text-text-primary shadow-modal">
         {message}
       </div>
     </div>

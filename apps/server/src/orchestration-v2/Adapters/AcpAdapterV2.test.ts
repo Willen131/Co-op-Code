@@ -1298,13 +1298,19 @@ describe("AcpAdapterV2", () => {
             ? completed.providerTurn.turnTokenUsage
             : null;
         });
-      assert.deepEqual(yield* completedUsage(1), {
+      const firstTurnUsage = yield* completedUsage(1);
+      assert.notEqual(firstTurnUsage, null);
+      const { outputDurationMs: firstOutputDurationMs, ...stableFirstTurnUsage } = firstTurnUsage!;
+      assert.deepEqual(stableFirstTurnUsage, {
         usageScope: "main_agent",
         usageStatus: "complete",
         hasSubagents: false,
         inputTokens: 60,
         outputTokens: 15,
       });
+      if (firstOutputDurationMs !== undefined) {
+        assert.equal(Number.isInteger(firstOutputDurationMs) && firstOutputDurationMs > 0, true);
+      }
       // Continuation attach: drains wake traffic and finalizes without ever
       // dispatching session/prompt, so it must report unavailable usage.
       yield* runtime.startTurn(
@@ -1337,13 +1343,19 @@ describe("AcpAdapterV2", () => {
         { usageScope: "main_agent", usageStatus: "unavailable", hasSubagents: false },
       );
       // The continuation must not disturb the next real prompt's sample.
-      assert.deepEqual(yield* completedUsage(3), {
+      const nextTurnUsage = yield* completedUsage(3);
+      assert.isNotNull(nextTurnUsage);
+      const { outputDurationMs: nextOutputDurationMs, ...stableNextTurnUsage } = nextTurnUsage!;
+      assert.deepEqual(stableNextTurnUsage, {
         usageScope: "main_agent",
         usageStatus: "complete",
         hasSubagents: false,
         inputTokens: 130,
         outputTokens: 30,
       });
+      if (nextOutputDurationMs !== undefined) {
+        assert.isTrue(Number.isInteger(nextOutputDurationMs) && nextOutputDurationMs > 0);
+      }
       assert.equal(promptOrdinal, 2, "continuation turn must not dispatch session/prompt");
     }).pipe(Effect.provide(layerTest)),
   );
@@ -1599,16 +1611,23 @@ describe("AcpAdapterV2", () => {
         (event) =>
           event.type === "provider_turn.updated" && event.providerTurn.status === "interrupted",
       );
-      assert.deepEqual(
-        completed?.type === "provider_turn.updated" ? completed.providerTurn.turnTokenUsage : null,
-        {
-          usageScope: "main_agent",
-          usageStatus: "partial",
-          hasSubagents: false,
-          inputTokens: 60,
-          outputTokens: 15,
-        },
-      );
+      const usage =
+        completed?.type === "provider_turn.updated"
+          ? completed.providerTurn.turnTokenUsage
+          : undefined;
+      assert.isDefined(usage);
+      if (usage === undefined) return;
+      const { outputDurationMs, ...deterministicUsage } = usage;
+      assert.deepEqual(deterministicUsage, {
+        usageScope: "main_agent",
+        usageStatus: "partial",
+        hasSubagents: false,
+        inputTokens: 60,
+        outputTokens: 15,
+      });
+      if (outputDurationMs !== undefined) {
+        assert.isTrue(Number.isInteger(outputDurationMs) && outputDurationMs > 0);
+      }
       yield* Deferred.succeed(releaseCompletion, undefined);
     }).pipe(Effect.provide(layerTest)),
   );
@@ -2781,6 +2800,7 @@ describe("AcpAdapterV2", () => {
               event.type === "turn_item.updated" &&
               event.turnItem.type === "compaction" &&
               event.turnItem.status === "completed" &&
+              event.turnItem.trigger === "manual" &&
               event.turnItem.title === (structured ? "Compact context" : "Context compacted"),
           ),
         );
@@ -3315,14 +3335,20 @@ describe("AcpAdapterV2", () => {
           yield* runtime.startTurn(
             makeTurnInput({ threadId, providerThread, instanceId, runtimePolicy, now, ordinal }),
           );
-          return Array.from(
+          const events = Array.from(
             yield* runtime.events.pipe(
               Stream.takeUntil((event) => event.type === "turn.terminal"),
               Stream.runCollect,
             ),
-          ).flatMap((event) => (event.type === "plan.updated" ? [event.plan] : []));
+          );
+          return {
+            plans: events.flatMap((event) => (event.type === "plan.updated" ? [event.plan] : [])),
+            items: events.flatMap((event) =>
+              event.type === "turn_item.updated" ? [event.turnItem] : [],
+            ),
+          };
         });
-      const first = yield* run(1);
+      const { plans: first } = yield* run(1);
       assert.equal(first.length, 6);
       assert.equal(first[0]!.id, first[1]!.id);
       assert.equal(first[1]!.id, first[2]!.id);
@@ -3331,7 +3357,7 @@ describe("AcpAdapterV2", () => {
         "Replacement",
       ]);
       assert.equal(first[2]!.status, "superseded");
-      const second = yield* run(2);
+      const { plans: second, items: secondItems } = yield* run(2);
       assert.equal(second.length, 3);
       assert.notEqual(first[5]!.id, second[2]!.id);
       const removed = second.find((p) => p.id === first[3]!.id && p.status === "superseded");
@@ -3343,15 +3369,373 @@ describe("AcpAdapterV2", () => {
         "plan_removed on a later turn must supersede the existing session plan",
       );
       assert.equal(removed?.runId, first[3]!.runId);
-      assert.equal(replacement?.runId, first[4]!.runId);
       assert.equal(removed?.nodeId, first[3]!.nodeId);
-      assert.equal(replacement?.nodeId, first[4]!.nodeId);
+      assert.equal(replacement?.runId, second[2]!.runId);
+      assert.notEqual(replacement?.runId, first[4]!.runId);
+      assert.notEqual(replacement?.nodeId, first[4]!.nodeId);
       assert.equal(
         replacement?.id,
         first[4]!.id,
         "the same session plan must be replaced, not duplicated",
       );
+      const replacementItem = secondItems.find(
+        (item) => item.type === "todo_list" && item.planId === first[4]!.id,
+      );
+      assert.equal(replacementItem?.runId, second[2]!.runId);
+      assert.equal(replacementItem?.nodeId, replacement?.nodeId);
     }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "retains full Run update_steps payload and normalizes skipped, failed, and empty ACP plans",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-update-steps-plan-status");
+        const threadId = ThreadId.make("thread-acp-update-steps-plan-status");
+        const fullSteps = Array.from({ length: 12 }, (_, index) => ({
+          title: `Step ${index + 1}: ${"x".repeat(40)}`,
+          status: index === 0 ? "done" : index === 1 ? "in_progress" : "pending",
+        }));
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    notify = (notification) => Effect.orDie(handler(notification));
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    const send = (update: EffectAcpSchema.SessionUpdate) =>
+                      notify!({ sessionId: "mock-session-1", update });
+                    yield* send({ sessionUpdate: "state_update", state: "running" });
+                    yield* send({
+                      sessionUpdate: "tool_call",
+                      toolCallId: "tc-update-steps-1",
+                      title: "Run update_steps",
+                      kind: "other",
+                      status: "completed",
+                      rawInput: { steps: fullSteps },
+                    });
+                    yield* send({
+                      sessionUpdate: "plan_update",
+                      plan: {
+                        type: "items",
+                        planId: "status-plan",
+                        entries: [
+                          { content: "Done", priority: "medium", status: "completed" },
+                          { content: "Skip me", priority: "low", status: "skipped" as never },
+                          { content: "Cancel US", priority: "low", status: "canceled" as never },
+                          { content: "Boom", priority: "high", status: "failed" as never },
+                          { content: "Err", priority: "high", status: "error" as never },
+                          { content: "Stop", priority: "high", status: "interrupted" as never },
+                        ],
+                      },
+                    });
+                    yield* send({
+                      sessionUpdate: "plan_update",
+                      plan: {
+                        type: "items",
+                        planId: "empty-plan",
+                        entries: [
+                          { content: "Only skipped", priority: "low", status: "skipped" as never },
+                        ],
+                      },
+                    });
+                    yield* send({
+                      sessionUpdate: "state_update",
+                      state: "idle",
+                      stopReason: "end_turn",
+                    });
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("acp-update-steps-plan-status"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+          }),
+        );
+        const events = Array.from(
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const updateStepsItem = events.find(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "dynamic_tool" &&
+            event.turnItem.nativeItemRef?.nativeId === "tc-update-steps-1",
+        );
+        assert.isDefined(updateStepsItem);
+        if (
+          updateStepsItem?.type === "turn_item.updated" &&
+          updateStepsItem.turnItem.type === "dynamic_tool"
+        ) {
+          assert.equal(updateStepsItem.turnItem.toolName, "Run update_steps");
+          assert.deepEqual(updateStepsItem.turnItem.input, { steps: fullSteps });
+        }
+        const plans = events.flatMap((event) =>
+          event.type === "plan.updated" && event.plan.kind === "todo_list" ? [event.plan] : [],
+        );
+        assert.lengthOf(plans, 2);
+        assert.deepEqual(
+          plans[0]?.steps.map(({ id, text, status }) => ({ id, text, status })),
+          [
+            { id: "acp-step-1", text: "Done", status: "completed" },
+            { id: "acp-step-4", text: "Boom", status: "failed" },
+            { id: "acp-step-5", text: "Err", status: "failed" },
+            { id: "acp-step-6", text: "Stop", status: "failed" },
+          ],
+        );
+        assert.equal(plans[0]?.status, "active");
+        assert.deepEqual(plans[1]?.steps, []);
+        assert.equal(plans[1]?.status, "active");
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "backfills beforeTokenCount and afterTokenCount for tokenless ACP compaction_update and marks manual /compact",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-compaction-calibration");
+        const threadId = ThreadId.make("thread-acp-compaction-calibration");
+        const syntheticCases = [
+          { before: 220_000, used: 64_000, expected: 64_000 },
+          { before: 64_000, used: undefined, expected: null },
+          { before: 220_000, used: 220_000, expected: null },
+          { before: 220_000, used: 225_000, expected: null },
+          { before: undefined, used: 30_000, expected: 30_000 },
+        ];
+        let turnOrdinal = 0;
+        let notify:
+          | ((notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>)
+          | undefined;
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            supportsCompaction: true,
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    notify = (notification) => Effect.orDie(handler(notification));
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: () =>
+                  Effect.gen(function* () {
+                    turnOrdinal += 1;
+                    const send = (update: EffectAcpSchema.SessionUpdate) =>
+                      notify!({ sessionId: "mock-session-1", update });
+                    yield* send({ sessionUpdate: "state_update", state: "running" });
+                    if (turnOrdinal === 1) {
+                      yield* send({
+                        sessionUpdate: "usage_update",
+                        used: 512_000,
+                        size: 1_048_576,
+                      });
+                      yield* send({
+                        sessionUpdate: "compaction_update",
+                        compactionId: "auto-compact-1",
+                        status: "completed",
+                      });
+                      yield* send({
+                        sessionUpdate: "usage_update",
+                        used: 64_000,
+                        size: 1_048_576,
+                      });
+                      yield* send({
+                        sessionUpdate: "compaction_update",
+                        compactionId: "auto-compact-1",
+                        status: "completed",
+                        summary: [{ type: "text", text: "Final summary" }],
+                      });
+                    } else if (turnOrdinal === 2) {
+                      yield* send({
+                        sessionUpdate: "usage_update",
+                        used: 220_000,
+                        size: 1_048_576,
+                      });
+                      yield* send({
+                        sessionUpdate: "compaction_update",
+                        compactionId: "manual-compact-2",
+                        status: "completed",
+                      });
+                    } else {
+                      const used = syntheticCases[turnOrdinal - 3]?.used;
+                      if (used !== undefined) {
+                        yield* send({ sessionUpdate: "usage_update", used, size: 1_048_576 });
+                      }
+                    }
+                    yield* send({
+                      sessionUpdate: "state_update",
+                      state: "idle",
+                      stopReason: "end_turn",
+                    });
+                    return { stopReason: "end_turn" as const };
+                  }),
+              }),
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("acp-compaction-calibration"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.startTurn(
+          makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 1,
+          }),
+        );
+        const firstEvents = Array.from(
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const autoCompactions = firstEvents.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [event.turnItem]
+            : [],
+        );
+        const latestAuto = autoCompactions.at(-1);
+        assert.equal(latestAuto?.trigger, "auto");
+        assert.equal(latestAuto?.beforeTokenCount, 512_000);
+        assert.equal(latestAuto?.afterTokenCount, 64_000);
+        assert.equal(latestAuto?.summary, "Final summary");
+        assert.equal(autoCompactions.at(-2)?.afterTokenCount, 64_000);
+        assert.equal(
+          firstEvents.findLast((event) => event.type === "provider_thread.updated")?.providerThread
+            .contextUsage?.usedTokens,
+          64_000,
+        );
+
+        const secondTurnInput = makeTurnInput({
+          threadId,
+          providerThread,
+          instanceId,
+          runtimePolicy,
+          now: yield* DateTime.now,
+          ordinal: 2,
+        });
+        yield* runtime.startTurn({
+          ...secondTurnInput,
+          message: {
+            ...secondTurnInput.message,
+            text: "/compact",
+          },
+        });
+        const secondEvents = Array.from(
+          yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          ),
+        );
+        const manualCompaction = secondEvents.findLast(
+          (event) => event.type === "turn_item.updated" && event.turnItem.type === "compaction",
+        );
+        assert.isDefined(manualCompaction);
+        if (
+          manualCompaction?.type === "turn_item.updated" &&
+          manualCompaction.turnItem.type === "compaction"
+        ) {
+          assert.equal(manualCompaction.turnItem.trigger, "manual");
+          assert.equal(manualCompaction.turnItem.beforeTokenCount, 220_000);
+        }
+        for (const [index, { before, expected }] of syntheticCases.entries()) {
+          const input = makeTurnInput({
+            threadId,
+            providerThread: {
+              ...providerThread,
+              contextUsage: before === undefined ? null : { usedTokens: 220_000 },
+            },
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: 3 + index,
+          });
+          yield* runtime.startTurn({ ...input, message: { ...input.message, text: "/compact" } });
+          const events = Array.from(
+            yield* runtime.events.pipe(
+              Stream.takeUntil((event) => event.type === "turn.terminal"),
+              Stream.runCollect,
+            ),
+          );
+          const item = events
+            .flatMap((event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+                ? [event.turnItem]
+                : [],
+            )
+            .at(-1);
+          assert.equal(item?.trigger, "manual");
+          assert.equal(item?.beforeTokenCount, before);
+          assert.equal(item?.afterTokenCount, expected ?? undefined);
+          const finalThread = events.findLast((event) => event.type === "provider_thread.updated");
+          assert.deepEqual(
+            finalThread?.providerThread.contextUsage,
+            expected === null ? null : { usedTokens: expected, maxTokens: 1_048_576 },
+          );
+        }
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect("starts a new replay message after ACP v2 plan boundaries", () =>
@@ -5244,7 +5628,6 @@ describe("AcpAdapterV2", () => {
         );
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
-
   it.live("creates a fresh ACP identity when recovering an exhausted target", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;

@@ -120,7 +120,7 @@ ${props.output ? "" : "@media(max-width:420px){body{padding:20px;width:calc(100%
   return (
     <>
       {!props.output ? (
-        <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-1 border-b border-border/60 px-3 py-1 text-xs text-muted-foreground">
+        <div className="flex min-h-10 shrink-0 flex-wrap items-center gap-1 border-b border-hairline px-3 py-1 text-xs text-muted-foreground">
           <span className="min-w-0 flex-1 text-muted-foreground tabular-nums" role="status">
             {props.details}
           </span>

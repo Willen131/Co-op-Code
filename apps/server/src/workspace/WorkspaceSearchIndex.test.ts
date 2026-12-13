@@ -815,3 +815,110 @@ it.live.each([
     ).toEqual(expected);
   }).pipe(Effect.scoped, Effect.provide(testLayer)),
 );
+
+it("maps UTF-8 byte ranges identically to Buffer subarray decoding across encodings and edge cases", () => {
+  const referenceMap = (
+    line: string,
+    byteRanges: ReadonlyArray<readonly [number, number]>,
+  ): Array<{ readonly start: number; readonly end: number }> => {
+    const lineBytes = Buffer.from(line);
+    const toIndex = (byteOffset: number) => lineBytes.subarray(0, byteOffset).toString().length;
+    return byteRanges.map(([startByte, endByte]) => ({
+      start: toIndex(startByte),
+      end: toIndex(endByte),
+    }));
+  };
+
+  const samples = [
+    "",
+    "const needle = 'pure_ascii_line_12345';",
+    "café résumé naïve — Кириллица текст",
+    "工作区搜索索引_needle_中文匹配测试",
+    "🚀✨代码检索🔥👨‍👩‍👧‍👦🎉emoji",
+    `mix: ASCII + é + Кир + 中文 + 🚀 + \uD800lone + \uDC00low + end`,
+  ];
+
+  for (const line of samples) {
+    const totalBytes = Buffer.byteLength(line);
+    const everyByteRanges: Array<readonly [number, number]> = [];
+    for (let b = 0; b <= totalBytes + 2; b += 1) {
+      everyByteRanges.push([b, Math.min(totalBytes + 4, b + 3)]);
+    }
+    expect(WorkspaceSearchIndex.mapContentMatchRanges(line, everyByteRanges)).toEqual(
+      referenceMap(line, everyByteRanges),
+    );
+
+    const reversedRanges = [...everyByteRanges].toReversed();
+    expect(WorkspaceSearchIndex.mapContentMatchRanges(line, reversedRanges)).toEqual(
+      referenceMap(line, reversedRanges),
+    );
+
+    const overlappingAndEdge: Array<readonly [number, number]> = [
+      [0, totalBytes],
+      [Math.floor(totalBytes / 2), totalBytes + 10],
+      [1, Math.max(1, totalBytes - 1)],
+      [-2, totalBytes],
+    ];
+    expect(WorkspaceSearchIndex.mapContentMatchRanges(line, overlappingAndEdge)).toEqual(
+      referenceMap(line, overlappingAndEdge),
+    );
+    expect(WorkspaceSearchIndex.mapContentMatchRanges(line, [])).toEqual([]);
+  }
+});
+
+it("reuses compiled word patterns and locates ASCII and UTF-8 regex matches consistently", () => {
+  expect(WorkspaceSearchIndex.findWordRanges("needle Needle NEEDLE", "needle", true)).toEqual([
+    { start: 0, end: 6 },
+  ]);
+  expect(WorkspaceSearchIndex.findWordRanges("needle Needle NEEDLE", "needle", false)).toEqual([
+    { start: 0, end: 6 },
+    { start: 7, end: 13 },
+    { start: 14, end: 20 },
+  ]);
+  expect(WorkspaceSearchIndex.findWordRanges("\u017f s \u212a k", "s", false)).toEqual([
+    { start: 2, end: 3 },
+  ]);
+  const compiled = /needle/gi;
+  expect(
+    WorkspaceSearchIndex.findWordRanges("a needle b NEEDLE", "needle", false, compiled),
+  ).toEqual([
+    { start: 2, end: 8 },
+    { start: 11, end: 17 },
+  ]);
+  expect(WorkspaceSearchIndex.findWordRanges("needle", "needle", false, compiled)).toEqual([
+    { start: 0, end: 6 },
+  ]);
+
+  expect(WorkspaceSearchIndex.locateRegexMatches("foo bar foo", undefined)).toEqual([]);
+  expect(
+    WorkspaceSearchIndex.locateRegexMatches("foo bar foo", { column: 0, texts: ["foo"] }),
+  ).toEqual([]);
+  expect(
+    WorkspaceSearchIndex.locateRegexMatches("foo bar foo", { column: 1, texts: ["foo"] }),
+  ).toEqual([[0, 3]]);
+  expect(
+    WorkspaceSearchIndex.locateRegexMatches("foo bar foo bar foo", {
+      column: 1,
+      texts: ["foo", "bar", "foo", "missing"],
+    }),
+  ).toEqual([
+    [0, 3],
+    [4, 7],
+    [8, 11],
+  ]);
+
+  const utf8Line = "前缀_🚀_匹配_café_匹配_🚀_tail";
+  const firstCol = Buffer.byteLength("前缀_") + 1;
+  const expected = [
+    [Buffer.byteLength("前缀_"), Buffer.byteLength("前缀_🚀")],
+    [Buffer.byteLength("前缀_🚀_"), Buffer.byteLength("前缀_🚀_匹配")],
+    [Buffer.byteLength("前缀_🚀_匹配_café_"), Buffer.byteLength("前缀_🚀_匹配_café_匹配")],
+    [Buffer.byteLength("前缀_🚀_匹配_café_匹配_"), Buffer.byteLength("前缀_🚀_匹配_café_匹配_🚀")],
+  ];
+  expect(
+    WorkspaceSearchIndex.locateRegexMatches(utf8Line, {
+      column: firstCol,
+      texts: ["🚀", "匹配", "匹配", "🚀"],
+    }),
+  ).toEqual(expected);
+});

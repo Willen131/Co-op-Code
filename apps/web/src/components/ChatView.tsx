@@ -127,7 +127,11 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@coop-code/client-runtime/environment";
-import { formatModelSlugName, resolveSelectableModel } from "@coop-code/shared/model";
+import {
+  findCustomModelContextOverride,
+  formatModelSlugName,
+  resolveSelectableModel,
+} from "@coop-code/shared/model";
 import { projectScriptCwd, resolveProjectScripts } from "@coop-code/shared/projectScripts";
 import { resolveProjectSettings } from "@coop-code/shared/projectSettings";
 import { orchestrationV2WorktreePending } from "@coop-code/shared/orchestrationV2ThreadError";
@@ -358,10 +362,12 @@ import { useRightPanelSurfaceClose } from "../hooks/useRightPanelSurfaceClose";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./chat/ComposerBannerStack";
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
+import { ComposerTelemetryBar } from "./chat/ComposerTelemetryBar";
 import { resolveThreadSyncPhase } from "../threadSync";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
 import {
   deriveLatestContextWindowSnapshot,
+  derivePostCompactionPendingContext,
   hasDismissedResumeCompaction,
   latestProviderTurnTokenUsage,
   shouldOfferResumeCompaction,
@@ -383,6 +389,7 @@ import {
   resolveSendEnvMode,
   startNewThreadForProject,
   codexArtifactTemplatePromptToAppend,
+  shouldOfferEnableAutoMode,
   shouldRefocusComposerOnWindowFocus,
   hasCompactableConversation,
 } from "./ChatView.logic";
@@ -1560,11 +1567,88 @@ export default function ChatView(props: ChatViewProps) {
     isCompacting,
     runlessWorkStartedAt,
   });
-  const activeContextWindow = deriveLatestContextWindowSnapshot(
+  const rawActiveContextWindow = deriveLatestContextWindowSnapshot(
     serverVisibleTurnItems ?? [],
     activeThreadLiveTokenUsage,
     activeProviderThread,
   );
+  const activeCustomModelOverride =
+    activeThread && activeProviderInstanceId && serverConfig?.settings
+      ? findCustomModelContextOverride(
+          (
+            serverConfig.settings.providerInstances?.[activeProviderInstanceId]?.config as
+              | { readonly customModels?: unknown }
+              | undefined
+          )?.customModels,
+          activeThread.modelSelection.model,
+        )
+      : undefined;
+  const activeContextWindow =
+    rawActiveContextWindow === null || activeCustomModelOverride === undefined
+      ? rawActiveContextWindow
+      : (() => {
+          const nextMax =
+            activeCustomModelOverride.maxContextTokens ?? rawActiveContextWindow.maxTokens ?? null;
+          const nextThreshold =
+            activeCustomModelOverride.autoCompactThreshold ??
+            rawActiveContextWindow.autoCompactThreshold ??
+            null;
+          const nextSource =
+            activeCustomModelOverride.autoCompactThreshold !== undefined
+              ? ("override" as const)
+              : (rawActiveContextWindow.autoCompactThresholdSource ?? null);
+          const nextUsedPct =
+            nextMax !== null && nextMax > 0
+              ? Math.min(100, (rawActiveContextWindow.usedTokens / nextMax) * 100)
+              : null;
+          return {
+            ...rawActiveContextWindow,
+            maxTokens: nextMax,
+            remainingTokens:
+              nextMax !== null
+                ? Math.max(0, Math.round(nextMax - rawActiveContextWindow.usedTokens))
+                : null,
+            usedPercentage: nextUsedPct,
+            remainingPercentage: nextUsedPct !== null ? Math.max(0, 100 - nextUsedPct) : null,
+            autoCompactThreshold: nextThreshold,
+            autoCompactThresholdSource: nextSource,
+          };
+        })();
+  const activeServerModel = activeThread
+    ? activeProviderStatus?.models.find((model) => model.slug === activeThread.modelSelection.model)
+    : undefined;
+  const rawPostCompactionPendingContext =
+    activeContextWindow === null
+      ? derivePostCompactionPendingContext(
+          serverVisibleTurnItems ?? [],
+          activeThreadLiveTokenUsage,
+          activeProviderThread,
+          {
+            modelMaxContextTokens:
+              activeCustomModelOverride?.maxContextTokens ?? activeServerModel?.maxContextTokens,
+            autoCompactThreshold:
+              activeCustomModelOverride?.autoCompactThreshold ??
+              activeServerModel?.autoCompactThreshold,
+            autoCompactThresholdSource:
+              activeCustomModelOverride?.autoCompactThreshold !== undefined ? "override" : null,
+          },
+        )
+      : null;
+  const postCompactionPendingContext =
+    rawPostCompactionPendingContext === null || activeCustomModelOverride === undefined
+      ? rawPostCompactionPendingContext
+      : {
+          ...rawPostCompactionPendingContext,
+          maxTokens:
+            activeCustomModelOverride.maxContextTokens ?? rawPostCompactionPendingContext.maxTokens,
+          autoCompactThreshold:
+            activeCustomModelOverride.autoCompactThreshold ??
+            rawPostCompactionPendingContext.autoCompactThreshold,
+          autoCompactThresholdSource:
+            activeCustomModelOverride.autoCompactThreshold !== undefined
+              ? ("override" as const)
+              : rawPostCompactionPendingContext.autoCompactThresholdSource,
+        };
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(serverProjection);
   const activeWorkStartedAt =
     deriveActiveWorkStartedAt(activeActivityRun, activeRuntime, localDispatchStartedAt) ??
@@ -3766,6 +3850,12 @@ export default function ChatView(props: ChatViewProps) {
                   : "inset-x-0 bottom-0 pt-1.5 sm:pt-2",
               )}
             >
+              {!isDraftHeroState ? (
+                <div
+                  aria-hidden="true"
+                  className="composer-scroll-shield pointer-events-none absolute inset-y-0 start-0 z-0"
+                />
+              ) : null}
               {isDraftHeroState ? (
                 <div className="chat-composer-lane w-full shrink-0">
                   <div
@@ -3789,14 +3879,18 @@ export default function ChatView(props: ChatViewProps) {
                         )
                       }
                       onEnableAutoMode={
-                        canOperateThread &&
-                        runtimeMode !== "auto" &&
-                        activeProviderStatus?.supportedRuntimeModes?.includes("auto") &&
-                        !runtimeModeDenial(
-                          serverConfig?.managedPolicy ?? undefined,
-                          "auto",
-                          messages,
-                        )
+                        shouldOfferEnableAutoMode({
+                          canOperateThread,
+                          runtimeMode,
+                          supportedRuntimeModes: activeProviderStatus?.supportedRuntimeModes,
+                          autoModeDenied: Boolean(
+                            runtimeModeDenial(
+                              serverConfig?.managedPolicy ?? undefined,
+                              "auto",
+                              messages,
+                            ),
+                          ),
+                        })
                           ? () => handleRuntimeModeChangeStable("auto")
                           : undefined
                       }
@@ -3804,7 +3898,10 @@ export default function ChatView(props: ChatViewProps) {
                   </div>
                 </div>
               ) : null}
-              <div ref={draftHeroTransitionGroupRef} className="chat-composer-lane w-full shrink-0">
+              <div
+                ref={draftHeroTransitionGroupRef}
+                className="chat-composer-lane relative z-10 w-full shrink-0"
+              >
                 <div
                   data-chat-composer-stack="true"
                   className="group/composer-stack pointer-events-auto relative z-10 mx-auto w-full max-w-(--chat-content-max-width)"
@@ -4091,6 +4188,40 @@ export default function ChatView(props: ChatViewProps) {
                         </div>
                       </ComposerSurface.Shell>
                     </div>
+                    <ComposerTelemetryBar
+                      telemetry={serverProjection?.telemetry}
+                      providerTurns={serverProjection?.providerTurns}
+                      turnItems={serverProjection?.turnItems}
+                      liveTokenUsage={activeThreadLiveTokenUsage}
+                      contextWindow={activeContextWindow}
+                      postCompactionPending={postCompactionPendingContext}
+                      isSubagentThread={isSubagentThread}
+                      subagents={serverProjection?.subagents}
+                      activeProviderInstanceId={activeProviderInstanceId}
+                      providers={providerStatuses}
+                      usageLimitSources={
+                        serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES
+                      }
+                      activeModelLabel={
+                        providerSubagentModelLabel
+                          ? providerSubagentEffortLabel
+                            ? `${providerSubagentModelLabel} (${providerSubagentEffortLabel})`
+                            : providerSubagentModelLabel
+                          : null
+                      }
+                      skills={timelineSkills}
+                      modelMaxContextTokens={
+                        activeCustomModelOverride?.maxContextTokens ??
+                        activeProviderStatus?.models.find(
+                          (model) => model.slug === activeThread.modelSelection.model,
+                        )?.maxContextTokens ??
+                        null
+                      }
+                      presetMaxContextTokens={resolveThreadPresetMaxContextTokens(
+                        serverProjection?.thread.tags,
+                        serverConfig?.settings.agentPresets,
+                      )}
+                    />
                     <div
                       aria-hidden
                       className="h-[calc(env(safe-area-inset-bottom)+1rem)] sm:h-[calc(env(safe-area-inset-bottom)+1.25rem)]"
@@ -4201,14 +4332,28 @@ export default function ChatView(props: ChatViewProps) {
                     providers: providerStatuses,
                     sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
                     contextWindow: activeContextWindow,
+                    postCompactionPending: postCompactionPendingContext,
                     environmentId: activeThread.environmentId,
                     threadId: activeThread.id,
                     projection: serverProjection,
                     turnItems: serverVisibleTurnItems,
-                    modelConfig:
-                      (activeProviderStatus?.models.find(
+                    modelConfig: (() => {
+                      const serverModel = activeProviderStatus?.models.find(
                         (model) => model.slug === activeThread.modelSelection.model,
-                      ) as { maxContextTokens?: number } | undefined) ?? null,
+                      );
+                      const maxContextTokens =
+                        activeCustomModelOverride?.maxContextTokens ??
+                        serverModel?.maxContextTokens;
+                      const autoCompactThreshold =
+                        activeCustomModelOverride?.autoCompactThreshold ??
+                        serverModel?.autoCompactThreshold;
+                      return maxContextTokens !== undefined || autoCompactThreshold !== undefined
+                        ? {
+                            ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
+                            ...(autoCompactThreshold !== undefined ? { autoCompactThreshold } : {}),
+                          }
+                        : null;
+                    })(),
                     skills: timelineSkills,
                     threadTags: serverProjection?.thread.tags,
                     presetMaxContextTokens: resolveThreadPresetMaxContextTokens(

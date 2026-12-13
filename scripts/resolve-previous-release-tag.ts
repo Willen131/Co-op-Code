@@ -235,7 +235,7 @@ const collectStreamAsString = <E>(stream: Stream.Stream<Uint8Array, E>): Effect.
     ),
   );
 
-export const listGitTags = Effect.fn("listGitTags")(function* (cwd = process.cwd()) {
+const listGitTags = Effect.fn("listGitTags")(function* (cwd = process.cwd()) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const args = ["tag", "--list"] as const;
   const context = {
@@ -302,7 +302,7 @@ export const listGitTags = Effect.fn("listGitTags")(function* (cwd = process.cwd
   return stdout.split(/\r?\n/).map(String.trim).filter(String.isNonEmpty);
 });
 
-export const writePreviousReleaseTagOutput = Effect.fn("writePreviousReleaseTagOutput")(function* (
+const writePreviousReleaseTagOutput = Effect.fn("writePreviousReleaseTagOutput")(function* (
   previousTag: string | undefined,
   writeGithubOutput: boolean,
 ) {

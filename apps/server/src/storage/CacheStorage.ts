@@ -3,15 +3,25 @@ import {
   type CacheStorageId,
   type CacheStorageItem,
 } from "@coop-code/contracts";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import type { PlatformError } from "effect/PlatformError";
+import * as Schedule from "effect/Schedule";
 import * as ServerConfig from "../config.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import { PULL_REQUEST_CACHE_ENTRY_FILE } from "../pullRequest/PullRequestReadCache.ts";
 import { USAGE_RATES_CACHE_FILE } from "../usage/usagePricing.ts";
+
+const isTransientRemovalError = ({ reason, cause }: PlatformError) => {
+  if (reason._tag === "Busy" || reason._tag === "PermissionDenied") return true;
+  if (typeof cause !== "object" || cause === null || !("code" in cause)) return false;
+  const { code } = cause;
+  return code === "EPERM" || code === "EBUSY" || code === "ENOTEMPTY" || code === "EACCES";
+};
 
 export class CacheStorage extends Context.Service<
   CacheStorage,
@@ -24,6 +34,7 @@ export class CacheStorage extends Context.Service<
 const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const isWindows = yield* HostProcess.isWindows;
   const { baseDir, stateDir, providerStatusCacheDir } = yield* ServerConfig.ServerConfig;
   const targets = {
     modelPrices: {
@@ -140,9 +151,17 @@ const make = Effect.gen(function* () {
     clear: Effect.fn("CacheStorage.clear")(function* (id) {
       if (!targets[id].clearable) return yield* new CacheStorageError();
       const entries = yield* files(id).pipe(Effect.mapError(() => new CacheStorageError()));
-      const [, failures] = yield* Effect.partition(entries ?? [], ({ file }) =>
-        fs.remove(file, { force: true }),
-      );
+      const [, failures] = yield* Effect.partition(entries ?? [], ({ file }) => {
+        const remove = fs.remove(file, { force: true });
+        if (!isWindows) return remove;
+        return remove.pipe(
+          Effect.retry({
+            while: isTransientRemovalError,
+            times: 3,
+            schedule: Schedule.exponential("50 millis"),
+          }),
+        );
+      });
       if (failures.length > 0) return yield* new CacheStorageError();
       return yield* measure(id);
     }),

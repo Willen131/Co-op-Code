@@ -126,6 +126,7 @@ const contextWindowSnapshot: ContextWindowSnapshot = {
   durationMs: null,
   compactsAutomatically: null,
   autoCompactThreshold: null,
+  autoCompactThresholdSource: null,
   cost: null,
   remainingTokens: 950_400,
   usedPercentage: 5,

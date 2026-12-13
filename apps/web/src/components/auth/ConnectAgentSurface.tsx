@@ -288,7 +288,7 @@ function McpConsent({
           )
         }
       />
-      <dl className="mt-4 grid grid-cols-[fit-content(40%)_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-xl border border-border/70 bg-muted/30 p-3 text-sm wrap-anywhere">
+      <dl className="mt-4 grid grid-cols-[fit-content(40%)_minmax(0,1fr)] gap-x-4 gap-y-2 rounded-xl bg-tray p-4 text-sm wrap-anywhere">
         <dt className="text-muted-foreground">
           <T context="the app requesting access">App</T>
         </dt>
@@ -403,7 +403,7 @@ function McpConsent({
         ) : null}
 
         <div className="flex flex-wrap gap-2">
-          <Button disabled={!canApprove} type="submit">
+          <Button disabled={!canApprove} type="submit" variant="cta">
             {pending === "approve"
               ? gt("Approving…")
               : approveLevel === null
@@ -476,18 +476,18 @@ function AccessOption({
       value={access}
       disabled={disabledReason !== undefined}
       className={cn(
-        "flex min-w-0 cursor-pointer items-start gap-3 rounded-xl border px-3 py-2.5 text-start outline-none transition-[background-color,border-color,box-shadow] data-disabled:cursor-not-allowed",
+        "flex min-w-0 cursor-pointer items-start gap-3 rounded-xl border px-3 py-2.5 text-start outline-none transition-[background-color,border-color,box-shadow] duration-120 data-disabled:cursor-not-allowed data-disabled:opacity-45",
         "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-1 focus-visible:ring-offset-background",
         selected
-          ? "border-primary bg-primary/5 ring-1 ring-inset ring-primary/25"
-          : "border-border bg-background not-data-disabled:hover:bg-muted/50",
+          ? "border-accent-border bg-accent-soft ring-1 ring-inset ring-emerald-accent/25"
+          : "border-hairline bg-subcard not-data-disabled:hover:bg-track",
       )}
     >
       <Icon
         aria-hidden
         className={cn(
           "mt-0.5 size-4 shrink-0",
-          selected ? "text-primary" : "text-muted-foreground",
+          selected ? "text-emerald-accent" : "text-muted-foreground",
         )}
       />
       <span className="min-w-0 wrap-anywhere">

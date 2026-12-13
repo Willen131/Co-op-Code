@@ -91,11 +91,12 @@ export function ConfirmDialogHost() {
           ) : null}
         </AlertDialogHeader>
         {state.status !== "idle" && state.choices.length > 0 ? (
-          <div className="mx-6 mb-4 space-y-3 rounded-xl bg-subcard p-3.5">
+          <div className="mx-6 mb-4 space-y-3 rounded-xl bg-tray p-4 text-sm text-text-primary">
             {state.choices.map((choice, index) => (
               <div key={choice.label}>
-                <label className="flex items-center gap-2">
+                <label className="flex cursor-pointer items-center gap-2">
                   <input
+                    className="accent-emerald-accent"
                     type="checkbox"
                     checked={state.checked[index] ?? false}
                     onChange={(event) => setConfirmDialogChoice(index, event.currentTarget.checked)}
@@ -103,12 +104,12 @@ export function ConfirmDialogHost() {
                   {choice.label}
                 </label>
                 {choice.detail ? (
-                  <p className="mt-1 ps-5 font-mono text-xs wrap-anywhere text-muted-foreground">
+                  <p className="mt-1 ps-5 font-mono text-xs wrap-anywhere text-text-muted">
                     {choice.detail}
                   </p>
                 ) : null}
                 {state.checked[index] && choice.items?.length ? (
-                  <ul className="mt-2 max-h-48 list-disc overflow-y-auto ps-7 text-sm text-muted-foreground">
+                  <ul className="mt-2 max-h-48 list-disc overflow-y-auto ps-7 text-sm text-text-secondary">
                     {choice.items.map((item) => (
                       <li key={item.id} className="break-words">
                         {item.title}

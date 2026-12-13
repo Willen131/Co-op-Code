@@ -11,6 +11,7 @@ import {
   ProviderInstanceId,
 } from "@coop-code/contracts";
 import { AcpRegistrySettings } from "../settings.ts";
+import { cliArchiveTarCommand } from "@coop-code/shared/cliRelease";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import { SpawnExecutableResolution } from "@coop-code/shared/shell";
 import * as Deferred from "effect/Deferred";
@@ -30,7 +31,9 @@ import * as AcpRegistrySupport from "./AcpRegistrySupport.ts";
 import { prefersHttpMcpTransport } from "./mcpTransport.ts";
 import * as TestProviderHost from "@coop-code/provider-testing/TestProviderHost";
 
-const windows = HostProcess.Platform.defaultValue() === "win32";
+const hostPlatform = HostProcess.Platform.defaultValue();
+const windows = hostPlatform === "win32";
+const tarCommand = cliArchiveTarCommand(hostPlatform, HostProcess.Environment.defaultValue());
 const platform = windows ? "win32" : "linux";
 const binaryTarget = windows ? "windows-x86_64" : "linux-x86_64";
 const exe = (name: string) => (windows ? name + ".EXE" : name);
@@ -1110,7 +1113,7 @@ describe("AcpRegistrySupport", () => {
       const archivePath = `${cacheDir}/agent.tar.gz`;
       const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const tar = yield* spawner.spawn(
-        ChildProcess.make("tar", ["-czf", archivePath, "-C", source, "."]),
+        ChildProcess.make(tarCommand, ["-czf", archivePath, "-C", source, "."]),
       );
       expect(yield* tar.exitCode).toBe(0);
       const archive = yield* fileSystem.readFile(archivePath);
@@ -1181,7 +1184,7 @@ describe("AcpRegistrySupport", () => {
         const archivePath = `${cacheDir}/agent.tar.gz`;
         const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
         const tar = yield* spawner.spawn(
-          ChildProcess.make("tar", ["-czf", archivePath, "-C", source, "agent"]),
+          ChildProcess.make(tarCommand, ["-czf", archivePath, "-C", source, "agent"]),
         );
         expect(yield* tar.exitCode).toBe(0);
         const archive = yield* fileSystem.readFile(archivePath);

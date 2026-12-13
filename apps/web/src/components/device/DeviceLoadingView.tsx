@@ -16,19 +16,21 @@ export function DeviceLoadingView(props: {
   return (
     <div
       role={props.error ? "alert" : "status"}
-      className="flex size-full items-center justify-center bg-background px-6 py-10"
+      className="flex size-full items-center justify-center bg-canvas px-6 py-10"
     >
-      <div className="flex max-w-sm flex-col items-center gap-3 text-center">
-        <div className="grid size-12 place-items-center rounded-xl border bg-muted/30">
-          <Smartphone className="size-6 text-muted-foreground" />
+      <div className="flex w-full max-w-sm animate-surface-in flex-col items-center gap-3 rounded-xl bg-tray p-8 text-center">
+        <div className="grid size-10 place-items-center rounded-full border border-hairline bg-canvas">
+          <Smartphone className="size-4.5 text-text-secondary" />
         </div>
         <div className="space-y-1">
-          <p className="text-sm font-medium">{props.name}</p>
+          <p className="text-sm font-semibold text-text-primary">{props.name}</p>
           {props.description ? (
-            <p className="text-xs text-muted-foreground">{props.description}</p>
+            <p className="text-xs text-text-secondary">{props.description}</p>
           ) : null}
         </div>
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+        <div
+          className={`flex items-center gap-2 text-xs ${props.error ? "text-destructive-foreground" : "text-text-muted"}`}
+        >
           {!props.error ? <Spinner size="xs" /> : null}
           <span>{props.message}</span>
         </div>
@@ -42,9 +44,9 @@ export function DeviceLoadingView(props: {
                 : gt("Step 2 of 2: connect video")
             }
           >
-            <span className="h-1 flex-1 rounded-full bg-foreground/60" />
+            <span className="h-1 flex-1 rounded-full bg-emerald-accent" />
             <span
-              className={`h-1 flex-1 rounded-full ${props.stage === "stream" ? "bg-foreground/60" : "bg-muted"}`}
+              className={`h-1 flex-1 rounded-full ${props.stage === "stream" ? "bg-emerald-accent" : "bg-track-hover"}`}
             />
           </div>
         ) : null}

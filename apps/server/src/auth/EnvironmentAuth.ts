@@ -794,13 +794,7 @@ export const make = Effect.gen(function* () {
     }
     return authenticateToken(credential.token).pipe(
       Effect.flatMap((session) => {
-        if (!matchesMobileTransport(session, request)) {
-          return Effect.fail(new ServerAuthInvalidCredentialError({}));
-        }
-        if (
-          session.subject === LOCAL_BROWSER_PAIRING_SUBJECT &&
-          !acceptsLocalBrowser(deriveAuthClientMetadata({ request }).ipAddress)
-        ) {
+        if (!matchesSessionTransport(session, request)) {
           return Effect.fail(new ServerAuthInvalidCredentialError({}));
         }
         if (session.proofKeyThumbprint) {
@@ -838,10 +832,13 @@ export const make = Effect.gen(function* () {
   const isMobileRequest = (request: HttpServerRequest.HttpServerRequest): boolean =>
     config.desktopMobileAccess === true && isMobileTransport(request.headers);
 
-  const matchesMobileTransport = (
+  const matchesSessionTransport = (
     session: { readonly subject: string },
     request: HttpServerRequest.HttpServerRequest,
-  ): boolean => (session.subject === MOBILE_ACCESS_SUBJECT) === isMobileRequest(request);
+  ): boolean =>
+    (session.subject === MOBILE_ACCESS_SUBJECT) === isMobileRequest(request) &&
+    (session.subject !== LOCAL_BROWSER_PAIRING_SUBJECT ||
+      acceptsLocalBrowser(deriveAuthClientMetadata({ request }).ipAddress));
 
   const getSessionState: EnvironmentAuth["Service"]["getSessionState"] = (request) => {
     const auth = isMobileRequest(request)
@@ -1431,7 +1428,7 @@ export const make = Effect.gen(function* () {
               diagnostic: `WebSocket ticket was issued for the ${session.audience} route.`,
             });
           }
-          if (!matchesMobileTransport(session, request)) {
+          if (!matchesSessionTransport(session, request)) {
             return yield* new ServerAuthInvalidCredentialError({});
           }
           if (session.proofKeyThumbprint) {

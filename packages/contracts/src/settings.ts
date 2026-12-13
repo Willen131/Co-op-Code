@@ -1001,6 +1001,7 @@ export const TextGeneratorConfig = Schema.Struct({
   kind: TextGeneratorKind,
   label: Schema.optional(TrimmedNonEmptyString),
   baseUrl: TextGeneratorBaseUrl,
+  defaultModel: Schema.optional(TrimmedNonEmptyString),
   apiKey: SettingsSecretValue.pipe(Schema.withDecodingDefault(Effect.succeed("")), secretSetting),
   enabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
 });
@@ -1578,6 +1579,10 @@ export const ServerSettings = Schema.Struct({
   memoryMaxBytes: MemoryMaxBytes.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_MEMORY_MAX_BYTES)),
   ),
+  globalMemoryEnabled: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  projectMemoryEnabled: Schema.Record(ProjectId, Schema.Boolean).pipe(
+    Schema.withDecodingDefault(Effect.succeed({})),
+  ),
   mcpToolLoadingMode: McpToolLoadingMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_MCP_TOOL_LOADING_MODE)),
   ),
@@ -2049,6 +2054,8 @@ export const ServerSettingsPatch = Schema.Struct({
     Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1440 })),
   ),
   memoryMaxBytes: Schema.optionalKey(MemoryMaxBytes),
+  globalMemoryEnabled: Schema.optionalKey(Schema.Boolean),
+  projectMemoryEnabled: Schema.optionalKey(Schema.Record(ProjectId, Schema.NullOr(Schema.Boolean))),
   mcpToolLoadingMode: Schema.optionalKey(McpToolLoadingMode),
   /** Replaces each project's override set; null removes it. Omitted providerInstances retains its stored value. */
   projectSettingsOverrides: Schema.optionalKey(

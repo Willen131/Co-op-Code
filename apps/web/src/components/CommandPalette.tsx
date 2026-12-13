@@ -2384,7 +2384,7 @@ function OpenCommandPaletteDialog(props: {
             ...(option.environmentId === newProjectFlow.environmentId
               ? {
                   titleTrailingContent: (
-                    <CheckIcon className="ms-auto size-4 shrink-0 text-muted-foreground/70" />
+                    <CheckIcon className="ms-auto size-4 shrink-0 text-text-muted" />
                   ),
                 }
               : {}),
@@ -2405,7 +2405,7 @@ function OpenCommandPaletteDialog(props: {
               description: gt("Open a folder or clone a repository"),
               icon: <FolderPlusIcon className={ITEM_ICON_CLASS} />,
               titleTrailingContent: (
-                <ChevronRightIcon className="-me-0.5 ms-auto size-4 shrink-0 text-muted-foreground/70" />
+                <ChevronRightIcon className="-me-0.5 ms-auto size-4 shrink-0 text-text-muted" />
               ),
               keepOpen: true,
               run: async () => {
@@ -2974,7 +2974,7 @@ function OpenCommandPaletteDialog(props: {
   ) : isThreadSearchPending && !isLinkedThreadSearch && !isBrowsing ? (
     // In the footer, so the list keeps its height while message results may
     // still arrive below it.
-    <span className="text-muted-foreground text-xs">
+    <span className="text-text-muted text-xs">
       <T>Searching messages…</T>
     </span>
   ) : null;
@@ -3005,7 +3005,7 @@ function OpenCommandPaletteDialog(props: {
               startAddon: (
                 <button
                   type="button"
-                  className="flex cursor-pointer items-center rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-track hover:text-foreground"
+                  className="flex cursor-pointer items-center rounded-full p-0.5 text-text-muted transition-colors hover:bg-track hover:text-text-primary"
                   aria-label={gt("Back")}
                   onClick={popView}
                 >
@@ -3059,14 +3059,14 @@ function OpenCommandPaletteDialog(props: {
       {browseAccessError ? (
         <div
           role="alert"
-          className="mx-2 my-1.5 rounded-xl bg-subcard px-3.5 py-2.5 text-sm text-muted-foreground"
+          className="mx-2 my-1.5 rounded-xl bg-tray px-3.5 py-2.5 text-sm text-text-muted"
         >
           {browseAccessError}
         </div>
       ) : isBrowsePending && browseResult === null ? (
         <div
           role="status"
-          className="mx-2 my-1.5 rounded-xl bg-subcard px-3.5 py-2.5 text-sm text-muted-foreground"
+          className="mx-2 my-1.5 rounded-xl bg-tray px-3.5 py-2.5 text-sm text-text-muted"
         >
           <T>Loading folders...</T>
         </div>

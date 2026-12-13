@@ -252,7 +252,7 @@ export function MobileSharedFiles({
       className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background"
       data-mobile-shared-files="embedded"
     >
-      <div className="shrink-0 border-b border-border/60 bg-background px-2.5 py-2">
+      <div className="shrink-0 border-b border-hairline bg-background px-2.5 py-2">
         <div className="flex min-w-0 items-center gap-1.5">
           {location.root && (
             <Button variant="ghost" size="icon-sm" aria-label={gt("Back")} onClick={goBack}>
@@ -323,7 +323,7 @@ export function MobileSharedFiles({
         </div>
       </div>
       {pathExpanded && displayPath && (
-        <div className="flex shrink-0 items-start justify-between gap-2 border-b border-border/60 bg-muted/40 px-3 py-1.5 text-xs">
+        <div className="flex shrink-0 items-start justify-between gap-2 border-b border-hairline bg-muted/40 px-3 py-1.5 text-xs">
           <span className="min-w-0 flex-1 break-all font-mono text-muted-foreground select-all">
             {displayPath}
           </span>
@@ -404,7 +404,7 @@ export function MobileSharedFiles({
       </div>
       {(file || (isBridge && location.root && listing)) && (
         <div
-          className="flex shrink-0 items-center justify-between gap-2 border-t border-border/60 bg-background px-3 py-1.5"
+          className="flex shrink-0 items-center justify-between gap-2 border-t border-hairline bg-background px-3 py-1.5"
           data-mobile-action-bar
         >
           {file?.image && zoomScale > 1.01 ? (

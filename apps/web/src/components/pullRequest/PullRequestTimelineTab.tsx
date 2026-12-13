@@ -316,7 +316,7 @@ function ConversationCard({
               )}
               {event.reviewState ? <ReviewStateBadge state={event.reviewState} /> : null}
             </div>
-            <PullRequestMetaLine className="mt-1 flex-wrap text-2xs text-muted-foreground">
+            <PullRequestMetaLine className="mt-1 flex-wrap text-xs text-muted-foreground">
               <span>
                 <RelativeTime timestamp={event.at} />
               </span>
@@ -518,7 +518,7 @@ function ReviewThreadEvent({
       />
       <button
         type="button"
-        className="flex w-full min-w-0 items-center gap-2 px-2 py-2 text-left text-2xs text-muted-foreground hover:text-foreground"
+        className="flex w-full min-w-0 items-center gap-2 px-2 py-2 text-left text-xs text-muted-foreground hover:text-foreground"
         aria-expanded={expanded}
         onClick={() => setExpanded((current) => !current)}
       >
@@ -700,7 +700,7 @@ function LifecycleEvent({
           {event.actor ? <ActorName actor={event.actor} /> : null}
           <span className="font-semibold text-foreground">{presentation.label}</span>
         </div>
-        <div className="mt-0.5 text-2xs text-muted-foreground">
+        <div className="mt-0.5 text-xs text-muted-foreground">
           <RelativeTime timestamp={event.at} />
         </div>
       </div>
@@ -777,7 +777,7 @@ function ReviewVerdictEvent({
             </Tooltip>
           </div>
           <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
-            <PullRequestMetaLine className="flex-wrap text-2xs text-muted-foreground">
+            <PullRequestMetaLine className="flex-wrap text-xs text-muted-foreground">
               <span>
                 <RelativeTime timestamp={event.at} />
               </span>
