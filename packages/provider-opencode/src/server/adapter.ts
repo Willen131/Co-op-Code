@@ -232,6 +232,7 @@ interface OpenCodeTurnTokenUsageAccumulator {
   reasoningTokens: number;
   hasSubagents: boolean;
   complete: boolean;
+  compactedStepIds?: Set<string>;
   lastStep: OpenCodeStepUsage | null;
 }
 
@@ -252,18 +253,8 @@ function makeOpenCodeTurnTokenUsageAccumulator(): OpenCodeTurnTokenUsageAccumula
   };
 }
 
-function accumulateOpenCodeStepUsage(
-  accumulator: OpenCodeTurnTokenUsageAccumulator,
-  part: OpenCodeStepUsage,
-): void {
-  if (accumulator.partIds.has(part.id)) return;
-  accumulator.partIds.add(part.id);
-  accumulator.inputTokens += part.tokens.input + part.tokens.cache.read + part.tokens.cache.write;
-  accumulator.cachedInputTokens += part.tokens.cache.read;
-  accumulator.cacheCreationTokens += part.tokens.cache.write;
-  accumulator.outputTokens += part.tokens.output + part.tokens.reasoning;
-  accumulator.reasoningTokens += part.tokens.reasoning;
-  accumulator.lastStep = part;
+function stepUsedTokens(tokens: OpenCodeStepUsage["tokens"]) {
+  return tokens.input + tokens.cache.read + tokens.cache.write + tokens.output;
 }
 
 // The last step's prompt plus output is the context the next request starts from.
@@ -278,7 +269,7 @@ function openCodeContextUsage(
   const inputTokens = tokens.input + tokens.cache.read + tokens.cache.write;
   return {
     tokenUsage: {
-      usedTokens: inputTokens + tokens.output,
+      usedTokens: stepUsedTokens(tokens),
       maxTokens: contextWindow ?? null,
       inputTokens,
       cachedInputTokens: tokens.cache.read,
@@ -425,6 +416,7 @@ interface OpenCodeWake {
 }
 
 interface OpenCodeThreadState {
+  pendingCompaction?: Extract<OrchestrationV2TurnItem, { type: "compaction" }>;
   readonly nativeSessionId: string;
   providerThread: OrchestrationV2ProviderThread;
   appThread: OrchestrationV2AppThread | null;
@@ -2669,6 +2661,35 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           });
         });
 
+        const accumulateOpenCodeStepUsage = Effect.fn("OpenCodeAdapterV2.accumulateStepUsage")(
+          function* (
+            state: OpenCodeThreadState,
+            accumulator: OpenCodeTurnTokenUsageAccumulator,
+            part: OpenCodeStepUsage,
+          ) {
+            if (accumulator.partIds.has(part.id)) return;
+            accumulator.partIds.add(part.id);
+            accumulator.inputTokens +=
+              part.tokens.input + part.tokens.cache.read + part.tokens.cache.write;
+            accumulator.cachedInputTokens += part.tokens.cache.read;
+            accumulator.cacheCreationTokens += part.tokens.cache.write;
+            accumulator.outputTokens += part.tokens.output + part.tokens.reasoning;
+            accumulator.reasoningTokens += part.tokens.reasoning;
+            if (accumulator.compactedStepIds?.has(part.id)) return;
+            accumulator.lastStep = part;
+            const pending = state.pendingCompaction;
+            if (pending === undefined) return;
+            const afterTokenCount = stepUsedTokens(part.tokens);
+            if (!Number.isSafeInteger(afterTokenCount) || afterTokenCount < 0) return;
+            delete state.pendingCompaction;
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: OPENCODE_PROVIDER,
+              turnItem: { ...pending, afterTokenCount, updatedAt: yield* DateTime.now },
+            });
+          },
+        );
+
         const emitCompactionItem = Effect.fn("OpenCodeAdapterV2.emitCompactionItem")(function* (
           state: OpenCodeThreadState,
           turn: ActiveOpenCodeTurn,
@@ -2676,34 +2697,47 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
           const nativeItemId = `${turn.providerTurnId}:compaction`;
           if (turn.itemOrdinals.has(nativeItemId)) return;
           const now = yield* DateTime.now;
+          const before =
+            turn.usage.lastStep === null
+              ? state.providerThread.contextUsage?.usedTokens
+              : stepUsedTokens(turn.usage.lastStep.tokens);
+          const turnItem: OrchestrationV2TurnItem = {
+            ...(before !== undefined && Number.isSafeInteger(before) && before >= 0
+              ? { beforeTokenCount: before }
+              : {}),
+            id: idAllocator.derive.turnItemFromProviderItem({
+              driver: OPENCODE_PROVIDER,
+              nativeItemId,
+            }),
+            threadId: turn.threadId,
+            runId: turn.runId,
+            nodeId: turn.rootNodeId,
+            providerThreadId: state.providerThread.id,
+            providerTurnId: turn.providerTurnId,
+            nativeItemRef: providerRef(nativeItemId, "weak"),
+            parentItemId: null,
+            ordinal: itemOrdinal(turn, nativeItemId),
+            type: "compaction",
+            driver: OPENCODE_PROVIDER,
+            trigger: turn.manualCompaction ? "manual" : "auto",
+            status: "completed",
+            title: "Context compacted",
+            startedAt: turn.startedAt,
+            completedAt: now,
+            updatedAt: now,
+          };
           yield* emitProviderEvent({
             type: "turn_item.updated",
             driver: OPENCODE_PROVIDER,
-            turnItem: {
-              id: idAllocator.derive.turnItemFromProviderItem({
-                driver: OPENCODE_PROVIDER,
-                nativeItemId,
-              }),
-              threadId: turn.threadId,
-              runId: turn.runId,
-              nodeId: turn.rootNodeId,
-              providerThreadId: state.providerThread.id,
-              providerTurnId: turn.providerTurnId,
-              nativeItemRef: providerRef(nativeItemId, "weak"),
-              parentItemId: null,
-              ordinal: itemOrdinal(turn, nativeItemId),
-              type: "compaction",
-              driver: OPENCODE_PROVIDER,
-              trigger: turn.manualCompaction ? "manual" : "auto",
-              status: "completed",
-              title: "Context compacted",
-              startedAt: turn.startedAt,
-              completedAt: now,
-              updatedAt: now,
-            },
+            turnItem,
           });
+          state.pendingCompaction = turnItem;
           // The pre-compaction step would otherwise settle the turn as its newest usage.
           turn.usage.lastStep = null;
+          // Late ownership still counts toward turn totals, but not the new context.
+          for (const steps of turn.usage.unresolvedStepsByMessageId.values()) {
+            for (const id of steps.keys()) (turn.usage.compactedStepIds ??= new Set()).add(id);
+          }
           if (state.providerThread.contextUsage !== null) {
             yield* updateProviderThread(state, { contextUsage: null });
           }
@@ -2733,7 +2767,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
               if (ownership === "owned") {
                 for (const step of usage.unresolvedStepsByMessageId.get(message.id)?.values() ??
                   []) {
-                  accumulateOpenCodeStepUsage(usage, step);
+                  yield* accumulateOpenCodeStepUsage(state, usage, step);
                 }
               }
               usage.unresolvedStepsByMessageId.delete(message.id);
@@ -2778,7 +2812,7 @@ export const makeOpenCodeAdapterV2 = Effect.fn("makeOpenCodeAdapterV2")(function
             turn.outputSpeed.endSegment();
             const usage = turn.usage;
             const ownership = usage.assistantOwnershipByMessageId.get(part.messageID);
-            if (ownership === "owned") accumulateOpenCodeStepUsage(usage, part);
+            if (ownership === "owned") yield* accumulateOpenCodeStepUsage(state, usage, part);
             else if (
               ownership === "unknown" ||
               (ownership === undefined && !state.messageRoles.has(part.messageID))

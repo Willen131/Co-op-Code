@@ -155,4 +155,96 @@ describe("PresetsSettingsPanel.logic", () => {
       expect(readOnlyResult.preset.preloadToolGroups).toBeUndefined();
     }
   });
+
+  it("initializes, restores, validates, and omits maxToolCalls independently of context cap", () => {
+    const emptyDraft = createEmptyPresetDraft(modelA, []);
+    expect(emptyDraft.maxToolCallsInput).toBe("");
+
+    const savedWithoutCap: AgentPreset = {
+      id: "default-tools",
+      name: "Default Tools",
+      modelSelection: modelA,
+      readOnly: false,
+      maxContextTokens: null,
+      maxTurnsFallback: 15,
+      instructions: "",
+    };
+    expect(presetToDraft(savedWithoutCap).maxToolCallsInput).toBe("");
+
+    const savedWithCap: AgentPreset = {
+      ...savedWithoutCap,
+      id: "capped-tools",
+      name: "Capped Tools",
+      maxToolCalls: 250,
+    };
+    const restoredDraft = presetToDraft(savedWithCap);
+    expect(restoredDraft.maxToolCallsInput).toBe("250");
+    expect(restoredDraft.limitContextTokens).toBe(false);
+
+    for (const validInput of ["1", "100", " 250 ", String(Number.MAX_SAFE_INTEGER)]) {
+      const validResult = validatePresetDraft(
+        {
+          ...restoredDraft,
+          limitContextTokens: false,
+          maxToolCallsInput: validInput,
+        },
+        [savedWithCap],
+      );
+      expect(validResult.ok).toBe(true);
+      if (validResult.ok) {
+        expect(validResult.preset.maxContextTokens).toBeNull();
+        expect(validResult.preset.maxToolCalls).toBe(Number(validInput.trim()));
+      }
+    }
+
+    for (const blankInput of ["", "   "]) {
+      const resetResult = validatePresetDraft(
+        {
+          ...restoredDraft,
+          maxToolCallsInput: blankInput,
+        },
+        [savedWithCap],
+      );
+      expect(resetResult.ok).toBe(true);
+      if (resetResult.ok) {
+        expect(resetResult.preset.maxToolCalls).toBeUndefined();
+        expect("maxToolCalls" in resetResult.preset).toBe(false);
+      }
+    }
+
+    const invalidInputs = [
+      "0",
+      "-1",
+      "-100",
+      "1.5",
+      "10.0",
+      "1e2",
+      "1E2",
+      "1e+2",
+      "+10",
+      "0x10",
+      "1_000",
+      "abc",
+      "10abc",
+      "NaN",
+      "Infinity",
+      "9007199254740992",
+      "99999999999999999999",
+    ];
+    for (const invalidInput of invalidInputs) {
+      expect(
+        validatePresetDraft(
+          {
+            ...restoredDraft,
+            limitContextTokens: false,
+            maxToolCallsInput: invalidInput,
+          },
+          [savedWithCap],
+        ),
+      ).toEqual({
+        ok: false,
+        reason: "invalid_max_tool_calls",
+      });
+    }
+  });
 });

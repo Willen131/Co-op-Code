@@ -2,6 +2,7 @@
 
 import {
   type ChatAttachment,
+  type CompactionTrigger,
   type ModelSelection,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ExecutionNode,
@@ -267,6 +268,12 @@ export interface AcpAdapterV2ExtensionContext {
   }) => Effect.Effect<void>;
   /** For compactions reported outside ACP `compaction_update`. */
   readonly markSessionCompacted: (sessionId: string) => Effect.Effect<void>;
+  readonly reportExternalCompaction: (input: {
+    readonly sessionId: string;
+    readonly trigger: CompactionTrigger;
+    readonly compactionKey?: string;
+    readonly beforeTokenCount?: number;
+  }) => Effect.Effect<void>;
   /**
    * For agents that hold `session/prompt` past their foreground work on ACP v1. An idle settles
    * the run only after a `running` report during it, so an earlier prompt's idle cannot.
@@ -385,6 +392,14 @@ interface AcpPromptOutcomeFailure {
 }
 
 export interface AcpAdapterV2Flavor {
+  /** null rejects the drop, undefined falls back to the heuristic when evidence is unreadable. */
+  readonly confirmImplicitCompaction?: (input: {
+    readonly sessionId: string;
+    readonly previousUsedTokens: number;
+    readonly usedTokens: number;
+  }) => Effect.Effect<
+    { readonly compactionKey: string; readonly beforeTokenCount?: number } | null | undefined
+  >;
   readonly buildAttachmentPrompt?: (input: {
     readonly text: string;
     readonly attachments: ReadonlyArray<ChatAttachment>;
@@ -1649,6 +1664,13 @@ interface ActiveAcpTurn {
   compactionCompletedInTurn: boolean;
   turnReceivedUsageUpdate: boolean;
   completedCompactionId?: string;
+  lastUsageDrop?:
+    | {
+        readonly before: number;
+        projected: boolean;
+        implicitItem?: Extract<OrchestrationV2TurnItem, { readonly type: "compaction" }>;
+      }
+    | undefined;
   nativeMetadata: OrchestrationV2ProviderThreadNativeMetadata | null;
   readonly tools: Map<string, AcpToolCallState & { readonly backgroundCommandTaskId?: string }>;
   /** Tools the agent failed after Stop; later updates keep them interrupted. */
@@ -2307,24 +2329,31 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const compactionMarkers = yield* Ref.make(new Map<string, symbol>());
         // ACP may patch a completed compaction again; each compaction id marks its session once.
         const completedCompactionIds = yield* Ref.make(new Set<string>());
+        const resetCompactionState = Effect.fn("AcpAdapterV2.resetCompactionState")(function* () {
+          compactionBeforeTokensByKey.clear();
+          yield* Ref.set(contextUsageBySessionId, new Map());
+          yield* Ref.set(pendingCompactionAfterTokensBySessionId, new Map());
+          yield* Ref.set(compactionMarkers, new Map());
+          yield* Ref.set(completedCompactionIds, new Set());
+        });
+        const rememberCompaction = (sessionId: string, compactionId: string) => {
+          const key = `${sessionId}\u0000${compactionId}`;
+          return Ref.modify(completedCompactionIds, (current): [boolean, Set<string>] =>
+            current.has(key) ? [false, current] : [true, new Set(current).add(key)],
+          );
+        };
         // The next prompt in a compacted session resends Coop's instructions and runtime notes.
         // Only root sessions get prompts, so a marker on a child session is never read.
         const markSessionCompacted = Effect.fn("AcpAdapterV2.markSessionCompacted")(function* (
           sessionId: string,
           compactionId?: string,
         ) {
-          if (compactionId !== undefined) {
-            const key = `${sessionId}\u0000${compactionId}`;
-            const alreadyMarked = yield* Ref.modify(
-              completedCompactionIds,
-              (current): [boolean, Set<string>] =>
-                current.has(key) ? [true, current] : [false, new Set(current).add(key)],
-            );
-            if (alreadyMarked) return;
-          }
+          if (compactionId !== undefined && !(yield* rememberCompaction(sessionId, compactionId)))
+            return false;
           yield* Ref.update(compactionMarkers, (current) =>
             new Map(current).set(sessionId, Symbol()),
           );
+          return true;
         });
         const advertisedCommandNames = yield* Ref.make(new Map<string, ReadonlySet<string>>());
         const compactsContext =
@@ -2935,6 +2964,111 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             context.itemOrdinals.set(nativeItemId, ordinal);
             return ordinal;
           });
+
+        const emitSyntheticCompaction = Effect.fn("AcpAdapterV2.emitSyntheticCompaction")(
+          function* (
+            context: ActiveAcpTurn,
+            trigger: CompactionTrigger,
+            beforeTokenCount: number | undefined,
+            validUsage: ThreadTokenUsageSnapshot | null,
+            now: DateTime.Utc,
+          ) {
+            const nativeItemId = context.compactionCompletedInTurn
+              ? `${context.nativeTurnId}:compaction:${context.itemOrdinals.size}`
+              : `${context.nativeTurnId}:compaction`;
+            context.compactionCompletedInTurn = true;
+            context.completedCompactionId = nativeItemId;
+            context.postCompactionUsage = validUsage;
+            yield* settleCompactionUsage(context, validUsage);
+            const compactionItem: Extract<
+              OrchestrationV2TurnItem,
+              { readonly type: "compaction" }
+            > = {
+              id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
+              threadId: context.input.threadId,
+              runId: context.input.runId,
+              nodeId: context.input.rootNodeId,
+              providerThreadId: context.input.providerThread.id,
+              providerTurnId: context.providerTurnId,
+              nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
+              parentItemId: null,
+              ordinal: yield* resolveItemOrdinal(context, nativeItemId),
+              type: "compaction",
+              driver,
+              trigger,
+              status: "completed",
+              title: "Context compacted",
+              ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
+              ...(validUsage === null ? {} : { afterTokenCount: validUsage.usedTokens }),
+              startedAt: context.startedAt,
+              completedAt: now,
+              updatedAt: now,
+            };
+            if (validUsage === null) {
+              yield* Ref.update(pendingCompactionAfterTokensBySessionId, (current) =>
+                new Map(current).set(context.nativeThreadId, compactionItem),
+              );
+            }
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver,
+              turnItem: compactionItem,
+            });
+            return compactionItem;
+          },
+        );
+
+        const reportExternalCompaction = Effect.fn("AcpAdapterV2.reportExternalCompaction")(
+          function* ({
+            sessionId,
+            trigger,
+            compactionKey,
+            beforeTokenCount,
+          }: Parameters<AcpAdapterV2ExtensionContext["reportExternalCompaction"]>[0]) {
+            if ((yield* Ref.get(loadingSessionId)) === sessionId) return;
+            const context = yield* Ref.get(activeTurn);
+            const active = context?.nativeThreadId === sessionId ? context : null;
+            const drop = active?.lastUsageDrop;
+            if (drop?.projected) {
+              if (compactionKey !== undefined) yield* rememberCompaction(sessionId, compactionKey);
+              const item = drop.implicitItem;
+              if (
+                item &&
+                (item.trigger !== trigger ||
+                  (beforeTokenCount !== undefined && beforeTokenCount !== item.beforeTokenCount))
+              ) {
+                yield* emitProviderEvent({
+                  type: "turn_item.updated",
+                  driver,
+                  turnItem: {
+                    ...item,
+                    trigger,
+                    ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
+                    updatedAt: yield* DateTime.now,
+                  },
+                });
+              }
+              delete drop.implicitItem;
+              return;
+            }
+            if (!(yield* markSessionCompacted(sessionId, compactionKey))) return;
+            if (!active || active.tools.keys().some((id) => id.startsWith("acp-compaction:")))
+              return;
+            if (compactionKey === undefined && active.compactionCompletedInTurn && !drop) return;
+            const before = beforeTokenCount ?? drop?.before ?? active.contextUsage?.usedTokens;
+            const after = active.contextUsage;
+            if (drop) drop.projected = true;
+            yield* emitSyntheticCompaction(
+              active,
+              trigger,
+              before,
+              drop && before !== undefined && after !== null && after.usedTokens < before
+                ? after
+                : null,
+              yield* DateTime.now,
+            );
+          },
+        );
 
         const resolveSubagentChildOrdinal = (subagent: ActiveAcpSubagent, nativeItemId: string) => {
           const existing = subagent.childItemOrdinals.get(nativeItemId);
@@ -5925,46 +6059,96 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             );
             if (stateEvent === undefined) return;
             if (stateEvent._tag === "UsageUpdated") {
-              yield* Ref.update(contextUsageBySessionId, (current) =>
-                new Map(current).set(notification.sessionId, stateEvent.usage),
+              const { sessionId } = notification;
+              const { usage } = stateEvent;
+              const active = context?.nativeThreadId === sessionId ? context : null;
+              const previousUsage = yield* Ref.modify(
+                contextUsageBySessionId,
+                (current) =>
+                  [
+                    current.get(sessionId) ?? active?.contextUsage,
+                    new Map(current).set(sessionId, usage),
+                  ] as const,
               );
-              if (context?.nativeThreadId === notification.sessionId) {
-                context.outputSpeed.endSegment();
-                context.turnReceivedUsageUpdate = true;
-                context.contextUsage = stateEvent.usage;
-                if (context.compactionCompletedInTurn) {
-                  context.postCompactionUsage = stateEvent.usage;
+              const previousUsedTokens = previousUsage?.usedTokens;
+              const { usedTokens } = usage;
+              const loading = (yield* Ref.get(loadingSessionId)) === sessionId;
+              const pending = (yield* Ref.get(pendingCompactionAfterTokensBySessionId)).get(
+                sessionId,
+              );
+              const sameTurn =
+                active?.compactionCompletedInTurn === true &&
+                pending?.providerTurnId === active.providerTurnId;
+              const patch =
+                !loading &&
+                pending !== undefined &&
+                usedTokens >= 0 &&
+                (pending.beforeTokenCount === undefined
+                  ? sameTurn
+                  : usedTokens < pending.beforeTokenCount);
+              if (active) {
+                active.outputSpeed.endSegment();
+                active.turnReceivedUsageUpdate = true;
+                active.contextUsage = usage;
+                if (active.compactionCompletedInTurn && (!sameTurn || patch)) {
+                  active.postCompactionUsage = usage;
+                }
+                if (loading || previousUsedTokens !== usedTokens) {
+                  active.lastUsageDrop =
+                    !loading && previousUsedTokens !== undefined && usedTokens < previousUsedTokens
+                      ? { before: previousUsedTokens, projected: patch }
+                      : undefined;
                 }
               }
-              const pendingCompaction = yield* Ref.modify(
-                pendingCompactionAfterTokensBySessionId,
-                (current) => {
-                  const found = current.get(notification.sessionId);
-                  if (found === undefined) return [undefined, current] as const;
+              if (pending && (patch || (!loading && active && !sameTurn))) {
+                yield* Ref.update(pendingCompactionAfterTokensBySessionId, (current) => {
                   const updated = new Map(current);
-                  updated.delete(notification.sessionId);
-                  return [found, updated] as const;
-                },
-              );
-              if (
-                pendingCompaction !== undefined &&
-                stateEvent.usage.usedTokens >= 0 &&
-                (context?.nativeThreadId === notification.sessionId
-                  ? pendingCompaction.providerTurnId === context.providerTurnId &&
-                    context.compactionCompletedInTurn
-                  : pendingCompaction.beforeTokenCount !== undefined &&
-                    stateEvent.usage.usedTokens < pendingCompaction.beforeTokenCount)
-              ) {
-                const patchedAt = yield* DateTime.now;
+                  updated.delete(sessionId);
+                  return updated;
+                });
+              }
+              if (pending && patch) {
                 yield* emitProviderEvent({
                   type: "turn_item.updated",
                   driver,
                   turnItem: {
-                    ...pendingCompaction,
-                    afterTokenCount: stateEvent.usage.usedTokens,
-                    updatedAt: patchedAt,
+                    ...pending,
+                    afterTokenCount: usedTokens,
+                    updatedAt: yield* DateTime.now,
                   },
                 });
+              } else if (
+                active &&
+                !loading &&
+                !sameTurn &&
+                previousUsedTokens !== undefined &&
+                previousUsedTokens >= 32_000 &&
+                usedTokens >= 0 &&
+                usedTokens < previousUsedTokens * 0.5 &&
+                previousUsedTokens - usedTokens >= 32_000 &&
+                !isCompactCommand(active.input.message) &&
+                !active.tools.keys().some((id) => id.startsWith("acp-compaction:"))
+              ) {
+                const confirm = flavor.confirmImplicitCompaction;
+                const evidence =
+                  confirm === undefined
+                    ? undefined
+                    : yield* Effect.suspend(() =>
+                        confirm({ sessionId, previousUsedTokens, usedTokens }),
+                      ).pipe(Effect.catchDefect(() => Effect.undefined));
+                if (evidence !== null) {
+                  if (active.lastUsageDrop) active.lastUsageDrop.projected = true;
+                  if (yield* markSessionCompacted(sessionId, evidence?.compactionKey)) {
+                    const item = yield* emitSyntheticCompaction(
+                      active,
+                      "auto",
+                      evidence?.beforeTokenCount ?? previousUsedTokens,
+                      usage,
+                      yield* DateTime.now,
+                    );
+                    if (active.lastUsageDrop) active.lastUsageDrop.implicitItem = item;
+                  }
+                }
               }
             } else {
               const metadata = yield* Ref.modify(nativeMetadataBySessionId, (current) => {
@@ -7908,6 +8092,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     yield* finishSubagentFromNotice(notice);
                   }),
                 ).pipe(Effect.asVoid),
+              reportExternalCompaction: (input) =>
+                runRuntimeCallbackAtGeneration(
+                  handlerGeneration,
+                  reportExternalCompaction(input),
+                ).pipe(Effect.asVoid),
               markSessionCompacted: (sessionId) =>
                 runRuntimeCallbackAtGeneration(
                   handlerGeneration,
@@ -8258,8 +8447,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             yield* Ref.set(activeInteractionMode, null);
             yield* Ref.set(promptInstructionStates, new Map());
             yield* Ref.set(promptRuntimeInstructions, new Map());
-            yield* Ref.set(compactionMarkers, new Map());
-            yield* Ref.set(completedCompactionIds, new Set());
+            yield* resetCompactionState();
             yield* Ref.set(providerTurns, new Map());
             yield* Ref.set(snapshot, emptySnapshotState());
             yield* continuationPermit.withPermit(
@@ -8913,6 +9101,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             compactsContext &&
             isCompactionMessage(context.input.message) &&
             settledStatus === "completed" &&
+            !context.compactionCompletedInTurn &&
             !context.tools.keys().some((id) => id.startsWith("acp-compaction:"))
           ) {
             const initialUsed = context.initialContextUsage?.usedTokens;
@@ -8928,42 +9117,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 context.contextUsage.usedTokens < context.initialContextUsage.usedTokens)
                 ? context.contextUsage
                 : null);
-            yield* settleCompactionUsage(context, validUsage);
-            const nativeItemId = `${context.nativeTurnId}:compaction`;
-            const compactionItem: Extract<
-              OrchestrationV2TurnItem,
-              { readonly type: "compaction" }
-            > = {
-              id: idAllocator.derive.turnItemFromProviderItem({ driver, nativeItemId }),
-              threadId: context.input.threadId,
-              runId: context.input.runId,
-              nodeId: context.input.rootNodeId,
-              providerThreadId: context.input.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: { driver, nativeId: nativeItemId, strength: "weak" },
-              parentItemId: null,
-              ordinal: yield* resolveItemOrdinal(context, nativeItemId),
-              type: "compaction",
-              driver,
-              trigger: "manual",
-              status: "completed",
-              title: "Context compacted",
-              ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
-              ...(validUsage === null ? {} : { afterTokenCount: validUsage.usedTokens }),
-              startedAt: context.startedAt,
-              completedAt: now,
-              updatedAt: now,
-            };
-            if (validUsage === null && beforeTokenCount !== undefined && beforeTokenCount > 0) {
-              yield* Ref.update(pendingCompactionAfterTokensBySessionId, (current) =>
-                new Map(current).set(context.nativeThreadId, compactionItem),
-              );
-            }
-            yield* emitProviderEvent({
-              type: "turn_item.updated",
-              driver,
-              turnItem: compactionItem,
-            });
+            yield* emitSyntheticCompaction(context, "manual", beforeTokenCount, validUsage, now);
           }
           const turn = providerTurnPayload(
             context,
@@ -9360,8 +9514,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           // A failed prompt may have been dropped, so the fresh runtime sends Coop's notes again.
           yield* Ref.set(promptInstructionStates, new Map());
           yield* Ref.set(promptRuntimeInstructions, new Map());
-          yield* Ref.set(compactionMarkers, new Map());
-          yield* Ref.set(completedCompactionIds, new Set());
+          yield* resetCompactionState();
           yield* Ref.set(snapshot, emptySnapshotState());
           return true;
         });

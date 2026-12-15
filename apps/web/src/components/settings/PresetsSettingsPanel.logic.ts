@@ -15,7 +15,8 @@ export type PresetValidationFailureReason =
   | "duplicate_id"
   | "missing_model"
   | "invalid_max_tokens"
-  | "invalid_max_turns";
+  | "invalid_max_turns"
+  | "invalid_max_tool_calls";
 
 export interface PresetDraft {
   readonly editingOriginalId: string | null;
@@ -27,6 +28,7 @@ export interface PresetDraft {
   readonly limitContextTokens: boolean;
   readonly maxContextTokensInput: string;
   readonly maxTurnsFallbackInput: string;
+  readonly maxToolCallsInput: string;
   readonly instructions: string;
   readonly skills?: ReadonlyArray<string>;
   readonly fallbackChain: ReadonlyArray<ModelSelection>;
@@ -82,6 +84,7 @@ export function createEmptyPresetDraft(
     limitContextTokens: false,
     maxContextTokensInput: "64000",
     maxTurnsFallbackInput: String(DEFAULT_AGENT_PRESET_MAX_TURNS_FALLBACK),
+    maxToolCallsInput: "",
     instructions: "",
     fallbackChain: [],
     preloadToolGroups: [],
@@ -99,6 +102,7 @@ export function presetToDraft(preset: AgentPreset): PresetDraft {
     limitContextTokens: preset.maxContextTokens !== null,
     maxContextTokensInput: String(preset.maxContextTokens ?? 64_000),
     maxTurnsFallbackInput: String(preset.maxTurnsFallback),
+    maxToolCallsInput: preset.maxToolCalls !== undefined ? String(preset.maxToolCalls) : "",
     instructions: preset.instructions,
     ...(preset.skills ? { skills: preset.skills } : {}),
     fallbackChain: preset.fallbackChain ?? [],
@@ -151,6 +155,19 @@ export function validatePresetDraft(
     return { ok: false, reason: "invalid_max_turns" };
   }
 
+  const rawMaxToolCalls = draft.maxToolCallsInput.trim();
+  let maxToolCalls: number | undefined;
+  if (rawMaxToolCalls.length > 0) {
+    if (!/^\d+$/.test(rawMaxToolCalls)) {
+      return { ok: false, reason: "invalid_max_tool_calls" };
+    }
+    const parsedToolCalls = Number(rawMaxToolCalls);
+    if (!Number.isSafeInteger(parsedToolCalls) || parsedToolCalls < 1) {
+      return { ok: false, reason: "invalid_max_tool_calls" };
+    }
+    maxToolCalls = parsedToolCalls;
+  }
+
   const preloadToolGroups = draft.readOnly
     ? []
     : normalizePresetPreloadToolGroups(draft.preloadToolGroups);
@@ -168,6 +185,7 @@ export function validatePresetDraft(
       ...(draft.skills && draft.skills.length > 0 ? { skills: [...draft.skills] } : {}),
       ...(draft.fallbackChain.length > 0 ? { fallbackChain: [...draft.fallbackChain] } : {}),
       ...(preloadToolGroups.length > 0 ? { preloadToolGroups } : {}),
+      ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
     },
   };
 }

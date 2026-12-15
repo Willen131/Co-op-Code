@@ -1118,44 +1118,39 @@ describe("OpenCodeAdapterV2", () => {
         type: "session.status",
         properties: { sessionID: "root", status: { type } },
       });
-      yield* Effect.promise(() =>
-        nativeEvents.push({
-          type: "message.updated",
-          properties: {
-            sessionID: "root",
-            info: { id: promptId, role: "user", time: { created: 1 } },
-          },
-        }),
-      );
-      yield* Effect.promise(() => nativeEvents.push(status("busy")));
-      yield* Effect.promise(() =>
-        nativeEvents.push({
-          type: "message.updated",
-          properties: {
-            sessionID: "root",
-            info: { id: "assistant", role: "assistant", time: { created: 1 }, parentID: promptId },
-          },
-        }),
-      );
-      yield* Effect.promise(() =>
-        nativeEvents.push({
-          type: "message.part.updated",
-          properties: {
-            part: {
-              type: "step-finish",
-              id: "pre-compaction-step",
-              sessionID: "root",
-              messageID: "assistant",
-              reason: "stop",
-              cost: 0,
-              tokens: { input: 150_000, output: 40, reasoning: 0, cache: { read: 0, write: 0 } },
+      const message = (info: Record<string, unknown>) =>
+        Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.updated",
+            properties: { sessionID: "root", info: { ...info, time: { created: 1 } } },
+          }),
+        );
+      const step = (messageID: string, id: string, input: number) =>
+        Effect.promise(() =>
+          nativeEvents.push({
+            type: "message.part.updated",
+            properties: {
+              part: {
+                type: "step-finish",
+                id,
+                sessionID: "root",
+                messageID,
+                reason: "stop",
+                cost: 0,
+                tokens: { input, output: 10, reasoning: 2, cache: { read: 3, write: 4 } },
+              },
             },
-          },
-        }),
-      );
+          }),
+        );
+      yield* message({ id: promptId, role: "user" });
+      yield* Effect.promise(() => nativeEvents.push(status("busy")));
+      yield* step("late", "older", 149_000);
+      yield* message({ id: "assistant", role: "assistant", parentID: promptId });
+      yield* step("assistant", "pre-compaction-step", 150_000);
       yield* Effect.promise(() =>
         nativeEvents.push({ type: "session.compacted", properties: { sessionID: "root" } }),
       );
+      yield* message({ id: "late", role: "assistant", parentID: promptId });
       yield* Effect.promise(() => nativeEvents.push(status("idle")));
 
       const events = Array.from(yield* Fiber.join(received));
@@ -1163,6 +1158,14 @@ describe("OpenCodeAdapterV2", () => {
         event.type === "provider_thread.updated" ? [event.providerThread.contextUsage] : [],
       );
       assert.isNull(usage.at(-1));
+      const [compaction] = events.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+          ? [event.turnItem]
+          : [],
+      );
+      assert.isDefined(compaction);
+      assert.equal(compaction.beforeTokenCount, 150_017);
+      assert.isUndefined(compaction.afterTokenCount);
       const settled = events.findLast(
         (event) =>
           event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
@@ -1170,6 +1173,29 @@ describe("OpenCodeAdapterV2", () => {
       assert.isUndefined(
         settled?.type === "provider_turn.updated" ? settled.providerTurn.tokenUsage : "missing",
       );
+
+      const next = yield* harness.runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* harness.startTurn("continue", harness.providerThread, harness.policy, false, "next");
+      yield* message({ id: promptId, role: "user" });
+      yield* Effect.promise(() => nativeEvents.push(status("busy")));
+      yield* step("next-assistant", "unsafe", Number.MAX_SAFE_INTEGER);
+      yield* step("next-assistant", "first", 30_000);
+      yield* message({ id: "next-assistant", role: "assistant", parentID: promptId });
+      yield* step("next-assistant", "second", 31_000);
+      yield* Effect.promise(() => nativeEvents.push(status("idle")));
+      const updates = (yield* Fiber.join(next)).flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+          ? [event.turnItem]
+          : [],
+      );
+      assert.isDefined(updates[0]);
+      assert.deepEqual(updates, [
+        { ...compaction, afterTokenCount: 30_017, updatedAt: updates[0].updatedAt },
+      ]);
     }).pipe(Effect.provide(Layer.merge(IdAllocator.layer, McpProviderSessions.layer))),
   );
 

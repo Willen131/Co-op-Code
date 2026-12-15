@@ -15,6 +15,7 @@ import {
   type OrchestrationV2TurnItem,
 } from "@coop-code/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -237,6 +238,43 @@ describe("quietThreadAtom", () => {
 
 describe("timelineVisibleTurnItemsAtom", () => {
   const ref = { environmentId: EnvironmentId.make("environment-1"), threadId: v2ThreadId };
+
+  it("keeps the published rows without rescanning them across consecutive deltas", () => {
+    const initial = withItem(assistant);
+    const state = (projection: OrchestrationV2ThreadProjection) =>
+      AsyncResult.success({ ...EMPTY_ENVIRONMENT_THREAD_STATE, data: Option.some(projection) });
+    const stateAtom = Atom.make(state(initial));
+    const details = createEnvironmentThreadDetailAtoms(() => stateAtom);
+    const timeline = details.timelineVisibleTurnItemsAtom(ref);
+    const registry = AtomRegistry.make();
+    const notify = vi.fn();
+    registry.subscribe(timeline, notify);
+    const first = registry.get(timeline);
+    using scan = vi.spyOn(first, "every");
+    const one = replaceItem(initial, { ...assistant, text: "Hell" });
+    const two = replaceItem(one, { ...assistant, text: "Hello" });
+    for (const next of [one, two]) {
+      registry.set(stateAtom, state(next));
+      expect(registry.get(timeline)).toBe(first);
+      expect(registry.get(details.visibleTurnItemsAtom(ref))).toBe(next.visibleTurnItems);
+    }
+    expect(notify).not.toHaveBeenCalled();
+    expect(scan).not.toHaveBeenCalled();
+
+    const titled = replaceItem(two, { ...assistant, text: "Hello!", title: "Reply" });
+    registry.set(stateAtom, state(titled));
+    expect(registry.get(timeline)).toBe(titled.visibleTurnItems);
+    expect(notify).toHaveBeenCalledTimes(1);
+    registry.set(stateAtom, state(one));
+    expect(registry.get(timeline)).toBe(one.visibleTurnItems);
+    expect(notify).toHaveBeenCalledTimes(2);
+    const older = { ...assistant, id: TurnItemId.make("older"), ordinal: 0 };
+    const page = mergeOlderHistoryIntoProjection(two, withItem(older).visibleTurnItems);
+    registry.set(stateAtom, state(page));
+    expect(registry.get(timeline)).toBe(page.visibleTurnItems);
+    expect(notify).toHaveBeenCalledTimes(3);
+    registry.dispose();
+  });
 
   it("holds through streamed assistant text while the message reads its own text", () => {
     const stateAtom = Atom.make(

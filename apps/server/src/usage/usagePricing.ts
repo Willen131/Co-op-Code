@@ -1,4 +1,7 @@
 import type {
+  OrchestrationV2ProviderTurn,
+  OrchestrationV2ThreadTelemetry,
+  OrchestrationV2ThreadProjection,
   UsageCategoryCost,
   UsageCostSource,
   UsageModelPriceOverride,
@@ -340,7 +343,10 @@ export interface PricedUsageWithSavings extends PricedUsage {
   readonly cacheSavingsUsd: number;
 }
 
-function costByCategory(record: PricedRecord, rates: TokenRates): UsageCategoryCost {
+function costByCategory(
+  record: Pick<PricedRecord, "totals" | "cacheCreation1hTokens">,
+  rates: TokenRates,
+): UsageCategoryCost {
   const { totals } = record;
   const oneHour = Math.min(record.cacheCreation1hTokens ?? 0, totals.cacheCreationTokens);
   return {
@@ -409,6 +415,88 @@ export function priceUsageWithCacheSavings(
     speedPremiumUsd: premiumUsd * scale,
     cacheSavingsUsd: savings,
   };
+}
+
+type ThreadRates = { readonly rates: RateTable; readonly overrides: RateTable };
+
+export function priceProviderTurnUsage(
+  turn: OrchestrationV2ProviderTurn,
+  { rates, overrides }: ThreadRates,
+) {
+  if (turn.status === "pending" || turn.status === "running") return undefined;
+  const detail = turn.turnTokenUsage;
+  const usage = detail?.outputTokens !== undefined ? detail : turn.tokenUsage;
+  if (
+    usage?.inputTokens === undefined ||
+    usage.outputTokens === undefined ||
+    (detail?.outputTokens !== undefined && detail.usageStatus !== "complete") ||
+    detail?.localCommand ||
+    detail?.otherUsage?.inputTokens ||
+    detail?.otherUsage?.outputTokens ||
+    (detail?.models?.length ?? 0) > 1
+  )
+    return undefined;
+  const model = turn.model ?? detail?.models?.[0];
+  if (!model) return undefined;
+  const rate = overrides.get(model.trim()) ?? lookupRate(rates, model);
+  if (!rate) return undefined;
+  // A post-compaction reading cannot establish the peak input of earlier requests in this turn.
+  const threshold = rate.contextTiers.at(-1)?.thresholdTokens;
+  if (threshold !== undefined && usage.inputTokens > threshold) return undefined;
+  const cachedInputTokens = usage.cachedInputTokens ?? 0;
+  const cacheCreationTokens =
+    detail?.outputTokens !== undefined ? (detail.cacheCreationTokens ?? 0) : 0;
+  const uncachedInputTokens = usage.inputTokens - cachedInputTokens - cacheCreationTokens;
+  if (uncachedInputTokens < 0) return undefined;
+  const estimatedCostUsd = sumCategories(
+    costByCategory(
+      {
+        totals: {
+          uncachedInputTokens,
+          cachedInputTokens,
+          cacheCreationTokens,
+          outputTokens: usage.outputTokens,
+          reasoningTokens: detail?.reasoningTokens ?? turn.tokenUsage?.reasoningOutputTokens ?? 0,
+        },
+      },
+      rate,
+    ),
+  );
+  const cacheSavingsUsd = cachedInputTokens * (rate.inputCostPerToken - rate.cacheReadCostPerToken);
+  return Number.isFinite(estimatedCostUsd) && Number.isFinite(cacheSavingsUsd)
+    ? { estimatedCostUsd, cacheSavingsUsd }
+    : undefined;
+}
+
+/** The projection window can omit settled turns and the child usage has no model breakdown. */
+export function priceThreadUsage(
+  turns: OrchestrationV2ThreadProjection["providerTurns"],
+  telemetry: OrchestrationV2ThreadTelemetry,
+  rates?: ThreadRates,
+) {
+  if (
+    !telemetry.turnCount ||
+    turns.length < telemetry.turnCount ||
+    telemetry.subagentInputTokens ||
+    telemetry.subagentOutputTokens
+  )
+    return undefined;
+  let count = 0;
+  let estimatedCostUsd = 0;
+  let cacheSavingsUsd = 0;
+  for (const turn of turns) {
+    if (turn.status === "pending" || turn.status === "running") continue;
+    const estimate = rates ? priceProviderTurnUsage(turn, rates) : turn.usageEstimate;
+    if (!estimate) return undefined;
+    count++;
+    estimatedCostUsd += estimate.estimatedCostUsd;
+    cacheSavingsUsd += estimate.cacheSavingsUsd;
+  }
+  return count === telemetry.turnCount &&
+    Number.isFinite(estimatedCostUsd) &&
+    Number.isFinite(cacheSavingsUsd)
+    ? { estimatedCostUsd, cacheSavingsUsd }
+    : undefined;
 }
 
 /** Reasoning tokens are already included in outputTokens; do not charge twice. */

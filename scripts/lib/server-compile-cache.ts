@@ -156,7 +156,13 @@ export async function generatePreparedServerCache(resourcesInput: string): Promi
   if (servers.length > 1) {
     const cliSource = NodeFS.readFileSync(NodePath.join(dist, cli), "utf8");
     const referenced = servers.filter((file) => cliSource.includes(`./${file}`));
-    if (referenced.length === 1) servers = referenced;
+    // Shared chunks can also have the server prefix, but the CLI loads the entry lazily.
+    const lazy = referenced.filter(
+      (file) =>
+        cliSource.includes(`import("./${file}")`) || cliSource.includes(`import('./${file}')`),
+    );
+    if (lazy.length === 1) servers = lazy;
+    else if (referenced.length === 1) servers = referenced;
   }
   if (servers.length > 1) throw new Error("Ambiguous bundled server entry");
   const server = servers[0];

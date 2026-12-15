@@ -58,6 +58,7 @@ export interface RecordAutoCompactionInput {
 }
 
 export interface ObserveUsageWithoutCompactionInput {
+  readonly projectionScope?: string;
   readonly driver: ProviderDriverKind;
   readonly instanceId: ProviderInstanceId;
   readonly modelId: string;
@@ -143,6 +144,7 @@ const makeWithBacking = Effect.fn("ContextWindowCalibrationStore.make")(function
 ) {
   const persistLock = yield* Semaphore.make(1);
   const entries = new Map<string, CalibrationEntry>();
+  const pendingOvershoots = new Map<string, ObserveUsageWithoutCompactionInput>();
   const recordedCompactionIds = new Set<string>();
   let writeSeq = 0;
 
@@ -203,6 +205,7 @@ const makeWithBacking = Effect.fn("ContextWindowCalibrationStore.make")(function
       if (input.trigger !== undefined && input.trigger !== "auto") return;
       const key = calibrationCacheKey(input.driver, input.instanceId, input.modelId);
       if (key === null) return;
+      pendingOvershoots.delete(key);
       if (!isValidAutoCompactionSample(input.beforeTokenCount, input.maxTokens)) return;
       if (input.compactionItemId !== undefined) {
         if (recordedCompactionIds.has(input.compactionItemId)) return;
@@ -231,13 +234,27 @@ const makeWithBacking = Effect.fn("ContextWindowCalibrationStore.make")(function
     "ContextWindowCalibrationStore.observeUsageWithoutCompaction",
   )(function* (input: ObserveUsageWithoutCompactionInput) {
     const key = calibrationCacheKey(input.driver, input.instanceId, input.modelId);
-    if (key === null || !Number.isFinite(input.usedTokens) || input.usedTokens <= 0) return;
+    if (key === null || !Number.isFinite(input.usedTokens) || input.usedTokens < 0) return;
     const existing = entries.get(key);
     if (existing === undefined) return;
     const observed = computeObservedThresholdMedian(existing.samples);
     if (observed === undefined || input.usedTokens <= observed * SELF_HEALING_HEADROOM_FACTOR) {
+      pendingOvershoots.delete(key);
       return;
     }
+    // Thread and turn updates can carry the same usage snapshot.
+    const previous = pendingOvershoots.get(key);
+    if (
+      previous?.usedTokens === input.usedTokens &&
+      input.projectionScope !== undefined &&
+      previous.projectionScope === input.projectionScope
+    )
+      return;
+    if (previous === undefined) {
+      pendingOvershoots.set(key, input);
+      return;
+    }
+    pendingOvershoots.delete(key);
     entries.delete(key);
     yield* flushToDisk();
   });
@@ -261,7 +278,11 @@ const makeWithBacking = Effect.fn("ContextWindowCalibrationStore.make")(function
       }
 
       const reportedThreshold = toPositiveInt(input.reportedThreshold);
-      if (reportedThreshold !== undefined && withinMax(reportedThreshold)) {
+      if (
+        input.reportedSource !== "observed" &&
+        reportedThreshold !== undefined &&
+        withinMax(reportedThreshold)
+      ) {
         return {
           maxTokens,
           autoCompactThreshold: reportedThreshold,

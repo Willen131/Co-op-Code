@@ -15,6 +15,7 @@ import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityPro
 
 // CORTEX_STEP_TYPE_ERROR_MESSAGE in the native trajectory.
 const ERROR_STEP_TYPE = 17;
+const CHECKPOINT_STEP_TYPE = 23;
 // The harness error text leads the payload; a Go stack trace follows it.
 const MAX_ERROR_PAYLOAD_BYTES = 16_384;
 // The Go harness's rendering of a Google API error, as the agent's api_errors.py reads it.
@@ -172,6 +173,57 @@ function turnFailure(
 
 const conversationSegments = ["antigravity-acp", "conversations"];
 
+interface PromptWatermark {
+  readonly root: string;
+  readonly identity: { readonly dev: number; readonly ino: number } | undefined;
+  index: number;
+}
+
+const promptDatabase = Effect.fn("AntigravityTurnOutcome.promptDatabase")(function* (
+  before: Pick<PromptWatermark, "root" | "identity">,
+  segments: ReadonlyArray<string>,
+) {
+  const after = yield* Effect.tryPromise({
+    try: () => antigravityManagedPath(before.root, segments, "file"),
+    catch: sessionLogError,
+  }).pipe(Effect.orElseSucceed(() => undefined));
+  if (after === undefined) return undefined;
+  const { identity } = before;
+  if (identity && (after.info.dev !== identity.dev || after.info.ino !== identity.ino)) {
+    return undefined;
+  }
+  return after;
+});
+
+export function makeAntigravityCompactionCheck(profileDirectory: string) {
+  const watermarks = new Map<string, PromptWatermark>();
+  const confirmImplicitCompaction = Effect.fn("AntigravityTurnOutcome.confirmImplicitCompaction")(
+    function* ({ sessionId }: { readonly sessionId: string }) {
+      const watermark = watermarks.get(sessionId);
+      if (watermark === undefined) return undefined;
+      const file = yield* promptDatabase(watermark, [...conversationSegments, `${sessionId}.db`]);
+      if (file === undefined) return undefined;
+      const index = yield* readSteps(
+        file.path,
+        (database) =>
+          database
+            .prepare("SELECT max(idx) AS idx FROM steps WHERE step_type = ? AND idx > ?")
+            .get(CHECKPOINT_STEP_TYPE, watermark.index)?.idx,
+      ).pipe(Effect.orElseSucceed(() => undefined));
+      if (index === null) return null;
+      if (typeof index !== "number" || !Number.isSafeInteger(index)) return undefined;
+      if (watermarks.get(sessionId) !== watermark || index <= watermark.index) return null;
+      watermark.index = index;
+      return { compactionKey: `antigravity-checkpoint:${index}` };
+    },
+  );
+  return {
+    confirmImplicitCompaction,
+    watchPromptOutcome: (sessionId: string) =>
+      watchAntigravityPromptOutcome(profileDirectory, sessionId, watermarks),
+  };
+}
+
 /**
  * Antigravity reports an upstream API failure as a chat message and `end_turn`. Its
  * session log ends that turn with an error step, so the check reads only steps the
@@ -181,7 +233,9 @@ const conversationSegments = ["antigravity-acp", "conversations"];
 export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.watch")(function* (
   profileDirectory: string,
   sessionId: string,
+  watermarks?: Map<string, PromptWatermark>,
 ) {
+  watermarks?.delete(sessionId);
   const typedOnly = (result: EffectAcpSchema.PromptResponse) =>
     DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
@@ -198,7 +252,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       if (database === undefined) {
         const present = await NodeFSP.lstat(NodePath.join(root, ...segments)).then(
           () => true,
-          () => false,
+          (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
         );
         return present ? undefined : { root, identity: undefined, startIndex: -1 };
       }
@@ -216,30 +270,29 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       Effect.map((index) => index ?? -1),
       Effect.orElseSucceed(() => undefined),
     ));
-  if (startIndex === undefined) {
+  if (startIndex === undefined || !Number.isSafeInteger(startIndex)) {
     yield* Effect.logWarning("Could not read the Antigravity session log before the prompt.");
     return typedOnly;
   }
+  watermarks?.set(sessionId, {
+    root: before.root,
+    identity: before.identity && { dev: before.identity.dev, ino: before.identity.ino },
+    index: startIndex,
+  });
   return Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,
   ) {
     // The same file as before the prompt, or one this prompt created, still unlinked.
-    const after = yield* Effect.tryPromise({
-      try: () => antigravityManagedPath(before.root, segments, "file"),
-      catch: sessionLogError,
-    }).pipe(Effect.orElseSucceed(() => undefined));
-    const sameFile =
-      after !== undefined &&
-      (before.identity === undefined ||
-        (after.info.dev === before.identity.dev && after.info.ino === before.identity.ino));
-    const step = sameFile
-      ? yield* readSteps(after.path, lastStepAfter(startIndex)).pipe(
-          Effect.tapError(() =>
-            Effect.logWarning("Could not read the Antigravity session log after the prompt."),
-          ),
-          Effect.orElseSucceed(() => undefined),
-        )
-      : undefined;
+    const after = yield* promptDatabase(before, segments);
+    const step =
+      after !== undefined
+        ? yield* readSteps(after.path, lastStepAfter(startIndex)).pipe(
+            Effect.tapError(() =>
+              Effect.logWarning("Could not read the Antigravity session log after the prompt."),
+            ),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
     return turnFailure(result.stopReason, step, yield* DateTime.now);
   });
 });

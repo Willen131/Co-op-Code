@@ -2,6 +2,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's symlink API cannot create Windows junctions.
 import * as NodeFSP from "node:fs/promises";
+import * as NodeSqlite from "node:sqlite";
 import { assert, describe, it } from "@effect/vitest";
 import {
   ChatFileAttachment,
@@ -50,7 +51,7 @@ import {
   makeAntigravityAdapterV2,
 } from "./AntigravityAdapterV2.ts";
 
-const flavor = makeAntigravityAcpAdapterFlavor({
+const flavorOptions = {
   instanceId: ProviderInstanceId.make("antigravity-test"),
   random: undefined as never,
   fileSystem: undefined as never,
@@ -60,7 +61,8 @@ const flavor = makeAntigravityAcpAdapterFlavor({
   makeRuntime: () => Effect.die("not spawned in this test"),
   withProcess: (_stop, task) => task,
   defaultModel: Effect.undefined,
-});
+} satisfies Parameters<typeof makeAntigravityAcpAdapterFlavor>[0];
+const flavor = makeAntigravityAcpAdapterFlavor(flavorOptions);
 
 function permissionRequest(
   toolCallId: string,
@@ -74,6 +76,84 @@ function permissionRequest(
 }
 
 describe("AntigravityAdapterV2 flavor", () => {
+  it.effect("confirms only advancing native checkpoints in each session", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profileDirectory = yield* fs.makeTempDirectoryScoped();
+      const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const makeChecks = () => {
+        const { confirmImplicitCompaction, watchPromptOutcome } = makeAntigravityAcpAdapterFlavor({
+          ...flavorOptions,
+          profileDirectory,
+        });
+        assert.isDefined(confirmImplicitCompaction);
+        assert.isDefined(watchPromptOutcome);
+        return {
+          watch: watchPromptOutcome,
+          check: (sessionId: string) =>
+            confirmImplicitCompaction({
+              sessionId,
+              previousUsedTokens: 100_000,
+              usedTokens: 20_000,
+            }),
+        };
+      };
+      const { watch, check } = makeChecks();
+      const write = (sessionId: string, sql: string) => {
+        const db = new NodeSqlite.DatabaseSync(path.join(conversations, `${sessionId}.db`));
+        try {
+          db.exec(sql);
+        } finally {
+          db.close();
+        }
+      };
+      const create = "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER)";
+      yield* watch("a");
+      assert.isUndefined(yield* check("a"));
+      write("a", create);
+      assert.isNull(yield* check("a"));
+      yield* watch("b");
+      write("a", "INSERT INTO steps VALUES (1, 23), (4, 23), (5, 15)");
+      assert.deepEqual(yield* check("a"), { compactionKey: "antigravity-checkpoint:4" });
+      assert.isNull(yield* check("a"));
+      write("b", `${create}; INSERT INTO steps VALUES (0, 23)`);
+      assert.deepEqual(yield* check("b"), { compactionKey: "antigravity-checkpoint:0" });
+      write("a", "DELETE FROM steps WHERE idx = 4");
+      assert.isNull(yield* check("a"));
+      write("a", "INSERT INTO steps VALUES (6, 23)");
+      assert.deepEqual(yield* check("a"), { compactionKey: "antigravity-checkpoint:6" });
+      const rebuilt = makeChecks();
+      yield* rebuilt.watch("a");
+      write("a", "INSERT INTO steps VALUES (7, 15)");
+      assert.isNull(yield* rebuilt.check("a"));
+      // A manual /compact writes a checkpoint without triggering an implicit check.
+      yield* rebuilt.watch("a");
+      write("a", "INSERT INTO steps VALUES (8, 23), (10, 15)");
+      yield* rebuilt.watch("a");
+      write("a", "INSERT INTO steps VALUES (9, 23)");
+      assert.isNull(yield* rebuilt.check("a"));
+      write("a", "INSERT INTO steps VALUES (11, 23)");
+      assert.deepEqual(yield* rebuilt.check("a"), { compactionKey: "antigravity-checkpoint:11" });
+      yield* rebuilt.watch("a");
+      yield* fs.rename(path.join(conversations, "a.db"), path.join(conversations, "previous.db"));
+      write("a", `${create}; INSERT INTO steps VALUES (12, 23)`);
+      assert.isUndefined(yield* rebuilt.check("a"));
+      assert.isUndefined(yield* check("./a"));
+      yield* watch("broken");
+      yield* fs.writeFileString(path.join(conversations, "broken.db"), "not a database");
+      assert.isUndefined(yield* check("broken"));
+      yield* watch("broken");
+      yield* fs.remove(path.join(conversations, "broken.db"));
+      write("broken", `${create}; INSERT INTO steps VALUES (1, 23)`);
+      assert.isUndefined(yield* check("broken"));
+      write("incompatible", "CREATE TABLE steps (idx INTEGER)");
+      yield* watch("incompatible");
+      assert.isUndefined(yield* check("incompatible"));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it("keeps a successful subagent launch running until the parent turn becomes idle", () => {
     const batch = flavor.extractSubagentUpdate?.({
       toolCallId: "trajectory:4",

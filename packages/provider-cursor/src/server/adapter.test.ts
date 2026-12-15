@@ -716,7 +716,7 @@ describe("CursorAdapterV2", () => {
       const now = yield* DateTime.now;
       yield* runtime.startTurn({
         threadId,
-        providerThread,
+        providerThread: { ...providerThread, contextUsage: { usedTokens: 40_304 } },
         modelSelection,
         runtimePolicy,
         runId: RunId.make("cursor-failure-run"),
@@ -781,6 +781,25 @@ describe("CursorAdapterV2", () => {
         assert(completedTurn?.type === "provider_turn.updated");
         assert.deepInclude(completedTurn.providerTurn.turnTokenUsage, usage);
         assert.deepInclude(completedTurn.providerTurn.tokenUsage, contextFill);
+        assert.deepEqual(
+          events.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+              ? [
+                  [
+                    event.turnItem.trigger,
+                    event.turnItem.beforeTokenCount,
+                    event.turnItem.afterTokenCount,
+                  ],
+                ]
+              : [],
+          ),
+          [["auto", 40_304, 8_304]],
+        );
+        assert.equal(
+          events.findLast((event) => event.type === "provider_thread.updated")?.providerThread
+            .contextUsage?.usedTokens,
+          8_304,
+        );
       }
     }).pipe(
       Effect.scoped,
@@ -813,6 +832,7 @@ describe("CursorAdapterV2", () => {
           open: () =>
             Effect.succeed({
               agentId: "native-cursor-error",
+              readContextUsage: Effect.succeed({ usedTokens: 10_000, maxTokens: 200_000 }),
               listMessages: Effect.succeed([]),
               close: Effect.void,
               send: (input) =>
@@ -908,7 +928,7 @@ describe("CursorAdapterV2", () => {
       assert.isDefined(runtime.compactThread);
       yield* runtime.compactThread!({
         threadId,
-        providerThread,
+        providerThread: { ...providerThread, contextUsage: { usedTokens: 100_000 } },
         modelSelection,
         runtimePolicy,
         runId: RunId.make("cursor-compact-run"),
@@ -930,6 +950,21 @@ describe("CursorAdapterV2", () => {
         Stream.runCollect,
       );
       assert.deepEqual(summarizeRequests, [false, true]);
+      assert.deepEqual(
+        compactionEvents.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [
+                [
+                  event.turnItem.status,
+                  event.turnItem.trigger,
+                  event.turnItem.beforeTokenCount,
+                  event.turnItem.afterTokenCount,
+                ],
+              ]
+            : [],
+        ),
+        [["completed", "manual", 100_000, 10_000]],
+      );
       assert.notInclude(JSON.stringify(compactionEvents), "Summary of the conversation so far");
     }).pipe(
       Effect.scoped,

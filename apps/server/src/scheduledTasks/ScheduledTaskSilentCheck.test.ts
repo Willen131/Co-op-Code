@@ -5,6 +5,7 @@ import {
   type AgentPreset,
   DEFAULT_SCHEDULED_TASK_IDLE_DELAY_SECONDS,
   formatMaxContextTokensThreadTag,
+  formatMaxToolCallsThreadTag,
   formatMaxTurnsFallbackThreadTag,
   formatPresetThreadTag,
   type OrchestrationV2DomainEvent,
@@ -95,6 +96,10 @@ describe("ScheduledTaskService silent checks & Patch 5", () => {
         const settingsService = yield* ServerSettings.ServerSettingsService;
         const dispatchedCommands = yield* Ref.make<OrchestrationV2ServerCommand[]>([]);
         const launchedInputs = yield* Ref.make<ThreadLaunchService.ThreadLaunchInput[]>([]);
+        const threadTags = new Set<string>();
+        let archived = false;
+        let tagsAtSend: string[] = [];
+        let boundMessageId: string | undefined;
         const runScenarioRef = yield* Ref.make<{
           readonly status: "completed" | "failed";
           readonly hasRuntimeRequest: boolean;
@@ -116,25 +121,39 @@ describe("ScheduledTaskService silent checks & Patch 5", () => {
               Scheduler.layer,
               Layer.mock(ThreadLaunchService.ThreadLaunchService)({
                 isNonGitProject: () => Effect.succeed(false),
-                launch: (input) =>
+                launch: (input, beforePreparation) =>
                   Effect.gen(function* () {
                     launchSeq += 1;
                     yield* Ref.update(launchedInputs, (prev) => [...prev, input]);
+                    const threadId = ThreadId.make(`thread-silent-${launchSeq}`);
+                    if (beforePreparation) yield* beforePreparation(threadId).pipe(Effect.orDie);
                     return {
-                      threadId: ThreadId.make(`thread-silent-${launchSeq}`),
+                      threadId,
                       projection: {} as never,
                       resumed: false,
                     };
                   }),
               }),
               Layer.mock(ThreadManagementService.ThreadManagementService)({
+                sendToThread: (input) =>
+                  Effect.sync(() => {
+                    boundMessageId = input.messageId;
+                    tagsAtSend = [...threadTags];
+                    return {} as never;
+                  }),
                 dispatch: (command) =>
                   Ref.update(dispatchedCommands, (prev) => [...prev, command]).pipe(
                     Effect.andThen(
                       Effect.gen(function* () {
+                        if (command.type === "thread.tag.set") {
+                          if (command.tagged) threadTags.add(command.tag);
+                          else threadTags.delete(command.tag);
+                        }
                         if (
                           command.type === "thread.settle" ||
-                          (command.type === "thread.tag.set" && command.tagged === false)
+                          (command.type === "thread.tag.set" &&
+                            command.tag === THREAD_TAG_SILENT_ON_PASS &&
+                            !command.tagged)
                         ) {
                           const waiter = yield* Ref.get(outcomeSettledRef);
                           if (waiter !== null) yield* Deferred.succeed(waiter, undefined);
@@ -149,8 +168,9 @@ describe("ScheduledTaskService silent checks & Patch 5", () => {
                       (scenario) =>
                         ({
                           id: threadId,
+                          tags: [...threadTags],
                           projectId: ProjectId.make("project:check"),
-                          archivedAt: null,
+                          archivedAt: archived ? DateTime.makeUnsafe(1) : null,
                           deletedAt: null,
                           settledOverride: null,
                           pendingRuntimeRequest: scenario.hasRuntimeRequest
@@ -162,7 +182,8 @@ describe("ScheduledTaskService silent checks & Patch 5", () => {
                 getProjectThreadRecords: (_target, _fields) =>
                   Effect.all([Ref.get(launchedInputs), Ref.get(runScenarioRef)]).pipe(
                     Effect.map(([launches, scenario]) => {
-                      const latestMsgId = launches.at(-1)?.initialMessage?.messageId ?? "msg-1";
+                      const latestMsgId =
+                        boundMessageId ?? launches.at(-1)?.initialMessage?.messageId ?? "msg-1";
                       return {
                         runs: [
                           {
@@ -197,6 +218,7 @@ describe("ScheduledTaskService silent checks & Patch 5", () => {
           const inner = yield* ScheduledTaskService.ScheduledTaskService;
           const baseInput = {
             title: "Post-commit check",
+            threadMode: "continue" as const,
             prompt: "Verify types and contracts.",
             enabled: true,
             schedule: { type: "local_event" as const, event: "git.commit" as const },
@@ -245,23 +267,38 @@ describe("ScheduledTaskService silent checks & Patch 5", () => {
             formatPresetThreadTag(readOnlyPreset.id),
             formatMaxContextTokensThreadTag(readOnlyPreset.maxContextTokens!),
             formatMaxTurnsFallbackThreadTag(readOnlyPreset.maxTurnsFallback),
+            formatMaxToolCallsThreadTag(100),
             THREAD_TAG_SILENT_ON_PASS,
           ]);
           assert.isTrue(passCommands.some((cmd) => cmd.type === "thread.settle"));
 
           // 2. Runtime request regression -> removes silent tag and stays active
+          threadTags.add("manual");
+          threadTags.add(formatMaxTurnsFallbackThreadTag(15));
+          yield* settingsService.updateSettings({
+            agentPresets: [{ ...readOnlyPreset, maxContextTokens: null, maxToolCalls: 17 }],
+          });
           yield* Ref.set(dispatchedCommands, []);
           yield* Ref.set(runScenarioRef, { status: "completed" as const, hasRuntimeRequest: true });
           const reqDone = yield* Deferred.make<void>();
           yield* Ref.set(outcomeSettledRef, reqDone);
-          yield* inner.runLocalEventTask({
+          const boundResult = yield* inner.runLocalEventTask({
             id: created.task.id,
             event: "git.commit",
             commitSha: "abc2222",
             branch: "main",
           });
+          assert.equal(boundResult.threadId, passResult.threadId);
+          assert.sameMembers(tagsAtSend, [
+            "manual",
+            THREAD_TAG_READ_ONLY,
+            formatPresetThreadTag(readOnlyPreset.id),
+            formatMaxToolCallsThreadTag(17),
+            THREAD_TAG_SILENT_ON_PASS,
+          ]);
           yield* Deferred.await(reqDone);
           const reqCommands = yield* Ref.get(dispatchedCommands);
+          assert.equal(new Set(reqCommands.map((cmd) => cmd.commandId)).size, reqCommands.length);
           assert.isTrue(
             reqCommands.some(
               (cmd) =>
@@ -285,6 +322,61 @@ describe("ScheduledTaskService silent checks & Patch 5", () => {
             })
             .pipe(Effect.flip);
           assert.isTrue(isScheduledTaskError(execRejected));
+
+          yield* settingsService.updateSettings({ agentPresets: [readOnlyPreset, writablePreset] });
+          const edit = {
+            ...baseInput,
+            id: created.task.id,
+            schedule: { type: "interval" as const, everyMs: 60_000 },
+            silentOnPass: false,
+          };
+          yield* inner.upsert({ ...edit, presetId: writablePreset.id });
+          yield* inner.runNow({ id: edit.id });
+          const switchedTags = tagsAtSend;
+          archived = true;
+          yield* inner.upsert({ ...edit, presetId: null });
+          archived = false;
+          yield* inner.runNow({ id: edit.id });
+          assert.sameMembers(tagsAtSend, ["manual", THREAD_TAG_READ_ONLY]);
+          assert.sameMembers(switchedTags, [
+            "manual",
+            THREAD_TAG_READ_ONLY,
+            formatPresetThreadTag(writablePreset.id),
+            formatMaxContextTokensThreadTag(64_000),
+            formatMaxTurnsFallbackThreadTag(8),
+            formatMaxToolCallsThreadTag(100),
+          ]);
+
+          const manualTurns = formatMaxTurnsFallbackThreadTag(15);
+          threadTags.clear();
+          threadTags.add(manualTurns);
+          const plain = yield* inner.upsert({
+            ...baseInput,
+            threadId: ThreadId.make("thread-manual"),
+            schedule: { type: "interval", everyMs: 60_000 },
+            presetId: null,
+          });
+          const plainRun = yield* inner.runNow({ id: plain.task.id });
+          assert.equal(plainRun.threadId, plain.task.threadId);
+          assert.deepEqual(tagsAtSend, [manualTurns]);
+          const manualEdit = { ...baseInput, id: plain.task.id, schedule: plain.task.schedule };
+          yield* inner.upsert({ ...manualEdit, presetId: writablePreset.id });
+          yield* inner.upsert({ ...manualEdit, presetId: null });
+          assert.deepEqual([...threadTags], [manualTurns]);
+
+          const shared = {
+            ...baseInput,
+            schedule: edit.schedule,
+            threadId: plain.task.threadId,
+            presetId: writablePreset.id,
+          };
+          const owner = yield* inner.upsert(shared);
+          yield* inner.runNow({ id: owner.task.id });
+          const ownerTags = [...threadTags];
+          assert.include(ownerTags, formatPresetThreadTag(writablePreset.id));
+          yield* inner.upsert({ ...shared, id: plain.task.id });
+          yield* inner.upsert({ ...manualEdit, presetId: null });
+          assert.sameMembers([...threadTags], ownerTags);
         }).pipe(Effect.provide(taskLayer));
       }).pipe(
         Effect.provide(

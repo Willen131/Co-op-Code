@@ -10,6 +10,12 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 - **多智能体支持**。Code 模式统一管理项目、智能体会话、终端和 Git 改动。
 - **独立的 Chat 浏览器**。在桌面端打开 AI 网站，重启应用后可继续使用已登录的会话。
 
+## v0.1.25 更新
+
+- **费用估算与压缩后 Token 统计**：按模型费率表在输入框遥测弹窗中展示每轮与会话估算费用及缓存节省金额（无定价模型自动留空）；关联 ACP、Antigravity、Codex、OpenCode 的压缩后用量回落，准确记录跨轮、手动与原生检查点的压缩后 Token 数。
+- **中断任务摘要回收与已委派任务折叠**：被中断的接力子任务在 `task_status` 与委派完成回传中上报脱敏工作摘要（中断原因、工具次数、涉及文件），预算守卫与上下文受限预设标签逻辑同步完善；任务进度卡将已完成的委派任务收折进默认折叠的「已完成委派任务 · N」分组，仅在展开时挂载明细行。
+- **索引读取、资源释放与弹窗体验修复**：活跃会话列表走壳索引读取，关闭作用域时清理录屏监听与远端轮询，流式渲染复用时间线行并跳过无效 Markdown 扫描；修复对话框在保持挂载的 portal、嵌套弹窗与窄屏详情面板中再次打开时未关闭已有弹层的问题。
+
 ## v0.1.24 更新
 
 - **会话遥测、输出速度与自动压缩阈值**：在聊天输入框与会话详情中新增每轮输出速度、累计 Token/缓存命中、压缩次数及递归子智能体用量遥测；实时显示各驱动的自动压缩阈值与来源，并区分手动（`/compact`）与自动压缩记录。
@@ -84,10 +90,10 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 
 | 平台               | 版本       | 下载                                                                                                                        |
 | ------------------ | ---------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Windows x64 电脑端 | **0.1.24** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.24/Co-op-Code-0.1.24-x64.exe)   |
-| Android 手机端     | **1.3.4**  | [下载 Android 安装包（APK）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.24/Co-op-Code-Mobile-1.3.4.apk) |
+| Windows x64 电脑端 | **0.1.25** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.25/Co-op-Code-0.1.25-x64.exe)   |
+| Android 手机端     | **1.3.5**  | [下载 Android 安装包（APK）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.24/Co-op-Code-Mobile-1.3.5.apk) |
 
-Windows 安装包、Android 1.3.4 安装包与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.24/SHA256SUMS.txt) 均位于 [v0.1.24 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.24)。
+Windows 安装包与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.25/SHA256SUMS.txt) 位于 [v0.1.25 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.25)，Android 1.3.5 安装包位于 [v0.1.24 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.24)。
 
 Windows 安装包由本项目自行构建，未使用商业代码签名证书。首次打开时，若 Windows SmartScreen 提示且你已核对下载来源和校验值，可点击「更多信息 → 仍要运行」。Code 模式所用的智能体需要在本机单独安装和配置。
 

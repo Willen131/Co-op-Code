@@ -27,8 +27,10 @@ import {
   indexTaskProgress,
   isPlanManagementTool,
   isSubagentInProgress,
+  partitionDelegatedTasks,
   serializeTaskProgressMessageSummary,
   taskActivityStatus,
+  type TaskProgress,
 } from "./taskProgress.logic";
 
 const threadId = ThreadId.make("thread");
@@ -44,6 +46,32 @@ const run = {
 };
 const first = { id: "a", text: "Inspect", status: "running" } as const;
 const second = { id: "b", text: "Verify", status: "pending" } as const;
+
+const makeChild = (
+  id: string,
+  status: OrchestrationV2Subagent["status"],
+  completedAt: OrchestrationV2Subagent["completedAt"],
+): OrchestrationV2Subagent => ({
+  id: NodeId.make(id),
+  threadId,
+  runId,
+  parentNodeId: root,
+  origin: "app_owned",
+  createdBy: "agent",
+  driver: ProviderDriverKind.make("codex"),
+  providerInstanceId: ProviderInstanceId.make("codex"),
+  providerThreadId: null,
+  childThreadId: ThreadId.make(`child-${id}`),
+  nativeTaskRef: null,
+  prompt: "audit",
+  title: `Worker ${id}`,
+  model: "gpt-5",
+  status,
+  result: null,
+  startedAt: at(10),
+  completedAt,
+  updatedAt: at(20),
+});
 
 function node(id: string, parent = root): OrchestrationV2ExecutionNode {
   return {
@@ -1003,7 +1031,7 @@ describe("multi-source task plan normalization", () => {
 
     const merged = groupRelayDelegatedSubagents(
       [
-        makeSubagent("sub-0", "child-baton-0", "completed", "Deep repo audit"),
+        makeSubagent("sub-0", "child-baton-0", "failed", "Deep repo audit"),
         makeSubagent("sub-1", "child-baton-1", "completed", null),
         makeSubagent("sub-2", "child-independent", "running", "Lint check"),
       ],
@@ -1023,6 +1051,47 @@ describe("multi-source task plan normalization", () => {
       title: "Lint check",
       relayCount: 1,
       quotaFallbackUsed: false,
+    });
+    const { active, completed, pastAttempts } = partitionDelegatedTasks(merged, []);
+    expect(active.groups).toEqual([merged[1]]);
+    expect(completed.groups).toEqual([merged[0]]);
+    expect(pastAttempts.groups).toEqual([]);
+  });
+
+  it("partitions delegated work in order and preserves original indices for same-title experts", () => {
+    const groups = groupRelayDelegatedSubagents(
+      [
+        makeChild("running", "running", null),
+        makeChild("failed", "failed", at(20)),
+        makeChild("completed", "completed", null),
+        makeChild("waiting", "waiting", null),
+        makeChild("interrupted", "interrupted", at(20)),
+        makeChild("settled", "waiting", at(20)),
+        makeChild("pending", "pending", null),
+        makeChild("cancelled", "cancelled", at(20)),
+        makeChild("idle", "idle", at(20)),
+        makeChild("settled-running", "running", at(20)),
+      ],
+      EnvironmentId.make("env-1"),
+      () => undefined,
+    );
+    const experts: TaskProgress["experts"] = groups.map(({ primary }) => ({
+      id: primary.id,
+      title: "Audit",
+      status: primary.status,
+      activity: null,
+    }));
+    const indexed = experts.map((expert, index) => ({ expert, index }));
+    expect(partitionDelegatedTasks(groups, experts)).toEqual({
+      active: {
+        groups: [groups[0], groups[3], groups[6], groups[8]],
+        experts: [indexed[0], indexed[3], indexed[5], indexed[6], indexed[8], indexed[9]],
+      },
+      completed: { groups: [groups[2], groups[5], groups[9]], experts: [indexed[2]] },
+      pastAttempts: {
+        groups: [groups[1], groups[4], groups[7]],
+        experts: [indexed[1], indexed[4], indexed[7]],
+      },
     });
   });
 
@@ -1240,31 +1309,6 @@ describe("multi-source task plan normalization", () => {
       status: "waiting" as const,
       completedAt: null,
     };
-    const makeChild = (
-      id: string,
-      status: OrchestrationV2Subagent["status"],
-      completedAt: OrchestrationV2Subagent["completedAt"],
-    ): OrchestrationV2Subagent => ({
-      id: NodeId.make(id),
-      threadId,
-      runId,
-      parentNodeId: root,
-      origin: "app_owned",
-      createdBy: "agent",
-      driver: ProviderDriverKind.make("codex"),
-      providerInstanceId: ProviderInstanceId.make("codex"),
-      providerThreadId: null,
-      childThreadId: ThreadId.make(`child-${id}`),
-      nativeTaskRef: null,
-      prompt: "audit",
-      title: `Worker ${id}`,
-      model: "gpt-5",
-      status,
-      result: null,
-      startedAt: at(10),
-      completedAt,
-      updatedAt: at(20),
-    });
 
     const liveChild = makeChild("1", "running", null);
     expect(isSubagentInProgress(liveChild)).toBe(true);

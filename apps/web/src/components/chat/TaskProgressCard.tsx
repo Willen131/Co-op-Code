@@ -55,6 +55,7 @@ import {
   isSubagentInProgress,
   useTaskProgress,
   isTaskInProgress,
+  partitionDelegatedTasks,
   taskActivityStatus,
   type Activity,
   type MergedDelegatedSubagentGroup,
@@ -826,10 +827,6 @@ function TaskProgressSteps({
   );
 }
 
-function isPastAttempt(task: { readonly status: TaskProgressStatus }) {
-  return task.status === "failed" || task.status === "interrupted" || task.status === "cancelled";
-}
-
 function DelegatedTasksSection({
   subagents,
   experts,
@@ -844,6 +841,7 @@ function DelegatedTasksSection({
   readonly onOpenThread: OpenThread;
 }) {
   const gt = useGT();
+  const [completedOpen, setCompletedOpen] = useState(false);
   const shells = useQuietThreadShells();
   const shellTagsByKey = new Map(
     shells.map((shell) => [`${shell.environmentId}:${shell.id}`, shell.source.tags] as const),
@@ -851,10 +849,10 @@ function DelegatedTasksSection({
   const groups = groupRelayDelegatedSubagents(subagents, environmentId, (childEnv, childId) =>
     shellTagsByKey.get(`${childEnv}:${childId}`),
   );
-  const activeGroups = groups.filter((group) => !isPastAttempt(group.primary));
-  const pastGroups = groups.filter((group) => isPastAttempt(group.primary));
-  const pastExperts = experts.filter(isPastAttempt);
-  const attempts = pastGroups.length + pastExperts.length;
+  const { active, completed, pastAttempts } = partitionDelegatedTasks(groups, experts);
+  const activeCount = active.groups.length + active.experts.length;
+  const completedCount = completed.groups.length + completed.experts.length;
+  const attempts = pastAttempts.groups.length + pastAttempts.experts.length;
   const renderGroup = (group: MergedDelegatedSubagentGroup) => {
     let modelFallbackNotice: string | undefined;
     let toolBudgetWrapped = false;
@@ -878,7 +876,7 @@ function DelegatedTasksSection({
       />
     );
   };
-  const renderExpert = (expert: TaskProgress["experts"][number], index: number) => (
+  const renderExpert = ({ expert, index }: (typeof active.experts)[number]) => (
     <DelegatedProgressRow
       key={expert.id}
       title={<ExpertTitle title={expert.title} />}
@@ -895,23 +893,39 @@ function DelegatedTasksSection({
   );
   return (
     <div className="space-y-1.5">
-      <p className="font-medium text-foreground">{gt("Delegated tasks")}</p>
-      <ul className="space-y-2">
-        {activeGroups.map(renderGroup)}
-        {experts.map((expert, index) =>
-          isPastAttempt(expert) ? null : renderExpert(expert, index),
-        )}
-      </ul>
+      {activeCount > 0 && (
+        <>
+          <p className="font-medium text-foreground">{gt("Delegated tasks")}</p>
+          <ul className="space-y-2">
+            {active.groups.map(renderGroup)}
+            {active.experts.map(renderExpert)}
+          </ul>
+        </>
+      )}
+      {completedCount > 0 && (
+        <details
+          open={completedOpen}
+          onToggle={(event) => setCompletedOpen(event.currentTarget.open)}
+        >
+          <summary className="cursor-pointer">
+            {gt("Completed delegated tasks")} · {completedCount}
+          </summary>
+          {completedOpen && (
+            <ul className="mt-2 space-y-2">
+              {completed.groups.map(renderGroup)}
+              {completed.experts.map(renderExpert)}
+            </ul>
+          )}
+        </details>
+      )}
       {attempts > 0 && (
         <details>
           <summary className="cursor-pointer">
             {gt("Attempts")} · {attempts}
           </summary>
           <ul className="mt-2 space-y-2">
-            {pastGroups.map(renderGroup)}
-            {experts.map((expert, index) =>
-              isPastAttempt(expert) ? renderExpert(expert, index) : null,
-            )}
+            {pastAttempts.groups.map(renderGroup)}
+            {pastAttempts.experts.map(renderExpert)}
           </ul>
         </details>
       )}

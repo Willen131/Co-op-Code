@@ -97,6 +97,7 @@ import { runRanAfter } from "@coop-code/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@coop-code/shared/projectSettings";
 import { formatThreadLink } from "@coop-code/shared/threadLinks";
 import { threadPullRequestUpdatedAtMs } from "@coop-code/shared/threadPullRequests";
+import { interruptedRelayResult } from "../orchestration-v2/interruptedRelaySummary.ts";
 import { buildBriefingContext } from "../orchestration-v2/BriefingPackService.ts";
 import {
   getSubagentVerifiedReceipt,
@@ -2115,9 +2116,10 @@ const make = Effect.gen(function* () {
     if (task.childThreadId === null) {
       return yield* readRemoteTask(scope, task, waitTimedOut, acknowledgeTerminal);
     }
+    const childThreadId = task.childThreadId;
     const childControls = yield* threadManagement
       .getThreadRecords(
-        task.childThreadId,
+        childThreadId,
         [
           "runs",
           "messages",
@@ -2162,11 +2164,28 @@ const make = Effect.gen(function* () {
       task.result === null && taskResultRun !== undefined
         ? delegatedTaskReportRuns(childControls, taskResultRun)
         : [];
+    const resultTransfer = taskResultTransfer(scope.thread.threadId, childControls, task) ?? null;
+    const relayNeededFlag = hasRelayNeededThreadTag(childControls.thread.tags);
+    const executionRun =
+      task.result === null
+        ? (taskResultRun ?? childRun)
+        : (childControls.runs.find((run) => run.id === resultTransfer?.sourcePoint.runId) ??
+          childRun);
+    const relayRun =
+      relayNeededFlag &&
+      canExposeTaskRunResult(executionRun) &&
+      executionRun.status === "interrupted" &&
+      task.cancelledRunId !== executionRun.id
+        ? executionRun
+        : undefined;
     const resultRunIds = [
       ...new Set(
-        [taskResultRun?.id, terminalRun?.id, ...reportRuns.map((run) => run.id)].filter(
-          (id): id is RunId => id !== undefined,
-        ),
+        [
+          taskResultRun?.id,
+          terminalRun?.id,
+          relayRun?.id,
+          ...reportRuns.map((run) => run.id),
+        ].filter((id): id is RunId => id !== undefined),
       ),
     ];
     const resultRecords = yield* threadManagement
@@ -2174,7 +2193,9 @@ const make = Effect.gen(function* () {
         messageRoles: ["assistant"],
         messageRunIds: resultRunIds,
         turnItemRunIds: resultRunIds,
-        turnItemTypes: ["assistant_message", "error", "system_notice"],
+        turnItemTypes: relayRun
+          ? ["assistant_message", "error", "system_notice", "run_interrupt_request"]
+          : ["assistant_message", "error", "system_notice"],
       })
       .pipe(Effect.mapError(threadManagementFailure));
     const childProjection = {
@@ -2208,12 +2229,25 @@ const make = Effect.gen(function* () {
           : runStatus === "queued" || runStatus === "starting"
             ? runStatus
             : "running";
-    const derivedResult =
-      task.result !== null
-        ? task.result
-        : taskResultRun !== undefined && isTerminalTaskStatus(status)
-          ? resultText(taskResultRun)
-          : null;
+    let derivedResult = task.result;
+    if (status === "interrupted" && relayRun !== undefined) {
+      const result = yield* interruptedRelayResult(
+        childProjection,
+        relayRun,
+        task.result,
+        (filter) =>
+          threadManagement
+            .getThreadRecords(childThreadId, ["turnItems"], filter)
+            .pipe(Effect.mapError(threadManagementFailure)),
+      );
+      derivedResult = result.text;
+    } else if (
+      derivedResult === null &&
+      taskResultRun !== undefined &&
+      isTerminalTaskStatus(status)
+    ) {
+      derivedResult = resultText(taskResultRun);
+    }
     const resultTransfers = childControls.contextTransfers.filter(
       (transfer) =>
         transfer.type === "subagent_result" &&
@@ -2228,20 +2262,15 @@ const make = Effect.gen(function* () {
             ? resultTransfers.find((transfer) => transfer.sourcePoint.runId === undefined)
             : undefined) ??
           null);
-    const resultTransfer = taskResultTransfer(scope.thread.threadId, childProjection, task) ?? null;
     const terminalStatus = terminalRun === undefined ? null : taskStatusForRun(terminalRun);
     const latestTerminalSummary = canExposeTaskRunResult(terminalRun)
-      ? terminalRun.id === childRun?.id
+      ? terminalRun.id === childRun?.id ||
+        (status === "interrupted" && terminalRun.id === relayRun?.id)
         ? derivedResult
         : resultText(terminalRun)
       : null;
     const resultContextTransferId = resultTransfer?.id ?? null;
     const latestTerminalResultContextTransferId = resultTransferForRun(terminalRun)?.id ?? null;
-    const executionRun =
-      task.result === null
-        ? (taskResultRun ?? childRun)
-        : (childControls.runs.find((run) => run.id === resultTransfer?.sourcePoint.runId) ??
-          childRun);
     const modelSelection = executionRun?.modelSelection ??
       childControls.thread.modelSelection ?? {
         instanceId: task.providerInstanceId,
@@ -2250,7 +2279,6 @@ const make = Effect.gen(function* () {
     const childTags = childControls.thread.tags;
     const presetId = parsePresetThreadTag(childTags);
     const readOnlyFlag = hasReadOnlyThreadTag(childTags);
-    const relayNeededFlag = hasRelayNeededThreadTag(childTags);
     const relayIdx = parseRelayIndexThreadTag(childTags);
     const continuedFromThreadId = continuedFromByTaskId.get(task.id);
     const quotaFallbackFlag = hasQuotaFallbackThreadTag(childTags);
@@ -3560,12 +3588,14 @@ const make = Effect.gen(function* () {
               ...(preset === undefined ? [] : [formatPresetThreadTag(preset.id)]),
               ...(readOnly ? [THREAD_TAG_READ_ONLY] : []),
               ...(preset?.maxContextTokens != null
-                ? [formatMaxContextTokensThreadTag(preset.maxContextTokens)]
+                ? [
+                    formatMaxContextTokensThreadTag(preset.maxContextTokens),
+                    formatMaxTurnsFallbackThreadTag(preset.maxTurnsFallback),
+                  ]
                 : []),
               ...(preset === undefined
                 ? []
                 : [
-                    formatMaxTurnsFallbackThreadTag(preset.maxTurnsFallback),
                     formatMaxToolCallsThreadTag(
                       preset.maxToolCalls ?? DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
                     ),

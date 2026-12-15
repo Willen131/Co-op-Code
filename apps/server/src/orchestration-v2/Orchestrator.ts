@@ -28,6 +28,7 @@ import {
   type ChatAttachment,
   CommandId,
   type GuestMessageId,
+  hasRelayNeededThreadTag,
   isCompactionCommandMessage,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
@@ -218,6 +219,7 @@ import {
   ThreadForkServiceV2,
 } from "./ThreadForkService.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
+import { interruptedRelayResult } from "./interruptedRelaySummary.ts";
 import type * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -15213,6 +15215,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
       }
       const resultRunIds = [childRun.id, ...reportRuns.map((run) => run.id)];
+      const interruptedRelay =
+        childRun.status === "interrupted" && hasRelayNeededThreadTag(childControls.thread.tags);
       const childResult = yield* projectionStore.getThreadRecords(
         childThreadId,
         ["messages", "turnItems", "providerTurns", "attempts"],
@@ -15220,7 +15224,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageRoles: ["assistant"],
           messageRunIds: resultRunIds,
           turnItemRunIds: resultRunIds,
-          turnItemTypes: ["assistant_message", "error", "system_notice"],
+          turnItemTypes: interruptedRelay
+            ? ["assistant_message", "error", "system_notice", "run_interrupt_request"]
+            : ["assistant_message", "error", "system_notice"],
           providerTurnAttemptIds: [childRun, ...reportRuns].flatMap(
             (run) => run.activeAttemptId ?? [],
           ),
@@ -15285,7 +15291,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       const now = yield* DateTime.now;
-      const result = subagentResultForRun(childProjection, { ...childRun, status: outcome });
+      const result =
+        interruptedRelay && !cancelled
+          ? yield* interruptedRelayResult(childProjection, childRun, null, (filter) =>
+              projectionStore.getThreadRecords(childThreadId, ["turnItems"], filter),
+            )
+          : subagentResultForRun(childProjection, { ...childRun, status: outcome });
+      const resultText = result.text;
       const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
         parentThreadId,
         task,
@@ -15299,7 +15311,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerThreadId: childRun.providerThreadId,
         status: terminalStatus,
         connectionRetry: undefined,
-        result: result.text,
+        result: resultText,
         completedAt: now,
         updatedAt: now,
         // The cancelling parent gets no wake, and the task records the run it settled from.
@@ -15392,7 +15404,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 payload: {
                   ...parentTurnItem,
                   status: terminalStatus,
-                  result: result.text,
+                  result: resultText,
                   completedAt: now,
                   updatedAt: now,
                 },

@@ -317,6 +317,7 @@ it("projects live task progress into the parent and opens the child's own checkl
     .element(card.getByRole("button", { name: "Load earlier activity" }))
     .not.toBeInTheDocument();
   const step = card.getByRole("button", { name: /Inspect workspace.*Running/ });
+  await card.getByText("Completed delegated tasks · 2", { exact: true }).click();
   for (const title of ["Compare dependency sources", "Review license changes"]) {
     const expert = card.getByRole("listitem").filter({ hasText: title });
     await vi.waitFor(() => expect(expert.element().textContent).toContain("example-model"));

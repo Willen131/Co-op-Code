@@ -1337,6 +1337,7 @@ interface ActiveCodexTurnContext {
   readonly subagent: CodexSubagentThreadContext | null;
   readonly startedAt: DateTime.Utc;
   readonly runningCompactions: Map<string, number | undefined>;
+  completedCompactions?: Set<string>;
   readonly runningWebSearchItems: Map<string, CodexWebSearchItem>;
   readonly outputSpeed: OutputSpeedTracker;
   activeOutputItemId: string | null;
@@ -2235,7 +2236,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
         const mcpStartupFailures = new Map<string, Map<string, string>>();
         const turnTokenUsageByThread = new Map<
           string,
-          CodexTurnTokenUsageState & { lastContextTokens?: number | null }
+          CodexTurnTokenUsageState & {
+            lastContextTokens?: number | null;
+            pendingCompaction?: Extract<OrchestrationV2TurnItem, { type: "compaction" }>;
+          }
         >();
         const usageStateForThread = (nativeThreadId: string) => {
           let state = turnTokenUsageByThread.get(nativeThreadId);
@@ -5134,13 +5138,33 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             const usageState = usageStateForThread(payload.threadId);
             accumulateCodexTurnTokenUsage(usageState, payload.turnId, payload.tokenUsage);
             const context = yield* awaitActiveTurn(payload.turnId);
-            if (context?.providerThread.nativeThreadRef?.nativeId !== payload.threadId) {
-              return;
-            }
             const usedTokens = payload.tokenUsage.last.totalTokens;
             if (!Number.isSafeInteger(usedTokens) || usedTokens < 0) return;
-            usageState.lastContextTokens = usedTokens;
+            if (context && context.providerThread.nativeThreadRef?.nativeId !== payload.threadId)
+              return;
             const now = yield* DateTime.now;
+            const pending = usageState.pendingCompaction;
+            const fillCompaction =
+              pending?.beforeTokenCount !== undefined &&
+              usedTokens < pending.beforeTokenCount &&
+              (context
+                ? pending.providerThreadId === context.providerThread.id
+                : pending.providerTurnId ===
+                  idAllocator.derive.providerTurn({
+                    driver: CODEX_PROVIDER,
+                    nativeTurnId: payload.turnId,
+                  }));
+            if (!context && !fillCompaction) return;
+            usageState.lastContextTokens = usedTokens;
+            if (fillCompaction) {
+              delete usageState.pendingCompaction;
+              yield* emitProviderEvent({
+                type: "turn_item.updated",
+                driver: CODEX_PROVIDER,
+                turnItem: { ...pending, afterTokenCount: usedTokens, updatedAt: now },
+              });
+            }
+            if (!context) return;
             yield* emitProviderEvent({
               type: "provider_turn.updated",
               driver: CODEX_PROVIDER,
@@ -5438,6 +5462,9 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           status: "running" | "completed" | "failed" | "interrupted" | "cancelled",
           updatedAt: DateTime.Utc,
         ) {
+          if (context.completedCompactions?.has(nativeItemId)) return;
+          if (status === "completed")
+            (context.completedCompactions ??= new Set()).add(nativeItemId);
           const { ordinal, startedAt } = yield* resolveItemPosition(
             context,
             nativeItemId,
@@ -5475,44 +5502,45 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               });
             }
           }
-          yield* emitProviderEvent({
-            type: "turn_item.updated",
-            driver: CODEX_PROVIDER,
-            turnItem: {
-              id: idAllocator.derive.turnItemFromProviderItem({
-                driver: CODEX_PROVIDER,
-                nativeItemId,
-              }),
-              threadId: context.projectionThreadId,
-              runId: context.projectionRunId,
-              nodeId: context.providerNodeId,
-              providerThreadId: context.providerThread.id,
-              providerTurnId: context.providerTurnId,
-              nativeItemRef: codexNativeItemRef(nativeItemId),
-              parentItemId: null,
-              ordinal,
-              type: "compaction",
+          const turnItem: Extract<OrchestrationV2TurnItem, { type: "compaction" }> = {
+            id: idAllocator.derive.turnItemFromProviderItem({
               driver: CODEX_PROVIDER,
-              ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
-              trigger:
-                manualCompactTurnInputs.has(context.input) ||
-                /^\/compact(?:\s|$)/i.test(context.input.message.text.trim())
-                  ? "manual"
-                  : "auto",
-              status,
-              title:
-                status === "running"
-                  ? "Compacting context"
-                  : status === "completed"
-                    ? "Context compacted"
-                    : status === "failed"
-                      ? "Context compaction failed"
-                      : "Context compaction stopped",
-              startedAt,
-              completedAt: status === "running" ? null : updatedAt,
-              updatedAt,
-            },
-          });
+              nativeItemId,
+            }),
+            threadId: context.projectionThreadId,
+            runId: context.projectionRunId,
+            nodeId: context.providerNodeId,
+            providerThreadId: context.providerThread.id,
+            providerTurnId: context.providerTurnId,
+            nativeItemRef: codexNativeItemRef(nativeItemId),
+            parentItemId: null,
+            ordinal,
+            type: "compaction",
+            driver: CODEX_PROVIDER,
+            ...(beforeTokenCount === undefined ? {} : { beforeTokenCount }),
+            trigger:
+              manualCompactTurnInputs.has(context.input) ||
+              /^\/compact(?:\s|$)/i.test(context.input.message.text.trim())
+                ? "manual"
+                : "auto",
+            status,
+            title:
+              status === "running"
+                ? "Compacting context"
+                : status === "completed"
+                  ? "Context compacted"
+                  : status === "failed"
+                    ? "Context compaction failed"
+                    : "Context compaction stopped",
+            startedAt,
+            completedAt: status === "running" ? null : updatedAt,
+            updatedAt,
+          };
+          if (status === "completed") {
+            if (beforeTokenCount) usageState.pendingCompaction = turnItem;
+            else delete usageState.pendingCompaction;
+          }
+          yield* emitProviderEvent({ type: "turn_item.updated", driver: CODEX_PROVIDER, turnItem });
         });
 
         // Unloading an idle thread kills its terminals without completing

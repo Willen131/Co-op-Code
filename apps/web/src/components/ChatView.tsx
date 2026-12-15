@@ -4189,6 +4189,9 @@ export default function ChatView(props: ChatViewProps) {
                       </ComposerSurface.Shell>
                     </div>
                     <ComposerTelemetryBar
+                      historyIncomplete={
+                        serverThreadHistory.hasMoreHistory || serverThreadHistory.error !== null
+                      }
                       telemetry={serverProjection?.telemetry}
                       providerTurns={serverProjection?.providerTurns}
                       turnItems={serverProjection?.turnItems}
@@ -4221,6 +4224,7 @@ export default function ChatView(props: ChatViewProps) {
                         serverProjection?.thread.tags,
                         serverConfig?.settings.agentPresets,
                       )}
+                      onSelectThread={onOpenRelatedThreadStable}
                     />
                     <div
                       aria-hidden

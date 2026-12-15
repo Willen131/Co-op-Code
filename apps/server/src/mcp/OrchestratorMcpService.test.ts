@@ -24,6 +24,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunId,
+  THREAD_TAG_RELAY_NEEDED,
   ThreadId,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2StoredEvent,
@@ -1635,6 +1636,229 @@ describe("OrchestratorMcpService provider resolution", () => {
     runtimeRequests: [],
     turnItems: [],
   } as unknown as OrchestrationV2ThreadProjection;
+
+  it.effect("task_status recovers only missing interrupted relay reports from the task run", () =>
+    Effect.gen(function* () {
+      const runId = RunId.make("run:relay");
+      const otherId = RunId.make("run:unrelated");
+      const placeholder = "Child task ended with status interrupted.";
+      let reason = "Tool step budget hard limit reached.";
+      let toolOrdinal = 1;
+      let result: string | null = placeholder;
+      let relay = false;
+      let assistant = "";
+      let phase: "commentary" | "partial_answer" | "final_answer" | undefined;
+      let streaming = false;
+      let messageOnly = false;
+      let finalReport = "";
+      let finalOrdinal = 1;
+      let cancelledRunId: RunId | undefined;
+      const messageId = MessageId.make("message:relay");
+      const finalMessageId = MessageId.make("message:final");
+      let reads = 0;
+      const dependencies = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: (threadId, fields, filter) =>
+            Effect.sync(() => {
+              if (threadId === parentThreadId) {
+                return parentProjection([
+                  {
+                    id: taskId,
+                    threadId,
+                    childThreadId,
+                    origin: "app_owned",
+                    status: "interrupted",
+                    cancelledRunId,
+                    result,
+                    completionDelivery: { state: "acknowledged" },
+                  },
+                ]);
+              }
+              const details = filter?.turnItemTypes?.includes("command_execution");
+              if (details) {
+                reads++;
+                assert.equal(fields.join(), "turnItems");
+                assert.deepEqual(filter?.turnItemRunIds, [runId]);
+                assert.deepEqual(filter?.turnItemStatuses, ["completed"]);
+              }
+              const completed = { runId, status: "completed", ordinal: 1 };
+              const interrupt = {
+                ...completed,
+                type: "run_interrupt_request",
+                message: reason,
+                ordinal: 5,
+              };
+              return {
+                ...childProjection,
+                thread: { ...childProjection.thread, tags: relay ? [THREAD_TAG_RELAY_NEEDED] : [] },
+                runs: [
+                  {
+                    id: runId,
+                    delegatedTaskId: taskId,
+                    ordinal: 1,
+                    status: "interrupted",
+                    startedAt: DateTime.makeUnsafe(0),
+                    completedAt: DateTime.makeUnsafe(1),
+                  },
+                ],
+                messages: filter?.messageRoles?.includes("assistant")
+                  ? [
+                      { id: messageId, role: "assistant", runId, text: assistant, streaming },
+                      {
+                        id: finalMessageId,
+                        role: "assistant",
+                        runId,
+                        text: finalReport,
+                        streaming: false,
+                      },
+                    ]
+                  : [],
+                turnItems: details
+                  ? [
+                      {
+                        ...completed,
+                        type: "command_execution",
+                        ordinal: toolOrdinal,
+                        input: "secret-command",
+                        output: "secret-output",
+                      },
+                      {
+                        ...completed,
+                        type: "file_change",
+                        fileName: "src/relay.ts",
+                        diffStr: "secret-diff",
+                      },
+                      {
+                        ...completed,
+                        type: "file_change",
+                        fileName: "secret-other.ts",
+                        ordinal: 4,
+                        runId: otherId,
+                      },
+                      {
+                        runId,
+                        type: "file_change",
+                        status: "failed",
+                        ordinal: 4,
+                        fileName: "secret-failed.ts",
+                      },
+                    ]
+                  : messageOnly
+                    ? [interrupt]
+                    : [
+                        ...(filter?.turnItemTypes?.includes("run_interrupt_request")
+                          ? [interrupt]
+                          : []),
+                        {
+                          ...completed,
+                          type: "assistant_message",
+                          ordinal: 2,
+                          id: "item:relay",
+                          messageId,
+                          text: assistant,
+                          streaming,
+                          phase,
+                        },
+                        {
+                          ...completed,
+                          type: "assistant_message",
+                          ordinal: finalOrdinal,
+                          id: "item:final",
+                          messageId: finalMessageId,
+                          text: finalReport,
+                          streaming: false,
+                          phase: "final_answer",
+                        },
+                      ],
+              } as unknown as OrchestrationV2ThreadProjection;
+            }),
+          delegatedTaskResultPending: () => Effect.succeed(false),
+        }),
+        ServerSettings.layerTest(),
+        providerRegistryLayer([]),
+        adapterRegistryLayer([]),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, placeholder);
+        relay = true;
+        result = "Original report";
+        assistant = "Recovered report";
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, result);
+        assert.equal(reads, 0);
+        result = placeholder;
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, assistant);
+        toolOrdinal = 3;
+        result = assistant;
+        const supplemented = (yield* service.taskStatus(scope, taskId)).summary!;
+        assert.include(supplemented, assistant);
+        assert.include(supplemented, reason);
+        assert.include(supplemented, "relay.ts");
+        assert.notInclude(supplemented, "secret");
+        result = supplemented;
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, supplemented);
+        result = placeholder;
+        finalOrdinal = 4;
+        finalReport = "Later report";
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, finalReport);
+        finalReport = "";
+        finalOrdinal = 1;
+        reason = "Stopped by user";
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, assistant);
+        reason = "Context budget hard limit reached.";
+        phase = "final_answer";
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, assistant);
+        phase = "partial_answer";
+        result = "Original report";
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, result);
+        result = assistant;
+        cancelledRunId = runId;
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, assistant);
+        cancelledRunId = undefined;
+        relay = false;
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, assistant);
+        relay = true;
+        finalReport = "Final report";
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, finalReport);
+        finalOrdinal = 3;
+        assert.equal((yield* service.taskStatus(scope, taskId)).summary, finalReport);
+        finalReport = "";
+        assert.equal(reads, 2);
+        assert.include((yield* service.taskStatus(scope, taskId)).summary!, reason);
+        phase = "commentary";
+        result = null;
+        assert.include((yield* service.taskStatus(scope, taskId)).summary!, reason);
+        phase = undefined;
+        streaming = true;
+        messageOnly = true;
+        assert.include((yield* service.taskStatus(scope, taskId)).summary!, reason);
+        streaming = false;
+        messageOnly = false;
+        assistant = "";
+        for (const stored of [null, "", "  ", placeholder]) {
+          result = stored;
+          const status = yield* service.taskStatus(scope, taskId);
+          assert.equal(status.status, "interrupted");
+          assert.isTrue(status.relayNeeded);
+          assert.include(status.summary!, reason);
+          assert.include(status.summary!, "relay.ts");
+          assert.include(status.summary!, "command_execution");
+          assert.notInclude(status.summary!, "secret");
+          assert.isNull(status.latestTerminalSummary);
+        }
+        reason = "secret interruption details";
+        const unknown = yield* service.taskStatus(scope, taskId);
+        assert.notInclude(unknown.summary!, "secret");
+        assert.notInclude(unknown.summary!, "budget");
+      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
+    }),
+  );
 
   it.effect.each([
     "parent completion",

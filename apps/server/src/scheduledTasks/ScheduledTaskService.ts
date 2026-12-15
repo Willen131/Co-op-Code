@@ -1,11 +1,17 @@
 import {
   type AgentPreset,
   CommandId,
+  DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
   DEFAULT_SCHEDULED_TASK_IDLE_DELAY_SECONDS,
   formatMaxContextTokensThreadTag,
+  formatMaxToolCallsThreadTag,
   formatMaxTurnsFallbackThreadTag,
   formatPresetThreadTag,
   MessageId,
+  parseMaxContextTokensThreadTag,
+  parseMaxToolCallsThreadTag,
+  parseMaxTurnsFallbackThreadTag,
+  parsePresetThreadTag,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   type ProjectId,
   type ScheduledTask,
@@ -759,34 +765,88 @@ export const layer = Layer.effect(
       if (preset !== undefined) {
         if (preset.readOnly) tags.push(THREAD_TAG_READ_ONLY);
         tags.push(formatPresetThreadTag(preset.id));
-        if (preset.maxContextTokens !== null) {
+        if (preset.maxContextTokens != null) {
           tags.push(formatMaxContextTokensThreadTag(preset.maxContextTokens));
+          tags.push(formatMaxTurnsFallbackThreadTag(preset.maxTurnsFallback));
         }
-        tags.push(formatMaxTurnsFallbackThreadTag(preset.maxTurnsFallback));
+        tags.push(
+          formatMaxToolCallsThreadTag(preset.maxToolCalls ?? DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS),
+        );
       }
       if (silentOnPass) tags.push(THREAD_TAG_SILENT_ON_PASS);
       return tags;
     };
 
-    const applyTaskThreadTags = (
+    const isBudgetTag = (tag: string) =>
+      parseMaxToolCallsThreadTag([tag]) !== undefined ||
+      parseMaxContextTokensThreadTag([tag]) !== undefined ||
+      parseMaxTurnsFallbackThreadTag([tag]) !== undefined;
+
+    const removeTaskThreadTags = Effect.fn("ScheduledTaskService.removeTaskThreadTags")(function* (
+      threadId: ThreadId,
+      key: string,
+      tags: ReadonlyArray<string>,
+    ) {
+      for (const tag of tags) {
+        yield* threadManagement.dispatch({
+          type: "thread.tag.set",
+          commandId: CommandId.make(`scheduled-task:${key}:untag:${tag}`),
+          threadId,
+          tag: ThreadTag.make(tag),
+          tagged: false,
+        });
+      }
+    });
+
+    const releaseBoundPreset = Effect.fn("ScheduledTaskService.releaseBoundPreset")(function* (
+      taskId: ScheduledTaskId,
+      threadId: ThreadId,
+      presetId: string,
+      editKey: string,
+    ) {
+      const shell = yield* threadManagement.getThreadShell(threadId);
+      if (!shell || shell.deletedAt !== null) return;
+      const presetTag = formatPresetThreadTag(presetId);
+      const tags = shell.tags ?? [];
+      if (!tags.includes(presetTag)) return;
+      const [otherOwner] = yield* sql`
+        SELECT task_id FROM scheduled_tasks
+        WHERE thread_id = ${threadId} AND preset_id = ${presetId} AND task_id != ${taskId}
+        LIMIT 1
+      `;
+      if (otherOwner) return;
+      const shared = tags.some(
+        (tag) => tag !== presetTag && parsePresetThreadTag([tag]) !== undefined,
+      );
+      // Keep the ownership marker until the budget removals succeed so an edit can be retried.
+      yield* removeTaskThreadTags(threadId, `${taskId}:edit:${editKey}`, [
+        ...(shared ? [] : tags.filter(isBudgetTag)),
+        presetTag,
+      ]);
+    });
+
+    const applyTaskThreadTags = Effect.fn("ScheduledTaskService.applyTaskThreadTags")(function* (
       threadId: ThreadId,
       fireKey: string,
       tags: ReadonlyArray<string>,
-    ) =>
-      tags.length === 0
-        ? Effect.void
-        : Effect.forEach(
-            tags,
-            (tag, index) =>
-              threadManagement.dispatch({
-                type: "thread.tag.set",
-                commandId: CommandId.make(`scheduled-task:${fireKey}:tag:${index}`),
-                threadId,
-                tag: ThreadTag.make(tag),
-                tagged: true,
-              }),
-            { concurrency: 1, discard: true },
-          );
+      syncBoundBudget = false,
+    ) {
+      const current = syncBoundBudget
+        ? ((yield* threadManagement.getThreadShell(threadId))?.tags ?? [])
+        : [];
+      for (const [index, tag] of tags.entries()) {
+        if (current.includes(tag)) continue;
+        yield* threadManagement.dispatch({
+          type: "thread.tag.set",
+          commandId: CommandId.make(`scheduled-task:${fireKey}:tag:${index}`),
+          threadId,
+          tag: ThreadTag.make(tag),
+          tagged: true,
+        });
+      }
+      const stale = current.filter((tag) => !tags.includes(tag) && isBudgetTag(tag));
+      if (stale.length > 0) yield* removeTaskThreadTags(threadId, fireKey, stale);
+    });
 
     const promoteSilentThreadToActive = Effect.fn(
       "ScheduledTaskService.promoteSilentThreadToActive",
@@ -1117,26 +1177,28 @@ export const layer = Layer.effect(
           active.threadId === null
             ? yield* Effect.exit(
                 threadLaunch
-                  .launch({
-                    commandId,
-                    projectId: active.projectId,
-                    title: active.title,
-                    modelSelection: launchModelSelection,
-                    runtimeMode: active.runtimeMode,
-                    interactionMode: active.interactionMode,
-                    workspaceStrategy: active.workspaceStrategy,
-                    initialMessage: {
-                      messageId,
-                      scheduledTaskId: active.id,
-                      text: prompt,
-                      attachments: [],
+                  .launch(
+                    {
+                      commandId,
+                      projectId: active.projectId,
+                      title: active.title,
+                      modelSelection: launchModelSelection,
+                      runtimeMode: active.runtimeMode,
+                      interactionMode: active.interactionMode,
+                      workspaceStrategy: active.workspaceStrategy,
+                      initialMessage: {
+                        messageId,
+                        scheduledTaskId: active.id,
+                        text: prompt,
+                        attachments: [],
+                      },
+                      createdBy: active.createdBy,
+                      creationSource: active.creationSource,
                     },
-                    createdBy: active.createdBy,
-                    creationSource: active.creationSource,
-                  })
+                    (threadId) => applyTaskThreadTags(threadId, fireKey, presetTags),
+                  )
                   .pipe(
                     Effect.map((launched) => launched.threadId),
-                    Effect.tap((threadId) => applyTaskThreadTags(threadId, fireKey, presetTags)),
                     Effect.tap((threadId) =>
                       threadMode === "new_thread" ? Effect.void : bindThread(active, threadId),
                     ),
@@ -1145,7 +1207,12 @@ export const layer = Layer.effect(
             : yield* Effect.exit(
                 // The stored selection only seeds fresh threads. A bound run
                 // follows the thread's current provider, so it passes none.
-                applyTaskThreadTags(ThreadId.make(active.threadId), fireKey, presetTags).pipe(
+                applyTaskThreadTags(
+                  ThreadId.make(active.threadId),
+                  fireKey,
+                  presetTags,
+                  preset !== undefined,
+                ).pipe(
                   Effect.andThen(sendBound(ThreadId.make(active.threadId), active.projectId, 2)),
                   Effect.as(ThreadId.make(active.threadId)),
                 ),
@@ -1491,21 +1558,16 @@ export const layer = Layer.effect(
         );
       }
       const now = yield* localNow;
-      const uuid =
-        input.commandId === undefined
-          ? yield* random
-              .uuidV4()
-              .pipe(
-                Effect.mapError((cause) =>
-                  taskError("Could not generate schedule task id.", { cause }),
-                ),
-              )
-          : null;
-      const id =
-        input.id ??
-        ScheduledTaskId.make(
-          input.commandId ? `scheduled-task:${input.commandId}` : `scheduled-task:${uuid}`,
-        );
+      const editKey =
+        input.commandId ??
+        (yield* random
+          .uuidV4()
+          .pipe(
+            Effect.mapError((cause) =>
+              taskError("Could not generate schedule task id.", { cause }),
+            ),
+          ));
+      const id = input.id ?? ScheduledTaskId.make(`scheduled-task:${editKey}`);
       // Look up by the *resolved* id so idempotent creates (commandId replays)
       // keep their run history, and so real load failures propagate instead
       // of silently resetting an existing row.
@@ -1675,6 +1737,18 @@ export const layer = Layer.effect(
         silentOnPass,
         idleDelaySeconds,
       };
+      if (
+        threadId !== null &&
+        existingTask?.threadId === threadId &&
+        existingTask.presetId != null &&
+        existingTask.presetId !== presetId
+      ) {
+        yield* releaseBoundPreset(id, threadId, existingTask.presetId, editKey).pipe(
+          Effect.mapError((cause) =>
+            taskError("Could not remove the previous task preset.", { taskId: id, cause }),
+          ),
+        );
+      }
       yield* saveTask(
         task,
         input.requireExisting === true,

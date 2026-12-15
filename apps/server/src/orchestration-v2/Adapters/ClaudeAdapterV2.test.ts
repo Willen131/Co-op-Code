@@ -3723,7 +3723,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     readonly freshQueueOnReopen?: boolean;
     readonly forkSession?: ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerShape["forkSession"];
     readonly allocateSessionId?: Effect.Effect<string>;
-    readonly offer?: (message: SDKUserMessage) => Effect.Effect<void>;
+    readonly offer?: ClaudeAdapterV2.ClaudeAgentSdkQuerySession["offer"];
     readonly promptSuggestions?: boolean;
     readonly routeModelCatalog?: ClaudeAdapterV2.ClaudeAdapterV2Options["routeModelCatalog"];
   }) =>
@@ -6460,6 +6460,71 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           : [],
       );
       assert.equal(replies.at(-1), "Built.\n\nDone.");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    ),
+  );
+
+  it.effect("does not acknowledge a rejected budget steer as read", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeWakeHarnessWithOptions({
+        offer: (message) =>
+          message.priority === "next"
+            ? Effect.fail(
+                new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+                  method: "offer",
+                  cause: "rejected offer",
+                }),
+              )
+            : Effect.void,
+      });
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const attemptId = RunAttemptId.make("attempt-budget-steer");
+      const input = makeClaudeTestTurnInput({
+        threadId: harness.threadId,
+        providerThread: harness.providerThread,
+        now: yield* DateTime.now,
+        attemptId,
+        text: "Check files.",
+        attachments: [],
+      });
+      yield* harness.runtime.startTurn(input);
+      const result = yield* Effect.exit(
+        harness.runtime.steerTurn({
+          threadId: harness.threadId,
+          runId: input.runId,
+          providerThread: harness.providerThread,
+          providerTurnId: idAllocator.derive.providerTurn({
+            driver: ClaudeAdapterV2.CLAUDE_PROVIDER,
+            nativeTurnId: `turn:${attemptId}`,
+          }),
+          message: {
+            createdBy: "agent",
+            creationSource: "server",
+            messageId: MessageId.make("message:preset-budget-steer:tool:test"),
+            text: "[BUDGET WRAP-UP] Stop starting new work.",
+            attachments: [],
+          },
+        }),
+      );
+      assert.isTrue(Exit.isFailure(result));
+      yield* harness.until(() =>
+        harness.events.some(
+          (event) => event.type === "steer.updated" && event.status !== "pending",
+        ),
+      );
+      assert.deepEqual(
+        harness.events.flatMap((event) => (event.type === "steer.updated" ? [event.status] : [])),
+        ["pending", "cancelled"],
+      );
     }).pipe(
       Effect.scoped,
       Effect.provide(

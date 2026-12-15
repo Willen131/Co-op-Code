@@ -4,10 +4,10 @@ import {
   isQueuedProviderThreadPlaceholder,
 } from "@coop-code/contracts";
 import type {
-  OrchestrationV2DomainEvent,
   OrchestrationV2ProviderTurn,
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
+  OrchestrationV2ThreadStreamItem,
   OrchestrationV2ThreadTelemetry,
   OrchestrationV2TurnItem,
 } from "@coop-code/contracts";
@@ -42,7 +42,7 @@ export function getProjectionArrayReplacementIndex(
   return arrayReplacements.get(previous)?.get(next);
 }
 
-function recordProjectionArrayReplacement(
+export function recordProjectionArrayReplacement(
   previous: ReadonlyArray<unknown>,
   next: ReadonlyArray<unknown>,
   index: number,
@@ -320,6 +320,54 @@ function providerTurnTelemetryUsage(turn: OrchestrationV2ProviderTurn) {
   };
 }
 
+type ProjectionEvent = Extract<OrchestrationV2ThreadStreamItem, { kind: "event" }>["event"];
+type ProjectedTurn = OrchestrationV2ThreadProjection["providerTurns"][number];
+
+function settledCost(
+  base: OrchestrationV2ThreadTelemetry,
+  turns: readonly ProjectedTurn[],
+  prev: ProjectedTurn | undefined,
+  next: ProjectedTurn,
+) {
+  if (!next.usageEstimate || base.subagentInputTokens || base.subagentOutputTokens)
+    return undefined;
+  if (base.turnCount === 0 && !prev) return next.usageEstimate;
+  if (
+    base.estimatedCostUsd !== undefined &&
+    base.cacheSavingsUsd !== undefined &&
+    (!prev || prev.usageEstimate)
+  ) {
+    const estimatedCostUsd =
+      base.estimatedCostUsd +
+      (next.usageEstimate.estimatedCostUsd - (prev?.usageEstimate?.estimatedCostUsd ?? 0));
+    const cacheSavingsUsd =
+      base.cacheSavingsUsd +
+      (next.usageEstimate.cacheSavingsUsd - (prev?.usageEstimate?.cacheSavingsUsd ?? 0));
+    return Number.isFinite(estimatedCostUsd) &&
+      estimatedCostUsd >= 0 &&
+      Number.isFinite(cacheSavingsUsd)
+      ? { estimatedCostUsd, cacheSavingsUsd }
+      : undefined;
+  }
+  // Late usage can complete a previously unpriced turn. A partial window cannot prove the total.
+  if (!prev || prev.usageEstimate || turns.length < base.turnCount) return undefined;
+  let estimatedCostUsd = 0;
+  let cacheSavingsUsd = 0;
+  let count = 0;
+  for (const turn of turns) {
+    if (isActiveTelemetryStatus(turn.status)) continue;
+    if (!turn.usageEstimate) return undefined;
+    estimatedCostUsd += turn.usageEstimate.estimatedCostUsd;
+    cacheSavingsUsd += turn.usageEstimate.cacheSavingsUsd;
+    count++;
+  }
+  return count === base.turnCount &&
+    Number.isFinite(estimatedCostUsd) &&
+    Number.isFinite(cacheSavingsUsd)
+    ? { estimatedCostUsd, cacheSavingsUsd }
+    : undefined;
+}
+
 type ProjectionElement<K extends ProjectionArrayField> =
   OrchestrationV2ThreadProjection[K] extends ReadonlyArray<infer T> ? T : never;
 
@@ -518,7 +566,7 @@ function reconcileActiveVisibleTurnItems(batch: ProjectionBatch): void {
 function applyEventStep(
   projection: OrchestrationV2ThreadProjection,
   existingBatch: ProjectionBatch | null,
-  event: OrchestrationV2DomainEvent,
+  event: ProjectionEvent,
   partialTimeline: boolean,
   latestLocalTurnOrdinal: number | null | undefined,
 ): ProjectionBatch | null {
@@ -677,7 +725,7 @@ function applyEventStep(
       const prev = index === -1 ? undefined : batch.draft.providerTurns[index];
       const tokenUsage = event.payload.tokenUsage ?? prev?.tokenUsage;
       const turnTokenUsage = event.payload.turnTokenUsage ?? prev?.turnTokenUsage;
-      const next: OrchestrationV2ProviderTurn = {
+      const next: ProjectedTurn = {
         ...event.payload,
         ...(tokenUsage === undefined ? {} : { tokenUsage }),
         ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
@@ -685,6 +733,14 @@ function applyEventStep(
       upsertEntityInDraft(batch, OWNED_PROVIDER_TURNS, "providerTurns", next, index);
       const prevFinished = prev !== undefined && !isActiveTelemetryStatus(prev.status);
       const nextFinished = !isActiveTelemetryStatus(next.status);
+      if (prevFinished || nextFinished) {
+        const base = batch.draft.telemetry ?? EMPTY_THREAD_TELEMETRY;
+        const cost = nextFinished
+          ? settledCost(base, batch.draft.providerTurns, prevFinished ? prev : undefined, next)
+          : undefined;
+        const { estimatedCostUsd: _cost, cacheSavingsUsd: _savings, ...unpriced } = base;
+        batch.draft.telemetry = cost ? { ...unpriced, ...cost } : unpriced;
+      }
       if (nextFinished) {
         const base = batch.draft.telemetry ?? EMPTY_THREAD_TELEMETRY;
         const nextUsage = providerTurnTelemetryUsage(next);
@@ -900,7 +956,7 @@ function finalizeProjectionBatch(
 
 export function applyOrchestrationV2ProjectionEvent(
   projection: OrchestrationV2ThreadProjection | null,
-  event: OrchestrationV2DomainEvent,
+  event: ProjectionEvent,
   options?: ApplyOrchestrationV2ProjectionEventOptions,
 ): OrchestrationV2ThreadProjection | null {
   if (projection === null) return null;
@@ -916,7 +972,7 @@ export function applyOrchestrationV2ProjectionEvent(
 
 export function applyOrchestrationV2ProjectionEvents(
   projection: OrchestrationV2ThreadProjection | null,
-  events: ReadonlyArray<OrchestrationV2DomainEvent>,
+  events: ReadonlyArray<ProjectionEvent>,
   options?: ApplyOrchestrationV2ProjectionEventsOptions,
 ): OrchestrationV2ThreadProjection | null {
   if (projection === null || events.length === 0) return projection;

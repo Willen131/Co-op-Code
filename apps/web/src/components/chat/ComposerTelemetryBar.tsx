@@ -1,8 +1,10 @@
 import type {
+  EnvironmentId,
   OrchestrationV2Subagent,
   ProviderInstanceId,
   ServerProvider,
   ServerProviderSkill,
+  ThreadId,
   UsageLimitSourceSnapshots,
 } from "@coop-code/contracts";
 import { useGT, useMessages } from "gt-react";
@@ -30,6 +32,7 @@ export interface ComposerTelemetryBarProps extends Omit<
   "contextWindow" | "turnItems"
 > {
   readonly turnItems?: ReadonlyArray<TelemetryDialogTurnItem> | undefined;
+  readonly historyIncomplete?: boolean | undefined;
   readonly contextWindow?: TelemetryDialogContextWindow | null | undefined;
   readonly subagents?: ReadonlyArray<OrchestrationV2Subagent> | undefined;
   readonly activeProviderInstanceId?: ProviderInstanceId | null | undefined;
@@ -39,6 +42,9 @@ export interface ComposerTelemetryBarProps extends Omit<
   readonly skills?: ReadonlyArray<ServerProviderSkill> | undefined;
   readonly modelMaxContextTokens?: number | null | undefined;
   readonly presetMaxContextTokens?: number | null | undefined;
+  readonly onSelectThread?:
+    | ((threadId: ThreadId, environmentId?: EnvironmentId) => void)
+    | undefined;
 }
 
 export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
@@ -333,10 +339,13 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
       )}
       {dialogOpenedAt !== null ? (
         <ComposerTelemetryDialog
+          historyIncomplete={props.historyIncomplete}
           open
           onOpenChange={(nextOpen) => {
             if (!nextOpen) setDialogOpenedAt(null);
           }}
+          telemetry={props.telemetry}
+          providerTurns={props.providerTurns}
           model={model}
           isSubagentThread={props.isSubagentThread}
           contextWindow={props.contextWindow}
@@ -350,6 +359,7 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
           usageLimitSources={props.usageLimitSources}
           activeModelLabel={props.activeModelLabel}
           skills={props.skills}
+          onSelectThread={props.onSelectThread}
           now={dialogOpenedAt}
         />
       ) : null}

@@ -153,6 +153,7 @@ import {
   buildBoundedThreadStreamSnapshot,
   decideThreadResume,
   isThreadReplayRawPayloadSafe,
+  makeThreadEventPricer,
   threadReplayEncodedBytes,
   THREAD_RESUME_MAX_REPLAY_EVENTS,
 } from "./orchestration-v2/ThreadStream.ts";
@@ -814,6 +815,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
       ),
     );
 
+    const priceEvent = yield* makeThreadEventPricer();
+
     const loadReplayThrough = (afterSequence: number, throughSequence: number) =>
       applicationEvents
         .readAgentEvents({
@@ -830,6 +833,7 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
             sequence: stored.sequence,
             event: projectDomainEventForWire(stored.event),
           })),
+          Stream.mapEffect(priceEvent),
           Stream.runCollect,
           Effect.map((items) => Array.from(items)),
           Effect.mapError(
@@ -893,8 +897,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
                 > => {
                   if ("sequence" in item && item.sequence <= snapshotSequence)
                     return Effect.succeed(null);
-                  if (item.kind !== "event" || !isForkHistoryReplacement(item.event))
-                    return Effect.succeed(item);
+                  if (item.kind !== "event") return Effect.succeed(item);
+                  if (!isForkHistoryReplacement(item.event)) return priceEvent(item);
                   return loadSnapshot().pipe(
                     Effect.tap((snapshot) =>
                       Effect.sync(() => {
@@ -2240,6 +2244,7 @@ export const layerWsRpc = (
             Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
               Effect.andThen(threadViewers.view(input.threadId)),
               Effect.andThen(subscribeOrchestrationV2Thread(input)),
+              Effect.provideService(UsageService.UsageService, usage),
             ),
           ),
         [ORCHESTRATION_V2_WS_METHODS.subscribeCommandOutput]: (input) =>

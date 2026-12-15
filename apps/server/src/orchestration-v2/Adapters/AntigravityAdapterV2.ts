@@ -37,7 +37,7 @@ import {
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
 import { watchAntigravityConnectionRetries } from "../../provider/acp/AntigravityConnectionRetries.ts";
-import { watchAntigravityPromptOutcome } from "../../provider/acp/AntigravityTurnOutcome.ts";
+import { makeAntigravityCompactionCheck } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
   antigravityApprovalOptions,
   antigravityCommandOutlivesPrompt,
@@ -297,10 +297,9 @@ export function makeAntigravityAcpAdapterFlavor(
     ...(profileDirectory === undefined
       ? {}
       : {
+          ...makeAntigravityCompactionCheck(profileDirectory),
           watchConnectionRetries: (pid, report) =>
             watchAntigravityConnectionRetries(profileDirectory, pid, options.fileSystem, report),
-          watchPromptOutcome: (sessionId: string) =>
-            watchAntigravityPromptOutcome(profileDirectory, sessionId),
           subagentsOutlivingPrompt: ({ sessionId, nativeTaskIds }) =>
             readAntigravityChildrenAtWork({
               profileDirectory,

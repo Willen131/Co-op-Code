@@ -228,6 +228,13 @@ export class ThreadLaunchService extends Context.Service<
   {
     readonly launch: (
       input: ThreadLaunchInput,
+      beforePreparation?: (
+        threadId: ThreadId,
+      ) => Effect.Effect<
+        void,
+        | Orchestrator.OrchestratorV2Error
+        | ThreadManagement.ThreadManagementProviderInstanceDisabledError
+      >,
     ) => Effect.Effect<
       ThreadLaunchResult,
       ThreadLaunchError | ThreadManagement.ThreadManagementProviderInstanceDisabledError
@@ -1287,7 +1294,7 @@ const make = Effect.gen(function* () {
   });
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
-    function* (request) {
+    function* (request, beforePreparation) {
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -1515,6 +1522,14 @@ const make = Effect.gen(function* () {
               !current.runs.some((run) => run.id === runId && run.status === "preparing")
             ) {
               return yield* releasePreparation(input.commandId);
+            }
+            if (beforePreparation !== undefined && runId !== null) {
+              yield* Effect.suspend(() => beforePreparation(threadId)).pipe(
+                Effect.mapError(mapError(input, "update-thread", threadId)),
+                Effect.onError((cause) =>
+                  failPreparedRun(input, threadId, runId, Cause.squash(cause)),
+                ),
+              );
             }
             const boundWorktreePath = current?.thread.worktreePath ?? null;
             // A retry prepares the worktree the accepted launch asked for, not the

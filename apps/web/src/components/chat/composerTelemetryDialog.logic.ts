@@ -2,15 +2,19 @@ import type { PostCompactionPendingContext } from "@coop-code/client-runtime/sta
 import type { ThreadStructure } from "@coop-code/client-runtime/state/shell";
 import type {
   AutoCompactThresholdSource,
+  CompactionTrigger,
   OrchestrationV2Subagent,
+  OrchestrationV2ThreadTelemetry,
   ProviderInstanceId,
   ServerProvider,
   ServerProviderSkill,
   ServerProviderUsageWindow,
+  ThreadTokenUsageSnapshot,
   UsageLimitSourceSnapshots,
 } from "@coop-code/contracts";
 import { collectProviderUsageLimits, remainingPercent } from "@coop-code/shared/usageLimits";
 import { formatResetsIn } from "@coop-code/shared/usageLimitsCopy";
+import * as DateTime from "effect/DateTime";
 
 import {
   CONTEXT_USAGE_COLOR_CRITICAL,
@@ -19,7 +23,7 @@ import {
   computeContextUsagePill,
   type ContextUsageTone,
 } from "./ContextUsageMiniPill";
-import type { ComposerTelemetryModel } from "./composerTelemetry.logic";
+import type { ComposerTelemetryInput, ComposerTelemetryModel } from "./composerTelemetry.logic";
 import {
   formatAutoCompactThresholdSourceLabel,
   resolveThreadContextBudget,
@@ -39,6 +43,7 @@ const EDIT_WRITE_TOOL_RE =
 const SUBAGENT_MCP_TOOL_RE = /(?:subagent|delegate|swarm|workflow|mcp)/i;
 
 export interface TelemetryDialogContextWindow {
+  readonly cost?: ThreadTokenUsageSnapshot["cost"] | null;
   readonly usedTokens?: number | null | undefined;
   readonly maxTokens?: number | null | undefined;
   readonly autoCompactThreshold?: number | null | undefined;
@@ -47,6 +52,9 @@ export interface TelemetryDialogContextWindow {
 }
 
 export interface ComposerTelemetryDialogLogicInput {
+  readonly providerTurns?: ComposerTelemetryInput["providerTurns"];
+  readonly historyIncomplete?: boolean | undefined;
+  readonly telemetry?: OrchestrationV2ThreadTelemetry | undefined;
   readonly model: ComposerTelemetryModel;
   readonly isSubagentThread?: boolean | undefined;
   readonly contextWindow?: TelemetryDialogContextWindow | null | undefined;
@@ -82,10 +90,29 @@ export interface UsageLimitWindowCard {
   readonly resetsLabel: string | null;
 }
 
-export interface ToolDistributionBucket {
-  readonly id: "file_read_search" | "terminal_commands" | "code_edits_writes" | "subagents_mcp";
+export interface TelemetryToolStats {
   readonly count: number;
+  readonly failedCount: number;
+  readonly percent: number;
   readonly estimatedTokens: number;
+}
+
+export interface TelemetryToolObject extends TelemetryToolStats {
+  readonly label: string;
+  readonly durationMs: number | null;
+  readonly exitCode: number | null;
+  readonly fileCount: number;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly status: string | null;
+}
+
+export interface ToolDistributionBucket extends TelemetryToolStats {
+  readonly id: "file_read_search" | "terminal_commands" | "code_edits_writes" | "subagents_mcp";
+  readonly tools: readonly (TelemetryToolStats & { readonly name: string })[];
+  readonly topObjects: readonly TelemetryToolObject[];
+  readonly omittedCount: number;
+  readonly fileCount: number;
   readonly additions: number;
   readonly deletions: number;
 }
@@ -95,6 +122,67 @@ export interface LatestCompactionSummary {
   readonly afterTokenCount: number | null;
   readonly savedTokens: number | null;
   readonly savedPercentLabel: string | null;
+}
+
+export interface TelemetryCompactionRow extends LatestCompactionSummary {
+  readonly id: string;
+  readonly completedAtMs: number | null;
+  readonly turnOrdinal: number | null;
+  readonly trigger: CompactionTrigger | null;
+  readonly summary: string | null;
+}
+
+export interface TelemetryTurnTrend {
+  readonly turnId: string;
+  readonly turnOrdinal: number;
+  readonly usedTokens: number | null;
+  readonly maxTokens: number | null;
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly cacheHitPercent: number | null;
+  readonly durationMs: number | null;
+  readonly compacted: boolean;
+  readonly warning: boolean;
+}
+
+export type TelemetryAnomalyKind = "error" | "retry" | "tool_failure" | "interrupted" | "failed";
+
+interface TelemetryAnomaly {
+  readonly title: string;
+  readonly kind: TelemetryAnomalyKind;
+  readonly turnOrdinal: number | null;
+  readonly atMs: number | null;
+  readonly message: string;
+}
+
+export interface ComposerTelemetryDialogViewModel extends ReturnType<typeof deriveDialogBase> {
+  readonly toolDistribution: readonly ToolDistributionBucket[];
+  readonly skillsAndCompaction: {
+    readonly enabledSkillNames: readonly string[];
+    readonly triggeredSkillNames: readonly string[];
+    readonly latestCompaction: LatestCompactionSummary | null;
+  };
+  readonly compactionHistory: readonly TelemetryCompactionRow[];
+  readonly skillRows: readonly { readonly skill: ServerProviderSkill; readonly count: number }[];
+  readonly subagentRows: readonly {
+    readonly subagent: OrchestrationV2Subagent;
+    readonly durationMs: number | null;
+  }[];
+  readonly turnTrends: readonly TelemetryTurnTrend[];
+  readonly timing: {
+    readonly outputMs: number | null;
+    readonly toolMs: number | null;
+    readonly otherMs: number | null;
+  };
+  readonly anomalies: {
+    readonly counts: Readonly<Record<TelemetryAnomalyKind, number>>;
+    readonly items: readonly TelemetryAnomaly[];
+  };
+  readonly cost: {
+    readonly reported: ThreadTokenUsageSnapshot["cost"] | null;
+    readonly estimatedCostUsd: number | null;
+    readonly cacheSavingsUsd: number | null;
+  };
 }
 
 function toPercent(part: number, total: number): number {
@@ -237,168 +325,639 @@ function classifyDynamicTool(
   return "subagents_mcp";
 }
 
-function buildToolDistribution(
-  turnItems: readonly TelemetryDialogTurnItem[],
-  subagents: readonly OrchestrationV2Subagent[],
-): readonly ToolDistributionBucket[] {
-  const counts = {
-    file_read_search: { count: 0, chars: 0, additions: 0, deletions: 0 },
-    terminal_commands: { count: 0, chars: 0, additions: 0, deletions: 0 },
-    code_edits_writes: { count: 0, chars: 0, additions: 0, deletions: 0 },
-    subagents_mcp: { count: 0, chars: 0, additions: 0, deletions: 0 },
-  };
-  const seenSubagentIds = new Set<string>();
+type DialogTurn = NonNullable<ComposerTelemetryInput["providerTurns"]>[number];
+type ToolItem = Extract<
+  TelemetryDialogTurnItem,
+  {
+    type:
+      | "command_execution"
+      | "file_change"
+      | "file_search"
+      | "web_search"
+      | "dynamic_tool"
+      | "subagent";
+  }
+>;
+type ChildItem = Extract<ToolItem, { type: "subagent" }>;
+type BucketId = ToolDistributionBucket["id"];
+type Interval = readonly [number, number];
 
-  for (const item of turnItems) {
+function epoch(value: DialogTurn["startedAt"]) {
+  if (value == null) return null;
+  const ms = typeof value === "string" ? Date.parse(value) : DateTime.toEpochMillis(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function interval(
+  row: Pick<DialogTurn, "startedAt" | "completedAt"> & { status: string },
+  now: number,
+): Interval | null {
+  const start = epoch(row.startedAt);
+  const end =
+    epoch(row.completedAt) ??
+    (row.status === "running" || row.status === "waiting" || row.status === "pending" ? now : null);
+  return start !== null && end !== null && end >= start ? [start, end] : null;
+}
+
+function duration(span: Interval | null) {
+  return span === null ? null : span[1] - span[0];
+}
+
+function unionMs(spans: Interval[]) {
+  let end = -Infinity;
+  let total = 0;
+  for (const [start, stop] of spans.sort((a, b) => a[0] - b[0])) {
+    total += Math.max(0, stop - Math.max(start, end));
+    end = Math.max(stop, end);
+  }
+  return total;
+}
+
+function timing(
+  output: number,
+  incomplete: boolean,
+  turns: Interval[],
+  tools: Interval[],
+  other: Interval[],
+) {
+  const limit = turns.length ? unionMs(turns) : Infinity;
+  const outputMs = output > 0 ? Math.min(limit, output) : null;
+  const available = limit - (outputMs ?? 0);
+  const waitMs = (spans: Interval[]) => {
+    const total = unionMs(spans);
+    if (!incomplete || !turns.length || !total) return total;
+    // Intersect waits with the loaded turns, excluding gaps between pages.
+    return Math.max(0, total + limit - unionMs([...turns, ...spans]));
+  };
+  const toolTime = waitMs(tools);
+  const toolMs = tools.length ? Math.min(available, toolTime) : null;
+  const otherMs = other.length
+    ? Math.max(0, Math.min(available, waitMs([...tools, ...other])) - toolTime)
+    : null;
+  return { outputMs, toolMs, otherMs };
+}
+
+function field(value: unknown, ...keys: string[]) {
+  if (typeof value === "string") return value.trim();
+  if (value && typeof value === "object") {
+    for (const key of keys) {
+      const part: unknown = Reflect.get(value, key);
+      if (typeof part === "string" && part.trim()) return part.trim();
+    }
+  }
+  return "";
+}
+
+function normalizePath(path: string) {
+  return path
+    .replaceAll("\\", "/")
+    .replace(/^\/([a-z]:\/)/i, "$1")
+    .toLowerCase();
+}
+
+function buildSkillRows(
+  items: readonly TelemetryDialogTurnItem[],
+  skills: readonly ServerProviderSkill[],
+) {
+  const rows = skills.filter((skill) => skill.enabled).map((skill) => ({ skill, count: 0 }));
+  if (!rows.length) return rows;
+  const names = new Map(rows.map((row) => [row.skill.name.toLowerCase(), row]));
+  const paths = new Map(rows.map((row) => [normalizePath(row.skill.path), row]));
+  for (const item of items) {
+    if (
+      item.type !== "user_message" &&
+      item.type !== "command_execution" &&
+      item.type !== "dynamic_tool"
+    )
+      continue;
+    const hits = new Set<(typeof rows)[number]>();
+    const matchName = (text: string) => {
+      const row = names.get(text.toLowerCase());
+      if (row) hits.add(row);
+    };
+    const matchPath = (text: string) => {
+      const row = paths.get(normalizePath(text));
+      if (row && text) hits.add(row);
+    };
+    const matchCommand = (text: string) => {
+      if (
+        !/skill\.md/i.test(text) ||
+        !/(?:^|[\s;|&("'=])(?:cat|bat|head|tail|less|more|sed|awk|type|gc|get-content|read_file|readfile(?:sync)?|read_text|open)\b/i.test(
+          text,
+        )
+      )
+        return;
+      for (const match of text.matchAll(/"([^"]+)"|'([^']+)'|[^\s"'|;&()]+/g)) {
+        matchPath(match[1] ?? match[2] ?? match[0]);
+      }
+    };
+    if (item.type === "user_message") {
+      for (const token of item.text.matchAll(
+        /(?:^|[\s([,，。])[$/]([\w.:-]+)(?=$|[\s)\],!?,，。！？]|[.](?:\s|$))/g,
+      )) {
+        matchName(token[1]!.replace(/\.$/, ""));
+      }
+    } else if (item.type === "command_execution") {
+      matchCommand(item.input);
+    } else if (item.type === "dynamic_tool") {
+      const name = item.toolName ?? "";
+      const skillTool = /(?:^|[._-])skill(?:$|[._-])/i.test(name);
+      if (skillTool) {
+        const arg = field(item.input, "skill", "skillName", "skill_name", "name");
+        matchName(arg);
+        matchPath(arg);
+      }
+      if (skillTool || /read|view|open/i.test(name))
+        matchPath(
+          field(item.input, "path", "file_path", "filePath", "skillPath", "skill_path", "file"),
+        );
+      if (TERMINAL_TOOL_RE.test(name)) matchCommand(field(item.input, "command", "cmd", "input"));
+    }
+    for (const row of hits) row.count++;
+  }
+  return rows;
+}
+
+function compactSummary(
+  item: Extract<TelemetryDialogTurnItem, { type: "compaction" }>,
+): LatestCompactionSummary {
+  const before = item.beforeTokenCount ?? null;
+  const after = item.afterTokenCount ?? null;
+  const savedTokens = before !== null && after !== null ? Math.max(0, before - after) : null;
+  return {
+    beforeTokenCount: before,
+    afterTokenCount: after,
+    savedTokens,
+    savedPercentLabel:
+      before && savedTokens !== null
+        ? String(Math.round((savedTokens / before) * 100)) + "%"
+        : null,
+  };
+}
+
+function buildTrends(turns: readonly DialogTurn[], compacted: Set<string>, now: number) {
+  const trends: TelemetryTurnTrend[] = [];
+  for (const turn of turns) {
+    const usage = turn.turnTokenUsage;
+    const snapshot = turn.tokenUsage;
+    const inputUsage = usage?.inputTokens !== undefined ? usage : snapshot;
+    const inputTokens = inputUsage?.inputTokens ?? null;
+    const outputTokens = usage?.outputTokens ?? snapshot?.outputTokens ?? null;
+    const usedTokens = snapshot?.usedTokens ?? inputTokens;
+    if (usedTokens === null && outputTokens === null) continue;
+    const cached = inputUsage?.cachedInputTokens;
+    const cacheHitPercent =
+      inputTokens && cached !== undefined ? toPercent(cached, inputTokens) : null;
+    const previous = trends.at(-1)?.cacheHitPercent;
+    trends.push({
+      turnId: turn.id,
+      turnOrdinal: turn.ordinal,
+      usedTokens,
+      maxTokens: snapshot?.maxTokens ?? null,
+      inputTokens,
+      outputTokens,
+      cacheHitPercent,
+      durationMs: duration(interval(turn, now)),
+      compacted: compacted.has(turn.id),
+      warning:
+        inputTokens !== null &&
+        inputTokens >= 10000 &&
+        cacheHitPercent !== null &&
+        (cacheHitPercent < 40 || (previous != null && previous - cacheHitPercent >= 25 - 1e-10)),
+    });
+  }
+  return trends;
+}
+
+function stats() {
+  return { count: 0, failedCount: 0, chars: 0 };
+}
+
+function bucket(id: BucketId) {
+  return {
+    id,
+    ...stats(),
+    tools: new Map<string, ReturnType<typeof stats>>(),
+    objects: new Map<string, ReturnType<typeof objectStats>>(),
+    files: new Set<string>(),
+    additions: 0,
+    deletions: 0,
+    omittedCount: 0,
+  };
+}
+
+function objectStats(label: string) {
+  return {
+    label,
+    ...stats(),
+    durationMs: null as number | null,
+    exitCode: null as number | null,
+    status: null as string | null,
+    additions: 0,
+    deletions: 0,
+    fileCount: 0,
+    outputChars: 0,
+  };
+}
+
+function finishStats(
+  { count, failedCount, chars }: ReturnType<typeof stats>,
+  total: number,
+): TelemetryToolStats {
+  return {
+    count,
+    failedCount,
+    percent: toPercent(count, total),
+    estimatedTokens: chars ? Math.max(1, Math.round(chars / 4)) : 0,
+  };
+}
+
+function finishBucket(entry: ReturnType<typeof bucket>, total: number): ToolDistributionBucket {
+  const tools = Array.from(entry.tools, ([name, tool]) => ({
+    name,
+    ...finishStats(tool, entry.count),
+  })).sort((a, b) => b.count - a.count);
+  const ranked = [...entry.objects.values()].sort((a, b) => {
+    if (entry.id === "terminal_commands") {
+      return (
+        b.failedCount - a.failedCount ||
+        (b.durationMs ?? 0) - (a.durationMs ?? 0) ||
+        b.outputChars - a.outputChars
+      );
+    }
+    return (
+      b.count - a.count ||
+      b.additions + b.deletions - a.additions - a.deletions ||
+      b.chars - a.chars
+    );
+  });
+  if (entry.id === "terminal_commands" && ranked.length > 5) {
+    const slowest = ranked.reduce((a, b) => ((a.durationMs ?? 0) >= (b.durationMs ?? 0) ? a : b));
+    const largest = ranked.reduce((a, b) => (a.outputChars >= b.outputChars ? a : b));
+    const highlights = new Set([ranked[0]!, slowest, largest]);
+    for (const command of ranked) {
+      if (highlights.size === 5) break;
+      highlights.add(command);
+    }
+    ranked.splice(0, ranked.length, ...highlights);
+  }
+  const topObjects = ranked.slice(0, 5).map((obj) => ({
+    ...finishStats(obj, entry.count),
+    label: obj.label,
+    durationMs: obj.durationMs,
+    exitCode: obj.exitCode,
+    status: obj.status,
+    additions: obj.additions,
+    deletions: obj.deletions,
+    fileCount: obj.fileCount,
+  }));
+  return {
+    id: entry.id,
+    ...finishStats(entry, total),
+    tools,
+    topObjects,
+    omittedCount: entry.omittedCount,
+    fileCount: entry.files.size,
+    additions: entry.additions,
+    deletions: entry.deletions,
+  };
+}
+
+function describeTool(item: Exclude<ToolItem, ChildItem>) {
+  let id: BucketId;
+  let name: string = item.type;
+  let labels: readonly string[];
+  let payload: unknown;
+  let output: unknown;
+  let exitCode: number | null = null;
+  switch (item.type) {
+    case "command_execution":
+      id = "terminal_commands";
+      labels = [item.input];
+      payload = item.input;
+      output = item.output;
+      exitCode = item.exitCode ?? null;
+      break;
+    case "file_change":
+      id = "code_edits_writes";
+      labels = item.changes?.length
+        ? [...new Set(item.changes.map((change) => change.path))]
+        : [item.fileName];
+      payload = item.diffStr ?? item.newStr;
+      break;
+    case "file_search":
+      id = "file_read_search";
+      labels = [item.pattern ?? ""];
+      payload = item.pattern;
+      output = item.results;
+      break;
+    case "web_search":
+      id = "file_read_search";
+      labels = item.patterns ?? [];
+      payload = item.patterns;
+      output = item.results;
+      break;
+    case "dynamic_tool": {
+      id = classifyDynamicTool(item);
+      name = item.toolName ?? item.title ?? item.type;
+      payload = item.input;
+      output = item.output;
+      if (id === "subagents_mcp") {
+        name =
+          item.toolSource?.name ??
+          /^mcp__(.+?)__/i.exec(name)?.[1] ??
+          /^mcp_([^_]+)_/i.exec(name)?.[1] ??
+          name;
+        labels = [name];
+      } else if (id === "terminal_commands") {
+        labels = [field(payload, "command", "cmd", "input")];
+        const code: unknown =
+          output && typeof output === "object"
+            ? (Reflect.get(output, "exitCode") ?? Reflect.get(output, "exit_code"))
+            : null;
+        if (typeof code === "number" && Number.isInteger(code)) exitCode = code;
+      } else {
+        labels = [
+          item.viewedImagePath ??
+            field(
+              payload,
+              "file_path",
+              "filePath",
+              "file",
+              "pattern",
+              "query",
+              "path",
+              "filename",
+              "url",
+            ),
+        ];
+      }
+      break;
+    }
+  }
+  const failed =
+    item.status === "failed" ||
+    (exitCode !== null && exitCode !== 0) ||
+    (item.type === "command_execution" && item.outputIndicatesFailure === true);
+  return {
+    id,
+    name,
+    labels,
+    payload,
+    output,
+    exitCode,
+    failed,
+    omitted: "outputOmitted" in item && item.outputOmitted === true,
+    additions: item.type === "file_change" ? (item.additions ?? 0) : 0,
+    deletions: item.type === "file_change" ? (item.deletions ?? 0) : 0,
+  };
+}
+
+function addTool(
+  entry: ReturnType<typeof bucket>,
+  call: ReturnType<typeof describeTool>,
+  span: Interval | null,
+  status: string,
+  key?: string,
+) {
+  const outputChars = estimateValueChars(call.output);
+  const chars = estimateValueChars(call.payload) + outputChars;
+  const record = (row: ReturnType<typeof stats>) => {
+    row.count++;
+    if (call.failed) row.failedCount++;
+    row.chars += chars;
+  };
+  record(entry);
+  const tool = entry.tools.get(call.name) ?? stats();
+  record(tool);
+  entry.tools.set(call.name, tool);
+  if (call.omitted) entry.omittedCount++;
+  entry.additions += call.additions;
+  entry.deletions += call.deletions;
+  for (const label of new Set(call.labels)) {
+    if (!label) continue;
+    const objectKey = key ?? label;
+    const obj = entry.objects.get(objectKey) ?? objectStats(label);
+    record(obj);
+    obj.outputChars += outputChars;
+    if (span) obj.durationMs = (obj.durationMs ?? 0) + span[1] - span[0];
+    obj.exitCode = call.exitCode;
+    obj.status = call.failed ? "failed" : status;
+    if (entry.id === "file_read_search" && /read|view|cat|open/i.test(call.name)) obj.fileCount = 1;
+    if (entry.id === "code_edits_writes") {
+      entry.files.add(label);
+      obj.fileCount = 1;
+      if (call.labels.length === 1) {
+        obj.additions += call.additions;
+        obj.deletions += call.deletions;
+      }
+    }
+    entry.objects.set(objectKey, obj);
+  }
+}
+
+function buildActivity(input: ComposerTelemetryDialogLogicInput) {
+  const items = Array.from(
+    new Map((input.turnItems ?? []).map((item) => [item.id, item])).values(),
+  ).sort((a, b) => a.ordinal - b.ordinal);
+  const turns = Array.from(
+    new Map((input.providerTurns ?? []).map((turn) => [turn.id, turn])).values(),
+  ).sort((a, b) => a.ordinal - b.ordinal);
+  const ordinals = new Map(turns.map((turn) => [turn.id, turn.ordinal]));
+  const incomplete =
+    input.historyIncomplete ||
+    Math.max(input.telemetry?.turnCount ?? 0, input.model.turnCount) > turns.length;
+  const inScope = (item: TelemetryDialogTurnItem | undefined) =>
+    !incomplete || !item?.providerTurnId || ordinals.has(item.providerTurnId);
+  const turnOrdinal = (item: TelemetryDialogTurnItem | undefined) =>
+    item?.providerTurnId ? (ordinals.get(item.providerTurnId) ?? null) : null;
+  let output = incomplete
+    ? 0
+    : Math.max(input.telemetry?.totalOutputDurationMs ?? 0, input.model.totalOutputDurationMs);
+  const compacted = new Set<string>();
+  const compactions: Extract<TelemetryDialogTurnItem, { type: "compaction" }>[] = [];
+  const turnSpans: Interval[] = [];
+  const toolSpans: Interval[] = [];
+  const otherSpans: Interval[] = [];
+  const buckets = {
+    file_read_search: bucket("file_read_search"),
+    terminal_commands: bucket("terminal_commands"),
+    code_edits_writes: bucket("code_edits_writes"),
+    subagents_mcp: bucket("subagents_mcp"),
+  };
+  const counts = { error: 0, retry: 0, tool_failure: 0, interrupted: 0, failed: 0 };
+  const anomalies: TelemetryAnomaly[] = [];
+  function anomaly(
+    kind: TelemetryAnomalyKind,
+    title: string,
+    message: string,
+    turnOrdinal: number | null,
+    atMs: number | null,
+  ) {
+    counts[kind]++;
+    anomalies.push({
+      kind,
+      title: title.slice(0, 120),
+      message: message.slice(0, 300),
+      turnOrdinal,
+      atMs,
+    });
+  }
+  const childItems = new Map<ChildItem["subagentId"], ChildItem>();
+  const children = new Map((input.subagents ?? []).map((child) => [child.id, child]));
+  const subagentRows = [];
+  for (const turn of turns) {
+    const span = interval(turn, input.now);
+    if (span) turnSpans.push(span);
+    if (incomplete) {
+      const ms = turn.turnTokenUsage?.outputDurationMs ?? turn.tokenUsage?.outputDurationMs ?? 0;
+      if (Number.isFinite(ms) && ms > 0) output += ms;
+    }
+    const kind = terminalFailure(turn.status);
+    if (kind) anomaly(kind, "", "", turn.ordinal, epoch(turn.completedAt) ?? epoch(turn.startedAt));
+  }
+  for (const item of items) {
+    const ordinal = turnOrdinal(item);
+    const atMs =
+      epoch(item.completedAt) ??
+      ("updatedAt" in item ? epoch(item.updatedAt) : null) ??
+      epoch(item.startedAt);
     switch (item.type) {
-      case "file_search":
-        counts.file_read_search.count += 1;
-        counts.file_read_search.chars +=
-          estimateValueChars(item.pattern) + estimateValueChars(item.results);
+      case "compaction":
+        if (item.status === "completed") {
+          if (item.providerTurnId) compacted.add(item.providerTurnId);
+          compactions.push(item);
+        }
         break;
-      case "web_search":
-        counts.file_read_search.count += 1;
-        counts.file_read_search.chars +=
-          estimateValueChars(item.patterns) + estimateValueChars(item.results);
+      case "error":
+        anomaly(
+          item.retry ? "retry" : "error",
+          item.title ?? item.failure.code ?? item.failure.class,
+          item.failure.message,
+          ordinal,
+          atMs,
+        );
+        break;
+      case "approval_request": {
+        const span = interval(item, input.now);
+        if (span && inScope(item)) otherSpans.push(span);
+        break;
+      }
+      case "subagent":
+        childItems.set(item.subagentId, item);
         break;
       case "command_execution":
-        counts.terminal_commands.count += 1;
-        counts.terminal_commands.chars +=
-          estimateValueChars(item.input) + estimateValueChars(item.output);
-        break;
       case "file_change":
-        counts.code_edits_writes.count += 1;
-        counts.code_edits_writes.additions += item.additions ?? 0;
-        counts.code_edits_writes.deletions += item.deletions ?? 0;
-        counts.code_edits_writes.chars +=
-          estimateValueChars(item.diffStr) + estimateValueChars(item.newStr);
-        break;
-      case "subagent":
-        counts.subagents_mcp.count += 1;
-        seenSubagentIds.add(item.subagentId);
-        counts.subagents_mcp.chars +=
-          estimateValueChars(item.prompt) + estimateValueChars(item.result);
-        break;
+      case "file_search":
+      case "web_search":
       case "dynamic_tool": {
-        const bucket = classifyDynamicTool(item);
-        counts[bucket].count += 1;
-        counts[bucket].chars += estimateValueChars(item.input) + estimateValueChars(item.output);
+        const call = describeTool(item);
+        const span = interval(item, input.now);
+        if (span && inScope(item)) toolSpans.push(span);
+        addTool(buckets[call.id], call, span, item.status);
+        const kind = call.failed ? "tool_failure" : terminalFailure(item.status);
+        if (kind) {
+          const label = call.labels[0] || call.name;
+          const detail = field(call.output, "message", "error", "stderr");
+          anomaly(
+            kind,
+            item.title ?? label,
+            detail || (call.exitCode !== null ? "exit " + call.exitCode : ""),
+            ordinal,
+            atMs,
+          );
+        }
         break;
       }
-      default:
-        break;
     }
   }
-
-  for (const subagent of subagents) {
-    if (seenSubagentIds.has(subagent.id)) continue;
-    counts.subagents_mcp.count += 1;
-    counts.subagents_mcp.chars +=
-      estimateValueChars(subagent.prompt) + estimateValueChars(subagent.result);
-  }
-
-  const order: readonly ToolDistributionBucket["id"][] = [
-    "file_read_search",
-    "terminal_commands",
-    "code_edits_writes",
-    "subagents_mcp",
-  ];
-  return order.map((id) => {
-    const entry = counts[id];
-    return {
+  for (const id of new Set([...children.keys(), ...childItems.keys()])) {
+    const item = childItems.get(id);
+    const child = children.get(id);
+    const row = child ?? item;
+    if (!row) continue;
+    const span = interval(row, input.now) ?? (item ? interval(item, input.now) : null);
+    if (span && inScope(item)) otherSpans.push(span);
+    if (child && !input.isSubagentThread)
+      subagentRows.push({ subagent: child, durationMs: duration(span) });
+    const label = child?.title || item?.title || row.prompt || "";
+    const ordinal = turnOrdinal(item);
+    const atMs = epoch(row.completedAt) ?? epoch(row.updatedAt);
+    const result = row.result ?? item?.result;
+    const kind = terminalFailure(row.status);
+    if (kind) anomaly(kind, label, result || row.progress || "", ordinal, atMs);
+    if (child?.connectionRetry)
+      anomaly(
+        "retry",
+        label,
+        child.progress || String(child.connectionRetry.attempt),
+        ordinal,
+        epoch(child.updatedAt),
+      );
+    addTool(
+      buckets.subagents_mcp,
+      {
+        id: "subagents_mcp",
+        name: "subagent",
+        labels: [label || id],
+        payload: row.prompt || item?.prompt,
+        output: result,
+        failed: kind === "failed",
+        omitted: !!(child?.resultOmitted || item?.resultOmitted),
+        exitCode: null,
+        additions: 0,
+        deletions: 0,
+      },
+      span,
+      row.status,
       id,
-      count: entry.count,
-      estimatedTokens: entry.chars > 0 ? Math.max(1, Math.round(entry.chars / 4)) : 0,
-      additions: entry.additions,
-      deletions: entry.deletions,
-    };
+    );
+  }
+  compactions.sort((a, b) => {
+    const left = epoch(a.completedAt);
+    const right = epoch(b.completedAt);
+    if (left !== null && right !== null && left !== right) return left - right;
+    const leftTurn = turnOrdinal(a);
+    const rightTurn = turnOrdinal(b);
+    return leftTurn !== null && rightTurn !== null ? leftTurn - rightTurn : 0;
   });
-}
-
-function buildSkillsAndCompaction(
-  turnItems: readonly TelemetryDialogTurnItem[],
-  skills: readonly ServerProviderSkill[],
-): {
-  readonly enabledSkillNames: readonly string[];
-  readonly triggeredSkillNames: readonly string[];
-  readonly latestCompaction: LatestCompactionSummary | null;
-} {
-  const enabledSkills = skills.filter((skill) => skill.enabled);
-  const enabledSkillNames = enabledSkills.map((skill) => skill.displayName ?? skill.name);
-  const skillMatchers = enabledSkills.map((skill) => ({
-    label: skill.displayName ?? skill.name,
-    nameLower: skill.name.toLowerCase(),
-    pathLower: skill.path.replace(/\\/g, "/").toLowerCase(),
+  const compactionHistory = compactions.map((item) => ({
+    id: item.id,
+    ...compactSummary(item),
+    completedAtMs: epoch(item.completedAt) ?? epoch(item.updatedAt) ?? epoch(item.startedAt),
+    turnOrdinal: turnOrdinal(item),
+    trigger: item.trigger ?? null,
+    summary: item.summary ?? null,
   }));
-
-  const triggeredSet = new Set<string>();
-  let latestCompactionItem: Extract<
-    TelemetryDialogTurnItem,
-    { readonly type: "compaction" }
-  > | null = null;
-
-  for (const item of turnItems) {
-    if (item.type === "compaction" && item.status === "completed") {
-      if (
-        latestCompactionItem === null ||
-        item.beforeTokenCount !== undefined ||
-        item.afterTokenCount !== undefined
-      ) {
-        latestCompactionItem = item;
-      }
-    }
-    if (skillMatchers.length === 0) continue;
-    if (item.type === "user_message" && item.text.length > 0) {
-      const lowerText = item.text.toLowerCase();
-      for (const matcher of skillMatchers) {
-        if (
-          lowerText.includes(`$${matcher.nameLower}`) ||
-          lowerText.includes(`/${matcher.nameLower}`)
-        ) {
-          triggeredSet.add(matcher.label);
-        }
-      }
-    } else if (item.type === "dynamic_tool") {
-      const toolNameLower = (item.toolName ?? "").toLowerCase();
-      const inputStr =
-        typeof item.input === "string" ? item.input : JSON.stringify(item.input ?? "");
-      const inputLower = inputStr.replace(/\\/g, "/").toLowerCase();
-      for (const matcher of skillMatchers) {
-        if (
-          (toolNameLower.includes("skill") && inputLower.includes(matcher.nameLower)) ||
-          inputLower.includes(matcher.pathLower)
-        ) {
-          triggeredSet.add(matcher.label);
-        }
-      }
-    }
-  }
-
-  let latestCompaction: LatestCompactionSummary | null = null;
-  if (latestCompactionItem !== null) {
-    const before = latestCompactionItem.beforeTokenCount ?? null;
-    const after = latestCompactionItem.afterTokenCount ?? null;
-    const savedTokens = before !== null && after !== null ? Math.max(0, before - after) : null;
-    const savedPercentLabel =
-      before !== null && before > 0 && savedTokens !== null
-        ? `${Math.round((savedTokens / before) * 100)}%`
-        : null;
-    latestCompaction = {
-      beforeTokenCount: before,
-      afterTokenCount: after,
-      savedTokens,
-      savedPercentLabel,
-    };
-  }
-
+  const latest = compactions.at(-1);
+  const latestCompaction = latest ? compactSummary(latest) : null;
+  const allBuckets = Object.values(buckets);
+  const total = allBuckets.reduce((sum, b) => sum + b.count, 0);
+  const skillRows = buildSkillRows(items, input.skills ?? []);
+  const enabledSkillNames = skillRows.map(({ skill }) => skill.displayName ?? skill.name);
+  skillRows.sort((a, b) => b.count - a.count);
+  const triggeredSkillNames = skillRows
+    .filter((row) => row.count > 0)
+    .map(({ skill }) => skill.displayName ?? skill.name);
   return {
-    enabledSkillNames,
-    triggeredSkillNames: [...triggeredSet],
-    latestCompaction,
+    toolDistribution: allBuckets.map((b) => finishBucket(b, total)),
+    skillsAndCompaction: { enabledSkillNames, triggeredSkillNames, latestCompaction },
+    skillRows,
+    compactionHistory,
+    subagentRows,
+    turnTrends: buildTrends(turns, compacted, input.now),
+    timing: timing(output, incomplete, turnSpans, toolSpans, otherSpans),
+    anomalies: { counts, items: anomalies.sort((a, b) => (b.atMs ?? 0) - (a.atMs ?? 0)) },
   };
 }
 
-export function deriveComposerTelemetryDialogModel(input: ComposerTelemetryDialogLogicInput) {
+function terminalFailure(status: string) {
+  if (status === "failed") return "failed";
+  if (status === "cancelled" || status === "interrupted") return "interrupted";
+  return null;
+}
+
+function deriveDialogBase(input: ComposerTelemetryDialogLogicInput) {
   const { model } = input;
   const isSubagent = input.isSubagentThread === true;
 
@@ -485,9 +1044,6 @@ export function deriveComposerTelemetryDialogModel(input: ComposerTelemetryDialo
     resolveMessage: input.resolveMessage,
   });
 
-  const toolDistribution = buildToolDistribution(input.turnItems ?? [], input.subagents ?? []);
-  const skillsAndCompaction = buildSkillsAndCompaction(input.turnItems ?? [], input.skills ?? []);
-
   return {
     cacheHitRateLabel,
     context: {
@@ -526,9 +1082,21 @@ export function deriveComposerTelemetryDialogModel(input: ComposerTelemetryDialo
       ownershipRows,
     },
     usageLimits,
-    toolDistribution,
-    skillsAndCompaction,
   };
 }
 
-export type ComposerTelemetryDialogModel = ReturnType<typeof deriveComposerTelemetryDialogModel>;
+export function deriveComposerTelemetryDialogModel(
+  input: ComposerTelemetryDialogLogicInput,
+): ComposerTelemetryDialogViewModel {
+  return {
+    ...deriveDialogBase(input),
+    ...buildActivity(input),
+    cost: {
+      reported: input.contextWindow?.cost ?? null,
+      estimatedCostUsd: input.telemetry?.estimatedCostUsd ?? null,
+      cacheSavingsUsd: input.telemetry?.cacheSavingsUsd ?? null,
+    },
+  };
+}
+
+export type ComposerTelemetryDialogModel = ComposerTelemetryDialogViewModel;

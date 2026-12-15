@@ -226,7 +226,9 @@ it.effect(
         ["pinned", { pinnedAt: old }],
         ["auto-settle-disabled", { autoSettleDisabledAt: old }],
       ] satisfies ReadonlyArray<readonly [string, Partial<OrchestrationV2AppThread>]>) {
-        yield* createRun(yield* createThread(name, overrides));
+        const excluded = yield* createThread(name, overrides);
+        yield* createRun(excluded);
+        assert.deepEqual(yield* store.getSettlementCandidates(excluded), []);
       }
       for (const status of ["preparing", "starting", "running", "waiting"] as const) {
         yield* createRun(yield* createThread(status), status);
@@ -433,9 +435,13 @@ it.effect("sql: lists only active threads with pull request links, oldest first"
     const store = yield* ProjectionStore.ProjectionStoreV2;
     yield* createThread("no-links");
     yield* createThread("empty-links", { pullRequests: [] });
-    yield* createThread("archived-link", {
+    const archived = yield* createThread("archived-link", {
       archivedAt: old,
       pullRequests: [pullRequestLink(1)],
+    });
+    yield* createThread("deleted-link", {
+      deletedAt: old,
+      pullRequests: [pullRequestLink(5)],
     });
     const settled = yield* createThread("settled-link", {
       settledOverride: "settled",
@@ -448,6 +454,7 @@ it.effect("sql: lists only active threads with pull request links, oldest first"
     });
 
     const threads = yield* store.getThreadsWithPullRequests();
+    assert.deepEqual(yield* store.getThreadsWithPullRequests(archived), []);
     assert.deepEqual(
       threads.map((thread) => [thread.id, thread.settledOverride, thread.pullRequests?.length]),
       [

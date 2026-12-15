@@ -430,14 +430,7 @@ export const layerProduction = Layer.mergeAll(
     }),
   ).pipe(
     Layer.provide(PresetBudgetGuardService.layer),
-    Layer.provide(
-      Layer.mergeAll(
-        layerOrchestratorProvided,
-        ProjectionStore.layer,
-        layerProviderTurnControlServiceProvided,
-        layerContextHandoffServiceProvided,
-      ),
-    ),
+    Layer.provide(Layer.mergeAll(layerOrchestratorProvided, ProjectionStore.layer)),
   ),
   Layer.effectDiscard(
     Effect.gen(function* () {

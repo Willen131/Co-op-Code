@@ -26,6 +26,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
+  OrchestrationV2ThreadStreamItem,
   RunId,
   SourceControlRepositoryError,
   WS_METHODS,
@@ -54,6 +55,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { Headers, HttpRouter, HttpServer } from "effect/http";
@@ -144,6 +146,7 @@ import * as TerminalManager from "./terminal/Manager.ts";
 import * as ThreadLaunchService from "./orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as UsageLimitSources from "./usage/UsageLimitSources.ts";
+import { parseRateTable } from "./usage/usagePricing.ts";
 import * as UsageService from "./usage/UsageService.ts";
 import { UsageMonitor } from "./usage/UsageMonitor.ts";
 import * as VcsProvisioningService from "./vcs/VcsProvisioningService.ts";
@@ -480,6 +483,99 @@ it.effect("coalesces streaming replay before synchronization and the live tail",
         [completed!.sequence + 1, "Next"],
       ],
     );
+  }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
+);
+
+it.effect("prices settled turns on replay and live delivery without a snapshot", () =>
+  Effect.gen(function* () {
+    const store = yield* OrchestrationEventStore.OrchestrationEventStore;
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("thread:turn-pricing");
+    const now = "2026-10-27T00:00:00.000Z";
+    const insert = (ordinal: number) => sql<{ sequence: number }>`
+      INSERT INTO orchestration_events (
+        event_id, aggregate_kind, stream_id, stream_version, event_type,
+        occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+      ) VALUES (
+        ${`cost:${ordinal}`}, 'thread', ${threadId}, ${ordinal}, 'provider-turn.updated',
+        ${now}, 'server', ${JSON.stringify({
+          id: `turn:${ordinal}`,
+          providerThreadId: "provider",
+          nodeId: "node",
+          runAttemptId: null,
+          nativeTurnRef: null,
+          ordinal,
+          status: "completed",
+          startedAt: now,
+          completedAt: now,
+          model: "priced",
+          ...(ordinal === 1
+            ? {
+                tokenUsage: {
+                  usedTokens: 12,
+                  inputTokens: 10,
+                  cachedInputTokens: 4,
+                  outputTokens: 2,
+                  updatedAt: now,
+                },
+              }
+            : {
+                turnTokenUsage: {
+                  usageScope: "main_agent",
+                  usageStatus: "complete",
+                  hasSubagents: false,
+                  inputTokens: 910,
+                  cachedInputTokens: 4,
+                  outputTokens: 2,
+                },
+              }),
+        })}, '{}', 2
+      ) RETURNING sequence
+    `;
+    const [first] = yield* insert(1);
+    const items = yield* subscribeOrchestrationV2Thread({ threadId, afterSequence: 0 }).pipe(
+      Effect.flatMap(Stream.runCollect),
+      Effect.provideService(ThreadManagement.ThreadManagementService, {
+        ensureLegacyTranscript: () => Effect.void,
+        streamStoredEventsFrom: () =>
+          Stream.unwrap(
+            insert(2).pipe(
+              Effect.map(() => store.readAgentEvents({ threadId, afterSequence: first!.sequence })),
+            ),
+          ),
+      } as unknown as ThreadManagement.ThreadManagementService["Service"]),
+      Effect.provide(
+        Layer.mock(UsageService.UsageService)({
+          threadRates: Effect.succeed({
+            rates: parseRateTable({
+              priced: {
+                input_cost_per_token: 1,
+                output_cost_per_token: 2,
+                cache_read_input_token_cost: 0.5,
+                input_cost_per_token_above_1k_tokens: 3,
+              },
+            }),
+            overrides: new Map(),
+          }),
+        }),
+      ),
+    );
+    const codec = Schema.toCodecJson(OrchestrationV2ThreadStreamItem);
+    assert.lengthOf(items, 2);
+    for (const item of items) {
+      const decoded = yield* Schema.encodeEffect(codec)(item).pipe(
+        Effect.flatMap(Schema.decodeEffect(codec)),
+      );
+      if (decoded.kind !== "event" || decoded.event.type !== "provider-turn.updated") {
+        assert.fail("Expected a provider turn event");
+      }
+      assert.deepInclude(decoded.event.payload, {
+        usageEstimate: {
+          estimatedCostUsd: decoded.event.payload.ordinal === 1 ? 12 : 912,
+          cacheSavingsUsd: 2,
+        },
+      });
+    }
   }).pipe(Effect.scoped, Effect.provide(ReplayTestLayer)),
 );
 

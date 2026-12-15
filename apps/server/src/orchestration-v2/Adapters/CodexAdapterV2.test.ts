@@ -3903,7 +3903,9 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               },
             },
           },
+          usageFrame(150_000),
           usageFrame(35_000),
+          usageFrame(30_000),
           {
             type: "emit_inbound",
             label: "done",
@@ -4012,14 +4014,25 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ) {
         assert.equal(autoCompactionItem.turnItem.trigger, "auto");
         assert.equal(autoCompactionItem.turnItem.beforeTokenCount, 150_000);
-        assert.isUndefined(autoCompactionItem.turnItem.afterTokenCount);
+        assert.deepEqual(
+          harness.events.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+              ? [[event.turnItem.id, event.turnItem.afterTokenCount]]
+              : [],
+          ),
+          [
+            [autoCompactionItem.turnItem.id, undefined],
+            [autoCompactionItem.turnItem.id, 35_000],
+          ],
+        );
         const updated = harness.events.findLast(
-          (event) => event.type === "provider_turn.updated" && event.providerTurn.tokenUsage,
+          (event) =>
+            event.type === "provider_turn.updated" &&
+            event.providerTurn.tokenUsage?.usedTokens === 35_000,
         );
         assert.isTrue(updated?.type === "provider_turn.updated");
         if (updated?.type === "provider_turn.updated") {
           assert.equal(updated.providerTurn.providerThreadId, harness.providerThread.id);
-          assert.equal(updated.providerTurn.tokenUsage?.usedTokens, 35_000);
           assert.equal(
             updated.providerTurn.tokenUsage?.updatedAt,
             DateTime.formatIso(autoCompactionItem.turnItem.updatedAt),
@@ -4043,6 +4056,14 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       const nativeThreadId = "compact-thread";
       const nativeTurnId = "compact-turn";
       const item = { type: "contextCompaction", id: "compact-item" };
+      const nextTurn = "after-compact";
+      const last = {
+        totalTokens: 25_000,
+        inputTokens: 25_000,
+        cachedInputTokens: 0,
+        outputTokens: 0,
+        reasoningOutputTokens: 0,
+      };
       const transcript = makeCodexReplayTranscript({
         scenario: "native-compaction",
         entries: [
@@ -4084,6 +4105,32 @@ describe("CodexAdapterV2 post-settle continuation", () => {
               },
             },
           },
+          ...codexReplayPreamble({ nativeThreadId, nativeTurnId: nextTurn, prompt: "continue" })
+            .slice(5, 7)
+            .map((entry) => withReplayRequestId(entry, 4)),
+          {
+            type: "emit_inbound",
+            label: "post-compaction usage",
+            frame: {
+              method: "thread/tokenUsage/updated",
+              params: {
+                threadId: nativeThreadId,
+                turnId: nextTurn,
+                tokenUsage: { total: last, last, modelContextWindow: 200_000 },
+              },
+            },
+          },
+          {
+            type: "emit_inbound",
+            label: "next turn completed",
+            frame: {
+              method: "turn/completed",
+              params: {
+                threadId: nativeThreadId,
+                turn: makeCodexReplayTurn({ id: nextTurn, status: "completed" }),
+              },
+            },
+          },
         ],
       });
       const harness = yield* makeCodexReplayHarness(transcript);
@@ -4122,6 +4169,27 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           .contextUsage,
       );
       assert.equal(harness.terminalEvents()[0]?.status, "completed");
+      yield* harness.runtime.startTurn({
+        ...makeCodexTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("after-compact-attempt"),
+          text: "continue",
+        }),
+        runId: RunId.make("after-compact-run"),
+        rootNodeId: NodeId.make("after-compact-root"),
+        runOrdinal: 2,
+        providerTurnOrdinal: 2,
+      });
+      yield* harness.awaitTerminal(2);
+      const updated = harness.events.findLast((event) => event.type === "turn_item.updated");
+      assert.isDefined(items[1]);
+      assert.isDefined(updated);
+      if (updated.turnItem.type !== "compaction") assert.fail("Expected a compaction update");
+      assert.equal(updated.turnItem.id, items[1].id);
+      assert.equal(updated.turnItem.providerTurnId, items[1].providerTurnId);
+      assert.equal(updated.turnItem.afterTokenCount, 25_000);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

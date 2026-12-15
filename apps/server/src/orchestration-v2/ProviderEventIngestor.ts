@@ -522,7 +522,11 @@ export const layer: Layer.Layer<
           options.fallbackMaxTokens ??
           providerThreadUsage?.maxTokens ??
           undefined;
-        return { instanceId, modelId, customModelOverride, knownMaxTokens };
+        const driver =
+          input.event.type === "turn_item.updated" && input.event.turnItem.type === "compaction"
+            ? (input.event.turnItem.driver ?? input.event.driver)
+            : input.event.driver;
+        return { driver, instanceId, modelId, customModelOverride, knownMaxTokens };
       });
 
     const calibrateProviderThread =
@@ -531,26 +535,30 @@ export const layer: Layer.Layer<
         input: ProviderEventIngestInput,
         threadId: ThreadId,
         providerThread: OrchestrationV2ProviderThread,
+        compactionContext?: Effect.Success<ReturnType<typeof resolveCalibrationContext>>,
       ): Effect.fn.Return<OrchestrationV2ProviderThread> {
         const rawUsage = providerThread.contextUsage;
         if (rawUsage == null) return providerThread;
-        const ctx = yield* resolveCalibrationContext(input, {
-          threadId,
-          runId: input.runId,
-          providerThreadId: providerThread.id,
-          fallbackMaxTokens: rawUsage.maxTokens,
-        });
+        const ctx =
+          compactionContext ??
+          (yield* resolveCalibrationContext(input, {
+            threadId,
+            runId: input.runId,
+            providerThreadId: providerThread.id,
+            fallbackMaxTokens: rawUsage.maxTokens,
+          }));
         if (ctx.modelId.length === 0) return providerThread;
-        if (rawUsage.usedTokens > 0 && rawUsage.compactsAutomatically !== false) {
+        if (compactionContext === undefined && rawUsage.compactsAutomatically !== false) {
           yield* calibrationStore.observeUsageWithoutCompaction({
-            driver: input.event.driver,
+            projectionScope: `${input.runId}:${providerThread.id}`,
+            driver: ctx.driver,
             instanceId: ctx.instanceId,
             modelId: ctx.modelId,
             usedTokens: rawUsage.usedTokens,
           });
         }
         const budget = yield* calibrationStore.resolveEffectiveContextBudget({
-          driver: input.event.driver,
+          driver: ctx.driver,
           instanceId: ctx.instanceId,
           modelId: ctx.modelId,
           reportedMaxTokens: rawUsage.maxTokens,
@@ -600,16 +608,15 @@ export const layer: Layer.Layer<
           fallbackMaxTokens: rawUsage.maxTokens,
         });
         if (ctx.modelId.length === 0) return providerTurn;
-        if (rawUsage.usedTokens > 0) {
-          yield* calibrationStore.observeUsageWithoutCompaction({
-            driver: input.event.driver,
-            instanceId: ctx.instanceId,
-            modelId: ctx.modelId,
-            usedTokens: rawUsage.usedTokens,
-          });
-        }
+        yield* calibrationStore.observeUsageWithoutCompaction({
+          projectionScope: `${input.runId}:${providerTurn.providerThreadId}`,
+          driver: ctx.driver,
+          instanceId: ctx.instanceId,
+          modelId: ctx.modelId,
+          usedTokens: rawUsage.usedTokens,
+        });
         const budget = yield* calibrationStore.resolveEffectiveContextBudget({
-          driver: input.event.driver,
+          driver: ctx.driver,
           instanceId: ctx.instanceId,
           modelId: ctx.modelId,
           reportedMaxTokens: rawUsage.maxTokens,
@@ -1173,6 +1180,13 @@ export const layer: Layer.Layer<
                 isBenignProviderAnnouncement(normalizedTurnItem.message)
                   ? { ...normalizedTurnItem, level: "info" as const }
                   : normalizedTurnItem;
+              const itemEvent = yield* makeDomainEvent(input, {
+                type: "turn-item.updated",
+                threadId: turnItem.threadId,
+                payload: turnItem,
+                runId: turnItem.runId,
+                nodeId: turnItem.nodeId,
+              });
               if (
                 turnItem.type === "compaction" &&
                 turnItem.status === "completed" &&
@@ -1187,7 +1201,7 @@ export const layer: Layer.Layer<
                 });
                 if (ctx.modelId.length > 0) {
                   yield* calibrationStore.recordAutoCompaction({
-                    driver: turnItem.driver ?? input.event.driver,
+                    driver: ctx.driver,
                     instanceId: ctx.instanceId,
                     modelId: ctx.modelId,
                     beforeTokenCount: turnItem.beforeTokenCount,
@@ -1195,15 +1209,40 @@ export const layer: Layer.Layer<
                     trigger: turnItem.trigger,
                     compactionItemId: turnItem.id,
                   });
+                  if (turnItem.providerThreadId === null) return [itemEvent];
+                  const thread = yield* projections
+                    .getThreadRecords(turnItem.threadId, ["providerThreads"], {
+                      providerThreadIds: [turnItem.providerThreadId],
+                    })
+                    .pipe(
+                      Effect.map((records) => records.providerThreads[0]),
+                      Effect.catchCause(() => Effect.undefined),
+                    );
+                  if (thread?.contextUsage == null) return [itemEvent];
+                  const calibrated = yield* calibrateProviderThread(
+                    input,
+                    turnItem.threadId,
+                    thread,
+                    ctx,
+                  );
+                  if (
+                    calibrated.contextUsage?.autoCompactThreshold !==
+                      thread.contextUsage.autoCompactThreshold ||
+                    calibrated.contextUsage?.autoCompactThresholdSource !==
+                      thread.contextUsage.autoCompactThresholdSource
+                  ) {
+                    return [
+                      itemEvent,
+                      yield* makeDomainEvent(input, {
+                        type: "provider-thread.updated",
+                        threadId: turnItem.threadId,
+                        payload: calibrated,
+                      }),
+                    ];
+                  }
                 }
+                return [itemEvent];
               }
-              const itemEvent = yield* makeDomainEvent(input, {
-                type: "turn-item.updated",
-                threadId: turnItem.threadId,
-                payload: turnItem,
-                runId: turnItem.runId,
-                nodeId: turnItem.nodeId,
-              });
               const planEvents = yield* synthesizePlanEventsFromToolItem(input, turnItem);
               return planEvents.length === 0 ? [itemEvent] : [itemEvent, ...planEvents];
             }

@@ -513,6 +513,7 @@ layer("ProviderEventIngestorV2", (it) => {
           strength: "strong",
         },
         nativeConversationHeadRef: null,
+        contextUsage: { usedTokens: 600_000, maxTokens: 1_048_576 },
         status: "idle",
         firstRunOrdinal: null,
         lastRunOrdinal: null,
@@ -562,6 +563,61 @@ layer("ProviderEventIngestorV2", (it) => {
         ["provider-thread.updated"],
       );
       assert.equal(latestThreadSequence, 2);
+
+      const compaction = {
+        id: TurnItemId.make("compaction-1"),
+        threadId: threadEvent.threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: providerThread.id,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: "Compacted",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "compaction",
+        driver: CODEX_DRIVER,
+        trigger: "auto",
+        beforeTokenCount: 512_000,
+      } satisfies OrchestrationV2TurnItem;
+      const ingestItem = Effect.fn("test.ingestItem")(function* (
+        turnItem: OrchestrationV2TurnItem,
+      ) {
+        const events = yield* ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          event: { type: "turn_item.updated", driver: CODEX_DRIVER, turnItem },
+        });
+        return events.map(({ event }) => event.type);
+      });
+      const readUsage = projectionStore
+        .getThreadProjection(threadEvent.threadId)
+        .pipe(Effect.map((snapshot) => snapshot.providerThreads[0]?.contextUsage));
+      assert.deepEqual(yield* ingestItem(compaction), [
+        "turn-item.updated",
+        "provider-thread.updated",
+      ]);
+      assert.exists(providerThread.contextUsage);
+      assert.deepEqual(yield* readUsage, {
+        ...providerThread.contextUsage,
+        autoCompactThreshold: 512_000,
+        autoCompactThresholdSource: "observed",
+      });
+      assert.deepEqual(yield* ingestItem({ ...compaction, afterTokenCount: 20_000 }), [
+        "turn-item.updated",
+      ]);
+      yield* ingestItem({
+        ...compaction,
+        id: TurnItemId.make("compaction-2"),
+        ordinal: 2,
+        beforeTokenCount: 524_000,
+      });
+      assert.equal((yield* readUsage)?.autoCompactThreshold, 518_000);
     }),
   );
 

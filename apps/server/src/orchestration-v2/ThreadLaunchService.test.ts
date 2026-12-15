@@ -19,6 +19,10 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  formatMaxContextTokensThreadTag,
+  formatMaxToolCallsThreadTag,
+  formatMaxTurnsFallbackThreadTag,
+  formatPresetThreadTag,
   GitCommandError,
   MessageId,
   RunId,
@@ -28,6 +32,7 @@ import {
   OrchestrationV2ThreadProjectionJson,
   ScheduledTaskId,
   type ServerProvider,
+  THREAD_TAG_READ_ONLY,
   ThreadId,
   TextGenerationError,
   ServerSettingsError,
@@ -130,6 +135,7 @@ const claudeAdapter = {
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 
 interface HarnessOptions {
+  readonly settleBeforeLaunchReply?: boolean;
   readonly closeTerminal?: TerminalManager.TerminalManager["Service"]["close"];
   readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>;
   readonly managedFolders?: Layer.Layer<ManagedProjectFolders.ManagedProjectFolders>;
@@ -260,7 +266,7 @@ function makeHarness(options: HarnessOptions = {}) {
   );
   const interceptDispatch = options.dispatch;
   const layerLaunchThreads =
-    interceptDispatch === undefined
+    interceptDispatch === undefined && !options.settleBeforeLaunchReply
       ? layerThreadManagement
       : Layer.effect(
           ThreadManagement.ThreadManagementService,
@@ -268,7 +274,16 @@ function makeHarness(options: HarnessOptions = {}) {
             const threads = yield* ThreadManagement.ThreadManagementService;
             return ThreadManagement.ThreadManagementService.of({
               ...threads,
-              dispatch: (command) => interceptDispatch(command, threads.dispatch),
+              dispatch:
+                interceptDispatch === undefined
+                  ? threads.dispatch
+                  : (command) => interceptDispatch(command, threads.dispatch),
+              getThreadProjection: options.settleBeforeLaunchReply
+                ? (id) =>
+                    preparationSettled(id).pipe(
+                      Effect.provideService(ThreadManagement.ThreadManagementService, threads),
+                    )
+                : threads.getThreadProjection,
             });
           }),
         ).pipe(Layer.provide(layerThreadManagement));
@@ -988,7 +1003,13 @@ it.effect("a rejected initial message leaves no title change and no new thread",
 // Stands `projectId` in for a plain folder, not a Git repository, so Git fails
 // there with the error a real one raises. It is the Scratch project unless
 // `scratch` is false.
-function scratchHarness({ scratch = true }: { readonly scratch?: boolean } = {}) {
+function scratchHarness({
+  scratch = true,
+  settleBeforeLaunchReply = false,
+}: {
+  readonly scratch?: boolean;
+  readonly settleBeforeLaunchReply?: boolean;
+} = {}) {
   const claimed: Array<ThreadId> = [];
   const scratchRoot = project.workspaceRoot;
   const notARepository = (operation: string, cwd: string) =>
@@ -999,6 +1020,7 @@ function scratchHarness({ scratch = true }: { readonly scratch?: boolean } = {})
       detail: "Failed to resolve the VCS driver for this Git command.",
     });
   const harness = makeHarness({
+    settleBeforeLaunchReply,
     managedFolders: Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
       namedProjectsRoot: "/projects",
       isScratchProject: (id) => Effect.succeed(scratch && id === projectId),
@@ -1267,6 +1289,87 @@ it.effect.each([true, false])(
       assert.deepEqual(git.task.workspaceStrategy, worktreeStrategy);
     }).pipe(Effect.provide(harness.layer));
   },
+);
+
+it.effect("commits all scheduled preset tags before releasing the first run", () => {
+  const harness = scratchHarness({ settleBeforeLaunchReply: true });
+  return Effect.gen(function* () {
+    const tasks = yield* ScheduledTasks.ScheduledTaskService;
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const settings = yield* ServerSettings.ServerSettingsService;
+    const preset = {
+      id: "scheduled-budget",
+      name: "Scheduled budget",
+      modelSelection,
+      readOnly: true,
+      instructions: "Inspect only.",
+      maxContextTokens: 64_000,
+      maxTurnsFallback: 8,
+      maxToolCalls: 17,
+    };
+    yield* settings.updateSettings({ agentPresets: [preset] });
+    const { task } = yield* tasks.upsert({
+      ...scheduledTaskInput("scheduled-task:budget", projectId),
+      presetId: preset.id,
+      silentOnPass: false,
+    });
+    const ran = yield* tasks.runNow({ id: task.id });
+    assert.equal(ran.task.lastRunStatus, "succeeded");
+    const [thread] = yield* threads.listProjectThreads({ projectId, includeSubagents: false });
+    const events = yield* threads.streamStoredEventsFrom({ threadId: thread!.id }).pipe(
+      Stream.takeUntil(
+        (stored) =>
+          stored.event.type === "run.updated" &&
+          (stored.commandId?.endsWith(":release") === true ||
+            stored.event.payload.status === "failed"),
+      ),
+      Stream.runCollect,
+    );
+    const commandId = events.find((stored) => stored.event.type === "thread.created")?.commandId;
+    const tags = events.flatMap((stored) =>
+      stored.event.type === "thread.tags-updated"
+        ? [{ id: stored.commandId, tags: stored.event.payload.tags }]
+        : [],
+    );
+    const expected = [
+      THREAD_TAG_READ_ONLY,
+      formatPresetThreadTag(preset.id),
+      formatMaxContextTokensThreadTag(preset.maxContextTokens),
+      formatMaxTurnsFallbackThreadTag(preset.maxTurnsFallback),
+      formatMaxToolCallsThreadTag(preset.maxToolCalls),
+    ];
+    assert.deepEqual(tags.at(-1)?.tags, expected);
+    assert.deepEqual(
+      tags.map((tag) => tag.id),
+      expected.map((_, index) => CommandId.make(`${commandId}:tag:${index}`)),
+    );
+    assert.equal(events.at(-1)?.commandId, `${commandId}:release`);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+it.effect("fails the preparing run if its initial tags cannot be written", () =>
+  Effect.gen(function* () {
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const input = launchInput({
+      command: "command:launch:tag-failure",
+      thread: "thread:launch:tag-failure",
+      message: "Inspect only",
+    });
+    const result = yield* Effect.exit(
+      launches.launch(input, () =>
+        Effect.fail(
+          new Orchestrator.OrchestratorDispatchError({
+            commandId: CommandId.make(`${input.commandId}:tag:0`),
+            commandType: "thread.tag.set",
+            cause: new Error("storage unavailable"),
+          }),
+        ),
+      ),
+    );
+    const projection = yield* preparationSettled(input.threadId);
+    assert.equal(projection.runs[0]?.status, "failed");
+    assert.isTrue(Exit.isFailure(result));
+  }).pipe(Effect.provide(makeHarness().layer)),
 );
 
 it.effect("runs a Scratch scheduled task saved with a worktree in its own folder", () => {
@@ -2075,7 +2178,11 @@ it.effect("replays a server-allocated launch", () =>
         message: "Only once",
         workspace: { type: "worktree", baseRef: "main" },
       });
-      const first = yield* launches.launch(rest);
+      const initialized = yield* Ref.make<ReadonlyArray<ThreadId>>([]);
+      const initialize = Effect.fn("test.initialize")(function* (id: ThreadId) {
+        yield* Ref.update(initialized, (ids) => [...ids, id]);
+      });
+      const first = yield* launches.launch(rest, initialize);
       // One commit holds the thread and its first run, so no client sees the thread idle between.
       const launchCommits = yield* threads
         .streamStoredEventsFrom({ threadId: first.threadId })
@@ -2092,7 +2199,7 @@ it.effect("replays a server-allocated launch", () =>
         [rest.commandId, rest.commandId],
       );
       yield* Deferred.await(setupEntered);
-      const retry = yield* launches.launch(rest);
+      const retry = yield* launches.launch(rest, initialize);
       assert.equal(first.threadId, retry.threadId);
       assert.isFalse(first.resumed);
       assert.isTrue(retry.resumed);
@@ -2113,7 +2220,8 @@ it.effect("replays a server-allocated launch", () =>
         ),
         Stream.runHead,
       );
-      const settled = yield* launches.launch(rest);
+      const settled = yield* launches.launch(rest, initialize);
+      assert.deepEqual(yield* Ref.get(initialized), [first.threadId]);
       assert.equal(settled.threadId, first.threadId);
       assert.isTrue(settled.resumed);
       assert.equal(settled.projection.messages[0]?.id, first.projection.messages[0]?.id);

@@ -1,4 +1,5 @@
 import {
+  DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
   MIN_AGENT_PRESET_CONTEXT_TOKENS,
   ProviderInstanceId,
   type AgentPreset,
@@ -64,6 +65,8 @@ function presetErrorDescription(
       return gt("Custom context token cap must be an integer of at least 32,000.");
     case "invalid_max_turns":
       return gt("Fallback max turns must be a positive integer.");
+    case "invalid_max_tool_calls":
+      return gt("Max tool calls must be a positive integer, or leave blank to use the default.");
   }
 }
 
@@ -456,6 +459,42 @@ export function PresetEditorDialog({
                     </p>
                   ) : null}
                 </div>
+              ) : null}
+            </div>
+
+            <div className="min-w-0 space-y-2.5 rounded-xl bg-subcard px-4 py-3.5">
+              <div className="min-w-0 space-y-0.5">
+                <Label htmlFor="preset-max-tool-calls">
+                  <T>Max tool calls</T>
+                </Label>
+                <p className="text-xs text-text-muted">
+                  {gt(
+                    "This per-turn budget is independent of the context limit. Calls in progress may exceed it during wrap-up. Leave blank to restore the default ({defaultLimit}).",
+                    { defaultLimit: DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS },
+                  )}
+                </p>
+              </div>
+              <Input
+                id="preset-max-tool-calls"
+                type="text"
+                inputMode="numeric"
+                spellCheck={false}
+                placeholder={gt("Default ({defaultLimit})", {
+                  defaultLimit: DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
+                })}
+                value={draft.maxToolCallsInput}
+                aria-invalid={!validation.ok && validation.reason === "invalid_max_tool_calls"}
+                onChange={(event) =>
+                  setDraft((current) => ({
+                    ...current,
+                    maxToolCallsInput: event.target.value,
+                  }))
+                }
+              />
+              {!validation.ok && validation.reason === "invalid_max_tool_calls" ? (
+                <p className="text-xs text-destructive">
+                  {presetErrorDescription("invalid_max_tool_calls", gt)}
+                </p>
               ) : null}
             </div>
 

@@ -8,7 +8,6 @@ import {
   createContext,
   type ReactNode,
   use,
-  useEffect,
   useRef,
   useState,
 } from "react";
@@ -16,7 +15,7 @@ import { cn } from "~/lib/utils";
 import { useNativeTitlebarHeight } from "~/lib/windowControlsOverlay";
 import { ThreadPopoutPortalContainerContext } from "~/components/threadPopoutPortalContainerContext";
 import { Button, type ButtonVariant } from "~/components/ui/button";
-import { closeOpenPopups } from "~/components/ui/open-popups";
+import { renderDialogViewport } from "~/components/ui/open-popups";
 import {
   DIALOG_BACKDROP_CLASS,
   DIALOG_MEDIA_BACKDROP_CLASS,
@@ -105,6 +104,7 @@ function DialogViewport({ className, ...props }: DialogPrimitive.Viewport.Props)
         className,
       )}
       data-slot="dialog-viewport"
+      render={renderDialogViewport}
       {...props}
     />
   );
@@ -158,8 +158,6 @@ function DialogPopup({
   // macOS has no CSS window-controls overlay, so use the platform titlebar height.
   const nativeTitlebarHeight = useNativeTitlebarHeight();
   const portalContainer = use(ThreadPopoutPortalContainerContext) ?? undefined;
-  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- popups opened before a keyboard-triggered dialog would stay drawn above it
-  useEffect(closeOpenPopups, []);
   return (
     <DialogPortal container={portalContainer}>
       {/* Media opens from inside other overlays (a composer chip, a popover), so it sits above them. */}

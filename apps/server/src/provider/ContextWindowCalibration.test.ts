@@ -127,51 +127,44 @@ describe("ContextWindowCalibrationStore", () => {
     }).pipe(Effect.provide(ContextWindowCalibration.layerMemory)),
   );
 
-  it.effect("self-heals upward when un-compacted usage exceeds observedThreshold * 1.05", () =>
+  it.effect("clears calibration only after two distinct consecutive overshoots per key", () =>
     Effect.gen(function* () {
       const store = yield* ContextWindowCalibration.ContextWindowCalibrationStore;
+      const key = {
+        driver: antigravityDriver,
+        instanceId: antigravityInstance,
+        modelId: "gemini-4-neon",
+      };
+      const record = store.recordAutoCompaction({ ...key, beforeTokenCount: 512_000 });
+      const budget = store.resolveEffectiveContextBudget(key);
+      yield* record;
+      for (let i = 0; i < 3; i++) {
+        yield* store.observeUsageWithoutCompaction({
+          ...key,
+          usedTokens: 550_000,
+          projectionScope: "run:thread",
+        });
+        assert.equal((yield* budget).autoCompactThreshold, 512_000);
+      }
+      for (const usedTokens of [537_600, 560_000]) {
+        yield* store.observeUsageWithoutCompaction({ ...key, usedTokens });
+        assert.equal((yield* budget).autoCompactThreshold, 512_000);
+      }
+      yield* record;
+      yield* store.observeUsageWithoutCompaction({ ...key, usedTokens: 570_000 });
+      assert.equal((yield* budget).autoCompactThreshold, 512_000);
 
-      yield* store.recordAutoCompaction({
-        driver: antigravityDriver,
-        instanceId: antigravityInstance,
-        modelId: "gemini-4-neon",
-        beforeTokenCount: 512_000,
-        maxTokens: 1_048_576,
-        trigger: "auto",
-      });
-
-      // Exactly 512K * 1.05 = 537,600 stays within headroom.
-      yield* store.observeUsageWithoutCompaction({
-        driver: antigravityDriver,
-        instanceId: antigravityInstance,
-        modelId: "gemini-4-neon",
-        usedTokens: 537_600,
-      });
-      assert.equal(
-        (yield* store.resolveEffectiveContextBudget({
-          driver: antigravityDriver,
-          instanceId: antigravityInstance,
-          modelId: "gemini-4-neon",
-          reportedMaxTokens: 1_048_576,
-        })).autoCompactThreshold,
-        512_000,
-      );
-
-      // Reaching 550K (> 512K * 1.05) without compacting invalidates the stale ceiling.
-      yield* store.observeUsageWithoutCompaction({
-        driver: antigravityDriver,
-        instanceId: antigravityInstance,
-        modelId: "gemini-4-neon",
-        usedTokens: 550_000,
-      });
-      const healed = yield* store.resolveEffectiveContextBudget({
-        driver: antigravityDriver,
-        instanceId: antigravityInstance,
-        modelId: "gemini-4-neon",
-        reportedMaxTokens: 1_048_576,
-      });
+      const other = { ...key, modelId: "gemini-4-carbon" };
+      yield* store.recordAutoCompaction({ ...other, beforeTokenCount: 512_000 });
+      yield* store.observeUsageWithoutCompaction({ ...other, usedTokens: 580_000 });
+      yield* store.observeUsageWithoutCompaction({ ...key, usedTokens: 570_000 });
+      const healed = yield* budget;
       assert.isUndefined(healed.autoCompactThreshold);
       assert.isUndefined(healed.autoCompactThresholdSource);
+      assert.equal(
+        (yield* store.resolveEffectiveContextBudget(other)).autoCompactThreshold,
+        512_000,
+      );
     }).pipe(Effect.provide(ContextWindowCalibration.layerMemory)),
   );
 
