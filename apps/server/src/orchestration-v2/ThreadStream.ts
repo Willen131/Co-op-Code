@@ -10,6 +10,10 @@ import type {
 } from "@coop-code/contracts";
 import type * as Arr from "effect/Array";
 import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as UsageService from "../usage/UsageService.ts";
+import { priceProviderTurnUsage } from "../usage/usagePricing.ts";
 
 import { omitLocalVisibleTurnItems } from "@coop-code/shared/orchestrationV2BoundedSnapshot";
 import { dedupeSnapshotBodies } from "@coop-code/shared/orchestrationV2DedupedBodies";
@@ -23,6 +27,31 @@ import {
   projectContextHandoffForWire,
   projectTurnItemForWire,
 } from "./WireProjection.ts";
+
+export const makeThreadEventPricer = Effect.fn("ThreadStream.makeThreadEventPricer")(function* () {
+  const usage = yield* Effect.serviceOption(UsageService.UsageService);
+  const priceSettled = Effect.fn("ThreadStream.priceSettled")(function* (
+    item: ThreadEventStreamItem,
+    event: Extract<ThreadEventStreamItem["event"], { type: "provider-turn.updated" }>,
+  ) {
+    if (Option.isNone(usage)) return item;
+    const rates = yield* usage.value.threadRates;
+    if (!rates) return item;
+    const turn = event.payload;
+    const usageEstimate = priceProviderTurnUsage(turn, rates);
+    return usageEstimate
+      ? { ...item, event: { ...event, payload: { ...turn, usageEstimate } } }
+      : item;
+  });
+  return (item: ThreadEventStreamItem): Effect.Effect<ThreadEventStreamItem> => {
+    const { event } = item;
+    return event.type === "provider-turn.updated" &&
+      event.payload.status !== "pending" &&
+      event.payload.status !== "running"
+      ? priceSettled(item, event)
+      : Effect.succeed(item);
+  };
+});
 
 export const THREAD_RESUME_MAX_REPLAY_EVENTS = 128;
 

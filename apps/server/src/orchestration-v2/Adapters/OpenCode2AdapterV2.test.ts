@@ -578,9 +578,18 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         );
         assert.deepEqual(
           compactions.map((item) => item.beforeTokenCount),
-          [150_040, 150_040],
+          withNewStep ? [150_040, 150_040, 150_040] : [150_040, 150_040],
         );
-        assert.isUndefined(compactions.at(-1)?.afterTokenCount);
+        assert.isUndefined(compactions[1]?.afterTokenCount);
+        if (withNewStep) {
+          assert.isDefined(compactions[1]);
+          assert.isDefined(compactions[2]);
+          assert.deepEqual(compactions[2], {
+            ...compactions[1],
+            afterTokenCount: 30_010,
+            updatedAt: compactions[2].updatedAt,
+          });
+        }
         const settled = seen.findLast(
           (event) =>
             event.type === "provider_turn.updated" && event.providerTurn.completedAt !== null,
@@ -6824,18 +6833,29 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect("drops the turns a rollback cut from the snapshot it returns", () =>
+  it.effect.each(["kept", "dropped"])("rolls back with compaction on the %s turn", (owner) =>
     Effect.gen(function* () {
       const kept = `msg_coop_turn_${SESSION}:attempt:opencode2-adapter`;
       const dropped = `msg_coop_turn_${SESSION}:attempt:opencode2-adapter:2`;
+      const compaction = [
+        event("session.compaction.started", { sessionID: SESSION, reason: "manual", recent: "" }),
+        event("session.compaction.ended", {
+          sessionID: SESSION,
+          reason: "manual",
+          text: "Summary",
+          recent: "",
+        }),
+      ];
       const { runtime, thread } = yield* resumed([
         out("session.prompt", { sessionID: SESSION, text: "<any>" }),
         promptAccepted,
         event("session.execution.started", { sessionID: SESSION }),
+        ...(owner === "kept" ? compaction : []),
         event("session.execution.succeeded", { sessionID: SESSION }),
         out("session.prompt", { sessionID: SESSION, text: "<any>" }),
         promptAccepted,
         event("session.execution.started", { sessionID: SESSION }),
+        ...(owner === "dropped" ? compaction : []),
         event("session.execution.succeeded", { sessionID: SESSION }),
         out("message.list", "<any>"),
         reply("message.list", {
@@ -6854,17 +6874,38 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           data: [{ id: kept, time: { created: 1 }, text: "first", type: "user" }],
           cursor: {},
         }),
+        out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+        promptAccepted,
+        event("session.execution.started", { sessionID: SESSION }),
+        event("session.step.ended", {
+          sessionID: SESSION,
+          assistantMessageID: ASSISTANT,
+          finish: "stop",
+          cost: 0,
+          tokens: { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+        }),
+        event("session.execution.succeeded", { sessionID: SESSION }),
       ]);
       const turns: Array<OrchestrationV2ProviderTurn> = [];
       const firstEnded = yield* Deferred.make<void>();
       const bothEnded = yield* Deferred.make<void>();
+      const replacementEnded = yield* Deferred.make<void>();
+      const afterCounts: Array<number | undefined> = [];
       yield* runtime.events.pipe(
         Stream.tap((event) =>
           Effect.gen(function* () {
+            if (
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.status === "completed"
+            ) {
+              afterCounts.push(event.turnItem.afterTokenCount);
+            }
             if (event.type === "provider_turn.updated" && event.providerTurn.status !== "running") {
               turns.push(event.providerTurn);
               if (turns.length === 1) yield* Deferred.succeed(firstEnded, undefined);
               if (turns.length === 2) yield* Deferred.succeed(bothEnded, undefined);
+              if (turns.length === 3) yield* Deferred.succeed(replacementEnded, undefined);
             }
           }),
         ),
@@ -6890,6 +6931,14 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         snapshot.providerTurns.map((turn) => turn.id),
         [first!.id],
       );
+      yield* runtime.startTurn({
+        ...secondTurn(thread),
+        runId: RunId.make("run:opencode2-adapter:3"),
+        attemptId: RunAttemptId.make("attempt:opencode2-adapter:3"),
+      });
+      yield* Deferred.await(replacementEnded);
+      assert.equal(turns[2]?.status, "completed");
+      assert.deepEqual(afterCounts, owner === "kept" ? [undefined, 11] : [undefined]);
     }),
   );
 

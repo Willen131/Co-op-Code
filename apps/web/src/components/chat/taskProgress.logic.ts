@@ -1954,3 +1954,38 @@ export function groupRelayDelegatedSubagents(
   }
   return groups;
 }
+
+interface DelegatedTaskBucket {
+  groups: MergedDelegatedSubagentGroup[];
+  experts: Array<{ expert: TaskProgress["experts"][number]; index: number }>;
+}
+
+export function partitionDelegatedTasks(
+  groups: readonly MergedDelegatedSubagentGroup[],
+  experts: TaskProgress["experts"],
+) {
+  const active: DelegatedTaskBucket = { groups: [], experts: [] };
+  const completed: DelegatedTaskBucket = { groups: [], experts: [] };
+  const pastAttempts: DelegatedTaskBucket = { groups: [], experts: [] };
+
+  function bucketFor(
+    status: OrchestrationV2TurnItemStatus,
+    completedAt: OrchestrationV2Subagent["completedAt"] = null,
+  ) {
+    if (status === "failed" || status === "interrupted" || status === "cancelled") {
+      return pastAttempts;
+    }
+    if (status === "completed" || (completedAt !== null && isTaskInProgress(status))) {
+      return completed;
+    }
+    return active;
+  }
+
+  for (const group of groups) {
+    bucketFor(group.primary.status, group.primary.completedAt).groups.push(group);
+  }
+  for (const [index, expert] of experts.entries()) {
+    bucketFor(expert.status).experts.push({ expert, index });
+  }
+  return { active, completed, pastAttempts };
+}

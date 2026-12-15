@@ -1165,16 +1165,15 @@ export const make = Effect.gen(function* () {
         const cachedStatus = yield* getCachedStatus(cwd);
         const initialRemote = cachedStatus?.remote?.value ?? null;
         if (input.includeRemote !== false) {
-          yield* retainRemotePoller(
-            cwd,
-            input.cwd,
-            cachedStatus?.remote === null || cachedStatus?.remote === undefined,
+          yield* Effect.acquireRelease(
+            retainRemotePoller(
+              cwd,
+              input.cwd,
+              cachedStatus?.remote === null || cachedStatus?.remote === undefined,
+            ),
+            () => releaseRemotePoller(cwd, input.cwd),
           );
         }
-        const release =
-          input.includeRemote === false
-            ? Effect.void
-            : releaseRemotePoller(cwd, input.cwd).pipe(Effect.ignore, Effect.asVoid);
 
         return Stream.concat(
           Stream.make({
@@ -1186,7 +1185,7 @@ export const make = Effect.gen(function* () {
             Stream.filter((event) => event.cwd === cwd),
             Stream.map((event) => event.event),
           ),
-        ).pipe(Stream.ensuring(release));
+        );
       }),
     );
 

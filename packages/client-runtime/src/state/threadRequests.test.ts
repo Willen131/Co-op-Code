@@ -15,7 +15,10 @@ import {
 import { describe, expect, it, vi } from "vite-plus/test";
 import { Atom, AtomRegistry, AsyncResult } from "effect/reactivity";
 import * as Cause from "effect/Cause";
-import { applyOrchestrationV2ProjectionEvent } from "./orchestrationV2Projection.ts";
+import {
+  applyOrchestrationV2ProjectionEvent,
+  getProjectionArrayReplacementIndex,
+} from "./orchestrationV2Projection.ts";
 import { v2Now, v2Projection, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
   createQuestionHistoryProjector,
@@ -506,6 +509,26 @@ describe("question history through exact row replacements", () => {
     const fallback = scan(skipped);
     expect(fallback.result).toBe(skipped.visibleTurnItems);
     expect(fallback).toMatchObject({ items: size - 1, requestIds: 0 });
+
+    const question = projection.turnItems[0]!;
+    const answered = {
+      ...initial,
+      runtimeRequests: [
+        { ...projection.runtimeRequests[0]!, status: "resolved" as const, answers: { next: "Go" } },
+      ],
+      turnItems: [question, ...items.slice(1)],
+      visibleTurnItems: [localRow(question, 0), ...countedRows.slice(1)],
+    };
+    const overlaid = scan(answered).result;
+    const next = updated(answered, assistantItem(size - 1, "More"));
+    const streamed = scan(next);
+    expect(streamed.items).toBe(0);
+    expect(streamed.result[0]).toBe(overlaid[0]);
+    expect(streamed.result.at(-1)).toBe(next.visibleTurnItems.at(-1));
+    expect(getProjectionArrayReplacementIndex(overlaid, streamed.result)).toBe(size - 1);
+    expect(scan(next).result).toBe(streamed.result);
+    const skippedNext = updated(updated(next, assistantItem(1, "A")), assistantItem(2, "B"));
+    expect(scan(skippedNext).result).toEqual(createQuestionHistoryProjector()(skippedNext));
   });
 
   it("matches a full projection through streamed rows, request changes and answers", () => {
@@ -601,6 +624,8 @@ describe("question history through exact row replacements", () => {
     expect(retitledRows[1]!.item).toMatchObject({
       questionAnswer: { questionTextById: { next: "Now what?" } },
     });
+    expect(step(updated(current, explicit))).toBe(current.visibleTurnItems);
+    expect(step(updated(current, stream))).toBe(current.visibleTurnItems);
   });
 });
 

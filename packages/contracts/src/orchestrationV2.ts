@@ -2200,7 +2200,19 @@ export const OrchestrationV2DomainEvent = Schema.Union([
 ]);
 export type OrchestrationV2DomainEvent = typeof OrchestrationV2DomainEvent.Type;
 
+const UsageEstimate = Schema.Struct({
+  estimatedCostUsd: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
+  cacheSavingsUsd: Schema.Finite,
+});
+
+const ProjectedProviderTurn = Schema.Struct({
+  ...OrchestrationV2ProviderTurn.fields,
+  usageEstimate: Schema.optional(UsageEstimate),
+});
+
 export const OrchestrationV2ThreadTelemetry = Schema.Struct({
+  estimatedCostUsd: Schema.optional(UsageEstimate.fields.estimatedCostUsd),
+  cacheSavingsUsd: Schema.optional(UsageEstimate.fields.cacheSavingsUsd),
   turnCount: NonNegativeInt,
   stepCount: NonNegativeInt,
   totalInputTokens: NonNegativeInt,
@@ -2224,7 +2236,7 @@ export const OrchestrationV2ThreadProjection = Schema.Struct({
   subagents: Schema.Array(OrchestrationV2Subagent),
   providerSessions: Schema.Array(OrchestrationV2ProviderSession),
   providerThreads: Schema.Array(OrchestrationV2ProviderThread),
-  providerTurns: Schema.Array(OrchestrationV2ProviderTurn),
+  providerTurns: Schema.Array(ProjectedProviderTurn),
   runtimeRequests: Schema.Array(OrchestrationV2RuntimeRequest),
   messages: Schema.Array(OrchestrationV2ConversationMessage),
   plans: Schema.Array(OrchestrationV2PlanArtifact),
@@ -2923,7 +2935,12 @@ export const OrchestrationV2ThreadProjectionJson = OrchestrationV2ThreadProjecti
     subagents: Schema.Array(OrchestrationV2SubagentJson),
     providerSessions: Schema.Array(OrchestrationV2ProviderSessionJson),
     providerThreads: Schema.Array(OrchestrationV2ProviderThreadJson),
-    providerTurns: Schema.Array(OrchestrationV2ProviderTurnJson),
+    providerTurns: Schema.Array(
+      Schema.Struct({
+        ...OrchestrationV2ProviderTurnJson.fields,
+        usageEstimate: ProjectedProviderTurn.fields.usageEstimate,
+      }),
+    ),
     runtimeRequests: Schema.Array(OrchestrationV2RuntimeRequestJson),
     messages: Schema.Array(OrchestrationV2ConversationMessageJson),
     plans: Schema.Array(OrchestrationV2PlanArtifact),
@@ -4340,7 +4357,14 @@ export const OrchestrationV2ThreadStreamItem = withRecordIdTable(
     Schema.Struct({
       kind: Schema.Literal("event"),
       sequence: NonNegativeInt,
-      event: OrchestrationV2DomainEvent,
+      event: Schema.Union([
+        Schema.Struct({
+          ...OrchestrationV2EventBase.fields,
+          type: Schema.Literal("provider-turn.updated"),
+          payload: ProjectedProviderTurn,
+        }),
+        OrchestrationV2DomainEvent,
+      ]),
     }),
     OrchestrationV2UnknownThreadStreamEvent,
   ]),

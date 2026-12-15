@@ -9,7 +9,7 @@ export type AgentPresetId = typeof AgentPresetId.Type;
 
 export const MIN_AGENT_PRESET_CONTEXT_TOKENS = 32_000;
 export const DEFAULT_AGENT_PRESET_MAX_TURNS_FALLBACK = 15;
-export const DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS = 28;
+export const DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS = 100;
 export const DEFAULT_QUOTA_COOLDOWN_MINUTES = 15;
 
 export const MCP_EXTENSION_TOOL_GROUPS = ["browser", "preview", "devices"] as const;

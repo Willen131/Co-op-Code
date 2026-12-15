@@ -100,6 +100,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -107,6 +108,8 @@ import type * as Statement from "effect/sql/Statement";
 
 import { MCP_APP_OUTPUT_KEY } from "@coop-code/shared/mcpApp";
 import { threadHtmlRenderAttachmentIds } from "../attachmentStore.ts";
+import * as UsageService from "../usage/UsageService.ts";
+import { priceProviderTurnUsage, priceThreadUsage } from "../usage/usagePricing.ts";
 import { DELEGATED_TASK_MESSAGE_CONDITION } from "./delegatedTaskMessage.ts";
 import {
   DEFERRED_COMMAND_MESSAGE_CONDITION,
@@ -2772,6 +2775,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
   ProjectionStoreV2,
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
+    const usage = yield* Effect.serviceOption(UsageService.UsageService);
 
     // SQLite uses the partial conversation index of migration 082 only for this exact predicate.
     const CONVERSATION_INDEX_EXCLUDED_TYPES = sql.literal(
@@ -5352,6 +5356,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 subagentOutputTokens: nonNegativeInt(telemetryRows[0]?.subagent_output_tokens),
                 subagentCount: nonNegativeInt(telemetryRows[0]?.subagent_count),
               };
+        const rates =
+          telemetry &&
+          telemetry.turnCount > 0 &&
+          providerTurns.length >= telemetry.turnCount &&
+          Option.isSome(usage)
+            ? yield* usage.value.threadRates
+            : undefined;
+        const projectedTurns = rates
+          ? providerTurns.map((turn) => {
+              const usageEstimate = priceProviderTurnUsage(turn, rates);
+              return usageEstimate ? { ...turn, usageEstimate } : turn;
+            })
+          : providerTurns;
+        const cost = telemetry && rates ? priceThreadUsage(projectedTurns, telemetry) : undefined;
         const projection = {
           thread,
           runs,
@@ -5360,7 +5378,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           subagents,
           providerSessions,
           providerThreads,
-          providerTurns,
+          providerTurns: projectedTurns,
           runtimeRequests,
           messages: orderedMessages,
           plans,
@@ -5370,7 +5388,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           contextHandoffs,
           contextTransfers,
           visibleTurnItems: [],
-          ...(telemetry === undefined ? {} : { telemetry }),
+          ...(telemetry === undefined ? {} : { telemetry: { ...telemetry, ...cost } }),
           updatedAt: thread.updatedAt,
         } satisfies OrchestrationV2ThreadProjection;
         return projection;
@@ -9558,6 +9576,19 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       return { providerThreadsByThreadId, pendingTurnItemsByThreadId };
     });
 
+    // Migration 98 indexes these exact expressions, so the read takes them from the index instead
+    // of parsing every active thread's payload. Changing one here needs a matching index change.
+    const indexedField = (path: string, read: "json_extract" | "json_type" = "json_extract") =>
+      sql.literal(
+        `CASE WHEN json_valid(t.payload_json) THEN ${read}(t.payload_json, '${path}') END`,
+      );
+    // The index maps malformed JSON to NULL. Read the payload when the required root is
+    // missing to preserve SQLite's error and support older rows without lineage.
+    const activeThreadField = (path: string, read: "json_extract" | "json_type" = "json_extract") =>
+      sql`CASE WHEN ${indexedField("$.lineage.rootThreadId")} IS NULL
+        THEN ${sql.literal(`${read}(t.payload_json, '${path}')`)}
+        ELSE ${indexedField(path, read)} END`;
+
     const getSettlementCandidates: ProjectionStoreV2Shape["getSettlementCandidates"] = (threadId) =>
       sql
         .withTransaction(
@@ -9594,10 +9625,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               ORDER BY latest.ordinal DESC, latest.run_id DESC
               LIMIT 1
             )
-            WHERE t.deleted_at IS NULL${threadId === undefined ? sql`` : sql` AND t.thread_id = ${threadId}`}
-              AND json_extract(t.payload_json, '$.archivedAt') IS NULL
-              AND json_extract(t.payload_json, '$.settledOverride') IS NULL
-              AND json_extract(t.payload_json, '$.pinnedAt') IS NULL
+            WHERE t.deleted_at IS NULL
+              AND ${
+                threadId === undefined
+                  ? sql`t.archived_at IS NULL
+                    AND ${indexedField("$.settledOverride")} IS NULL
+                    AND ${indexedField("$.pinnedAt")} IS NULL`
+                  : sql`t.thread_id = ${threadId}
+                    AND json_extract(t.payload_json, '$.archivedAt') IS NULL
+                    AND json_extract(t.payload_json, '$.settledOverride') IS NULL
+                    AND json_extract(t.payload_json, '$.pinnedAt') IS NULL`
+              }
               AND json_extract(t.payload_json, '$.autoSettleDisabledAt') IS NULL
               AND (
                 json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
@@ -9731,10 +9769,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         function* (threadId) {
           const rows = yield* sql<PayloadRow>`
           SELECT payload_json
-          FROM orchestration_v2_projection_threads
-          WHERE deleted_at IS NULL${threadId === undefined ? sql`` : sql` AND thread_id = ${threadId}`}
-            AND json_extract(payload_json, '$.archivedAt') IS NULL
-            AND json_array_length(payload_json, '$.pullRequests') > 0
+          FROM orchestration_v2_projection_threads t
+          WHERE deleted_at IS NULL
+            AND ${
+              threadId === undefined
+                ? sql`t.archived_at IS NULL
+                  AND ${activeThreadField("$.pullRequests[0]", "json_type")} IS NOT NULL`
+                : sql`thread_id = ${threadId}
+                  AND json_extract(payload_json, '$.archivedAt') IS NULL
+                  AND json_array_length(payload_json, '$.pullRequests') > 0`
+            }
           ORDER BY updated_at ASC, thread_id ASC
         `;
           return yield* Effect.forEach(rows, (row) =>
@@ -10210,10 +10254,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       function* () {
         const rows = yield* sql<{ readonly thread_id: string }>`
         SELECT thread_id
-        FROM orchestration_v2_projection_threads
+        FROM orchestration_v2_projection_threads t
         WHERE deleted_at IS NULL
           AND archived_at IS NULL
-          AND json_extract(payload_json, '$.lineage.relationshipToParent') = 'subagent'
+          AND ${activeThreadField("$.lineage.relationshipToParent")} = 'subagent'
       `;
         return rows.map((row) => ThreadId.make(row.thread_id));
       },
@@ -10227,12 +10271,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       return rows[0]?.count ?? 0;
     }, Effect.mapError(shellSnapshotReadError));
 
-    // Migration 98 indexes these exact expressions, so the read takes them from the index instead
-    // of parsing every active thread's payload. Changing one here needs a matching index change.
-    const indexedField = (path: string, read: "json_extract" | "json_type" = "json_extract") =>
-      sql.literal(
-        `CASE WHEN json_valid(t.payload_json) THEN ${read}(t.payload_json, '${path}') END`,
-      );
     // The planner otherwise scans the whole (thread_id, type, status) index for this list.
     const PENDING_ITEMS_INDEX = sql.literal(
       "INDEXED BY orchestration_v2_projection_turn_items_shell_pending_idx",
@@ -10441,17 +10479,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     const listOlderSettledThreads: ProjectionStoreV2Shape["listOlderSettledThreads"] = Effect.fn(
       "ProjectionStore.listOlderSettledThreads",
     )(function* ({ before, projectIds, limit }) {
+      // Unscoped counts otherwise scan the project index for GROUP BY. Keep project seeks
+      // for scoped reads, which can be much smaller than the active thread list.
+      const field =
+        projectIds === undefined
+          ? activeThreadField
+          : (path: string) => sql.literal(`json_extract(t.payload_json, '${path}')`);
+      const index =
+        projectIds === undefined
+          ? sql`INDEXED BY orchestration_v2_projection_threads_active_shell_idx`
+          : sql``;
       // ISO strings in one format, so string order is time order.
       const older = sql`
         SELECT t.thread_id, t.project_id,
-          json_extract(t.payload_json, '$.settledAt') AS settled_at
-        FROM orchestration_v2_projection_threads t
+          ${field("$.settledAt")} AS settled_at
+        FROM orchestration_v2_projection_threads t ${index}
         WHERE t.deleted_at IS NULL
           AND t.archived_at IS NULL
-          AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
-          AND json_extract(t.payload_json, '$.lineage.sideChat') IS NOT 1
-          AND json_extract(t.payload_json, '$.settledOverride') = 'settled'
-          AND json_extract(t.payload_json, '$.settledAt') IS NOT NULL${
+          AND ${field("$.lineage.relationshipToParent")} IS NOT 'subagent'
+          AND ${field("$.lineage.sideChat")} IS NOT 1
+          AND ${field("$.settledOverride")} = 'settled'
+          AND ${field("$.settledAt")} IS NOT NULL${
             projectIds === undefined ? sql`` : sql` AND t.project_id IN ${sql.in(projectIds)}`
           }
       `;

@@ -6,6 +6,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  EventId,
   MessageId,
   ProjectId,
   ProviderInstanceId,
@@ -1217,6 +1218,65 @@ describe("visibility guards and batched projection events", () => {
     expect(
       getProjectionArrayReplacementIndex(initial.visibleTurnItems, batchedMixed!.visibleTurnItems),
     ).toBeUndefined();
+  });
+
+  it("replaces settled estimates across live delivery, replay and late usage", () => {
+    const settled = (ordinal: number, cost?: number) => ({
+      id: EventId.make(`cost-${ordinal}`),
+      type: "provider-turn.updated" as const,
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: ProviderTurnId.make(`turn-${ordinal}`),
+        providerThreadId: ProviderThreadId.make("cost-thread"),
+        nodeId: NodeId.make("cost-node"),
+        runAttemptId: null,
+        nativeTurnRef: null,
+        ordinal,
+        status: "completed" as const,
+        startedAt: now,
+        completedAt: now,
+        model: "example",
+        tokenUsage: { usedTokens: 100, inputTokens: 80, outputTokens: 20, updatedAt: "2026-06-20" },
+        ...(cost === undefined
+          ? {}
+          : { usageEstimate: { estimatedCostUsd: cost, cacheSavingsUsd: cost / 2 } }),
+      },
+    });
+    const first = applyOrchestrationV2ProjectionEvent(emptyProjection, settled(1, 2));
+    expect(first?.telemetry).toMatchObject({
+      turnCount: 1,
+      estimatedCostUsd: 2,
+      cacheSavingsUsd: 1,
+    });
+    const next = applyOrchestrationV2ProjectionEvents(first, [
+      settled(2, 4),
+      settled(2, 4),
+      settled(1, 6),
+    ]);
+    expect(next?.telemetry).toMatchObject({
+      turnCount: 2,
+      estimatedCostUsd: 10,
+      cacheSavingsUsd: 5,
+    });
+    const incomplete = applyOrchestrationV2ProjectionEvent(
+      {
+        ...emptyProjection,
+        telemetry: {
+          ...first!.telemetry!,
+          estimatedCostUsd: undefined,
+          cacheSavingsUsd: undefined,
+        },
+      },
+      settled(2, 4),
+    );
+    expect(incomplete?.telemetry?.estimatedCostUsd).toBeUndefined();
+    const unknown = applyOrchestrationV2ProjectionEvent(next, settled(3));
+    expect(unknown?.telemetry?.estimatedCostUsd).toBeUndefined();
+    expect(unknown?.telemetry?.cacheSavingsUsd).toBeUndefined();
+    expect(
+      applyOrchestrationV2ProjectionEvent(unknown, settled(3, 2))?.telemetry?.estimatedCostUsd,
+    ).toBe(12);
   });
 
   it("absorbs completed provider-turn and turn-item telemetry incrementally", () => {

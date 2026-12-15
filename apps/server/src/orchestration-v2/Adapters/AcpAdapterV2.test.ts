@@ -3581,6 +3581,11 @@ describe("AcpAdapterV2", () => {
                       });
                       yield* send({
                         sessionUpdate: "usage_update",
+                        used: 522_000,
+                        size: 1_048_576,
+                      });
+                      yield* send({
+                        sessionUpdate: "usage_update",
                         used: 64_000,
                         size: 1_048_576,
                       });
@@ -3657,6 +3662,7 @@ describe("AcpAdapterV2", () => {
             : [],
         );
         const latestAuto = autoCompactions.at(-1);
+        assert.isFalse(autoCompactions.some((item) => item.afterTokenCount === 522_000));
         assert.equal(latestAuto?.trigger, "auto");
         assert.equal(latestAuto?.beforeTokenCount, 512_000);
         assert.equal(latestAuto?.afterTokenCount, 64_000);
@@ -3735,6 +3741,194 @@ describe("AcpAdapterV2", () => {
             expected === null ? null : { usedTokens: expected, maxTokens: 1_048_576 },
           );
         }
+      }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect(
+    "correlates ACP usage drops with confirmations and external compactions across turns",
+    () =>
+      Effect.gen(function* () {
+        const instanceId = ProviderInstanceId.make("acp-implicit-compaction");
+        const threadId = ThreadId.make("thread-acp-implicit-compaction");
+        const sessionId = "mock-session-1";
+        let report!: AcpAdapterV2ExtensionContext["reportExternalCompaction"];
+        let notify!: (notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>;
+        let prompt = Effect.void;
+        const confirmations: number[] = [];
+        const adapter = yield* makeAcpAdapterV2({
+          instanceId,
+          selfInvocation: yield* resolveSelfInvocation(),
+          flavor: {
+            driver: ACP_TEST_DRIVER,
+            capabilities: AcpProviderCapabilitiesV2,
+            supportsCompaction: true,
+            registerExtensions: (context) =>
+              Effect.sync(() => {
+                report = context.reportExternalCompaction;
+              }),
+            confirmImplicitCompaction: ({ previousUsedTokens, usedTokens }) => {
+              confirmations.push(previousUsedTokens);
+              if (usedTokens === 10_000) return Effect.succeed(null);
+              if (usedTokens === 20_000) return Effect.die("unreadable");
+              if (usedTokens === 40_000)
+                return Effect.succeed({ compactionKey: "agy", beforeTokenCount: 512_000 });
+              return Effect.undefined;
+            },
+            makeRuntime: makeMockRuntime({
+              childProcessSpawner: yield* ChildProcessSpawner.ChildProcessSpawner,
+              mockAgentPath: yield* bundledMockAgentPath,
+              wrapRuntime: (runtime) => ({
+                ...runtime,
+                handleSessionUpdate: (handler) =>
+                  Effect.sync(() => {
+                    notify = (notification) => Effect.orDie(handler(notification));
+                  }).pipe(Effect.andThen(runtime.handleSessionUpdate(handler))),
+                prompt: () => prompt.pipe(Effect.as({ stopReason: "end_turn" as const })),
+              }),
+            }),
+          },
+        });
+        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: process.cwd(),
+        });
+        const modelSelection = { instanceId, model: "default" } as const;
+        const runtime = yield* adapter.openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("acp-implicit-compaction"),
+          modelSelection,
+          runtimePolicy,
+        });
+        const providerThread = yield* runtime.ensureThread({
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const usage = (used: number) =>
+          Effect.suspend(() =>
+            notify({
+              sessionId,
+              update: {
+                sessionUpdate: "usage_update",
+                used,
+                size: 1_048_576,
+              },
+            }),
+          );
+        const external = (compactionKey: string, trigger: "manual" | "auto" = "auto") =>
+          Effect.suspend(() => report({ sessionId, compactionKey, trigger }));
+        let ordinal = 0;
+        const run = Effect.fn("test.runCompactionTurn")(function* (
+          updates: Effect.Effect<void>,
+          text = "Continue",
+        ) {
+          prompt = updates;
+          const input = makeTurnInput({
+            threadId,
+            providerThread,
+            instanceId,
+            runtimePolicy,
+            now: yield* DateTime.now,
+            ordinal: ++ordinal,
+          });
+          yield* runtime.startTurn({ ...input, message: { ...input.message, text } });
+          const events = yield* runtime.events.pipe(
+            Stream.takeUntil((event) => event.type === "turn.terminal"),
+            Stream.runCollect,
+          );
+          return Array.from(events).flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+              ? [event.turnItem]
+              : [],
+          );
+        });
+        const confirmed = yield* run(
+          Effect.all([usage(512_000), usage(522_000), usage(40_000)], { discard: true }),
+        );
+        assert.lengthOf(confirmed, 1);
+        assert.include(confirmed[0], {
+          trigger: "auto",
+          status: "completed",
+          title: "Context compacted",
+          beforeTokenCount: 512_000,
+          afterTokenCount: 40_000,
+        });
+        assert.isEmpty(yield* run(usage(522_000).pipe(Effect.andThen(usage(40_000)))));
+        assert.isEmpty(yield* run(usage(100_000).pipe(Effect.andThen(usage(10_000)))));
+        const fallback = yield* run(
+          Effect.all([usage(100_000), usage(20_000), external("late"), external("late")], {
+            discard: true,
+          }),
+        );
+        assert.lengthOf(fallback, 1);
+        assert.include(fallback[0], { beforeTokenCount: 100_000, afterTokenCount: 20_000 });
+        const lateManual = yield* run(
+          Effect.all(
+            [usage(100_000), usage(21_000), usage(21_000), external("late-manual", "manual")],
+            { discard: true },
+          ),
+        );
+        assert.equal(new Set(lateManual.map((item) => item.id)).size, 1);
+        assert.include(lateManual.at(-1), {
+          trigger: "manual",
+          beforeTokenCount: 100_000,
+          afterTokenCount: 21_000,
+        });
+        const early = yield* run(
+          Effect.all(
+            [
+              usage(119_000),
+              Effect.suspend(() =>
+                report({
+                  sessionId,
+                  trigger: "auto",
+                  compactionKey: "early",
+                  beforeTokenCount: 120_000,
+                }),
+              ),
+              usage(121_000),
+            ],
+            { discard: true },
+          ),
+        );
+        assert.lengthOf(early, 1);
+        assert.notProperty(early[0]!, "afterTokenCount");
+        const patch = yield* run(usage(30_000));
+        assert.lengthOf(patch, 1);
+        assert.include(patch[0], {
+          id: early[0]!.id,
+          providerTurnId: early[0]!.providerTurnId,
+          beforeTokenCount: 120_000,
+          afterTokenCount: 30_000,
+        });
+        const manual = yield* run(
+          Effect.all([usage(110_000), external("manual", "manual"), usage(0)], { discard: true }),
+          "/compact",
+        );
+        assert.equal(new Set(manual.map((item) => item.id)).size, 1);
+        assert.include(manual.at(-1), {
+          trigger: "manual",
+          beforeTokenCount: 110_000,
+          afterTokenCount: 0,
+        });
+        const stale = yield* run(usage(100_000).pipe(Effect.andThen(external("stale"))));
+        assert.lengthOf(stale, 1);
+        const fresh = yield* run(
+          Effect.all([usage(110_000), usage(55_000), usage(23_001), usage(64_000), usage(31_999)], {
+            discard: true,
+          }),
+        );
+        assert.lengthOf(fresh, 1);
+        assert.notEqual(fresh[0]!.id, stale[0]!.id);
+        assert.include(fresh[0], { beforeTokenCount: 64_000, afterTokenCount: 31_999 });
+        const waiting = yield* run(usage(100_000).pipe(Effect.andThen(external("idle"))));
+        yield* usage(101_000);
+        yield* usage(0);
+        const idle = yield* run(Effect.void);
+        assert.lengthOf(idle, 1);
+        assert.include(idle[0], { id: waiting[0]!.id, afterTokenCount: 0 });
+        assert.deepEqual(confirmations, [522_000, 522_000, 100_000, 100_000, 100_000, 64_000]);
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 

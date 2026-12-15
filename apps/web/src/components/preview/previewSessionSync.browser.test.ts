@@ -61,12 +61,147 @@ vi.mock("~/state/preview", async () => {
   };
 });
 
-import { readThreadPreviewState, resetPreviewStateForTests } from "~/previewStateStore";
+import {
+  beginPreviewSessionClose,
+  cancelPreviewSessionClose,
+  readThreadPreviewState,
+  reconcilePreviewServerSessions,
+  resetPreviewStateForTests,
+} from "~/previewStateStore";
 import { AppAtomRegistryProvider, appAtomRegistry } from "~/rpc/atomRegistry";
 import { previewEnvironment } from "~/state/preview";
-import { useDesktopHostedPreviewSessions } from "./usePreviewSession";
+import { useDesktopHostedPreviewSessions, usePreviewSession } from "./usePreviewSession";
+
+function failedEvent(threadId: ThreadId, serverEpoch: string, revision: number): EventResult {
+  return AsyncResult.success({
+    threadId,
+    tabId: "unknown",
+    serverEpoch,
+    revision,
+    type: "failed",
+    createdAt: "2026-10-02T00:00:00.000Z",
+    url: "https://example.com",
+    title: "",
+    code: -1,
+    description: "failed",
+  });
+}
 
 describe("desktop-hosted preview session sync", () => {
+  it.each(["mounted", "idle", "cold", "restart", "restart-twice"])(
+    "confirms an unknown failure before releasing the list (%s)",
+    async (scenario) => {
+      resetPreviewStateForTests();
+      const environmentId = EnvironmentId.make(`preview-sync-${scenario}`);
+      const threadId = ThreadId.make(`thread-sync-${scenario}`);
+      const ref = { environmentId, threadId };
+      function Chat() {
+        usePreviewSession(ref);
+        return null;
+      }
+      function Desktop({ chat }: { chat: boolean }) {
+        useDesktopHostedPreviewSessions(environmentId);
+        return chat ? createElement(Chat) : null;
+      }
+      const tree = (chat: boolean) =>
+        createElement(AppAtomRegistryProvider, null, createElement(Desktop, { chat }));
+      // Neither sync hook uses routing.
+      await using screen = await render(tree(scenario === "mounted" || scenario === "idle"), {
+        router: false,
+      });
+      using _timers = fakeTimers();
+      const atom = previewEnvironment.list({ environmentId, input: { threadId } });
+      const list = harness.lists.get(threadId)!;
+      const answer = (serverEpoch: string, revision: number) =>
+        act(async () => {
+          appAtomRegistry.set(
+            list.atom,
+            AsyncResult.success({ serverEpoch, revision, sessions: [] }),
+          );
+        });
+      const restarting = scenario === "restart" || scenario === "restart-twice";
+      if (!restarting) {
+        if (scenario === "cold") appAtomRegistry.get(atom);
+        await answer("first", scenario === "cold" ? 2 : 1);
+        if (scenario === "idle") await screen.rerender(tree(false));
+      }
+      await act(async () => {
+        appAtomRegistry.set(harness.events.get(environmentId)!, failedEvent(threadId, "first", 2));
+      });
+      if (scenario === "mounted") await screen.rerender(tree(false));
+      if (restarting) {
+        expect(list.requests).toBe(1);
+        await answer("second", 0);
+      }
+      await act(async () => vi.advanceTimersByTime(5_000));
+      expect(appAtomRegistry.getNodes().has(list.atom)).toBe(true);
+      expect(list.requests).toBe(2);
+      if (scenario === "restart-twice") {
+        await answer("third", 0);
+        expect(appAtomRegistry.getNodes().has(list.atom)).toBe(true);
+        expect(list.requests).toBe(3);
+        await answer("third", 0);
+      } else if (scenario === "restart") await answer("second", 0);
+      else await answer("first", 2);
+      await act(async () => vi.advanceTimersByTime(5_000));
+      expect(appAtomRegistry.getNodes().has(list.atom)).toBe(false);
+      expect(list.requests).toBe(scenario === "restart-twice" ? 3 : 2);
+      resetPreviewStateForTests();
+    },
+  );
+
+  it("waits for a current empty list after a failure for an unknown tab", async () => {
+    resetPreviewStateForTests();
+    const environmentId = EnvironmentId.make("preview-sync-empty");
+    const threadId = ThreadId.make("thread-sync-empty");
+    const ref = { environmentId, threadId };
+    previewEnvironment.events({ environmentId, input: {} });
+    const events = harness.events.get(environmentId)!;
+    const fail = (serverEpoch: string, revision: number) =>
+      appAtomRegistry.set(events, failedEvent(threadId, serverEpoch, revision));
+    reconcilePreviewServerSessions(ref, { serverEpoch: "old", revision: 1, sessions: [] });
+    fail("old", 2);
+    function DesktopSessionSync() {
+      useDesktopHostedPreviewSessions(environmentId);
+      return null;
+    }
+    // This hook only subscribes to the environment.
+    await using _screen = await render(
+      createElement(AppAtomRegistryProvider, null, createElement(DesktopSessionSync)),
+      { router: false },
+    );
+    using _timers = fakeTimers();
+    const list = harness.lists.get(threadId)!.atom;
+    const answer = (serverEpoch: string, revision: number) =>
+      appAtomRegistry.set(list, AsyncResult.success({ serverEpoch, revision, sessions: [] }));
+    const mountedAfterIdle = async () => {
+      await act(async () => vi.advanceTimersByTime(5_000));
+      return appAtomRegistry.getNodes().has(list);
+    };
+
+    expect(await mountedAfterIdle()).toBe(true);
+    fail("new", 1);
+    answer("old", 3);
+    expect(await mountedAfterIdle()).toBe(true);
+    fail("new", 2);
+    answer("old", 3);
+    expect(await mountedAfterIdle()).toBe(true);
+    answer("new", 1);
+    expect(await mountedAfterIdle()).toBe(true);
+    fail("new", 3);
+    const requests = () => harness.lists.get(threadId)!.requests;
+    const beforeStale = requests();
+    answer("new", 2);
+    expect(await mountedAfterIdle()).toBe(true);
+    expect(requests()).toBe(beforeStale + 1);
+    answer("new", 2);
+    expect(await mountedAfterIdle()).toBe(true);
+    expect(requests()).toBe(beforeStale + 1);
+    answer("new", 3);
+    expect(await mountedAfterIdle()).toBe(false);
+    resetPreviewStateForTests();
+  });
+
   it("stops syncing a thread once its last tab closes and resumes when a tab opens again", async () => {
     resetPreviewStateForTests();
     const ref = {
@@ -147,6 +282,14 @@ describe("desktop-hosted preview session sync", () => {
     expect(Object.keys(readThreadPreviewState(ref).sessions)).toEqual(["third"]);
     await emit("closed", "third");
     expect(readThreadPreviewState(ref).sessions).toEqual({});
+    await emit("opened", "fourth");
+    beginPreviewSessionClose(ref, "fourth");
+    await act(async () => vi.advanceTimersByTime(5_000));
+    expect(isListMounted()).toBe(true);
+    cancelPreviewSessionClose(ref, snapshot("fourth"), "fourth");
+    await emit("closed", "fourth");
+    await act(async () => vi.advanceTimersByTime(5_000));
+    expect(isListMounted()).toBe(false);
     resetPreviewStateForTests();
   });
 });

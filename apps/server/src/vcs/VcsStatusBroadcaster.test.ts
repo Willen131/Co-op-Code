@@ -2146,6 +2146,59 @@ describe("VcsStatusBroadcaster", () => {
     }),
   );
 
+  it.effect("releases remote demand when interrupted immediately after retaining a poller", () =>
+    Effect.gen(function* () {
+      const started = yield* Deferred.make<void>();
+      let active = 0;
+      const layerTest = layerTestFor({
+        currentLocalStatus: baseLocalStatus,
+        currentRemoteStatus: baseRemoteStatus,
+        localStatusCalls: 0,
+        remoteStatusCalls: 0,
+        localInvalidationCalls: 0,
+        remoteInvalidationCalls: 0,
+        beforeRemoteStatus: Effect.gen(function* () {
+          active++;
+          yield* Deferred.succeed(started, undefined);
+          return yield* Effect.never;
+        }).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              active--;
+            }),
+          ),
+        ),
+      });
+      yield* Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const stream = broadcaster.streamStatus({ cwd: "/repo" });
+        const first = yield* Stream.runDrain(stream).pipe(Effect.forkScoped);
+        yield* Deferred.await(started);
+        const tracer = Tracer.make({
+          span: (options) => {
+            const span = new Tracer.NativeSpan(options);
+            if (options.name === "VcsStatusBroadcaster.retainRemotePoller") {
+              const end = span.end.bind(span);
+              span.end = (time, exit) => {
+                end(time, exit);
+                Fiber.getCurrent()?.interruptUnsafe();
+              };
+            }
+            return span;
+          },
+        });
+        const second = yield* Stream.runHead(stream).pipe(
+          Effect.withTracer(tracer),
+          Effect.forkScoped,
+        );
+        assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(second)));
+        assert.equal(active, 1);
+        yield* Fiber.interrupt(first);
+        assert.equal(active, 0);
+      }).pipe(Effect.provide(layerTest));
+    }),
+  );
+
   it.effect("releases remote demand while passive observers remain", () => {
     const state = {
       currentLocalStatus: baseLocalStatus,

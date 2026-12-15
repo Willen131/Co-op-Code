@@ -5,13 +5,14 @@ import {
   formatMaxToolCallsThreadTag,
   formatMaxTurnsFallbackThreadTag,
   formatPresetThreadTag,
-  formatRelayOriginBaseCommitThreadTag,
+  MessageId,
+  ProjectId,
   NodeId,
-  type OrchestrationV2ContextHandoff,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
+  ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
@@ -23,13 +24,14 @@ import {
   ThreadId,
   TurnItemId,
 } from "@coop-code/contracts";
+import { formatSearchToolLabel } from "@coop-code/shared/toolActivity";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
-import * as ContextHandoffService from "./ContextHandoffService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as PresetBudgetGuard from "./PresetBudgetGuardService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -50,12 +52,14 @@ function makeProjection(options: {
   readonly completedTools: number;
   readonly turnItems?: ReadonlyArray<Record<string, unknown>>;
   readonly threadUsedTokens?: number;
+  readonly root?: boolean;
+  readonly waiting?: boolean;
 }): OrchestrationV2ThreadProjection {
   return {
     thread: {
       id: CHILD_ID,
       lineage: {
-        parentThreadId: PARENT_ID,
+        parentThreadId: options.root ? null : PARENT_ID,
         rootThreadId: PARENT_ID,
         relationshipToParent: "subagent",
       },
@@ -67,7 +71,7 @@ function makeProjection(options: {
       {
         id: RUN_ID,
         ordinal: 1,
-        status: "running",
+        status: options.waiting ? "waiting" : "running",
         activeAttemptId: ATTEMPT_ID,
         providerThreadId: PROVIDER_THREAD_ID,
         providerInstanceId: INSTANCE_ID,
@@ -119,7 +123,7 @@ const sampleEvent: OrchestrationV2DomainEvent = {
 
 describe("PresetBudgetGuardService", () => {
   it.effect(
-    "ignores initial cache_read spikes before any substantive tool finishes, then steers once at 85% and interrupts at 100%",
+    "ignores initial cache_read spikes before any substantive tool finishes, then steers once at 85% and allows one unconfirmed round at 100%",
     () =>
       Effect.gen(function* () {
         let currentProjection = makeProjection({
@@ -128,12 +132,6 @@ describe("PresetBudgetGuardService", () => {
           completedTools: 0,
         });
         const dispatched: Array<OrchestrationV2ServerCommand> = [];
-        const prepareProviderHandoff = vi.fn(() =>
-          Effect.succeed({
-            summaryText: "Completed A; remaining B.",
-          } as OrchestrationV2ContextHandoff),
-        );
-
         const subscribed = yield* Deferred.make<void>();
         const released = yield* Deferred.make<void>();
         const testLayer = PresetBudgetGuard.layer.pipe(
@@ -153,7 +151,6 @@ describe("PresetBudgetGuardService", () => {
                 getThread: () => Effect.succeed(currentProjection.thread as never),
                 getThreadRecords: () => Effect.succeed(currentProjection as never),
               }),
-              Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({ prepareProviderHandoff }),
             ),
           ),
         );
@@ -185,76 +182,25 @@ describe("PresetBudgetGuardService", () => {
             ),
           );
 
-          // 100% cap: dispatches run.interrupt + ContextHandoffService extraction + relay-needed tag.
           currentProjection = makeProjection({
             tags: [formatMaxContextTokensThreadTag(100_000)],
             usedTokens: 100_000,
             completedTools: 2,
           });
           yield* guard.handle(sampleEvent);
+          assert.isFalse(dispatched.some((cmd) => cmd.type === "run.interrupt"));
+          currentProjection = makeProjection({
+            tags: [formatMaxContextTokensThreadTag(100_000)],
+            usedTokens: 100_000,
+            completedTools: 3,
+          });
+          yield* guard.handle(sampleEvent);
+          yield* guard.handle(sampleEvent);
           const interrupts = dispatched.filter((cmd) => cmd.type === "run.interrupt");
           assert.equal(interrupts.length, 1);
           assert.equal(interrupts[0]?.runId, RUN_ID);
-          assert.equal(prepareProviderHandoff.mock.calls.length, 1);
-          const latestHandoff = yield* guard.getLatestHandoff(CHILD_ID);
-          assert.equal(latestHandoff?.summaryText, "Completed A; remaining B.");
-
-          // thread.deleted evicts cached handoff.
-          yield* guard.handle({
-            id: EventId.make("event:thread-deleted"),
-            type: "thread.deleted",
-            threadId: CHILD_ID,
-            occurredAt: NOW,
-            payload: currentProjection.thread as never,
-          });
-          assert.isUndefined(yield* guard.getLatestHandoff(CHILD_ID));
         }).pipe(Effect.provide(testLayer));
       }),
-  );
-
-  it.effect("falls back to maxTurnsFallback when token usage is unreported", () =>
-    Effect.gen(function* () {
-      let currentProjection = makeProjection({
-        tags: [formatMaxTurnsFallbackThreadTag(5)],
-        completedTools: 3,
-      });
-      const dispatched: Array<OrchestrationV2ServerCommand> = [];
-      const testLayer = PresetBudgetGuard.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            Layer.mock(Orchestrator.OrchestratorV2)({
-              streamDomainEvents: Stream.empty,
-              dispatch: (cmd) => {
-                dispatched.push(cmd);
-                return Effect.succeed({ sequence: 1, storedEvents: [] });
-              },
-            }),
-            Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getThread: () => Effect.succeed(currentProjection.thread as never),
-              getThreadRecords: () => Effect.succeed(currentProjection as never),
-            }),
-            Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
-              prepareProviderHandoff: () =>
-                Effect.succeed({
-                  summaryText: "Fallback summary",
-                } as OrchestrationV2ContextHandoff),
-            }),
-          ),
-        ),
-      );
-      yield* Effect.gen(function* () {
-        const guard = yield* PresetBudgetGuard.PresetBudgetGuardService;
-        yield* guard.handle(sampleEvent);
-        assert.equal(dispatched.filter((c) => c.type === "message.dispatch").length, 1);
-
-        currentProjection = makeProjection({
-          tags: [formatMaxTurnsFallbackThreadTag(5)],
-          completedTools: 5,
-        });
-        yield* guard.handle(sampleEvent);
-        assert.equal(dispatched.filter((c) => c.type === "run.interrupt").length, 1);
-      }).pipe(Effect.provide(testLayer));
-    }),
   );
 
   it.effect("skips streaming text events and main threads without loading thread records", () =>
@@ -274,7 +220,6 @@ describe("PresetBudgetGuardService", () => {
           Layer.mergeAll(
             Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.empty }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({ getThread, getThreadRecords }),
-            Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({}),
           ),
         ),
       );
@@ -298,76 +243,14 @@ describe("PresetBudgetGuardService", () => {
     }),
   );
 
-  it.effect(
-    "enforces 85% tool-step wrap-up and 100% hard interrupt even when tokens are below cap",
-    () =>
-      Effect.gen(function* () {
-        const tags = [
-          formatPresetThreadTag("researcher"),
-          formatMaxContextTokensThreadTag(200_000),
-          formatMaxToolCallsThreadTag(10),
-          formatRelayOriginBaseCommitThreadTag("deadbeef1234"),
-        ];
-        let currentProjection = makeProjection({ tags, usedTokens: 15_000, completedTools: 9 });
-        const dispatched: Array<OrchestrationV2ServerCommand> = [];
-        const prepareProviderHandoff = vi.fn(
-          (
-            _input: Parameters<
-              ContextHandoffService.ContextHandoffServiceV2["Service"]["prepareProviderHandoff"]
-            >[0],
-          ) => Effect.succeed({ summaryText: "Tool cap handoff" } as OrchestrationV2ContextHandoff),
-        );
-        const testLayer = PresetBudgetGuard.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              Layer.mock(Orchestrator.OrchestratorV2)({
-                streamDomainEvents: Stream.empty,
-                dispatch: (cmd) => {
-                  dispatched.push(cmd);
-                  return Effect.succeed({ sequence: 1, storedEvents: [] });
-                },
-              }),
-              Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                getThread: () => Effect.succeed(currentProjection.thread as never),
-                getThreadRecords: () => Effect.succeed(currentProjection as never),
-              }),
-              Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({ prepareProviderHandoff }),
-            ),
-          ),
-        );
-        yield* Effect.gen(function* () {
-          const guard = yield* PresetBudgetGuard.PresetBudgetGuardService;
-          yield* guard.handle(sampleEvent);
-          assert.isTrue(
-            dispatched.some(
-              (cmd) =>
-                cmd.type === "thread.tag.set" &&
-                cmd.tag === THREAD_TAG_TOOL_BUDGET_WRAP &&
-                cmd.tagged,
-            ),
-          );
-          const steer = dispatched.find((cmd) => cmd.type === "message.dispatch");
-          assert.include(steer?.text ?? "", "[BUDGET WRAP-UP]");
-
-          currentProjection = makeProjection({ tags, usedTokens: 18_000, completedTools: 10 });
-          yield* guard.handle(sampleEvent);
-          const interrupt = dispatched.find((cmd) => cmd.type === "run.interrupt");
-          assert.equal(interrupt?.reason, "Tool step budget hard limit reached.");
-          assert.equal(
-            prepareProviderHandoff.mock.calls[0]?.[0]?.relayOriginBaseCommit,
-            "deadbeef1234",
-          );
-        }).pipe(Effect.provide(testLayer));
-      }),
-  );
-
-  const runGuard = (
+  const runGuard = Effect.fn("test.runGuard")(function* (
     projection: () => OrchestrationV2ThreadProjection,
     body: (
       guard: PresetBudgetGuard.PresetBudgetGuardServiceShape,
       dispatched: ReadonlyArray<OrchestrationV2ServerCommand>,
     ) => Effect.Effect<void>,
-  ) => {
+    fail?: (cmd: OrchestrationV2ServerCommand) => boolean,
+  ) {
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     const testLayer = PresetBudgetGuard.layer.pipe(
       Layer.provide(
@@ -375,6 +258,7 @@ describe("PresetBudgetGuardService", () => {
           Layer.mock(Orchestrator.OrchestratorV2)({
             streamDomainEvents: Stream.empty,
             dispatch: (cmd) => {
+              if (fail?.(cmd)) return Effect.die("dispatch failed");
               dispatched.push(cmd);
               return Effect.succeed({ sequence: 1, storedEvents: [] });
             },
@@ -383,18 +267,14 @@ describe("PresetBudgetGuardService", () => {
             getThread: () => Effect.succeed(projection().thread as never),
             getThreadRecords: () => Effect.succeed(projection() as never),
           }),
-          Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
-            prepareProviderHandoff: () =>
-              Effect.succeed({ summaryText: "handoff" } as OrchestrationV2ContextHandoff),
-          }),
         ),
       ),
     );
-    return Effect.gen(function* () {
+    yield* Effect.gen(function* () {
       const guard = yield* PresetBudgetGuard.PresetBudgetGuardService;
       yield* body(guard, dispatched);
     }).pipe(Effect.provide(testLayer));
-  };
+  });
 
   it.effect("ignores the provider thread's leftover usage until the new turn reports", () => {
     const projection = makeProjection({
@@ -433,68 +313,54 @@ describe("PresetBudgetGuardService", () => {
             (cmd) => cmd.type === "thread.tag.set" && cmd.tag === THREAD_TAG_RELAY_NEEDED,
           );
           assert.equal(relayTags.length, 1);
+          const contextMessageId = dispatched.find(
+            (cmd) => cmd.type === "message.dispatch",
+          )!.messageId;
+          projection = makeProjection({ tags, usedTokens: 87_000, completedTools: 10 });
+          projection = makeProjection({
+            tags,
+            usedTokens: 87_000,
+            completedTools: 10,
+            turnItems: [
+              ...projection.turnItems,
+              { ...call(11, 0), type: "user_message", messageId: contextMessageId },
+            ],
+          });
+          yield* guard.handle(sampleEvent);
+          assert.isFalse(dispatched.some((cmd) => cmd.type === "run.interrupt"));
+          projection = makeProjection({ tags, usedTokens: 87_000, completedTools: 11 });
+          yield* guard.handle(sampleEvent);
+          assert.equal(
+            dispatched.find((cmd) => cmd.type === "run.interrupt")?.reason,
+            "Tool step budget hard limit reached.",
+          );
         }),
     );
   });
 
-  it.effect(
-    "counts parallel tool calls as one turn and skips a soft cap equal to the hard cap",
-    () => {
-      const parallel = Array.from({ length: 6 }, (_, idx) => ({
-        id: TurnItemId.make(`item:parallel-${idx}`),
-        nodeId: NodeId.make(`node:parallel-${idx}`),
-        runId: RUN_ID,
-        ordinal: idx + 1,
-        type: "command_execution",
-        status: "completed",
-        input: `rg parallel-${idx}`,
-        startedAt: "2026-12-06T08:00:00.000Z",
-        completedAt: `2026-12-06T08:00:0${idx + 1}.000Z`,
-      }));
-      assert.equal(
-        PresetBudgetGuard.countToolRounds(
-          RUN_ID,
-          parallel as unknown as ReadonlyArray<OrchestrationV2TurnItem>,
-        ),
-        1,
-      );
-      let projection = makeProjection({
-        tags: [formatMaxTurnsFallbackThreadTag(2)],
-        completedTools: 6,
-        turnItems: parallel,
+  it.effect.each([formatMaxTurnsFallbackThreadTag(1), formatMaxToolCallsThreadTag(1)])(
+    "interrupts immediately for %s",
+    (tag) => {
+      const projection = makeProjection({
+        tags: [tag],
+        completedTools: 1,
       });
       return runGuard(
         () => projection,
         (guard, dispatched) =>
           Effect.gen(function* () {
             yield* guard.handle(sampleEvent);
-            assert.isFalse(dispatched.some((cmd) => cmd.type === "run.interrupt"));
-            projection = makeProjection({
-              tags: [formatMaxTurnsFallbackThreadTag(2)],
-              completedTools: 2,
-            });
-            yield* guard.handle(sampleEvent);
-            assert.isTrue(dispatched.some((cmd) => cmd.type === "run.interrupt"));
+            assert.isFalse(dispatched.some((cmd) => cmd.type === "message.dispatch"));
+            const stop = dispatched.findIndex((cmd) => cmd.type === "run.interrupt");
+            const relay = dispatched.findIndex(
+              (cmd) => cmd.type === "thread.tag.set" && cmd.tag === THREAD_TAG_RELAY_NEEDED,
+            );
+            assert.isAtLeast(relay, 0);
+            assert.isBelow(relay, stop);
           }),
       );
     },
   );
-
-  it.effect("a one-turn budget interrupts without a soft wrap-up first", () => {
-    const projection = makeProjection({
-      tags: [formatMaxTurnsFallbackThreadTag(1)],
-      completedTools: 1,
-    });
-    return runGuard(
-      () => projection,
-      (guard, dispatched) =>
-        Effect.gen(function* () {
-          yield* guard.handle(sampleEvent);
-          assert.isFalse(dispatched.some((cmd) => cmd.type === "message.dispatch"));
-          assert.isTrue(dispatched.some((cmd) => cmd.type === "run.interrupt"));
-        }),
-    );
-  });
 
   it.effect("interrupts immediately on 3 consecutive identical tool calls", () =>
     Effect.gen(function* () {
@@ -525,34 +391,710 @@ describe("PresetBudgetGuardService", () => {
         completedTools: 3,
         turnItems: repeatedItems,
       });
-      const dispatched: Array<OrchestrationV2ServerCommand> = [];
-      const testLayer = PresetBudgetGuard.layer.pipe(
+      yield* runGuard(
+        () => currentProjection,
+        (guard, dispatched) =>
+          Effect.gen(function* () {
+            yield* guard.handle(sampleEvent);
+            const interrupt = dispatched.find((cmd) => cmd.type === "run.interrupt");
+            assert.equal(interrupt?.reason, "Repeated identical tool call loop detected.");
+          }),
+      );
+    }),
+  );
+
+  const call = (ordinal: number, start: number, end = start) => ({
+    id: TurnItemId.make(`item:${ordinal}`),
+    threadId: CHILD_ID,
+    nodeId: null,
+    runId: RUN_ID,
+    nativeItemRef: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    parentItemId: null,
+    title: null,
+    ordinal,
+    status: "completed" as const,
+    type: "command_execution" as const,
+    input: `rg ${ordinal}`,
+    startedAt: DateTime.add(NOW, { milliseconds: start }),
+    completedAt: DateTime.add(NOW, { milliseconds: end }),
+    updatedAt: NOW,
+  });
+  const batch = (count: number) => Array.from({ length: count }, (_, i) => call(i + 1, 0));
+  const steerUpdate = (messageId: MessageId, status: "pending" | "completed", runId = RUN_ID) =>
+    ({
+      ...sampleEvent,
+      id: EventId.make(`event:${runId}:${messageId}:${status}`),
+      type: "turn-item.updated",
+      runId,
+      payload: {
+        ...call(2, 2),
+        id: TurnItemId.make(`item:${messageId}`),
+        runId,
+        type: "user_message",
+        createdBy: "agent",
+        creationSource: "server",
+        messageId,
+        inputIntent: "steer",
+        text: "wrap",
+        attachments: [],
+        status,
+        startedAt: NOW,
+        completedAt: status === "pending" ? null : NOW,
+      },
+    }) satisfies OrchestrationV2DomainEvent;
+  const interruption = (commands: ReadonlyArray<OrchestrationV2ServerCommand>) =>
+    commands.find((c) => c.type === "run.interrupt");
+  const steers = (commands: ReadonlyArray<OrchestrationV2ServerCommand>) =>
+    commands.filter((c) => c.type === "message.dispatch");
+
+  it("merges overlapping intervals and short gaps within the run, keeping untimed calls separate", () => {
+    const rounds = (...items: OrchestrationV2TurnItem[]) =>
+      PresetBudgetGuard.countToolRounds(RUN_ID, items);
+    assert.equal(rounds(...batch(5)), 1);
+    const open = { ...call(4, 0), status: "running" as const, completedAt: null };
+    assert.equal(rounds(open), 0);
+    assert.equal(rounds(open, call(1, 0), call(2, 500), call(3, 1000)), 1);
+    const later = [call(5, 0), call(6, 500), call(7, 1000)];
+    assert.equal(rounds({ ...open, monitor: true }, ...later), 3);
+    assert.equal(rounds({ ...call(4, 0, 2000), monitor: true }, ...later), 3);
+    const child = {
+      ...open,
+      type: "subagent" as const,
+      subagentId: NodeId.make("node:child"),
+      origin: "app_owned" as const,
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: INSTANCE_ID,
+      childThreadId: CHILD_ID,
+      prompt: "Inspect",
+      result: null,
+    };
+    assert.equal(rounds(child, ...later), 3);
+    assert.equal(
+      rounds({ ...child, status: "completed", completedAt: call(4, 2000).completedAt }, ...later),
+      3,
+    );
+    assert.equal(
+      rounds(call(1, 0), { ...open, startedAt: call(4, 400).startedAt }, call(2, 500)),
+      2,
+    );
+    assert.equal(rounds(call(1, 0, 2000), call(2, 1, 30), call(3, 1000, 2500), call(4, 2750)), 1);
+    assert.equal(rounds(call(1, 0), call(2, 250), call(3, 501)), 2);
+    assert.equal(
+      rounds(
+        call(1, 0),
+        { ...call(2, 50), type: "reasoning", text: "", streaming: false, runId: null },
+        call(3, 100),
+      ),
+      1,
+    );
+    assert.equal(rounds(call(1, 0), { ...call(2, 1), startedAt: null, completedAt: null }), 2);
+    for (const type of ["assistant_message", "reasoning"] as const) {
+      const separator = {
+        ...call(2, 10),
+        type,
+        text: "",
+        streaming: false,
+        messageId: MessageId.make("msg:sep"),
+      };
+      assert.equal(rounds(call(1, 0), separator, call(3, 100)), 2);
+      assert.equal(rounds(call(1, 0, 2000), separator, call(3, 100)), 1);
+    }
+  });
+
+  it("distinguishes search directories from titles, result files and path fields", () => {
+    const searches = ["a/src", "b/src", "c/src"].map((path, index) => ({
+      ...call(index + 1, 0),
+      type: "file_search" as const,
+      pattern: "needle",
+      title: formatSearchToolLabel({ pattern: "needle", path }) ?? null,
+      results: [],
+    }));
+    assert.isFalse(PresetBudgetGuard.detectRepeatedToolCallLoop(searches));
+    for (const title of [null, "Searched needle"]) {
+      assert.isFalse(
+        PresetBudgetGuard.detectRepeatedToolCallLoop(searches.map((item) => ({ ...item, title }))),
+      );
+    }
+    assert.isFalse(
+      PresetBudgetGuard.detectRepeatedToolCallLoop(
+        searches.map((item) => ({
+          ...item,
+          pattern: "needle in a/src",
+          title: "Searched needle in a/src",
+          path: "",
+          paths: [],
+        })),
+      ),
+    );
+    for (const scope of [
+      { path: "a/src" },
+      { results: [{ fileName: "a/src/index.ts" }] },
+      { title: "Searched needle in a/src" },
+    ]) {
+      assert.isTrue(
+        PresetBudgetGuard.detectRepeatedToolCallLoop(
+          searches.map((item) => ({ ...item, ...scope })),
+        ),
+      );
+    }
+    for (const scope of [
+      { title: "search in b" },
+      { results: [{ fileName: "b/index.ts" }] },
+      { path: "b" },
+      { directory: "b" },
+    ]) {
+      const items = batch(3).map((c) => ({
+        ...c,
+        type: "file_search" as const,
+        pattern: "needle",
+        title: "search in a",
+        results: [{ fileName: "a/index.ts" }],
+        path: "a",
+        directory: "a",
+      }));
+      assert.isTrue(PresetBudgetGuard.detectRepeatedToolCallLoop(items));
+      assert.isFalse(
+        PresetBudgetGuard.detectRepeatedToolCallLoop([
+          ...items.slice(0, 2),
+          { ...items[2]!, ...scope },
+        ]),
+      );
+    }
+  });
+
+  it.effect(
+    "counts only finished tools, deduplicates paired nodes and groups node-only calls by time",
+    () => {
+      const tags = [formatMaxToolCallsThreadTag(4), formatMaxTurnsFallbackThreadTag(2)];
+      const paired = NodeId.make("node:paired");
+      const toolNode = {
+        id: paired,
+        threadId: CHILD_ID,
+        runId: RUN_ID,
+        parentNodeId: null,
+        rootNodeId: paired,
+        kind: "tool_call" as const,
+        status: "completed" as const,
+        countsForRun: true,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        runtimeRequestId: null,
+        checkpointScopeId: null,
+        startedAt: NOW,
+        completedAt: NOW,
+      };
+      const initial = makeProjection({
+        tags,
+        completedTools: 0,
+        turnItems: [
+          { ...call(1, 0), nodeId: paired },
+          { ...call(2, 2), status: "failed" },
+          { ...call(3, 3), status: "running" },
+          { ...call(4, 4), runId: null },
+        ],
+      });
+      let projection = { ...initial, nodes: [toolNode, { ...toolNode, runId: null }] };
+      return runGuard(
+        () => projection,
+        (guard, commands) =>
+          Effect.gen(function* () {
+            yield* guard.handle(sampleEvent);
+            assert.lengthOf(steers(commands), 1);
+            assert.include(steers(commands)[0]!.text, "Context budget");
+            projection = {
+              ...projection,
+              nodes: [...projection.nodes, { ...toolNode, id: NodeId.make("node:extra") }],
+            };
+            yield* guard.handle(sampleEvent);
+            assert.lengthOf(steers(commands), 2);
+            assert.isUndefined(interruption(commands));
+          }),
+      );
+    },
+  );
+
+  it.effect(
+    "steers at 80%, accepts only the completed matching steer, and requires new work",
+    () => {
+      const tags = [formatMaxToolCallsThreadTag(10)];
+      let projection = makeProjection({ tags, completedTools: 7 });
+      return runGuard(
+        () => projection,
+        (guard, commands) =>
+          Effect.gen(function* () {
+            yield* guard.handle(sampleEvent);
+            assert.isEmpty(commands);
+            projection = makeProjection({ tags, completedTools: 8 });
+            yield* Effect.all([guard.handle(sampleEvent), guard.handle(sampleEvent)], {
+              concurrency: "unbounded",
+            });
+            assert.lengthOf(steers(commands), 1);
+            assert.isTrue(
+              commands.some(
+                (c) => c.type === "thread.tag.set" && c.tag === THREAD_TAG_TOOL_BUDGET_WRAP,
+              ),
+            );
+            const { messageId, text } = steers(commands)[0]!;
+            assert.include(text, "Remaining: None");
+            const optimistic = steerUpdate(messageId, "completed");
+            projection = {
+              ...projection,
+              turnItems: [...projection.turnItems, optimistic.payload, call(9, 0), call(10, 10)],
+            };
+            yield* guard.handle(optimistic);
+            yield* guard.handle(sampleEvent);
+            assert.isUndefined(interruption(commands));
+            yield* guard.handle(steerUpdate(messageId, "pending"));
+            yield* guard.handle(steerUpdate(MessageId.make("message:other"), "completed"));
+            yield* guard.handle(steerUpdate(messageId, "completed", RunId.make("run:other")));
+            yield* guard.handle(sampleEvent);
+            assert.isUndefined(interruption(commands));
+            yield* guard.handle({ ...optimistic, id: EventId.make("event:ack") });
+            yield* guard.handle(sampleEvent);
+            assert.isUndefined(interruption(commands));
+            projection = { ...projection, turnItems: [...projection.turnItems, call(11, 20)] };
+            yield* guard.handle(sampleEvent);
+            assert.isUndefined(interruption(commands));
+            projection = { ...projection, turnItems: [...projection.turnItems, call(12, 500)] };
+            yield* guard.handle(sampleEvent);
+            assert.isDefined(interruption(commands));
+          }),
+      );
+    },
+  );
+
+  it.effect("stops on the first new round after a confirmed steer at the soft threshold", () => {
+    const tags = [formatMaxToolCallsThreadTag(3)];
+    let projection = makeProjection({ tags, completedTools: 2 });
+    return runGuard(
+      () => projection,
+      (guard, commands) =>
+        Effect.gen(function* () {
+          yield* guard.handle(sampleEvent);
+          const { messageId } = steers(commands)[0]!;
+          yield* guard.handle(steerUpdate(messageId, "pending"));
+          yield* guard.handle(steerUpdate(messageId, "completed"));
+          assert.isUndefined(interruption(commands));
+          projection = makeProjection({ tags, completedTools: 3 });
+          yield* guard.handle(sampleEvent);
+          assert.isDefined(interruption(commands));
+        }),
+    );
+  });
+
+  it.effect(
+    "allows one new round without a provider receipt even with an optimistic completed item",
+    () => {
+      const tags = [formatMaxToolCallsThreadTag(3)];
+      let projection = makeProjection({ tags, completedTools: 2 });
+      return runGuard(
+        () => projection,
+        (guard, commands) =>
+          Effect.gen(function* () {
+            yield* guard.handle(sampleEvent);
+            const { messageId } = steers(commands)[0]!;
+            const optimistic = steerUpdate(messageId, "completed");
+            yield* guard.handle(steerUpdate(messageId, "pending", RunId.make("run:other")));
+            yield* guard.handle(optimistic);
+            projection = {
+              ...projection,
+              turnItems: [...projection.turnItems, optimistic.payload, call(3, 0)],
+            };
+            yield* guard.handle(sampleEvent);
+            assert.isUndefined(interruption(commands));
+            projection = { ...projection, turnItems: [...projection.turnItems, call(4, 500)] };
+            yield* guard.handle(sampleEvent);
+            assert.isDefined(interruption(commands));
+          }),
+      );
+    },
+  );
+
+  it.effect(
+    "steers after a jump, ignores same-round progress and stops at the tool ceiling",
+    () => {
+      const tags = [formatMaxToolCallsThreadTag(10)];
+      const make = (n: number) =>
+        makeProjection({
+          tags,
+          completedTools: n,
+          turnItems: [
+            { ...call(100, 0), status: "running", completedAt: null },
+            ...Array.from({ length: n }, (_, i) => call(i + 1, i < 24 ? 0 : (i - 23) * 500)),
+          ],
+        });
+      let projection = make(24);
+      return runGuard(
+        () => projection,
+        (guard, commands) =>
+          Effect.gen(function* () {
+            yield* guard.handle(sampleEvent);
+            assert.lengthOf(steers(commands), 1);
+            const { messageId } = steers(commands)[0]!;
+            yield* guard.handle(steerUpdate(messageId, "pending"));
+            yield* guard.handle(steerUpdate(messageId, "completed"));
+            projection = make(35);
+            yield* guard.handle(sampleEvent);
+            assert.isUndefined(interruption(commands));
+            projection = make(36);
+            yield* guard.handle(sampleEvent);
+            assert.isDefined(interruption(commands));
+          }),
+      );
+    },
+  );
+
+  it.effect(
+    "uses the default 100-tool ceiling for context and keeps its grace separate from tool grace",
+    () => {
+      const tags = [formatMaxContextTokensThreadTag(100_000)];
+      const make = (n: number) =>
+        makeProjection({ tags, usedTokens: 100_000, completedTools: n, turnItems: batch(n) });
+      let projection = make(2);
+      return runGuard(
+        () => projection,
+        (guard, commands) =>
+          Effect.gen(function* () {
+            yield* guard.handle(sampleEvent);
+            projection = make(110);
+            yield* guard.handle(sampleEvent);
+            assert.lengthOf(steers(commands), 2);
+            projection = make(119);
+            yield* guard.handle(sampleEvent);
+            assert.isUndefined(interruption(commands));
+            projection = make(120);
+            yield* guard.handle(sampleEvent);
+            assert.equal(interruption(commands)?.reason, "Context budget hard limit reached.");
+          }),
+      );
+    },
+  );
+
+  it.effect(
+    "respects explicit turns alone and clears both soft and hard state when a run ends",
+    () => {
+      const tags = [formatMaxTurnsFallbackThreadTag(5)];
+      let projection = makeProjection({ tags, completedTools: 3 });
+      return runGuard(
+        () => projection,
+        (guard, commands) =>
+          Effect.gen(function* () {
+            for (let i = 1; i <= 2; i++) {
+              yield* guard.handle(sampleEvent);
+              assert.lengthOf(steers(commands), i);
+              projection = makeProjection({ tags, completedTools: 5 });
+              yield* guard.handle(sampleEvent);
+              assert.lengthOf(
+                commands.filter((c) => c.type === "run.interrupt"),
+                i,
+              );
+              yield* guard.handle({
+                ...sampleEvent,
+                type: "run.updated",
+                payload: { ...projection.runs[0]!, status: "completed" },
+              });
+              projection = makeProjection({ tags, completedTools: 3 });
+            }
+          }),
+      );
+    },
+  );
+
+  it.effect.each([true, false])(
+    "freezes a bound root budget at start until the queued run starts (preset %s)",
+    (preset) => {
+      const tags = [formatPresetThreadTag("researcher")];
+      let projection = makeProjection({
+        tags: preset ? tags : [formatMaxToolCallsThreadTag(1)],
+        root: true,
+        completedTools: 0,
+      });
+      return runGuard(
+        () => projection,
+        (guard, commands) =>
+          Effect.gen(function* () {
+            const first = projection.runs[0]!;
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "run.created",
+              payload: { ...first, status: "starting" },
+            });
+            projection = makeProjection({
+              tags: [...tags, formatMaxToolCallsThreadTag(1)],
+              root: true,
+              completedTools: 1,
+            });
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "thread.tags-updated",
+              payload: projection.thread,
+            });
+            const next = { ...first, id: RunId.make("run:queued") };
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "run.created",
+              payload: { ...next, status: "queued" },
+            });
+            const last = { ...first, id: RunId.make("run:second-queued") };
+            projection = makeProjection({
+              tags: [...tags, formatMaxToolCallsThreadTag(100)],
+              root: true,
+              completedTools: 1,
+            });
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "thread.tags-updated",
+              payload: projection.thread,
+            });
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "run.created",
+              payload: { ...last, status: "queued" },
+            });
+            yield* guard.handle({ ...sampleEvent, type: "run.updated", payload: first });
+            assert.isEmpty(commands);
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "run.updated",
+              payload: { ...first, status: "completed" },
+            });
+            projection = {
+              ...projection,
+              runs: [next],
+              turnItems: [{ ...call(1, 0), runId: next.id }],
+            };
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "provider-thread.updated",
+              payload: projection.providerThreads[0]!,
+            });
+            yield* guard.handle({ ...sampleEvent, type: "run.updated", payload: next });
+            assert.equal(interruption(commands)?.runId, next.id);
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "run.updated",
+              payload: { ...next, status: "interrupted" },
+            });
+            projection = {
+              ...projection,
+              runs: [last],
+              turnItems: [{ ...call(1, 0), runId: last.id }],
+            };
+            yield* guard.handle({ ...sampleEvent, type: "run.updated", payload: last });
+            assert.lengthOf(
+              commands.filter((c) => c.type === "run.interrupt"),
+              1,
+            );
+          }),
+      );
+    },
+  );
+
+  it.effect(
+    "takes preset tags at release after preparation without inferring a 15-round cap",
+    () => {
+      let projection = makeProjection({
+        tags: [formatMaxToolCallsThreadTag(1)],
+        root: true,
+        completedTools: 1,
+      });
+      return runGuard(
+        () => projection,
+        (guard, commands) =>
+          Effect.gen(function* () {
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "run.created",
+              payload: { ...projection.runs[0]!, status: "preparing" },
+            });
+            const tags = [formatPresetThreadTag("researcher")];
+            projection = makeProjection({ tags, root: true, completedTools: 16 });
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "thread.tags-updated",
+              payload: projection.thread,
+            });
+            yield* guard.handle({
+              ...sampleEvent,
+              type: "run.updated",
+              payload: { ...projection.runs[0]!, status: "starting" },
+            });
+            yield* guard.handle(sampleEvent);
+            assert.isEmpty(commands);
+            projection = makeProjection({ tags, root: true, completedTools: 80 });
+            yield* guard.handle(sampleEvent);
+            assert.lengthOf(steers(commands), 1);
+          }),
+      );
+    },
+  );
+
+  it.effect("never steers waiting runs and retries a failed steer after resuming", () => {
+    const tags = [formatMaxToolCallsThreadTag(3)];
+    let projection = makeProjection({ tags, completedTools: 2, waiting: true });
+    let attempts = 0;
+    return runGuard(
+      () => projection,
+      (guard, commands) =>
+        Effect.gen(function* () {
+          yield* guard.handle(sampleEvent);
+          assert.equal(attempts, 0);
+          projection = makeProjection({ tags, completedTools: 2 });
+          yield* guard.handle(sampleEvent);
+          yield* guard.handle(sampleEvent);
+          assert.equal(attempts, 2);
+          assert.lengthOf(steers(commands), 1);
+        }),
+      (cmd) => cmd.type === "message.dispatch" && ++attempts === 1,
+    );
+  });
+
+  it.effect(
+    "bounds failed steering without interrupting the first batch and retries failed stops",
+    () => {
+      const tags = [formatMaxToolCallsThreadTag(3)];
+      let projection = makeProjection({ tags, completedTools: 3 });
+      let attempts = 0;
+      return runGuard(
+        () => projection,
+        (guard, commands) =>
+          Effect.gen(function* () {
+            yield* guard.handle(sampleEvent);
+            assert.equal(attempts, 0);
+            projection = makeProjection({ tags, completedTools: 4 });
+            yield* guard.handle(sampleEvent);
+            assert.equal(attempts, 0);
+            projection = makeProjection({ tags, completedTools: 5 });
+            yield* guard.handle(sampleEvent);
+            yield* guard.handle(sampleEvent);
+            assert.equal(attempts, 2);
+            assert.lengthOf(
+              commands.filter((c) => c.type === "run.interrupt"),
+              1,
+            );
+          }),
+        (cmd) =>
+          cmd.type === "message.dispatch" || (cmd.type === "run.interrupt" && ++attempts === 1),
+      );
+    },
+  );
+
+  it.effect(
+    "loads round boundaries and the exact completed steer from the active run in SQLite",
+    () => {
+      const commands: OrchestrationV2ServerCommand[] = [];
+      const storeLayer = ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory));
+      const layer = PresetBudgetGuard.layer.pipe(
+        Layer.provideMerge(storeLayer),
         Layer.provide(
           Layer.mergeAll(
             Layer.mock(Orchestrator.OrchestratorV2)({
-              streamDomainEvents: Stream.empty,
               dispatch: (cmd) => {
-                dispatched.push(cmd);
+                commands.push(cmd);
                 return Effect.succeed({ sequence: 1, storedEvents: [] });
               },
-            }),
-            Layer.mock(ProjectionStore.ProjectionStoreV2)({
-              getThread: () => Effect.succeed(currentProjection.thread as never),
-              getThreadRecords: () => Effect.succeed(currentProjection as never),
-            }),
-            Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
-              prepareProviderHandoff: () =>
-                Effect.succeed({ summaryText: "Loop handoff" } as OrchestrationV2ContextHandoff),
             }),
           ),
         ),
       );
-      yield* Effect.gen(function* () {
+      return Effect.gen(function* () {
         const guard = yield* PresetBudgetGuard.PresetBudgetGuardService;
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const modelSelection = { instanceId: INSTANCE_ID, model: "test" };
+        yield* store.apply({
+          ...sampleEvent,
+          type: "thread.created",
+          payload: {
+            id: CHILD_ID,
+            projectId: ProjectId.make("project:test"),
+            title: "Test",
+            createdBy: "user",
+            creationSource: "web",
+            providerInstanceId: INSTANCE_ID,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              parentThreadId: PARENT_ID,
+              relationshipToParent: "subagent",
+              rootThreadId: PARENT_ID,
+            },
+            forkedFrom: null,
+            createdAt: NOW,
+            updatedAt: NOW,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+            tags: [formatMaxTurnsFallbackThreadTag(2)],
+          },
+        });
+        yield* store.apply({
+          ...sampleEvent,
+          type: "run.created",
+          runId: RUN_ID,
+          id: EventId.make("event:create-run"),
+          payload: {
+            id: RUN_ID,
+            threadId: CHILD_ID,
+            ordinal: 1,
+            providerInstanceId: INSTANCE_ID,
+            modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("message:start"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        const add = Effect.fn("test.addTurnItem")(function* (payload: OrchestrationV2TurnItem) {
+          yield* store.apply({
+            ...sampleEvent,
+            id: EventId.make(`event:${payload.ordinal}`),
+            type: "turn-item.updated",
+            runId: RUN_ID,
+            payload,
+          });
+        });
+        yield* add(call(1, 0));
         yield* guard.handle(sampleEvent);
-        const interrupt = dispatched.find((cmd) => cmd.type === "run.interrupt");
-        assert.equal(interrupt?.reason, "Repeated identical tool call loop detected.");
-      }).pipe(Effect.provide(testLayer));
-    }),
+        const { messageId } = steers(commands)[0]!;
+        const optimistic = steerUpdate(messageId, "completed");
+        yield* store.apply(optimistic);
+        yield* guard.handle(optimistic);
+        yield* add(call(3, 5));
+        yield* guard.handle(sampleEvent);
+        assert.isUndefined(interruption(commands));
+        yield* add({ ...call(4, 6), type: "reasoning", text: "continue", streaming: false });
+        yield* add(call(5, 7));
+        yield* guard.handle(sampleEvent);
+        assert.isUndefined(interruption(commands));
+        const pending = steerUpdate(messageId, "pending");
+        const receipt = { ...optimistic, id: EventId.make("event:ack") };
+        yield* store.apply(pending);
+        yield* store.apply(receipt);
+        yield* guard.handle(pending);
+        yield* guard.handle(sampleEvent);
+        assert.isUndefined(interruption(commands));
+        yield* guard.handle(receipt);
+        yield* guard.handle(sampleEvent);
+        assert.isUndefined(interruption(commands));
+        yield* add(call(6, 500));
+        yield* guard.handle(sampleEvent);
+        assert.isDefined(interruption(commands));
+      }).pipe(Effect.provide(layer));
+    },
   );
 });

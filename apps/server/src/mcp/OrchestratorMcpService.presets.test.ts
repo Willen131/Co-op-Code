@@ -11,7 +11,9 @@ import {
   DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
   EnvironmentId,
   formatDelegatedAttachmentIdThreadTag,
+  formatMaxContextTokensThreadTag,
   formatMaxToolCallsThreadTag,
+  formatMaxTurnsFallbackThreadTag,
   formatModelFallbackNoticeThreadTag,
   formatQuotaFallbackModelThreadTag,
   formatRelayIndexThreadTag,
@@ -459,6 +461,7 @@ it.effect(
       });
       const defaultBudgetPreset = makePreset({
         id: "default-budget",
+        maxContextTokens: null,
         modelSelection: { instanceId: codexId, model: "gpt-5" },
       });
       const parentAttachments: ReadonlyArray<ChatAttachment> = [
@@ -495,20 +498,21 @@ it.effect(
         );
         assert.isAbove(tagIdx, -1);
         assert.isAbove(releaseIdx, tagIdx);
-        assert.include(
-          harness.childTagsByThread.get(ok.childThreadId!) ?? [],
+        assert.includeMembers(harness.childTagsByThread.get(ok.childThreadId!) ?? [], [
+          formatMaxContextTokensThreadTag(64_000),
+          formatMaxTurnsFallbackThreadTag(15),
           formatMaxToolCallsThreadTag(14),
-        );
+        ]);
 
         const defaultRes = yield* service.delegateTask(harness.scope, {
           task: "Check default budget",
           presetId: defaultBudgetPreset.id,
           mode: "async",
         });
-        assert.include(
-          harness.childTagsByThread.get(defaultRes.childThreadId!) ?? [],
-          formatMaxToolCallsThreadTag(DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS),
-        );
+        const tags = harness.childTagsByThread.get(defaultRes.childThreadId!) ?? [];
+        assert.include(tags, formatMaxToolCallsThreadTag(DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS));
+        assert.notInclude(tags, formatMaxTurnsFallbackThreadTag(15));
+        assert.notInclude(tags, formatMaxContextTokensThreadTag(64_000));
 
         const forged = yield* service
           .delegateTask(harness.scope, {

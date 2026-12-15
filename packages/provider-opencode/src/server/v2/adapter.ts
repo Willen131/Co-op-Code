@@ -354,6 +354,7 @@ interface OpenBlock {
 }
 
 interface ThreadState {
+  pendingCompaction?: Extract<OrchestrationV2TurnItem, { type: "compaction" }>;
   readonly sessionId: string;
   providerThread: OrchestrationV2ProviderThread;
   publishedBackgroundWork?: boolean;
@@ -1564,48 +1565,48 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       if (compaction === undefined) return;
       const updatedAt = yield* DateTime.now;
       const completedAt = status === "running" ? null : updatedAt;
-      yield* emit({
-        type: "turn_item.updated",
-        driver,
-        turnItem: {
-          ...itemBase(
-            state,
-            turn,
-            compaction.nativeId,
-            status,
-            compaction.startedAt,
-            completedAt,
-            updatedAt,
-          ),
-          nodeId: turn.input.rootNodeId,
-          type: "compaction",
-          driver,
-          ...(compaction.beforeTokenCount === undefined
-            ? {}
-            : { beforeTokenCount: compaction.beforeTokenCount }),
-          trigger: /^\/compact(?:\s|$)/i.test(turn.input.message?.text.trim() ?? "")
-            ? "manual"
-            : "auto",
-          title:
-            status === "running"
-              ? "Compacting context"
-              : status === "completed"
-                ? "Context compacted"
-                : status === "failed"
-                  ? "Compaction failed"
-                  : "Compaction interrupted",
-          ...(summary === undefined || summary.length === 0 ? {} : { summary }),
-        },
-      });
-      // The pre-compaction step would otherwise settle the turn as its newest usage.
-      if (status === "completed") turn.lastStep = undefined;
-      if (status === "completed" && state.providerThread.contextUsage !== null) {
-        state.providerThread = {
-          ...state.providerThread,
-          contextUsage: null,
+      const turnItem: OrchestrationV2TurnItem = {
+        ...itemBase(
+          state,
+          turn,
+          compaction.nativeId,
+          status,
+          compaction.startedAt,
+          completedAt,
           updatedAt,
-        };
-        yield* emitProviderThread(state);
+        ),
+        nodeId: turn.input.rootNodeId,
+        type: "compaction",
+        driver,
+        ...(compaction.beforeTokenCount === undefined
+          ? {}
+          : { beforeTokenCount: compaction.beforeTokenCount }),
+        trigger: /^\/compact(?:\s|$)/i.test(turn.input.message?.text.trim() ?? "")
+          ? "manual"
+          : "auto",
+        title:
+          status === "running"
+            ? "Compacting context"
+            : status === "completed"
+              ? "Context compacted"
+              : status === "failed"
+                ? "Compaction failed"
+                : "Compaction interrupted",
+        ...(summary === undefined || summary.length === 0 ? {} : { summary }),
+      };
+      yield* emit({ type: "turn_item.updated", driver, turnItem });
+      if (status === "completed") {
+        state.pendingCompaction = turnItem;
+        // The pre-compaction step would otherwise settle the turn as its newest usage.
+        turn.lastStep = undefined;
+        if (state.providerThread.contextUsage !== null) {
+          state.providerThread = {
+            ...state.providerThread,
+            contextUsage: null,
+            updatedAt,
+          };
+          yield* emitProviderThread(state);
+        }
       }
       if (status !== "running") turn.compaction = undefined;
     });
@@ -3069,7 +3070,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           turn.usage.cacheWrite += tokens.cache.write;
           turn.usage.output += tokens.output + tokens.reasoning;
           turn.usage.reasoning += tokens.reasoning;
-          return;
+          const pending = state.pendingCompaction;
+          if (pending === undefined) return;
+          const afterTokenCount = stepUsedTokens(tokens);
+          if (!Number.isSafeInteger(afterTokenCount) || afterTokenCount < 0) return;
+          delete state.pendingCompaction;
+          return yield* emit({
+            type: "turn_item.updated",
+            driver,
+            turnItem: { ...pending, afterTokenCount, updatedAt: yield* DateTime.now },
+          });
         }
         case "session.retry.scheduled":
           return yield* updateRetry(state, turn, event.data, event.data.at - event.created);
@@ -5504,8 +5514,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
           }
           const keptOrdinal = target.type === "provider_turn" ? target.providerTurn.ordinal : 0;
           const loaded = threads.get(sessionId);
-          for (const [id, turn] of loaded?.providerTurns ?? []) {
-            if (turn.ordinal > keptOrdinal) loaded?.providerTurns.delete(id);
+          if (loaded !== undefined) {
+            for (const [id, turn] of loaded.providerTurns) {
+              if (turn.ordinal <= keptOrdinal) continue;
+              loaded.providerTurns.delete(id);
+              if (loaded.pendingCompaction?.providerTurnId === turn.id) {
+                delete loaded.pendingCompaction;
+              }
+            }
           }
           const snapshot = yield* snapshotOf(providerThread, sessionId);
           const kept = new Map(

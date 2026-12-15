@@ -2394,6 +2394,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
 
         const finalizeTurn = Effect.fnUntraced(function* (input: {
           readonly context: ActiveCursorTurn;
+          readonly compacted?: boolean;
           readonly status: Extract<
             OrchestrationV2ProviderTurn["status"],
             "completed" | "interrupted" | "failed" | "cancelled"
@@ -2438,6 +2439,56 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               }).pipe(Effect.as(undefined)),
             ),
           );
+          const { providerThread, threadId, runId, rootNodeId } = input.context.input;
+          const beforeTokenCount = providerThread.contextUsage?.usedTokens;
+          const afterTokenCount = contextUsage?.usedTokens;
+          const manual = input.status === "completed" && input.compacted === true;
+          const auto =
+            input.status === "completed" &&
+            beforeTokenCount !== undefined &&
+            beforeTokenCount >= 32_000 &&
+            afterTokenCount !== undefined &&
+            afterTokenCount >= 0 &&
+            afterTokenCount < beforeTokenCount * 0.5 &&
+            beforeTokenCount - afterTokenCount >= 32_000;
+          if (manual || auto) {
+            const nativeItemId = `${input.context.run.runId}:compaction`;
+            yield* emitProviderEvent({
+              type: "turn_item.updated",
+              driver: CursorAgentSdk.CURSOR_PROVIDER,
+              turnItem: {
+                id: idAllocator.derive.turnItemFromProviderItem({
+                  driver: CursorAgentSdk.CURSOR_PROVIDER,
+                  nativeItemId,
+                }),
+                threadId,
+                runId,
+                nodeId: rootNodeId,
+                providerThreadId: providerThread.id,
+                providerTurnId: input.context.providerTurnId,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: yield* resolveItemOrdinal(input.context, nativeItemId),
+                type: "compaction",
+                driver: CursorAgentSdk.CURSOR_PROVIDER,
+                trigger: manual ? "manual" : "auto",
+                beforeTokenCount,
+                afterTokenCount,
+                status: "completed",
+                title: "Context compacted",
+                startedAt: manual ? input.context.startedAt : completedAt,
+                completedAt,
+                updatedAt: completedAt,
+              },
+            });
+          }
+          const tokenUsage =
+            contextUsage === undefined
+              ? undefined
+              : {
+                  ...contextUsage,
+                  updatedAt: DateTime.formatIso(completedAt),
+                };
           yield* emitProviderEvent({
             type: "provider_turn.updated",
             driver: CursorAgentSdk.CURSOR_PROVIDER,
@@ -2445,22 +2496,15 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               context: input.context,
               status: input.status,
               completedAt,
-              ...(contextUsage === undefined
-                ? {}
-                : {
-                    tokenUsage: {
-                      usedTokens: contextUsage.usedTokens,
-                      maxTokens: contextUsage.maxTokens,
-                      updatedAt: DateTime.formatIso(completedAt),
-                    },
-                  }),
+              ...(tokenUsage === undefined ? {} : { tokenUsage }),
             }),
           });
           yield* emitProviderEvent({
             type: "provider_thread.updated",
             driver: CursorAgentSdk.CURSOR_PROVIDER,
             providerThread: {
-              ...input.context.input.providerThread,
+              ...providerThread,
+              contextUsage: tokenUsage ?? (manual ? null : providerThread.contextUsage),
               providerSessionId: session.id,
               status: "active",
               firstRunOrdinal:
@@ -2952,6 +2996,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                     yield* finalizeTurn({
                       context,
                       status,
+                      compacted,
                       ...(status === "failed"
                         ? {
                             failure:

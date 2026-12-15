@@ -51,6 +51,8 @@ export function isCopilotLostSessionError(error: unknown): boolean {
 
 const CopilotSessionEvent = Schema.Struct({
   sessionId: Schema.String,
+  id: Schema.optionalKey(Schema.Unknown),
+  eventId: Schema.optionalKey(Schema.Unknown),
   type: Schema.String,
   agentId: Schema.optionalKey(Schema.String),
   data: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
@@ -106,7 +108,14 @@ export function makeCopilotSubagentRouting() {
     }
   };
 
-  const registerExtensions = (context: AcpAdapterV2ExtensionContext) =>
+  const registerExtensions = (
+    context: Pick<
+      AcpAdapterV2ExtensionContext,
+      "finishSubagent" | "reportExternalCompaction" | "reportForegroundWork"
+    > & {
+      readonly runtime: Pick<AcpAdapterV2ExtensionContext["runtime"], "handleExtNotification">;
+    },
+  ) =>
     context.runtime.handleExtNotification(COPILOT_SESSION_EVENT, CopilotSessionEvent, (event) => {
       const data = event.data ?? {};
       switch (event.type) {
@@ -167,7 +176,18 @@ export function makeCopilotSubagentRouting() {
           ) {
             return Effect.void;
           }
-          return context.markSessionCompacted(event.sessionId);
+          const key = [data.compactionId, event.id, event.eventId, data.requestId].find(
+            (value): value is string => typeof value === "string" && value.trim().length > 0,
+          );
+          const before = data.preCompactionTokens;
+          return context.reportExternalCompaction({
+            sessionId: event.sessionId,
+            trigger: data.trigger === "manual" ? "manual" : "auto",
+            ...(key === undefined ? {} : { compactionKey: key.trim() }),
+            ...(typeof before === "number" && Number.isSafeInteger(before) && before >= 0
+              ? { beforeTokenCount: before }
+              : {}),
+          });
         }
         // Copilot holds session/prompt while an attached async shell runs (github/copilot-cli#5293).
         case "assistant.turn_start":

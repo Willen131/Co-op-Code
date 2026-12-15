@@ -3,6 +3,8 @@ import {
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderTurnId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   type OrchestrationV2Subagent,
@@ -22,6 +24,9 @@ import { deriveComposerTelemetryDialogModel } from "./composerTelemetryDialog.lo
 
 const NOW = Date.parse("2026-06-01T12:00:00.000Z");
 const DT = DateTime.makeUnsafe("2026-06-01T11:55:00.000Z");
+const at = (offset: number) => DateTime.makeUnsafe(NOW - 10_000 + offset);
+const base = { model: deriveComposerTelemetry({}), now: NOW };
+const retry = { attempt: 1, maxAttempts: 3, retryDelayMs: 100 };
 
 const baseItemFields = (id: string, ordinal: number) => ({
   id: TurnItemId.make(id),
@@ -293,6 +298,475 @@ describe("deriveComposerTelemetryDialogModel", () => {
       afterTokenCount: 45_000,
       savedTokens: 105_000,
       savedPercentLabel: "70%",
+    });
+    const child = {
+      ...subagents[0]!,
+      startedAt: at(100),
+      completedAt: at(500),
+      status: "failed" as const,
+      connectionRetry: retry,
+      resultOmitted: true as const,
+    };
+    const failed = deriveComposerTelemetryDialogModel({
+      ...base,
+      turnItems,
+      subagents: [child, child],
+    });
+    expect(failed.subagentRows).toEqual([{ subagent: child, durationMs: 400 }]);
+    expect(failed.toolDistribution[3]).toMatchObject({
+      count: 2,
+      failedCount: 1,
+      omittedCount: 1,
+      tools: expect.arrayContaining([expect.objectContaining({ name: "subagent", count: 1 })]),
+      topObjects: expect.arrayContaining([
+        expect.objectContaining({ label: "Scout", status: "failed" }),
+      ]),
+    });
+    expect(failed.anomalies.counts).toMatchObject({ failed: 1, retry: 1, tool_failure: 0 });
+    const unnamed = deriveComposerTelemetryDialogModel({
+      ...base,
+      subagents: [{ ...child, title: null, prompt: "", result: null }],
+    });
+    expect(unnamed.anomalies.items).toContainEqual(
+      expect.objectContaining({ kind: "failed", title: "", message: "" }),
+    );
+    expect(
+      deriveComposerTelemetryDialogModel({ ...base, isSubagentThread: true, subagents: [child] })
+        .subagentRows,
+    ).toEqual([]);
+  });
+
+  it("keeps unmeasured compactions, links turns and warns only at cache thresholds", () => {
+    const turn = (ordinal: number, cachedInputTokens: number, inputTokens = 10000) => ({
+      id: ProviderTurnId.make(String(ordinal)),
+      ordinal,
+      status: "completed" as const,
+      tokenUsage: {
+        usedTokens: 30000,
+        maxTokens: 60000,
+        updatedAt: "2026-06-01T11:55:00Z",
+        inputTokens,
+        cachedInputTokens,
+      },
+    });
+    const compact = {
+      ...baseItemFields("c", 22),
+      type: "compaction" as const,
+      driver: null,
+      providerTurnId: turn(4, 0).id,
+    };
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      providerTurns: [
+        turn(6, 3999),
+        turn(3, 9000),
+        {
+          ...turn(4, 9000),
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            inputTokens: 10000,
+            cachedInputTokens: 6500,
+            outputTokens: 8,
+            hasSubagents: false,
+          },
+        },
+        turn(5, 4000, 9999),
+        turn(7, 4000),
+        {
+          ...turn(9, 2000),
+          turnTokenUsage: {
+            usageScope: "main_agent",
+            usageStatus: "complete",
+            inputTokens: 50000,
+            outputTokens: 8,
+            hasSubagents: false,
+          },
+        },
+        { id: ProviderTurnId.make("empty"), ordinal: 8, status: "pending" },
+      ],
+      turnItems: [
+        { ...compact, id: TurnItemId.make("last"), ordinal: 23, trigger: "auto" },
+        { ...compact, id: TurnItemId.make("running"), ordinal: 24, status: "running" },
+        {
+          ...compact,
+          trigger: "manual",
+          beforeTokenCount: 200,
+          afterTokenCount: 50,
+          summary: "first",
+          completedAt: at(100),
+        },
+      ],
+    });
+    expect(dialog.compactionHistory).toMatchObject([
+      {
+        trigger: "manual",
+        turnOrdinal: 4,
+        completedAtMs: NOW - 9900,
+        summary: "first",
+        savedTokens: 150,
+        savedPercentLabel: "75%",
+      },
+      { trigger: "auto", savedTokens: null },
+    ]);
+    expect(dialog.skillsAndCompaction.latestCompaction).toMatchObject({
+      beforeTokenCount: null,
+      savedTokens: null,
+    });
+    expect(dialog.turnTrends.map((t) => [t.turnOrdinal, t.warning])).toEqual([
+      [3, false],
+      [4, true],
+      [5, false],
+      [6, true],
+      [7, false],
+      [9, false],
+    ]);
+    expect(dialog.turnTrends.at(-1)?.cacheHitPercent).toBeNull();
+    expect(dialog.turnTrends[1]).toMatchObject({
+      usedTokens: 30000,
+      outputTokens: 8,
+      cacheHitPercent: 65,
+      compacted: true,
+    });
+  });
+
+  it("counts exact skill invocations once per item across path formats", () => {
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      skills: ["plan", "planner", "idle"].map((name) => ({
+        name,
+        enabled: true,
+        path: "/F:/Skills/" + name + "/SKILL.md",
+      })),
+      turnItems: [
+        {
+          ...baseItemFields("u", 1),
+          type: "user_message",
+          creationSource: "web",
+          createdBy: "user",
+          messageId: MessageId.make("m"),
+          inputIntent: "turn_start",
+          text: "$planner /planner, $plan-b /plan/other https://example.org/idle",
+          attachments: [],
+        },
+        {
+          ...baseItemFields("d", 2),
+          type: "dynamic_tool",
+          toolName: "Skill",
+          input: { skill: "planner", args: "idle" },
+        },
+        {
+          ...baseItemFields("r", 3),
+          type: "dynamic_tool",
+          toolName: "Read",
+          input: { file_path: "f:\\skills\\plan\\skill.md" },
+        },
+        {
+          ...baseItemFields("c", 4),
+          type: "command_execution",
+          input: "Get-Content 'F:\\Skills\\planner\\SKILL.md'",
+        },
+        {
+          ...baseItemFields("c2", 5),
+          type: "command_execution",
+          input: "cat /tmp/F:/skills/idle/SKILL.md.bak",
+        },
+        {
+          ...baseItemFields("w", 6),
+          type: "dynamic_tool",
+          toolName: "Write",
+          input: { file_path: "F:/skills/idle/SKILL.md" },
+        },
+        {
+          ...baseItemFields("c3", 7),
+          type: "command_execution",
+          input: "echo F:/skills/idle/SKILL.md",
+        },
+      ],
+    });
+    expect(dialog.skillRows.map((r) => [r.skill.name, r.count])).toEqual([
+      ["planner", 3],
+      ["plan", 1],
+      ["idle", 0],
+    ]);
+  });
+
+  it("groups edits, MCP services and searches and prioritizes failed commands in the top five", () => {
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      turnItems: [
+        ...Array.from({ length: 7 }, (_, i) => ({
+          ...baseItemFields("cmd" + i, i),
+          type: "command_execution" as const,
+          input: "cmd " + i,
+          output: "x".repeat(i === 5 ? 1000 : 1),
+          outputOmitted: i === 6,
+          exitCode: i === 6 ? 2 : 0,
+          startedAt: at(0),
+          completedAt: at(i === 4 ? 900 : i === 5 ? 1 : 50),
+        })),
+        { ...baseItemFields("e", 7), type: "file_change", fileName: "a", additions: 5 },
+        { ...baseItemFields("f", 8), type: "file_change", fileName: "a", deletions: 2 },
+        { ...baseItemFields("g", 9), type: "file_change", fileName: "b" },
+        { ...baseItemFields("g", 9), type: "file_change", fileName: "b" },
+        {
+          ...baseItemFields("m", 10),
+          type: "dynamic_tool",
+          toolName: "read",
+          toolSource: { name: "Docs", key: "docs", kind: "integration" },
+          input: {},
+          outputOmitted: true,
+        },
+        {
+          ...baseItemFields("r", 11),
+          type: "dynamic_tool",
+          toolName: "Read",
+          input: { path: "src/a" },
+        },
+      ],
+    });
+    const [read, commands, edits, mcp] = dialog.toolDistribution;
+    expect(read?.topObjects[0]).toMatchObject({ label: "src/a", fileCount: 1 });
+    expect(commands).toMatchObject({ count: 7, failedCount: 1, omittedCount: 1 });
+    expect(commands?.topObjects).toHaveLength(5);
+    expect(commands?.topObjects).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ exitCode: 2, status: "failed" }),
+        expect.objectContaining({ durationMs: 900 }),
+        expect.objectContaining({ label: "cmd 5" }),
+      ]),
+    );
+    expect(edits).toMatchObject({ count: 3, fileCount: 2, additions: 5, deletions: 2 });
+    expect(edits?.topObjects[0]).toMatchObject({
+      label: "a",
+      count: 2,
+      additions: 5,
+      deletions: 2,
+    });
+    expect(mcp).toMatchObject({ omittedCount: 1, tools: [{ name: "Docs" }] });
+    expect(dialog.toolDistribution.reduce((sum, b) => sum + b.percent, 0)).toBeCloseTo(100);
+    expect(dialog.anomalies.counts.tool_failure).toBe(1);
+  });
+
+  it("keeps the latest tool status and orders compactions by completion across pages", () => {
+    const compact = { type: "compaction" as const, driver: null };
+    const tool = { type: "command_execution" as const, input: "check" };
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      turnItems: [
+        { ...baseItemFields("active", 5), ...tool, status: "running", startedAt: at(9000) },
+        { ...baseItemFields("latest", 3), ...compact, completedAt: at(8000) },
+        {
+          ...baseItemFields("earlier", 4),
+          ...compact,
+          completedAt: at(6000),
+          beforeTokenCount: 80,
+        },
+        { ...baseItemFields("old", 1), ...tool, completedAt: at(1000), exitCode: 2 },
+      ],
+    });
+    expect(dialog.compactionHistory.map((row) => row.id)).toEqual(["earlier", "latest"]);
+    expect(dialog.skillsAndCompaction.latestCompaction?.beforeTokenCount).toBeNull();
+    expect(dialog.toolDistribution[1]?.topObjects[0]).toMatchObject({
+      status: "running",
+      exitCode: null,
+      failedCount: 1,
+    });
+  });
+
+  it("uses measured output and waits from the same loaded history window", () => {
+    const turn = {
+      id: ProviderTurnId.make("recent"),
+      ordinal: 9,
+      status: "completed" as const,
+      startedAt: at(5000),
+      completedAt: at(10000),
+      tokenUsage: { usedTokens: 30, outputDurationMs: 900, updatedAt: "2026-06-01T12:00:00Z" },
+      turnTokenUsage: {
+        usageScope: "main_agent" as const,
+        usageStatus: "complete" as const,
+        inputTokens: 20,
+        outputTokens: 10,
+        outputDurationMs: 1000,
+        hasSubagents: false,
+      },
+    };
+    const telemetry = {
+      turnCount: 1,
+      stepCount: 1,
+      totalInputTokens: 20,
+      totalCachedInputTokens: 0,
+      totalOutputTokens: 10,
+      totalOutputDurationMs: 50000,
+    };
+    const input = {
+      ...base,
+      providerTurns: [turn, turn],
+      turnItems: [
+        {
+          ...baseItemFields("older", 1),
+          type: "command_execution" as const,
+          input: "old",
+          startedAt: at(0),
+          completedAt: at(4000),
+        },
+        {
+          ...baseItemFields("recent", 2),
+          type: "command_execution" as const,
+          input: "new",
+          startedAt: at(5000),
+          completedAt: at(7000),
+        },
+        {
+          ...baseItemFields("unloaded", 3),
+          type: "command_execution" as const,
+          input: "foreign",
+          providerTurnId: ProviderTurnId.make("unloaded"),
+          startedAt: at(7000),
+          completedAt: at(8000),
+        },
+      ],
+    };
+    const expected = { outputMs: 1000, toolMs: 2000, otherMs: null };
+    expect(
+      deriveComposerTelemetryDialogModel({
+        ...input,
+        model: { ...input.model, totalOutputDurationMs: 1200 },
+        telemetry: { ...telemetry, totalOutputDurationMs: 0 },
+      }).timing.outputMs,
+    ).toBe(1200);
+    expect(
+      deriveComposerTelemetryDialogModel({ ...input, telemetry, historyIncomplete: true }).timing,
+    ).toEqual(expected);
+    expect(
+      deriveComposerTelemetryDialogModel({ ...input, telemetry: { ...telemetry, turnCount: 2 } })
+        .timing,
+    ).toEqual(expected);
+    expect(
+      deriveComposerTelemetryDialogModel({
+        ...input,
+        telemetry,
+        historyIncomplete: true,
+        providerTurns: [
+          {
+            id: turn.id,
+            ordinal: 9,
+            status: "completed",
+            startedAt: at(5000),
+            completedAt: at(10000),
+          },
+        ],
+      }).timing,
+    ).toEqual({ ...expected, outputMs: null });
+  });
+
+  it("unions concurrent waits, caps timing and distinguishes retries from terminal events", () => {
+    const id = ProviderTurnId.make("turn");
+    const telemetry = {
+      turnCount: 1,
+      stepCount: 1,
+      totalInputTokens: 0,
+      totalCachedInputTokens: 0,
+      totalOutputTokens: 10,
+      totalOutputDurationMs: 2000,
+      estimatedCostUsd: 0.2,
+      cacheSavingsUsd: 0,
+    };
+    const failure = {
+      class: "transport_error" as const,
+      message: "offline",
+      code: null,
+      retryable: true,
+    };
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      telemetry,
+      contextWindow: { cost: { amount: 1, currency: "EUR" } },
+      providerTurns: [
+        { id, ordinal: 2, status: "interrupted", startedAt: at(0), completedAt: at(10000) },
+      ],
+      turnItems: [
+        {
+          ...baseItemFields("a", 1),
+          type: "command_execution",
+          input: "cmd",
+          startedAt: at(0),
+          completedAt: at(4000),
+        },
+        {
+          ...baseItemFields("b", 2),
+          type: "dynamic_tool",
+          toolName: "read",
+          input: {},
+          startedAt: at(3000),
+          completedAt: at(5000),
+        },
+        {
+          ...baseItemFields("c", 3),
+          type: "approval_request",
+          requestKind: "command",
+          requestId: RuntimeRequestId.make("req"),
+          startedAt: at(4000),
+          completedAt: at(8000),
+        },
+        {
+          ...baseItemFields("d", 4),
+          type: "error",
+          failure,
+          retry,
+          title: "Network",
+          providerTurnId: id,
+        },
+        { ...baseItemFields("e", 5), type: "error", failure },
+      ],
+    });
+    expect(dialog.timing).toEqual({ outputMs: 2000, toolMs: 5000, otherMs: 3000 });
+    const capped = deriveComposerTelemetryDialogModel({
+      ...base,
+      telemetry,
+      providerTurns: [
+        { id, ordinal: 2, status: "completed", startedAt: at(0), completedAt: at(3000) },
+      ],
+      turnItems: [
+        {
+          ...baseItemFields("cap", 1),
+          type: "command_execution",
+          input: "cmd",
+          startedAt: at(0),
+          completedAt: at(3000),
+        },
+        {
+          ...baseItemFields("bad", 2),
+          type: "command_execution",
+          input: "cmd",
+          startedAt: at(9000),
+          completedAt: at(0),
+        },
+      ],
+    });
+    expect(capped.timing).toEqual({ outputMs: 2000, toolMs: 1000, otherMs: null });
+    expect(dialog.anomalies.counts).toMatchObject({ retry: 1, error: 1, interrupted: 1 });
+    expect(dialog.anomalies.items).toContainEqual(
+      expect.objectContaining({ kind: "interrupted", title: "", message: "", turnOrdinal: 2 }),
+    );
+    expect(dialog.anomalies.items).toContainEqual(
+      expect.objectContaining({
+        title: "Network",
+        turnOrdinal: 2,
+        kind: "retry",
+        message: "offline",
+        atMs: DateTime.toEpochMillis(DT),
+      }),
+    );
+    expect(dialog.cost).toEqual({
+      reported: { amount: 1, currency: "EUR" },
+      estimatedCostUsd: 0.2,
+      cacheSavingsUsd: 0,
+    });
+    expect(deriveComposerTelemetryDialogModel(base).cost).toEqual({
+      reported: null,
+      estimatedCostUsd: null,
+      cacheSavingsUsd: null,
     });
   });
 });

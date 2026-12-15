@@ -3,14 +3,14 @@ import {
   DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
   latestProviderTurnForAttempt,
   MessageId,
-  type OrchestrationV2ContextHandoff,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
   parseMaxContextTokensThreadTag,
   parseMaxToolCallsThreadTag,
   parseMaxTurnsFallbackThreadTag,
   parsePresetThreadTag,
-  parseRelayOriginBaseCommitThreadTag,
   THREAD_TAG_RELAY_NEEDED,
   THREAD_TAG_TOOL_BUDGET_WRAP,
   type ThreadId,
@@ -24,17 +24,15 @@ import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { forkParked } from "../serverActivation.ts";
-import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
-const PRESET_SOFT_WRAP_UP_STEER_MESSAGE =
-  "[BUDGET WRAP-UP] Context budget reached 85%. Stop opening new files or starting new edits immediately. Summarize (1) Completed Results and (2) Remaining Unfinished Checklist, then finish this turn cleanly for relay handoff.";
-const PRESET_TOOL_STEP_WRAP_UP_STEER_MESSAGE =
-  "[BUDGET WRAP-UP] Tool step budget reached 85%. Stop searching, reading new files, or running extra commands immediately. Summarize (1) Completed Results / Findings and (2) Remaining Unfinished Checklist, then finish this turn cleanly.";
+const WRAP_UP =
+  'Stop starting new work. Summarize completed results and list only unfinished work under Remaining. If finished, write "Remaining: None" and end this turn immediately.';
+const PRESET_SOFT_WRAP_UP_STEER_MESSAGE = `[BUDGET WRAP-UP] Context budget or round limit nearly exhausted. ${WRAP_UP}`;
+const PRESET_TOOL_STEP_WRAP_UP_STEER_MESSAGE = `[BUDGET WRAP-UP] Tool step budget nearly exhausted. ${WRAP_UP}`;
 
 const MAX_TRACKED_RUNS = 2_048;
-const MAX_LATEST_HANDOFFS = 256;
 const MAX_BUDGET_CACHE_THREADS = 2_048;
 
 const SUBSTANTIVE_TOOL_ITEM_TYPES_LIST = [
@@ -50,16 +48,6 @@ const SUBSTANTIVE_TOOL_ITEM_TYPES = new Set<OrchestrationV2TurnItem["type"]>(
   SUBSTANTIVE_TOOL_ITEM_TYPES_LIST,
 );
 
-function addBoundedSet<T>(set: Set<T>, value: T, limit: number): void {
-  if (set.has(value)) set.delete(value);
-  set.add(value);
-  while (set.size > limit) {
-    const oldest = set.values().next().value;
-    if (oldest === undefined) break;
-    set.delete(oldest);
-  }
-}
-
 function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
@@ -73,9 +61,6 @@ function setBoundedMap<K, V>(map: Map<K, V>, key: K, value: V, limit: number): v
 export interface PresetBudgetGuardServiceShape {
   readonly start: () => Effect.Effect<void, never, Scope.Scope>;
   readonly handle: (event: OrchestrationV2DomainEvent) => Effect.Effect<void>;
-  readonly getLatestHandoff: (
-    threadId: ThreadId,
-  ) => Effect.Effect<OrchestrationV2ContextHandoff | undefined>;
 }
 
 export class PresetBudgetGuardService extends Context.Service<
@@ -94,10 +79,16 @@ function isBudgetLifecycleEvent(event: OrchestrationV2DomainEvent): boolean {
 
 function affectsBudgetEvaluation(event: OrchestrationV2DomainEvent): boolean {
   switch (event.type) {
+    case "run.created":
+      return event.payload.status !== "preparing";
+    case "run.updated":
+      return event.payload.status !== "queued" && event.payload.status !== "preparing";
     case "provider-turn.updated":
     case "provider-thread.updated":
       return true;
     case "turn-item.updated":
+      if (event.payload.type === "user_message")
+        return event.payload.status === "pending" || event.payload.status === "completed";
       return (
         SUBSTANTIVE_TOOL_ITEM_TYPES.has(event.payload.type) &&
         (event.payload.status === "completed" || event.payload.status === "failed")
@@ -112,36 +103,66 @@ function affectsBudgetEvaluation(event: OrchestrationV2DomainEvent): boolean {
   }
 }
 
-function countCompletedSubstantiveTools(
+type ToolCall = {
+  ordinal: number;
+  startedAt: number | undefined;
+  completedAt: number | undefined;
+};
+
+function collectTools(
   runId: string,
-  turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
-  nodes: ReadonlyArray<{
-    readonly id: string;
-    readonly runId: string | null;
-    readonly kind: string;
-    readonly status: string;
-  }>,
-): number {
-  const completedKeys = new Set<string>();
-  for (const item of turnItems) {
+  items: ReadonlyArray<OrchestrationV2TurnItem>,
+  nodes: ReadonlyArray<OrchestrationV2ExecutionNode>,
+) {
+  const calls = new Map<string, ToolCall>();
+  const open = new Map<string, number>();
+  const background = new Set<string>();
+  function finished(id: string, tool: OrchestrationV2TurnItem | OrchestrationV2ExecutionNode) {
+    if (tool.status === "completed" || tool.status === "failed") return true;
     if (
-      item.runId === runId &&
-      SUBSTANTIVE_TOOL_ITEM_TYPES.has(item.type) &&
-      (item.status === "completed" || item.status === "failed")
+      (tool.status === "running" || tool.status === "waiting" || tool.status === "pending") &&
+      tool.completedAt == null
     ) {
-      completedKeys.add(item.nodeId ?? item.id);
+      const start = toMillis(tool.startedAt);
+      if (start !== undefined) open.set(id, start);
     }
+    return false;
+  }
+  for (const item of items) {
+    if (item.runId !== runId || !SUBSTANTIVE_TOOL_ITEM_TYPES.has(item.type)) continue;
+    const id = item.nodeId ?? item.id;
+    if (item.type === "subagent") {
+      background.add(id);
+      background.add(item.subagentId);
+    } else if (item.type === "command_execution" && item.monitor) {
+      background.add(id);
+    }
+    if (!finished(id, item)) continue;
+    calls.set(id, {
+      ordinal: item.ordinal,
+      startedAt: toMillis(item.startedAt),
+      completedAt: toMillis(item.completedAt),
+    });
   }
   for (const node of nodes) {
-    if (
-      node.runId === runId &&
-      node.kind === "tool_call" &&
-      (node.status === "completed" || node.status === "failed")
-    ) {
-      completedKeys.add(node.id);
-    }
+    if (node.runId !== runId || node.kind !== "tool_call" || !finished(node.id, node)) continue;
+    const item = calls.get(node.id);
+    calls.set(node.id, {
+      ordinal: item?.ordinal ?? Number.POSITIVE_INFINITY,
+      startedAt: item?.startedAt ?? toMillis(node.startedAt),
+      completedAt: item?.completedAt ?? toMillis(node.completedAt),
+    });
   }
-  return completedKeys.size;
+  let openStart = Infinity;
+  for (const [id, start] of open) {
+    if (!calls.has(id) && !background.has(id)) openStart = Math.min(openStart, start);
+  }
+  // A background task counts once without spanning unrelated rounds until it exits.
+  for (const id of background) {
+    const call = calls.get(id);
+    if (call) call.completedAt = call.startedAt;
+  }
+  return { calls, openStart };
 }
 
 const toMillis = (value: unknown): number | undefined => {
@@ -153,47 +174,47 @@ const toMillis = (value: unknown): number | undefined => {
   return undefined;
 };
 
-/**
- * Model rounds, not tool calls: calls that start before any call of the current round
- * finishes were issued in parallel by one model response. Untimed calls count alone.
- */
+const ROUND_GAP_MS = 250;
+
 export function countToolRounds(
   runId: string,
   turnItems: ReadonlyArray<OrchestrationV2TurnItem>,
+  { calls, openStart } = collectTools(runId, turnItems, []),
 ): number {
-  const calls = turnItems
+  const boundaries = turnItems
     .filter(
       (item) =>
-        item.runId === runId &&
-        SUBSTANTIVE_TOOL_ITEM_TYPES.has(item.type) &&
-        (item.status === "completed" || item.status === "failed"),
+        item.runId === runId && (item.type === "assistant_message" || item.type === "reasoning"),
     )
-    .map((item) => ({
-      ordinal: item.ordinal,
-      startedAt: toMillis(item.startedAt),
-      completedAt: toMillis(item.completedAt),
-    }))
-    .toSorted(
-      (left, right) =>
-        (left.startedAt ?? Number.POSITIVE_INFINITY) -
-          (right.startedAt ?? Number.POSITIVE_INFINITY) || left.ordinal - right.ordinal,
-    );
+    .map((item) => item.ordinal);
+  const ordered = Array.from(calls.values()).sort(
+    (a, b) => (a.startedAt ?? Infinity) - (b.startedAt ?? Infinity) || a.ordinal - b.ordinal,
+  );
   let rounds = 0;
-  let roundEnd: number | undefined;
-  for (const call of calls) {
-    if (call.startedAt === undefined || roundEnd === undefined || call.startedAt >= roundEnd) {
-      rounds += 1;
-      roundEnd = call.startedAt === undefined ? undefined : (call.completedAt ?? call.startedAt);
+  let roundEnd = -Infinity;
+  let previousOrdinal = -1;
+  let previousStart = -Infinity;
+  for (const call of ordered) {
+    const start = call.startedAt;
+    if (start === undefined) {
+      rounds++;
       continue;
     }
-    if (call.completedAt !== undefined) roundEnd = Math.min(roundEnd, call.completedAt);
+    // A long-running parallel call keeps the full batch open, even past a text item.
+    if (
+      start >= roundEnd &&
+      ((start - roundEnd > ROUND_GAP_MS && start - previousStart > ROUND_GAP_MS) ||
+        boundaries.some((ordinal) => ordinal > previousOrdinal && ordinal < call.ordinal))
+    )
+      rounds++;
+    roundEnd = Math.max(roundEnd, start, call.completedAt ?? start);
+    // Only a finished call overlapping the open interval can anchor its round.
+    if (start >= openStart || roundEnd > openStart) roundEnd = Infinity;
+    previousOrdinal = call.ordinal;
+    previousStart = start;
   }
   return rounds;
 }
-
-/** A soft threshold equal to its hard cap would never fire before the interrupt. */
-const softThresholdBelow = (hard: number | undefined, soft: number): number | undefined =>
-  hard === undefined || soft >= hard ? undefined : soft;
 
 function normalizeSummaryText(text: string): string {
   return text.replace(/\s+/g, " ").trim().slice(0, 240);
@@ -242,7 +263,35 @@ function buildSubstantiveToolSignature(item: OrchestrationV2TurnItem): string | 
     }
     case "file_search": {
       const summary = normalizeSummaryText(item.pattern ?? "");
-      return summary.length > 0 ? `file_search||${summary}` : null;
+      if (!summary) return null;
+      const files = [...new Set(item.results?.map((result) => result.fileName))].sort();
+      const scope = Object.entries(item)
+        .filter(
+          ([key, value]) =>
+            [
+              "path",
+              "paths",
+              "directory",
+              "directories",
+              "dir",
+              "cwd",
+              "root",
+              "rootPath",
+              "searchPath",
+              "fileName",
+            ].includes(key) &&
+            (Array.isArray(value) ? value : [value]).some(
+              (path) => typeof path === "string" && path.trim().length > 0,
+            ),
+        )
+        .sort(([a], [b]) => a.localeCompare(b));
+      // Search labels can collapse different directories to the same basename.
+      if (!files.length && !scope.length) {
+        const title = (item.title ?? "").replace(item.pattern ?? "", "");
+        const separator = title.lastIndexOf(" in ");
+        if (separator < 0 || !/[\\/]/u.test(title.slice(separator + 4))) return null;
+      }
+      return JSON.stringify(["file_search", summary, item.title, files, scope]);
     }
     case "web_search": {
       const summary = normalizeSummaryText((item.patterns ?? []).join("|"));
@@ -285,23 +334,60 @@ export function detectRepeatedToolCallLoop(
   return tail.every((item) => buildSubstantiveToolSignature(item) === firstSignature);
 }
 
+type Steer = {
+  readonly rounds: number;
+  readonly toolCount: number;
+  readonly messageId: MessageId;
+  readonly delivery: "sent" | "retry" | "failed";
+  receipt?: "pending" | { rounds: number; toolCount: number };
+};
+
+type RunState = {
+  readonly runId: string;
+  readonly budget: ReturnType<typeof budgetFor>;
+  tool?: Steer;
+  context?: Steer;
+  interrupted?: boolean;
+  evaluating?: boolean;
+};
+
+function budgetFor(thread: OrchestrationV2AppThread) {
+  const preset = parsePresetThreadTag(thread.tags);
+  if (
+    (thread.lineage.parentThreadId === null && !preset) ||
+    thread.archivedAt !== null ||
+    thread.deletedAt !== null
+  )
+    return null;
+  const maxContextTokens = parseMaxContextTokensThreadTag(thread.tags);
+  const maxTurnsFallback = parseMaxTurnsFallbackThreadTag(thread.tags);
+  const explicitTools = parseMaxToolCallsThreadTag(thread.tags);
+  if (
+    !preset &&
+    maxContextTokens === undefined &&
+    maxTurnsFallback === undefined &&
+    explicitTools === undefined
+  )
+    return null;
+  return {
+    maxContextTokens,
+    maxTurnsFallback,
+    maxToolCalls: explicitTools ?? DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
+  };
+}
+
 const make = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
-  const contextHandoffService = yield* ContextHandoffService.ContextHandoffServiceV2;
-
-  const softContextSteeredRuns = new Set<string>();
-  const softToolSteeredRuns = new Set<string>();
-  const hardInterruptedRuns = new Set<string>();
-  const latestHandoffs = new Map<ThreadId, OrchestrationV2ContextHandoff>();
-  const threadBudgetCache = new Map<
-    ThreadId,
-    {
-      readonly maxContextTokens: number | undefined;
-      readonly maxTurnsFallback: number | undefined;
-      readonly maxToolCalls: number | undefined;
-    } | null
-  >();
+  const runs = new Map<ThreadId, RunState>();
+  const queued = new Map<string, { threadId: ThreadId; budget: RunState["budget"] }>();
+  function startState(threadId: ThreadId, runId: string, budget: RunState["budget"]): RunState {
+    const entry = queued.get(runId);
+    if (entry?.threadId !== threadId) return { runId, budget };
+    queued.delete(runId);
+    return { runId, budget: entry.budget };
+  }
+  const threadBudgetCache = new Map<ThreadId, ReturnType<typeof budgetFor>>();
 
   const tagRelayNeeded = (threadId: ThreadId, runKey: string, stage: "soft" | "hard") =>
     orchestrator.dispatch({
@@ -321,217 +407,238 @@ const make = Effect.gen(function* () {
       tagged: true,
     });
 
+  // The guard and its dispatch helpers run for each matching domain event.
   const handle: PresetBudgetGuardServiceShape["handle"] = Effect.fnUntraced(
     function* (event: OrchestrationV2DomainEvent) {
+      const { threadId } = event;
       if (isBudgetLifecycleEvent(event)) {
-        threadBudgetCache.delete(event.threadId);
+        if (event.type === "thread.tags-updated")
+          setBoundedMap(
+            threadBudgetCache,
+            threadId,
+            budgetFor(event.payload),
+            MAX_BUDGET_CACHE_THREADS,
+          );
+        else threadBudgetCache.delete(threadId);
         if (event.type === "thread.deleted" || event.type === "thread.archived") {
-          latestHandoffs.delete(event.threadId);
+          runs.delete(threadId);
+          for (const [id, entry] of queued) {
+            if (entry.threadId === threadId) queued.delete(id);
+          }
         }
         return;
       }
       if (!affectsBudgetEvaluation(event)) return;
-
-      let budget = threadBudgetCache.get(event.threadId);
-      if (budget === undefined) {
-        const thread = yield* projections.getThread(event.threadId);
-        if (
-          thread.lineage.parentThreadId === null ||
-          thread.archivedAt !== null ||
-          thread.deletedAt !== null
-        ) {
-          setBoundedMap(threadBudgetCache, event.threadId, null, MAX_BUDGET_CACHE_THREADS);
+      const runEvent = event.type === "run.created" || event.type === "run.updated";
+      if (event.type === "run.created" && event.payload.status === "queued") {
+        // The next scheduled task can replace this thread's tags before this run starts.
+        const cached = threadBudgetCache.get(threadId);
+        const budget =
+          cached === undefined ? budgetFor(yield* projections.getThread(threadId)) : cached;
+        setBoundedMap(queued, event.payload.id, { threadId, budget }, MAX_TRACKED_RUNS);
+        return;
+      }
+      if (
+        runEvent &&
+        event.payload.status !== "starting" &&
+        event.payload.status !== "running" &&
+        event.payload.status !== "waiting"
+      ) {
+        queued.delete(event.payload.id);
+        if (runs.get(threadId)?.runId === event.payload.id) runs.delete(threadId);
+        return;
+      }
+      let confirmed: Steer | undefined;
+      if (event.type === "turn-item.updated" && event.payload.type === "user_message") {
+        const state = runs.get(threadId);
+        const { runId, messageId, status } = event.payload;
+        if (!state || state.runId !== runId) return;
+        const steer = state.tool?.messageId === messageId ? state.tool : state.context;
+        if (steer?.messageId !== messageId || steer.delivery !== "sent") return;
+        // Dispatch writes an optimistic completed item. Only ordered events distinguish
+        // that write from a provider receipt when projections already show completed.
+        if (status === "pending") {
+          steer.receipt = "pending";
           return;
         }
-        const maxContextTokens = parseMaxContextTokensThreadTag(thread.tags);
-        const maxTurnsFallback = parseMaxTurnsFallbackThreadTag(thread.tags);
-        const explicitMaxToolCalls = parseMaxToolCallsThreadTag(thread.tags);
-        const isPresetChild =
-          parsePresetThreadTag(thread.tags) !== undefined ||
-          maxContextTokens !== undefined ||
-          maxTurnsFallback !== undefined ||
-          explicitMaxToolCalls !== undefined;
-        const maxToolCalls = isPresetChild
-          ? (explicitMaxToolCalls ?? DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS)
-          : undefined;
-        budget =
-          maxContextTokens === undefined &&
-          maxTurnsFallback === undefined &&
-          maxToolCalls === undefined
-            ? null
-            : { maxContextTokens, maxTurnsFallback, maxToolCalls };
-        setBoundedMap(threadBudgetCache, event.threadId, budget, MAX_BUDGET_CACHE_THREADS);
+        if (status !== "completed" || steer.receipt !== "pending") return;
+        confirmed = steer;
       }
-      if (budget === null) return;
-      const { maxContextTokens, maxTurnsFallback, maxToolCalls } = budget;
-
-      const runRecords = yield* projections.getThreadRecords(event.threadId, ["runs"], {
+      let prior = runs.get(threadId);
+      const runId = runEvent
+        ? event.payload.id
+        : event.type === "turn-item.updated" || event.type === "node.updated"
+          ? (event.payload.runId ?? event.runId)
+          : event.runId;
+      let budget =
+        prior && (!runId || prior.runId === runId) ? prior.budget : threadBudgetCache.get(threadId);
+      if (budget === undefined) {
+        budget = budgetFor(yield* projections.getThread(threadId));
+        setBoundedMap(threadBudgetCache, threadId, budget, MAX_BUDGET_CACHE_THREADS);
+      }
+      // Prepared MCP runs acquire their tags before release.
+      if (runId && (runEvent || !prior) && prior?.runId !== runId) {
+        prior = startState(threadId, runId, budget);
+        budget = prior.budget;
+        setBoundedMap(runs, threadId, prior, MAX_TRACKED_RUNS);
+      }
+      if (!budget || (runEvent && event.payload.status === "starting")) return;
+      const { runs: activeRuns } = yield* projections.getThreadRecords(threadId, ["runs"], {
         runStatuses: ["running", "waiting"],
       });
-      const activeRun = runRecords.runs.find(
+      const activeRun = activeRuns.find(
         (run) => run.status === "running" || run.status === "waiting",
       );
-      if (activeRun === undefined) return;
-      const runKey = `${event.threadId}:${activeRun.id}`;
-      if (hardInterruptedRuns.has(runKey)) return;
-
-      const projection = yield* projections.getThreadRecords(
-        event.threadId,
-        ["providerThreads", "providerTurns", "turnItems", "nodes"],
-        {
-          turnItemRunIds: [activeRun.id],
-          turnItemTypes: SUBSTANTIVE_TOOL_ITEM_TYPES_LIST,
-          ...(activeRun.providerThreadId === null
-            ? {}
-            : {
-                providerThreadIds: [activeRun.providerThreadId],
-                providerTurnThreadIds: [activeRun.providerThreadId],
-              }),
-        },
-      );
-      const { thread } = projection;
-      if (
-        thread.lineage.parentThreadId === null ||
-        thread.archivedAt !== null ||
-        thread.deletedAt !== null
-      ) {
-        setBoundedMap(threadBudgetCache, event.threadId, null, MAX_BUDGET_CACHE_THREADS);
-        return;
-      }
-
-      const completedToolCount = countCompletedSubstantiveTools(
-        activeRun.id,
-        projection.turnItems,
-        projection.nodes,
-      );
-      // Never trigger before at least 1 substantive tool call finishes (guards initial cache_read).
-      if (completedToolCount < 1) return;
-
-      const providerThread = projection.providerThreads.find(
-        (candidate) => candidate.id === activeRun.providerThreadId,
-      );
-      // Only the active attempt's own report counts: the provider thread's usage and older
-      // turns carry the previous run's context and would trip a run that just started.
-      const activeProviderTurn = latestProviderTurnForAttempt(
-        projection.providerTurns,
-        activeRun.activeAttemptId,
-      );
-      const usedTokens = activeProviderTurn?.tokenUsage?.usedTokens;
-
-      const activeRunTurnItems = projection.turnItems.filter((item) => item.runId === activeRun.id);
-      const repeatedLoop = detectRepeatedToolCallLoop(activeRunTurnItems, 3);
-      const softToolThreshold =
-        maxToolCalls !== undefined
-          ? softThresholdBelow(maxToolCalls, Math.max(1, Math.ceil(0.85 * maxToolCalls)))
-          : undefined;
-      const hitToolStepHardCap =
-        (maxToolCalls !== undefined && completedToolCount >= maxToolCalls) || repeatedLoop;
-
-      const toolRounds =
-        activeRunTurnItems.length > 0
-          ? countToolRounds(activeRun.id, activeRunTurnItems)
-          : completedToolCount;
-      const useTurnsFallback = maxContextTokens === undefined || usedTokens === undefined;
-      const hitContextHardCap =
-        (maxContextTokens !== undefined &&
-          usedTokens !== undefined &&
-          usedTokens >= maxContextTokens) ||
-        (useTurnsFallback && maxTurnsFallback !== undefined && toolRounds >= maxTurnsFallback);
-      const hitHardCap = hitContextHardCap || hitToolStepHardCap;
-
-      if (hitHardCap) {
-        addBoundedSet(hardInterruptedRuns, runKey, MAX_TRACKED_RUNS);
-        const interruptReason = repeatedLoop
-          ? "Repeated identical tool call loop detected."
-          : hitToolStepHardCap
-            ? "Tool step budget hard limit reached."
-            : "Context budget hard limit reached.";
-        yield* orchestrator
-          .dispatch({
+      if (!activeRun || (runId && runId !== activeRun.id)) return;
+      if (prior && prior.runId !== activeRun.id && !runId) return;
+      const state: RunState =
+        prior?.runId === activeRun.id ? prior : startState(threadId, activeRun.id, budget);
+      if (state.interrupted || state.evaluating) return;
+      setBoundedMap(runs, threadId, state, MAX_TRACKED_RUNS);
+      state.evaluating = true;
+      yield* Effect.gen(function* () {
+        const runKey = `${threadId}:${activeRun.id}`;
+        const projection = yield* projections.getThreadRecords(
+          threadId,
+          ["providerTurns", "turnItems", "nodes"],
+          {
+            turnItemRunIds: [activeRun.id],
+            turnItemTypes: SUBSTANTIVE_TOOL_ITEM_TYPES_LIST,
+            providerTurnAttemptIds:
+              activeRun.activeAttemptId === null ? [] : [activeRun.activeAttemptId],
+          },
+        );
+        if (
+          !state.budget ||
+          projection.thread.archivedAt !== null ||
+          projection.thread.deletedAt !== null
+        )
+          return;
+        const { maxContextTokens, maxTurnsFallback, maxToolCalls } = state.budget;
+        const items = projection.turnItems.filter((item) => item.runId === activeRun.id);
+        const tools = collectTools(activeRun.id, items, projection.nodes);
+        const completedToolCount = tools.calls.size;
+        if (!completedToolCount) return;
+        const interrupt = Effect.fnUntraced(function* (reason: string) {
+          // An interrupt can settle the child and wake its parent during dispatch.
+          yield* tagRelayNeeded(threadId, runKey, "hard").pipe(Effect.ignoreCause({ log: true }));
+          yield* orchestrator.dispatch({
             type: "run.interrupt",
             commandId: CommandId.make(`preset-budget:interrupt:${runKey}`),
-            threadId: thread.id,
+            threadId,
             runId: activeRun.id,
-            reason: interruptReason,
-          })
-          .pipe(Effect.ignoreCause({ log: true }));
-        if (providerThread !== undefined) {
-          const handoffRecords = yield* projections
-            .getThreadRecords(thread.id, ["runs", "turnItems"])
-            .pipe(Effect.catchCause(() => Effect.undefined));
-          const createdAt = yield* DateTime.now;
-          const relayOriginBaseCommit = parseRelayOriginBaseCommitThreadTag(thread.tags);
-          const handoff = yield* contextHandoffService
-            .prepareProviderHandoff({
-              threadId: thread.id,
-              targetRunId: activeRun.id,
-              transferId: null,
-              fromProviderThreadIds: [providerThread.id],
-              toProviderThreadId: providerThread.id,
-              fromProviderInstanceId: activeRun.providerInstanceId,
-              toProviderInstanceId: activeRun.providerInstanceId,
-              coveredRunOrdinals: { from: 1, to: activeRun.ordinal },
-              strategy: "full_thread_summary",
-              runs: handoffRecords?.runs ?? runRecords.runs,
-              items: handoffRecords?.turnItems ?? projection.turnItems,
-              createdAt,
-              ...(relayOriginBaseCommit === undefined ? {} : { relayOriginBaseCommit }),
-            })
-            .pipe(Effect.catchCause(() => Effect.undefined));
-          if (handoff !== undefined) {
-            setBoundedMap(latestHandoffs, thread.id, handoff, MAX_LATEST_HANDOFFS);
-          }
-        }
-        yield* tagRelayNeeded(thread.id, runKey, "hard");
-        return;
-      }
-
-      const softTurnsThreshold =
-        maxTurnsFallback === undefined
-          ? undefined
-          : softThresholdBelow(maxTurnsFallback, Math.max(1, maxTurnsFallback - 2));
-      const hitContextSoftCap =
-        (maxContextTokens !== undefined &&
-          usedTokens !== undefined &&
-          usedTokens >= 0.85 * maxContextTokens) ||
-        (useTurnsFallback && softTurnsThreshold !== undefined && toolRounds >= softTurnsThreshold);
-      const hitToolStepSoftCap =
-        softToolThreshold !== undefined && completedToolCount >= softToolThreshold;
-
-      // Context and tool-step wrap-ups dedupe separately so one never swallows the other.
-      // Untraced like `handle`, which runs per domain event.
-      const steer = Effect.fnUntraced(function* (kind: "context" | "tool") {
-        if (kind === "tool") yield* tagToolBudgetWrap(thread.id, runKey);
-        if (!softToolSteeredRuns.has(runKey) && !softContextSteeredRuns.has(runKey)) {
-          yield* tagRelayNeeded(thread.id, runKey, "soft");
-        }
-        addBoundedSet(
-          kind === "tool" ? softToolSteeredRuns : softContextSteeredRuns,
-          runKey,
-          MAX_TRACKED_RUNS,
-        );
-        const key = kind === "tool" ? `tool:${runKey}` : runKey;
-        yield* orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`preset-budget:steer:${key}`),
-          messageId: MessageId.make(`message:preset-budget-steer:${key}`),
-          threadId: thread.id,
-          text:
-            kind === "tool"
-              ? PRESET_TOOL_STEP_WRAP_UP_STEER_MESSAGE
-              : PRESET_SOFT_WRAP_UP_STEER_MESSAGE,
-          attachments: [],
-          dispatchMode: { type: "steer_active", targetRunId: activeRun.id },
-          createdBy: "agent",
-          creationSource: "server",
+            reason,
+          });
+          state.interrupted = true;
         });
-      });
-      if (hitToolStepSoftCap && !softToolSteeredRuns.has(runKey)) {
-        yield* steer("tool");
-      }
-      if (hitContextSoftCap && !softContextSteeredRuns.has(runKey)) {
-        yield* steer("context");
-      }
+        if (detectRepeatedToolCallLoop(items))
+          return yield* interrupt("Repeated identical tool call loop detected.");
+
+        const usedTokens = latestProviderTurnForAttempt(
+          projection.providerTurns,
+          activeRun.activeAttemptId,
+        )?.tokenUsage?.usedTokens;
+        const tokenBudget = maxContextTokens !== undefined && usedTokens !== undefined;
+        const turns = tokenBudget ? undefined : maxTurnsFallback;
+        const toolSoft =
+          completedToolCount >= Math.min(Math.ceil(0.8 * maxToolCalls), maxToolCalls - 1);
+        const tokenSoft = tokenBudget && usedTokens >= 0.85 * maxContextTokens;
+        const toolHard = completedToolCount >= maxToolCalls;
+        const tokenHard = tokenBudget && usedTokens >= maxContextTokens;
+        const nearTurns = turns !== undefined && completedToolCount >= turns - 2;
+        if (
+          !confirmed &&
+          !nearTurns &&
+          !toolHard &&
+          !tokenHard &&
+          !(toolSoft && !state.tool) &&
+          !(tokenSoft && !state.context)
+        )
+          return;
+        const { turnItems: markers } = yield* projections.getThreadRecords(
+          threadId,
+          ["turnItems"],
+          {
+            turnItemRunIds: [activeRun.id],
+            turnItemTypes: ["assistant_message", "reasoning"],
+          },
+        );
+        const rounds = countToolRounds(activeRun.id, markers, tools);
+        if (confirmed) confirmed.receipt = { rounds, toolCount: completedToolCount };
+        const contextHard = tokenHard || (turns !== undefined && rounds >= turns);
+        const contextSoft = tokenSoft || (turns !== undefined && rounds >= Math.max(1, turns - 2));
+        const expired = (steer: Steer | undefined, limit: number | undefined) => {
+          if (!steer) return limit === 1;
+          const ceiling =
+            Math.max(maxToolCalls, steer.toolCount) + Math.max(12, Math.ceil(0.2 * maxToolCalls));
+          if (completedToolCount >= ceiling) return true;
+          const advanced = rounds - steer.rounds;
+          if (advanced >= 2) return true;
+          const receipt = steer.receipt;
+          return (
+            receipt !== undefined &&
+            receipt !== "pending" &&
+            rounds > Math.max(steer.rounds, receipt.rounds) &&
+            completedToolCount > Math.max(steer.toolCount, receipt.toolCount)
+          );
+        };
+        const toolReason = "Tool step budget hard limit reached.";
+        const contextReason = "Context budget hard limit reached.";
+        if (toolHard && expired(state.tool, maxToolCalls)) return yield* interrupt(toolReason);
+        if (contextHard && expired(state.context, turns)) return yield* interrupt(contextReason);
+        if (activeRun.status === "waiting") return;
+
+        const steer = Effect.fnUntraced(function* (kind: "context" | "tool") {
+          const key = kind === "tool" ? `tool:${runKey}` : runKey;
+          const messageId = MessageId.make(`message:preset-budget-steer:${key}`);
+          const sent = yield* orchestrator
+            .dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`preset-budget:steer:${key}`),
+              threadId,
+              messageId,
+              text:
+                kind === "tool"
+                  ? PRESET_TOOL_STEP_WRAP_UP_STEER_MESSAGE
+                  : PRESET_SOFT_WRAP_UP_STEER_MESSAGE,
+              attachments: [],
+              dispatchMode: { type: "steer_active", targetRunId: activeRun.id },
+              createdBy: "agent",
+              creationSource: "server",
+            })
+            .pipe(
+              Effect.as(true),
+              Effect.catchCause(() => Effect.succeed(false)),
+            );
+          if (!sent) {
+            yield* Effect.logWarning("orchestration-v2.preset-budget-guard.steer-failed", {
+              threadId,
+              kind,
+            });
+            // A rejected dispatch must neither kill the batch nor reset grace on every event.
+            const priorAttempt = state[kind];
+            if (priorAttempt) state[kind] = { ...priorAttempt, delivery: "failed" };
+            else if (kind === "tool" ? toolHard : contextHard)
+              state[kind] = { rounds, toolCount: completedToolCount, messageId, delivery: "retry" };
+            return;
+          }
+          const first = state.tool?.delivery !== "sent" && state.context?.delivery !== "sent";
+          state[kind] = { rounds, toolCount: completedToolCount, messageId, delivery: "sent" };
+          if (first)
+            yield* tagRelayNeeded(threadId, runKey, "soft").pipe(Effect.ignoreCause({ log: true }));
+          if (kind === "tool")
+            yield* tagToolBudgetWrap(threadId, runKey).pipe(Effect.ignoreCause({ log: true }));
+        });
+        if (toolSoft && (!state.tool || state.tool.delivery === "retry")) yield* steer("tool");
+        if (contextSoft && (!state.context || state.context.delivery === "retry"))
+          yield* steer("context");
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            state.evaluating = false;
+          }),
+        ),
+      );
     },
     (effect, event) =>
       effect.pipe(
@@ -561,30 +668,7 @@ const make = Effect.gen(function* () {
     },
   );
 
-  const getLatestHandoff: PresetBudgetGuardServiceShape["getLatestHandoff"] = Effect.fn(
-    "PresetBudgetGuardService.getLatestHandoff",
-  )((threadId) =>
-    Effect.sync(() => {
-      const handoff = latestHandoffs.get(threadId);
-      if (handoff !== undefined) {
-        latestHandoffs.delete(threadId);
-        latestHandoffs.set(threadId, handoff);
-      }
-      return handoff;
-    }),
-  );
-
-  return PresetBudgetGuardService.of({
-    start,
-    handle,
-    getLatestHandoff,
-  });
+  return PresetBudgetGuardService.of({ start, handle });
 });
 
-export const layer: Layer.Layer<
-  PresetBudgetGuardService,
-  never,
-  | Orchestrator.OrchestratorV2
-  | ProjectionStore.ProjectionStoreV2
-  | ContextHandoffService.ContextHandoffServiceV2
-> = Layer.effect(PresetBudgetGuardService, make);
+export const layer = Layer.effect(PresetBudgetGuardService, make);

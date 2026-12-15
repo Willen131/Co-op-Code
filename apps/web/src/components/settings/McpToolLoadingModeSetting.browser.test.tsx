@@ -1,12 +1,16 @@
 import {
+  DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS,
   DEFAULT_SERVER_SETTINGS,
   DEFAULT_UNIFIED_SETTINGS,
   EnvironmentId,
+  ProviderInstanceId,
+  type AgentPreset,
   type McpToolLoadingMode,
+  type ModelSelection,
   type UnifiedSettings,
 } from "@coop-code/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "../../index.css";
 import { render } from "../../../test/render";
@@ -43,7 +47,7 @@ vi.mock(import("./settingsLayout"), async (original) => ({
 
 import { McpToolLoadingModeSetting } from "./McpToolLoadingModeSetting";
 import { PresetEditorDialog } from "./PresetEditorDialog";
-import { createEmptyPresetDraft } from "./PresetsSettingsPanel.logic";
+import { createEmptyPresetDraft, presetToDraft } from "./PresetsSettingsPanel.logic";
 
 function setup() {
   state.mode = DEFAULT_SERVER_SETTINGS.mcpToolLoadingMode;
@@ -131,10 +135,102 @@ describe("McpToolLoadingModeSetting", () => {
           />,
         );
         await expect.element(page.getByText("Preload extension tools on first turn")).toBeVisible();
+        await expect.element(page.getByRole("textbox", { name: "Max tool calls" })).toBeVisible();
         expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(
           document.documentElement.clientWidth,
         );
       }
     }
+  });
+
+  it("edits max tool calls independently of the context token cap switch and restores default when cleared", async () => {
+    setup();
+    const model: ModelSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "gpt-5",
+    };
+    const onSave = vi.fn<(preset: AgentPreset, originalId: string | null) => void>();
+    const initialDraft = {
+      ...createEmptyPresetDraft(model, []),
+      name: "Tool Budget Preset",
+      id: "tool-budget-preset",
+      limitContextTokens: false,
+    };
+
+    await using screen = await render(
+      <PresetEditorDialog
+        key="create"
+        environmentId={EnvironmentId.make("env-max-tool-calls")}
+        initialDraft={initialDraft}
+        existingPresets={[]}
+        instanceEntries={[]}
+        enabledInstanceIds={new Set([model.instanceId])}
+        settings={DEFAULT_UNIFIED_SETTINGS}
+        providers={[]}
+        defaultCandidate={model}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const contextSwitch = page.getByRole("switch", { name: "Custom context token cap" });
+    await expect.element(contextSwitch).not.toBeChecked();
+    await expect
+      .element(page.getByRole("spinbutton", { name: /Max context tokens/ }))
+      .not.toBeInTheDocument();
+
+    const maxToolCallsInput = page.getByRole("textbox", { name: "Max tool calls" });
+    await expect.element(maxToolCallsInput).toBeVisible();
+    await expect.element(maxToolCallsInput).toHaveValue("");
+    await expect
+      .element(maxToolCallsInput)
+      .toHaveAttribute("placeholder", `Default (${DEFAULT_AGENT_PRESET_MAX_TOOL_CALLS})`);
+
+    const saveButton = page.getByRole("button", { name: "Create preset" });
+    await userEvent.fill(maxToolCallsInput, "1e2");
+    await expect.element(saveButton).toBeDisabled();
+    await expect
+      .element(
+        page.getByText(
+          "Max tool calls must be a positive integer, or leave blank to use the default.",
+        ),
+      )
+      .toBeVisible();
+
+    await userEvent.fill(maxToolCallsInput, "250");
+    await expect.element(saveButton).toBeEnabled();
+    await saveButton.click();
+
+    expect(onSave).toHaveBeenCalledTimes(1);
+    const savedPreset = onSave.mock.calls[0]![0];
+    expect(savedPreset.maxContextTokens).toBeNull();
+    expect(savedPreset.maxToolCalls).toBe(250);
+
+    await screen.rerender(
+      <PresetEditorDialog
+        key="edit"
+        environmentId={EnvironmentId.make("env-max-tool-calls")}
+        initialDraft={presetToDraft(savedPreset)}
+        existingPresets={[savedPreset]}
+        instanceEntries={[]}
+        enabledInstanceIds={new Set([model.instanceId])}
+        settings={DEFAULT_UNIFIED_SETTINGS}
+        providers={[]}
+        defaultCandidate={model}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await expect.element(maxToolCallsInput).toHaveValue("250");
+    await userEvent.clear(maxToolCallsInput);
+    const updateButton = page.getByRole("button", { name: "Save preset" });
+    await expect.element(updateButton).toBeEnabled();
+    await updateButton.click();
+
+    expect(onSave).toHaveBeenCalledTimes(2);
+    const resetPreset = onSave.mock.calls[1]![0];
+    expect(resetPreset.maxToolCalls).toBeUndefined();
+    expect("maxToolCalls" in resetPreset).toBe(false);
   });
 });

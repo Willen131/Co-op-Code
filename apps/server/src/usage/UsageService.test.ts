@@ -541,10 +541,18 @@ describe("UsageService", () => {
           }),
         );
         const initialPricing = yield* service.refreshRates;
+        const initialRates = yield* service.threadRates;
+        assert.strictEqual(initialRates?.rates.get("gpt-6-astra")?.outputCostPerToken, 1);
         yield* TestClock.adjust(61_000);
         const pending = yield* service.readSummary(WINDOW).pipe(Effect.forkChild);
         yield* Deferred.await(resolving);
         yield* service.refreshRates;
+        const updatedRates = yield* service.threadRates;
+        assert.strictEqual(updatedRates?.rates.get("gpt-6-astra")?.outputCostPerToken, 2);
+        const restarted = yield* UsageService.make;
+        const savedRates = yield* restarted.threadRates;
+        assert.strictEqual(savedRates?.rates.get("gpt-6-astra")?.outputCostPerToken, 2);
+        assert.strictEqual(rate, 2);
         yield* Deferred.succeed(release, undefined);
         const original = yield* Fiber.join(pending);
         assert.strictEqual(original.buckets[0]?.costUsd, 1);

@@ -1775,15 +1775,69 @@ describe("MuseAdapterV2", () => {
         harness.allEvents.findLast((event) => event.type === "provider_turn.updated")?.providerTurn
           .tokenUsage,
       );
+      yield* fake.emit("session/contextUsage", { usedTokens: 120_000, windowTokens: 160_000 });
+      yield* harness.takeEvent("provider_turn.updated");
       yield* fake.emit("session/contextUsage", { usedTokens: 32_000, windowTokens: 160_000 });
       const refreshed = yield* harness.takeEvent("provider_turn.updated");
       assert.equal(refreshed.providerTurn.providerThreadId, harness.providerThread.id);
       assert.equal(refreshed.providerTurn.tokenUsage?.usedTokens, 32_000);
+      yield* fake.emit("session/contextUsage", { usedTokens: 20_000, windowTokens: 160_000 });
+      yield* harness.takeEvent("provider_turn.updated");
+      assert.deepEqual(
+        harness.allEvents.flatMap((event) =>
+          event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+            ? [[event.turnItem.id, event.turnItem.afterTokenCount]]
+            : [],
+        ),
+        [
+          [compact?.id, undefined],
+          [compact?.id, 32_000],
+        ],
+      );
       assert.equal(
         refreshed.providerTurn.tokenUsage?.updatedAt,
         DateTime.formatIso(yield* DateTime.now),
       );
       assert.isTrue(yield* harness.runtime.hasPendingBackgroundWork!);
+    }).pipe(Effect.scoped, Effect.provide(testLayer)),
+  );
+
+  it.effect("fills the original Muse compaction from the next turn in the same session", () =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakeMuse();
+      const harness = yield* makeHarness(fake);
+      const first = yield* startConversation(harness, fake);
+      yield* fake.emit("session/contextUsage", { usedTokens: 50_000 });
+      yield* fake.emit("item/completed", {
+        item: {
+          itemId: "auto-compact",
+          kind: "compaction",
+          revision: 1,
+          status: "completed",
+          turnId: first.nativeId,
+          outcome: "compacted",
+        },
+      });
+      yield* fake.emit("turn/completed", { turnId: first.nativeId, terminal: "completed" });
+      yield* harness.takeEvent("turn.terminal");
+      const next = yield* startConversation(harness, fake, 2);
+      yield* fake.emit("session/contextUsage", { sessionId: "other-session", usedTokens: 100 });
+      yield* fake.emit("session/contextUsage", { usedTokens: 0 });
+      yield* fake.emit("turn/completed", { turnId: next.nativeId, terminal: "completed" });
+      yield* harness.takeEvent("turn.terminal");
+      const items = harness.allEvents.flatMap((event) =>
+        event.type === "turn_item.updated" && event.turnItem.type === "compaction"
+          ? [event.turnItem]
+          : [],
+      );
+      assert.equal(items.length, 2);
+      assert.isDefined(items[0]);
+      assert.deepInclude(items[1], {
+        id: items[0].id,
+        providerTurnId: first.providerTurn.id,
+        beforeTokenCount: 50_000,
+        afterTokenCount: 0,
+      });
     }).pipe(Effect.scoped, Effect.provide(testLayer)),
   );
 

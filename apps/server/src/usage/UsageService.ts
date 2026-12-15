@@ -232,6 +232,13 @@ export class UsageService extends Context.Service<
   {
     readonly readSummary: UsageProvider<UsageSummaryInput, UsageSummary, UsageReadError>["read"];
     readonly refreshRates: Effect.Effect<UsagePricing>;
+    readonly threadRates: Effect.Effect<
+      | {
+          readonly rates: RateTable;
+          readonly overrides: RateTable;
+        }
+      | undefined
+    >;
   }
 >()("@coop-code/server/usage/UsageService") {}
 
@@ -1651,7 +1658,14 @@ export const make = Effect.gen(function* () {
     yield* Effect.sleep(Math.max(0, refreshAfterMs - now));
   }).pipe(Effect.forever, Effect.forkScoped({ uninterruptible: false }));
 
-  return { readSummary, refreshRates, awaitPersisted } as const;
+  const threadRates = Effect.fn("UsageService.threadRates")(function* () {
+    yield* loadSavedRates;
+    const settings = yield* readSettings.pipe(Effect.orElseSucceed(() => undefined));
+    if (!settings) return undefined;
+    return { rates, overrides: createOverrideRateTable(settings.usagePriceOverrides) };
+  });
+
+  return { readSummary, refreshRates, awaitPersisted, threadRates: threadRates() } as const;
 });
 
 export const layer = Layer.effect(UsageService, make);

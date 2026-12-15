@@ -109,6 +109,8 @@ function makeSession(
   const events = new NodeEvents.EventEmitter();
   return {
     on: vi.fn((name: string, callback: (...args: unknown[]) => void) => events.on(name, callback)),
+    off: events.off.bind(events),
+    listenerCount: events.listenerCount.bind(events),
     emit: (name: string, ...args: unknown[]) => events.emit(name, ...args),
     emitAsync: (name: string, ...args: unknown[]) =>
       Promise.all(events.listeners(name).map((listener) => listener(...args))),
@@ -1539,6 +1541,36 @@ it.effect("enforces provider ownership and explicit targets when a session has m
       );
     }),
   ).pipe(Effect.provide(layer)),
+);
+
+it.effect("a frame arriving during viewer shutdown cannot restart the settle timer", () =>
+  Effect.gen(function* () {
+    const { browser, tabId } = yield* ready;
+    const viewerScope = yield* Scope.make();
+    const viewer = yield* browser
+      .attachViewer(viewerInput(tabId, false))
+      .pipe(Effect.provideService(Scope.Scope, viewerScope));
+    yield* Stream.fromQueue(viewer.output).pipe(
+      Stream.filter((output) => output._tag === "frame"),
+      Stream.runHead,
+    );
+    const session = contexts[0]!.sessions.at(-1)!;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const frame = { data: "ZnJhbWU=", sessionId: 1 };
+    session.emit("Page.screencastFrame", frame);
+    expect(vi.getTimerCount()).toBe(1);
+    session.send.mockImplementationOnce(async (method) => {
+      if (method === "Page.stopScreencast") {
+        session.emit("Page.screencastFrame", { ...frame, sessionId: 2 });
+      }
+      return {};
+    });
+    yield* Scope.close(viewerScope, Exit.void);
+    expect({
+      timers: vi.getTimerCount(),
+      listeners: session.listenerCount("Page.screencastFrame"),
+    }).toEqual({ timers: 0, listeners: 0 });
+  }).pipe(Effect.ensuring(Effect.sync(() => vi.useRealTimers())), Effect.provide(layer)),
 );
 
 it.effect("a first still that never returns does not stall the tab's later captures", () =>

@@ -59,7 +59,11 @@ it.each([
     const helper = NodePath.join(archive, "apps/desktop/dist-electron/serverCompileCache.cjs");
     NodeFS.mkdirSync(dist, { recursive: true });
     NodeFS.mkdirSync(NodePath.dirname(helper), { recursive: true });
-    NodeFS.writeFileSync(NodePath.join(dist, "binCli-fixture.mjs"), "export const answer = 42;");
+    NodeFS.writeFileSync(
+      NodePath.join(dist, "binCli-fixture.mjs"),
+      'import "./server-shared.mjs"; export const start = () => import("./server-fixture.mjs");',
+    );
+    NodeFS.writeFileSync(NodePath.join(dist, "server-shared.mjs"), "export const answer = 42;");
     NodeFS.writeFileSync(NodePath.join(dist, "server-fixture.mjs"), "export const answer = 43;");
     NodeFS.writeFileSync(
       helper,
@@ -105,6 +109,10 @@ it.each([
       },
       {
         module: "app.asar/apps/server/dist/server-fixture.mjs",
+        file: expect.stringMatching(/^[a-f0-9]{8}$/),
+      },
+      {
+        module: "app.asar/apps/server/dist/server-shared.mjs",
         file: expect.stringMatching(/^[a-f0-9]{8}$/),
       },
     ]);

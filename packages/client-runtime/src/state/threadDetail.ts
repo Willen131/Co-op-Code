@@ -218,19 +218,15 @@ function isStreamingAssistantMessage(visibleItem: VisibleTurnItem): boolean {
   return visibleItem.item.type === "assistant_message" && visibleItem.item.streaming;
 }
 
-/** Whether `next` only streams more text into assistant messages that were already streaming. */
 function sameApartFromStreamedAssistantText(
-  previous: OrchestrationV2ThreadProjection["visibleTurnItems"],
-  next: OrchestrationV2ThreadProjection["visibleTurnItems"],
+  before: VisibleTurnItem,
+  after: VisibleTurnItem,
 ): boolean {
-  return sameProjectionArray(
-    previous,
-    next,
-    (before, after) =>
-      before === after ||
-      (isStreamingAssistantMessage(before) &&
-        isStreamingAssistantMessage(after) &&
-        sameVisibleTurnItemStructure(before, after)),
+  return (
+    before === after ||
+    (isStreamingAssistantMessage(before) &&
+      isStreamingAssistantMessage(after) &&
+      sameVisibleTurnItemStructure(before, after))
   );
 }
 
@@ -384,10 +380,18 @@ export function createEnvironmentThreadDetailAtoms<E>(
   // Holds while only streamed assistant text moves, so the timeline re-renders on structure;
   // each streaming message reads its text through assistantMessageTextAtom.
   const timelineVisibleTurnItemsAtomFamily = Atom.family((key: string) => {
+    let previousInput = EMPTY_VISIBLE_TURN_ITEMS;
     let previous = EMPTY_VISIBLE_TURN_ITEMS;
     return Atom.make((get) => {
       const next = get(visibleTurnItemsAtomFamily(key));
-      if (!sameApartFromStreamedAssistantText(previous, next)) previous = next;
+      // Hints link adjacent inputs, but equality is relative to the last published rows.
+      const index = getProjectionArrayReplacementIndex(previousInput, next);
+      const unchanged =
+        index === undefined
+          ? sameProjectionArray(previous, next, sameApartFromStreamedAssistantText)
+          : sameApartFromStreamedAssistantText(previous[index]!, next[index]!);
+      if (!unchanged) previous = next;
+      previousInput = next;
       return previous;
     }).pipe(
       Atom.setIdleTTL(0),

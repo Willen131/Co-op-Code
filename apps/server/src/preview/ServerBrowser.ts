@@ -3315,13 +3315,8 @@ const make = Effect.gen(function* () {
       if (data) viewer.push({ _tag: "frame", data: Buffer.from(data, "base64"), ack: Effect.void });
     };
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
-    yield* Effect.addFinalizer(() =>
-      Effect.sync(() => {
-        if (settleTimer !== null) clearTimeout(settleTimer);
-      }),
-    );
     let screencastStarted = false;
-    session.on("Page.screencastFrame", (frame) => {
+    const onFrame = (frame: { data: string; sessionId: number }) => {
       screencastStarted = true;
       if (framesInFlight > 0) mayHaveDropped = true;
       framesInFlight += 1;
@@ -3364,7 +3359,15 @@ const make = Effect.gen(function* () {
           }),
         ),
       });
-    });
+    };
+    yield* Effect.acquireRelease(
+      Effect.sync(() => session.on("Page.screencastFrame", onFrame)),
+      () =>
+        Effect.sync(() => {
+          session.off("Page.screencastFrame", onFrame);
+          if (settleTimer !== null) clearTimeout(settleTimer);
+        }),
+    );
     void broadcastViewport(tab).catch(constVoid);
     yield* Effect.promise(() => startScreencast(1));
     // An idle page does not repaint for a new screencast, so the viewer

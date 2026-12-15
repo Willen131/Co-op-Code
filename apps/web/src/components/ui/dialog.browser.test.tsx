@@ -1,6 +1,7 @@
 import "~/index.css";
-import { createRef } from "react";
-import { describe, expect, it } from "vite-plus/test";
+import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
+import { createRef, StrictMode } from "react";
+import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { requestConfirmDialog, resetConfirmDialogForTests } from "~/confirmDialog";
@@ -12,9 +13,41 @@ import {
   DialogAction,
   DialogClose,
   DialogPopup,
+  DialogPortal,
   DialogTitle,
   DialogTrigger,
+  DialogViewport,
 } from "./dialog";
+import { OpenPopupRegistration, PopupActionsProvider } from "./open-popups";
+
+it("dismisses registered popups once per opening with a kept-mounted portal", async () => {
+  const close = vi.fn();
+  const actions = { current: { close } };
+  const view = (open: boolean) => (
+    <StrictMode>
+      <PopupActionsProvider value={actions}>
+        <OpenPopupRegistration />
+      </PopupActionsProvider>
+      <Dialog open={open}>
+        <DialogPortal keepMounted>
+          <DialogViewport>
+            <DialogPrimitive.Popup aria-label="Edit script" />
+          </DialogViewport>
+        </DialogPortal>
+      </Dialog>
+    </StrictMode>
+  );
+  await using screen = await render(view(false));
+  expect(document.querySelector('[data-slot="dialog-viewport"]')).toHaveAttribute("hidden");
+  expect(close).not.toHaveBeenCalled();
+  await screen.rerender(view(true));
+  expect(close).toHaveBeenCalledTimes(1);
+  await screen.rerender(view(true));
+  await screen.rerender(view(false));
+  expect(close).toHaveBeenCalledTimes(1);
+  await screen.rerender(view(true));
+  expect(close).toHaveBeenCalledTimes(2);
+});
 
 describe("dialog initial focus", () => {
   it.each([

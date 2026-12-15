@@ -104,35 +104,109 @@ const inactiveAtom = Atom.make(() => undefined);
 const desktopHostedPreviewSyncAtom = Atom.family((environmentId: EnvironmentId) => {
   const eventsAtom = previewEnvironment.events({ environmentId, input: {} });
   return Atom.make((get) => {
-    const releaseByThreadId = new Map<string, () => void>();
+    type ThreadSync = {
+      event: { serverEpoch: string; revision: number };
+      retried: boolean;
+      confirmingEpoch: string | null;
+      release: () => void;
+    };
+    const threads = new Map<string, ThreadSync>();
     get.addFinalizer(() => {
-      for (const release of releaseByThreadId.values()) release();
+      for (const thread of threads.values()) thread.release();
     });
     get.subscribe(
       eventsAtom,
       (result) => {
-        if (!AsyncResult.isSuccess(result) || result.value.type === "closed") return;
-        const threadId = result.value.threadId;
-        if (releaseByThreadId.has(threadId)) return;
-        const threadKey = scopedThreadKey(scopeThreadRef(environmentId, ThreadId.make(threadId)));
+        if (!AsyncResult.isSuccess(result)) return;
+        const { threadId, serverEpoch, revision } = result.value;
+        const existing = threads.get(threadId);
+        if (existing) {
+          if (existing.event.serverEpoch !== serverEpoch || revision > existing.event.revision) {
+            existing.event = { serverEpoch, revision };
+            existing.retried = false;
+            existing.confirmingEpoch = null;
+          }
+          return;
+        }
+        if (result.value.type === "closed") return;
+        const ref = scopeThreadRef(environmentId, ThreadId.make(threadId));
+        const threadKey = scopedThreadKey(ref);
         const unmount = get.registry.mount(previewSessionSyncAtom(threadKey));
-        // The opening event may not be applied yet, so wait until a tab has
-        // been seen. A pending local close can still be cancelled and restored.
-        let hadSessions = false;
-        const unwatch = get.registry.subscribe(
-          previewStateAtom(threadKey),
-          (state) => {
-            if (Object.keys(state.sessions).length > 0) hadSessions = true;
-            else if (hadSessions && state.suppressedTabIds.size === 0) release();
-          },
-          { immediate: true },
-        );
+        const thread: ThreadSync = {
+          event: { serverEpoch, revision },
+          retried: false,
+          confirmingEpoch: null,
+          release,
+        };
+        const stateAtom = previewStateAtom(threadKey);
+        let hadSessions = Object.keys(get.registry.get(stateAtom).sessions).length > 0;
+        let unwatchList: (() => void) | undefined;
+        const unwatch = get.registry.subscribe(stateAtom, (state) => {
+          if (Object.keys(state.sessions).length > 0) {
+            hadSessions = true;
+            unwatchList?.();
+            unwatchList = undefined;
+          } else if (hadSessions && state.suppressedTabIds.size === 0) release();
+        });
+        // A failure for an unknown tab never creates a session. Only a fresh
+        // list covering the latest event can confirm this thread is empty.
+        if (!hadSessions) {
+          const list = previewEnvironment.list({
+            environmentId,
+            input: { threadId: ref.threadId },
+          });
+          const refresh = (
+            answer: Atom.Type<typeof list>,
+            reason: "cached" | "stale" | "restart",
+          ) => {
+            const event = thread.event;
+            queueMicrotask(() => {
+              if (
+                threads.get(threadId) !== thread ||
+                hadSessions ||
+                get.registry.get(list) !== answer
+              )
+                return;
+              if (thread.event === event && AsyncResult.isSuccess(answer)) {
+                if (reason === "stale") thread.retried = true;
+                if (reason === "restart") thread.confirmingEpoch = answer.value.serverEpoch;
+              }
+              get.refresh(list);
+            });
+          };
+          // An already mounted or idle sync won't run its initial refresh again.
+          // Let a new mount refresh first and never treat its cache as confirmation.
+          const cached = get.registry.get(list);
+          if (!cached.waiting && !AsyncResult.isInitial(cached)) refresh(cached, "cached");
+          unwatchList = get.registry.subscribe(list, (answer) => {
+            if (answer.waiting || !AsyncResult.isSuccess(answer)) return;
+            const current = get.registry.get(stateAtom);
+            const sameEpoch = answer.value.serverEpoch === thread.event.serverEpoch;
+            if (sameEpoch && answer.value.revision < thread.event.revision) {
+              // Initial lists already retry in previewSessionSyncAtom. For a loaded
+              // thread, request at most one replacement per overtaking event.
+              if (current.listLoaded && !thread.retried) refresh(answer, "stale");
+              return;
+            }
+            if (
+              answer.value.sessions.length !== 0 ||
+              current.serverEpoch !== answer.value.serverEpoch ||
+              current.serverRevision !== answer.value.revision ||
+              current.suppressedTabIds.size !== 0
+            )
+              return;
+            // Epochs cannot be ordered. Confirm a possible restart with a second request.
+            if (sameEpoch || thread.confirmingEpoch === answer.value.serverEpoch) release();
+            else refresh(answer, "restart");
+          });
+        }
         function release() {
+          unwatchList?.();
           unwatch();
           unmount();
-          releaseByThreadId.delete(threadId);
+          threads.delete(threadId);
         }
-        releaseByThreadId.set(threadId, release);
+        threads.set(threadId, thread);
       },
       { immediate: true },
     );

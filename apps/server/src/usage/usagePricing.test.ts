@@ -1,5 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
+import { NodeId, ProviderThreadId, ProviderTurnId } from "@coop-code/contracts";
 import { cursorRateModel } from "@coop-code/provider-cursor/server/accountUsage";
 import type { UsageSpeed } from "@coop-code/provider-core/server/usage";
 import {
@@ -7,6 +8,8 @@ import {
   createOverrideRateTable,
   lookupRate,
   parseRateTable,
+  type RateTable,
+  priceThreadUsage,
   priceUsage,
   priceUsageWithCacheSavings,
 } from "./usagePricing.ts";
@@ -54,6 +57,70 @@ describe("usage pricing", () => {
       });
     }
     expect(cacheSavingsUsd(table, record("example-model"), overrides)).toBe(1.5);
+  });
+
+  it("does not tier cumulative turn input as a single request", () => {
+    const rates = parseRateTable({
+      tiered: {
+        ...rate(1, 0.25),
+        input_cost_per_token_above_100k_tokens: 2,
+        input_cost_per_token_above_200k_tokens: 3,
+      },
+    });
+    const estimate = (usedTokens?: number, overrides: RateTable = new Map()) =>
+      priceThreadUsage(
+        [
+          {
+            id: ProviderTurnId.make("turn"),
+            nodeId: NodeId.make("node"),
+            providerThreadId: ProviderThreadId.make("provider"),
+            runAttemptId: null,
+            nativeTurnRef: null,
+            startedAt: null,
+            completedAt: null,
+            ordinal: 1,
+            model: "tiered",
+            status: "completed",
+            ...(usedTokens === undefined
+              ? {}
+              : { tokenUsage: { usedTokens, updatedAt: "2026-01-01" } }),
+            turnTokenUsage: {
+              usageScope: "main_agent",
+              usageStatus: "complete",
+              hasSubagents: false,
+              inputTokens: 300_000,
+              cachedInputTokens: 100_000,
+              outputTokens: 2,
+            },
+          },
+        ],
+        {
+          turnCount: 1,
+          stepCount: 0,
+          totalInputTokens: 300_000,
+          totalCachedInputTokens: 100_000,
+          totalOutputTokens: 2,
+          totalOutputDurationMs: 0,
+        },
+        { rates, overrides },
+      );
+    expect(estimate(0)).toBeUndefined();
+    expect(estimate(61_000)).toBeUndefined();
+    expect(estimate(100_000)).toBeUndefined();
+    expect(estimate(100_001)).toBeUndefined();
+    expect(estimate()).toBeUndefined();
+    expect(
+      estimate(
+        undefined,
+        createOverrideRateTable({
+          tiered: {
+            inputCostPerMillionTokens: 2_000_000,
+            outputCostPerMillionTokens: 5_000_000,
+            cacheReadCostPerMillionTokens: 1_000_000,
+          },
+        }),
+      ),
+    ).toMatchObject({ estimatedCostUsd: 500_010, cacheSavingsUsd: 100_000 });
   });
 
   it("prices Cursor cache savings at the base model rate", () => {

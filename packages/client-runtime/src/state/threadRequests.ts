@@ -13,7 +13,10 @@ import type {
 } from "@coop-code/contracts";
 import { Atom } from "effect/reactivity";
 import { parseThreadKey, threadKey } from "./entities.ts";
-import { getProjectionArrayReplacementIndex } from "./orchestrationV2Projection.ts";
+import {
+  getProjectionArrayReplacementIndex,
+  recordProjectionArrayReplacement,
+} from "./orchestrationV2Projection.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
 import * as DateTime from "effect/DateTime";
 import type { AtomCommandResult } from "./runtime.ts";
@@ -314,6 +317,7 @@ export function createQuestionHistoryProjector<
   let previousRows: Rows | undefined;
   let previousRequests: Requests | undefined;
   let previousResult: Rows | undefined;
+  let overlayCount = 0;
   let byId = new Map<RuntimeRequestId, Requests[number]>();
   const cache = new WeakMap<Row, { request: Requests[number]; row: Row }>();
   const projectRow = (row: Row): Row => {
@@ -343,10 +347,14 @@ export function createQuestionHistoryProjector<
     return next;
   };
   const projectRows = (rows: Rows): Rows => {
+    overlayCount = 0;
     let result: Row[] | undefined;
     for (const [index, row] of rows.entries()) {
       const next = projectRow(row);
-      if (next !== row) result ??= rows.slice(0, index);
+      if (next !== row) {
+        overlayCount++;
+        result ??= rows.slice(0, index);
+      }
       result?.push(next);
     }
     return result ?? rows;
@@ -359,16 +367,31 @@ export function createQuestionHistoryProjector<
     const sameRequests = requests === previousRequests;
     if (rows === previousRows && sameRequests && previousResult) return previousResult;
     if (!sameRequests) byId = new Map(requests.map((request) => [request.id, request]));
-    // Nothing was overlaid and requests are unchanged, so only an exactly replaced row can differ.
     const replacedIndex =
-      sameRequests && previousRows !== undefined && previousResult === previousRows
+      sameRequests && previousRows !== undefined
         ? getProjectionArrayReplacementIndex(previousRows, rows)
         : undefined;
-    const unchanged =
-      replacedIndex !== undefined && projectRow(rows[replacedIndex]!) === rows[replacedIndex];
+    if (replacedIndex !== undefined && previousRows && previousResult) {
+      const row = rows[replacedIndex]!;
+      const next = projectRow(row);
+      if (previousResult[replacedIndex] !== previousRows[replacedIndex]) overlayCount--;
+      if (next !== row) overlayCount++;
+      if (overlayCount === 0) {
+        if (previousResult !== previousRows) {
+          recordProjectionArrayReplacement(previousResult, rows, replacedIndex);
+        }
+        previousResult = rows;
+      } else {
+        const result = previousResult.slice();
+        result[replacedIndex] = next;
+        recordProjectionArrayReplacement(previousResult, result, replacedIndex);
+        previousResult = result;
+      }
+    } else {
+      previousResult = projectRows(rows);
+    }
     previousRows = rows;
     previousRequests = requests;
-    previousResult = unchanged ? rows : projectRows(rows);
     return previousResult;
   };
 }

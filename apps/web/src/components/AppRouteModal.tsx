@@ -1,7 +1,7 @@
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { T, useGT } from "gt-react";
 import { XIcon } from "lucide-react";
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 
 import { getCommandPaletteOpener } from "../commandPaletteStore";
 import { useNativeTitlebarHeight } from "../lib/windowControlsOverlay";
@@ -10,7 +10,7 @@ import { useCloseAppModal } from "./sidebar/mainAppLocation";
 import { GlobalVoiceInputIndicator } from "./chat/GlobalVoiceInputIndicator";
 import { Button } from "./ui/button";
 import { DialogBackdrop } from "./ui/dialog";
-import { closeOpenPopups } from "./ui/open-popups";
+import { renderDialogViewport } from "./ui/open-popups";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
 /**
@@ -36,8 +36,6 @@ export function AppRouteModal({ label, children }: { label: string; children: Re
   // buttons). Below sm the modal fills the window and leaves that strip empty; up to lg its
   // 1.5rem inset is shorter than the strip.
   const nativeTitlebarHeight = useNativeTitlebarHeight();
-  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- popups opened before a keyboard shortcut opened the modal would stay drawn above it
-  useEffect(closeOpenPopups, []);
 
   return (
     <DialogPrimitive.Root
@@ -69,6 +67,7 @@ export function AppRouteModal({ label, children }: { label: string; children: Re
       <DialogPrimitive.Portal>
         <DialogBackdrop />
         <DialogPrimitive.Viewport
+          render={renderDialogViewport}
           style={
             {
               "--app-modal-titlebar-height": `${nativeTitlebarHeight}px`,

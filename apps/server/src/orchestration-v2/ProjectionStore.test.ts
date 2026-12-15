@@ -48,6 +48,8 @@ import { MCP_APP_OUTPUT_KEY } from "@coop-code/shared/mcpApp";
 import { createOrchestrationV2TurnItemVisibility } from "@coop-code/shared/orchestrationV2Timeline";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as UsageService from "../usage/UsageService.ts";
+import { parseRateTable } from "../usage/usagePricing.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
@@ -13723,6 +13725,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         const addTurn = (input: {
           readonly ordinal: number;
           readonly status: "completed" | "running";
+          readonly model?: string;
           readonly tokenUsage?: {
             readonly usedTokens: number;
             readonly inputTokens?: number;
@@ -13731,6 +13734,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
             readonly outputDurationMs?: number;
           };
           readonly turnTokenUsage?: {
+            readonly cacheCreationTokens?: number;
+            readonly models?: readonly string[];
             readonly inputTokens: number;
             readonly cachedInputTokens?: number;
             readonly outputTokens: number;
@@ -13758,6 +13763,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                 nodeId,
                 runAttemptId: attemptId,
                 nativeTurnRef: null,
+                ...(input.model === undefined ? {} : { model: input.model }),
                 ordinal: input.ordinal,
                 status: input.status,
                 startedAt: now,
@@ -13850,6 +13856,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
         // Turn 1: legacy tokenUsage only, no turnTokenUsage, no outputDurationMs.
         yield* addTurn({
+          model: "legacy",
           ordinal: 1,
           status: "completed",
           tokenUsage: {
@@ -13872,6 +13879,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           turnTokenUsage: {
             inputTokens: 200,
             cachedInputTokens: 40,
+            cacheCreationTokens: 10,
+            models: ["current"],
             outputTokens: 80,
             outputDurationMs: 1600,
           },
@@ -13904,14 +13913,62 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           subagentCount: 0,
         };
         const full = yield* store.getThreadProjection(threadId);
-        assert.deepEqual(full.telemetry, expectedTelemetry);
+        assert.deepEqual(full.telemetry, {
+          ...expectedTelemetry,
+          estimatedCostUsd: 80 + 20 * 0.5 + 50 * 2 + 150 * 2 + 40 * 0.25 + 10 * 3 + 80 * 4,
+          cacheSavingsUsd: 20 * 0.5 + 40 * 1.75,
+        });
+
+        assert.deepEqual(
+          full.providerTurns.map((turn) => turn.usageEstimate),
+          [
+            { estimatedCostUsd: 190, cacheSavingsUsd: 10 },
+            { estimatedCostUsd: 660, cacheSavingsUsd: 70 },
+            undefined,
+          ],
+        );
 
         // Windowed read truncating older items still returns full settled thread telemetry.
         const windowed = (yield* store.getThreadSnapshotWindow(threadId, { rowLimit: 2 }))
           .projection;
         assert.isBelow(windowed.turnItems.length, full.turnItems.length);
+        assert.isBelow(windowed.providerTurns.length, full.providerTurns.length);
         assert.deepEqual(windowed.telemetry, expectedTelemetry);
-      }).pipe(Effect.provide(layerTest)),
+        yield* addTurn({
+          ordinal: 4,
+          status: "completed",
+          model: "unpriced",
+          tokenUsage: { usedTokens: 2, inputTokens: 1, outputTokens: 1 },
+        });
+        const unknown = yield* store.getThreadProjection(threadId);
+        assert.isUndefined(unknown.telemetry?.estimatedCostUsd);
+        assert.isUndefined(unknown.telemetry?.cacheSavingsUsd);
+      }).pipe(
+        Effect.provide(
+          Layer.fresh(layerTest).pipe(
+            Layer.provide(
+              Layer.mock(UsageService.UsageService)({
+                threadRates: Effect.succeed({
+                  rates: parseRateTable({
+                    legacy: {
+                      input_cost_per_token: 1,
+                      output_cost_per_token: 2,
+                      cache_read_input_token_cost: 0.5,
+                    },
+                    current: {
+                      input_cost_per_token: 2,
+                      output_cost_per_token: 4,
+                      cache_read_input_token_cost: 0.25,
+                      cache_creation_input_token_cost: 3,
+                    },
+                  }),
+                  overrides: new Map(),
+                }),
+              }),
+            ),
+          ),
+        ),
+      ),
   );
 
   it.effect(

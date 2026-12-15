@@ -365,6 +365,7 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
       let thread: OrchestrationV2ProviderThread | undefined;
       let active: ActiveTurn | undefined;
       let lastProviderTurn: OrchestrationV2ProviderTurn | undefined;
+      let pendingCompaction: Extract<OrchestrationV2TurnItem, { type: "compaction" }> | undefined;
       const agentEndedAt = new Map<string, DateTime.Utc>();
       const resolveModel = Effect.fnUntraced(function* (selection: ModelSelection) {
         if (selection.model !== MUSE_DEFAULT_MODEL) return selection.model;
@@ -856,13 +857,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 : undefined,
             completed: false,
           };
+          if (compaction.completed) return;
           turn.compactions.set(item.itemId, compaction);
-          if (status === "completed" && !compaction.completed) {
-            compaction.completed = true;
-            const { tokenUsage: _previousUsage, ...cleared } = turn.providerTurn;
-            turn.providerTurn = cleared;
-            if (thread?.contextUsage != null) yield* updateThread({ contextUsage: null });
-          }
           turnItem = {
             ...base,
             type: "compaction",
@@ -876,6 +872,13 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
                 : "auto",
             summary: text || item.reason,
           };
+          if (status === "completed") {
+            compaction.completed = true;
+            pendingCompaction = compaction.beforeTokenCount ? turnItem : undefined;
+            const { tokenUsage: _previousUsage, ...cleared } = turn.providerTurn;
+            turn.providerTurn = cleared;
+            if (thread?.contextUsage != null) yield* updateThread({ contextUsage: null });
+          }
         } else {
           turnItem = { ...base, ...museToolPresentation(item, status) };
         }
@@ -1432,12 +1435,26 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
         if (method === "session/contextUsage") {
           const usage = yield* decode(MuseContextUsage, params);
           const currentTurn = active?.providerTurn ?? lastProviderTurn;
-          const updatedAt = DateTime.formatIso(yield* DateTime.now);
+          const now = yield* DateTime.now;
+          const pending = pendingCompaction;
+          if (
+            pending?.beforeTokenCount !== undefined &&
+            pending.providerThreadId === thread?.id &&
+            usage.usedTokens >= 0 &&
+            usage.usedTokens < pending.beforeTokenCount
+          ) {
+            pendingCompaction = undefined;
+            yield* emit({
+              type: "turn_item.updated",
+              driver: MUSE_PROVIDER,
+              turnItem: { ...pending, afterTokenCount: usage.usedTokens, updatedAt: now },
+            });
+          }
           const tokenUsage = {
             ...currentTurn?.tokenUsage,
             usedTokens: usage.usedTokens,
             maxTokens: usage.windowTokens ?? currentTurn?.tokenUsage?.maxTokens ?? undefined,
-            updatedAt,
+            updatedAt: DateTime.formatIso(now),
           };
           yield* updateThread({ contextUsage: tokenUsage });
           if (currentTurn) {
@@ -2006,6 +2023,8 @@ export const makeMuseAdapterV2 = Effect.fn("makeMuseAdapterV2")(function* (
           relaunchable = false;
           thread = undefined;
           nativeSessionId = undefined;
+          pendingCompaction = undefined;
+          lastProviderTurn = undefined;
           yield* updateSession("ready", null);
         }
         if (active)

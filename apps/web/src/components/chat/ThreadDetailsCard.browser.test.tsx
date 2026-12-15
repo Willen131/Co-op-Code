@@ -1,10 +1,12 @@
-import { StrictMode } from "react";
+import { StrictMode, type ReactNode } from "react";
 import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@coop-code/contracts";
 import { expect, it } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 import { act, render } from "../../../test/render";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
-import { PopoverCreateHandle } from "../ui/popover";
+import { CommandDialog, CommandDialogPopup } from "../ui/command";
+import { Dialog, DialogPopup } from "../ui/dialog";
+import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { ChatCanvasContext } from "./ChatCanvasContext";
 import { resolveChatCanvasLayout } from "./chatCanvasLayout";
 import { ThreadDetailsCard } from "./ThreadDetailsCard";
@@ -17,7 +19,7 @@ const threadB: ScopedThreadRef = {
   environmentId: EnvironmentId.make("environment"),
   threadId: ThreadId.make("thread-b"),
 };
-const container = { width: 1200, height: 800 };
+const defaultContainer = { width: 1200, height: 800 };
 const placement = { x: 880, y: 0, right: 0, width: 320, height: 400 } as const;
 
 function setup() {
@@ -42,6 +44,8 @@ function Card({
   threadRef,
   inline,
   fixture,
+  container = defaultContainer,
+  children,
   rows = 1,
   automationRows = 0,
   serverOverflowRows = 0,
@@ -49,6 +53,8 @@ function Card({
   threadRef: ScopedThreadRef;
   inline: boolean;
   fixture: ReturnType<typeof setup>;
+  container?: typeof defaultContainer;
+  children?: ReactNode;
   /** Rows of 100px shown at full density. Compact always takes 50px. */
   rows?: number;
   /** Rows of 100px in an automations list shown at full density. */
@@ -83,6 +89,7 @@ function Card({
               <p style={{ height: density === "full" ? rows * 100 : 50 }}>
                 Details for {threadRef.threadId}
               </p>
+              {children}
               {density === "full" && automationRows > 0 ? (
                 <section data-thread-automations-panel style={{ height: automationRows * 100 }} />
               ) : null}
@@ -107,6 +114,49 @@ it("stays open once opened", async () => {
   await expect.element(page.getByText("Details for thread-b")).toBeVisible();
   expect(popoverOpen(threadB)).toBe(true);
 });
+
+it.each(["dialog", "command"])(
+  "keeps narrow thread details open until the nested %s actually opens",
+  async (kind) => {
+    const { innerWidth, innerHeight } = window;
+    await page.viewport(390, 844);
+    await using _viewport = {
+      [Symbol.asyncDispose]: () => page.viewport(innerWidth, innerHeight),
+    };
+    using fixture = setup();
+    const view = (open: boolean) => (
+      <>
+        <PopoverTrigger handle={fixture.handle}>Toggle thread details panel</PopoverTrigger>
+        <Card
+          threadRef={threadB}
+          inline={false}
+          fixture={fixture}
+          container={{ width: 390, height: 844 }}
+        >
+          <Dialog open={open && kind === "dialog"}>
+            <DialogPopup aria-label="Edit script" initialFocus={false}>
+              Script editor
+            </DialogPopup>
+          </Dialog>
+          <CommandDialog open={open && kind === "command"}>
+            <CommandDialogPopup aria-label="Git actions" initialFocus={false}>
+              Actions
+            </CommandDialogPopup>
+          </CommandDialog>
+        </Card>
+      </>
+    );
+    await using screen = await render(view(false));
+    await screen.getByRole("button", { name: "Toggle thread details panel" }).click();
+    const details = page.getByText("Details for thread-b");
+    await expect.element(details).toBeVisible();
+    expect(popoverOpen(threadB)).toBe(true);
+
+    await screen.rerender(view(true));
+    await expect.element(details).not.toBeInTheDocument();
+    expect(popoverOpen(threadB)).toBe(false);
+  },
+);
 
 it("closes a popup left open when the card switches inline, and reopens from the flag", async () => {
   using fixture = setup();

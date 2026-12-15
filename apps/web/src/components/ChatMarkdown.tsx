@@ -12,6 +12,7 @@ import {
   extractInlineCodeSpans,
   extractMarkdownLinkHrefs,
   inlineCodeFilePathCandidate,
+  resolveMarkdownFileLinkTarget,
 } from "@coop-code/shared/markdownLinks";
 import { taskListMarkerOffset } from "@coop-code/shared/markdownTaskList";
 import { isHostPath, resolveWorkspaceFilePath } from "@coop-code/shared/path";
@@ -502,15 +503,20 @@ function fileLinkSourcesKey(
   cwd: string | undefined,
   imageBaseDir: string | undefined,
 ): string {
-  const hrefs = extractMarkdownLinkHrefs(renderCodexInlineDirectivesAsMarkdown(text))
-    .filter((href) => !parseComposerContextHref(href))
-    .map(decodeMarkdownLinkEscapes)
-    .map(normalizeMarkdownLinkHrefKey)
-    .filter((href) => resolveMarkdownFileLinkMeta(href, cwd, imageBaseDir ?? cwd));
-  const spans = extractInlineCodeSpans(text).filter((span) =>
-    resolveInlineCodeFileLinkMeta(span, cwd, imageBaseDir ?? cwd),
-  );
-  return JSON.stringify([[...new Set(hrefs)], [...new Set(spans)]]);
+  const markdown = renderCodexInlineDirectivesAsMarkdown(text);
+  const hrefs = new Set<string>();
+  if (markdown.includes("](")) {
+    for (const href of new Set(extractMarkdownLinkHrefs(markdown))) {
+      if (parseComposerContextHref(href)) continue;
+      hrefs.add(normalizeMarkdownLinkHrefKey(decodeMarkdownLinkEscapes(href)));
+    }
+  }
+  const baseDir = imageBaseDir ?? cwd;
+  const spans = text.includes("`") ? [...new Set(extractInlineCodeSpans(text))] : [];
+  return JSON.stringify([
+    [...hrefs].filter((href) => resolveMarkdownFileLinkTarget(href, cwd, baseDir)),
+    spans.filter((span) => resolveInlineCodeFileLinkMeta(span, cwd, baseDir)),
+  ]);
 }
 
 function resolveFileLinkSources(

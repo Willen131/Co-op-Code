@@ -21,6 +21,7 @@ import {
   ProviderThreadId,
   RunId,
   RuntimeRequestId,
+  THREAD_TAG_RELAY_NEEDED,
   ThreadId,
   TurnItemId,
 } from "@coop-code/contracts";
@@ -1414,7 +1415,8 @@ const seedRestartCancelledChild = (input: {
   readonly name: string;
   readonly completionWake: "always" | "settled_only";
   readonly continuationPending: boolean;
-  readonly runStatus?: "cancelled" | "completed";
+  readonly runStatus?: "cancelled" | "completed" | "interrupted";
+  readonly tags?: ReadonlyArray<string>;
   readonly lostWork?: OrchestrationV2Run["restartCancelledBackgroundWork"];
   readonly now: DateTime.Utc;
 }) =>
@@ -1437,6 +1439,7 @@ const seedRestartCancelledChild = (input: {
             id: childThreadId,
             projectId: input.projectId,
             title: input.name,
+            tags: input.tags,
             providerInstanceId: modelSelection.instanceId,
             modelSelection,
             runtimeMode: "full-access",
@@ -4616,16 +4619,31 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
 
 it.layer(layerTest)("delegated tasks across a server restart", (it) => {
   it.effect.each([
-    { name: "releases", key: "", pendingBackgroundTasks: [], released: true },
+    { name: "releases", key: "", pendingBackgroundTasks: [], released: true, relay: false },
+    {
+      name: "relays a budget interrupt and releases",
+      key: "-relay",
+      pendingBackgroundTasks: [],
+      released: true,
+      relay: true,
+    },
+    {
+      name: "preserves a phase-less update before a budget interrupt and releases",
+      key: "-relay-update",
+      pendingBackgroundTasks: [],
+      released: true,
+      relay: true,
+    },
     {
       name: "keeps while an unawaited background command runs",
       key: "-background",
       pendingBackgroundTasks: [{ taskId: "dev-server", kind: "command" as const }],
       released: false,
+      relay: false,
     },
   ])(
     "queues a child result without creating a provider history handoff and $name its process",
-    ({ key, pendingBackgroundTasks, released }) =>
+    ({ key, pendingBackgroundTasks, released, relay }) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
@@ -4651,9 +4669,77 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
           name: `result-message${key}-child`,
           completionWake: "always",
           continuationPending: false,
-          runStatus: "completed",
+          runStatus: relay ? "interrupted" : "completed",
+          tags: relay ? [THREAD_TAG_RELAY_NEEDED] : [],
           now,
         });
+        const phaseLess = key === "-relay-update";
+        if (relay) {
+          const scope = { threadId: child.childThreadId, runId: child.childRunId };
+          const messageId = MessageId.make(`message:progress${key}`);
+          const text = phaseLess ? "Checking the migration." : "secret progress";
+          yield* eventSink.write({
+            commandId: CommandId.make(`command:progress${key}`),
+            events: [
+              {
+                ...scope,
+                id: EventId.make(`event:progress${key}`),
+                type: "message.updated",
+                occurredAt: now,
+                payload: {
+                  ...scope,
+                  id: messageId,
+                  nodeId: null,
+                  createdBy: "agent",
+                  creationSource: "provider",
+                  role: "assistant",
+                  text,
+                  attachments: [],
+                  streaming: false,
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+          yield* eventSink.write({
+            commandId: CommandId.make(`command:result-message${key}-items`),
+            events: (
+              [
+                {
+                  type: "assistant_message",
+                  ...(phaseLess ? {} : { phase: "commentary" as const }),
+                  messageId,
+                  text,
+                  streaming: false,
+                },
+                { type: "command_execution", input: "secret-command", output: "secret-output" },
+                { type: "run_interrupt_request", message: "Tool step budget hard limit reached." },
+              ] as const
+            ).map((item, index) => ({
+              ...scope,
+              id: EventId.make(`event:result-message${key}-${index}`),
+              type: "turn-item.updated" as const,
+              occurredAt: now,
+              payload: {
+                ...scope,
+                ...item,
+                id: TurnItemId.make(`item:result-message${key}-${index}`),
+                nodeId: null,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: index + 1,
+                status: "completed" as const,
+                title: "secret-title",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+              },
+            })),
+          });
+        }
         const parent = yield* orchestrator.getThreadProjection(threadId);
         const childProjection = yield* orchestrator.getThreadProjection(child.childThreadId);
         const providerThreadId = ProviderThreadId.make(
@@ -4712,8 +4798,14 @@ it.layer(layerTest)("delegated tasks across a server restart", (it) => {
         yield* orchestrator.recoverDelegatedTasks;
         const recovered = yield* orchestrator.getThreadProjection(threadId);
         const task = recovered.subagents.find((candidate) => candidate.id === child.taskId)!;
-        assert.equal(task.status, "completed");
+        assert.equal(task.status, relay ? "interrupted" : "completed");
         assert.isNotNull(task.result);
+        if (relay) {
+          assert.include(task.result!, "Tool step budget hard limit reached.");
+          assert.include(task.result!, "command_execution × 1");
+          if (phaseLess) assert.include(task.result!, "Checking the migration.");
+          assert.notInclude(task.result!, "secret");
+        }
         assert.isEmpty(recovered.contextHandoffs);
         assert.equal(recovered.contextTransfers.length, 1);
         // A one-process-per-thread child releases its process once its result is recorded,
