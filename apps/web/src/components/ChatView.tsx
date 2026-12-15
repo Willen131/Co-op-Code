@@ -66,6 +66,7 @@ import { useUsageLimitsPanel } from "./chat/useUsageLimitsPanel";
 import { useWorktreeSetup } from "./chat/useWorktreeSetup";
 import { useChatShortcuts } from "./chat/useChatShortcuts";
 import { ChatBannerLane } from "./chat/ChatBannerLane";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   AuthOrchestrationOperateScope,
@@ -79,8 +80,10 @@ import {
   type EnvironmentId,
   type MessageId,
   type ModelSelection,
+  type OrchestrationV2Subagent,
   type PreviewAnnotationPayload,
   ProviderInstanceId,
+  RunId,
   type ServerProvider,
   type ScopedThreadRef,
   type ThreadId,
@@ -272,7 +275,7 @@ import { useEnvironmentQueryRefresh } from "../state/query";
 import { useEnvironmentScope } from "~/state/session";
 import { primaryServerKeybindingsAtom, serverEnvironment } from "../state/server";
 import { hostEnvironmentIdAtom } from "../state/primaryEnvironment";
-import { threadEnvironment } from "../state/threads";
+import { environmentThreadDetails, threadEnvironment } from "../state/threads";
 import {
   resolveProviderSkillsForCwd,
   resolveProvidersForCwd,
@@ -315,7 +318,14 @@ import {
 } from "./chat/ChatOverlayHosts";
 import type { AssistantCitationRequest } from "./chat/AssistantCitationSource";
 import { useCitedHistory } from "./chat/citationProcedure";
-import type { MessagesTimelineHistoryControls } from "./chat/MessagesTimeline";
+import type {
+  MessagesTimelineHistoryControls,
+  TelemetryTimelineJumpRequest,
+} from "./chat/MessagesTimeline";
+import type {
+  TelemetryChangedFileRow,
+  TelemetryJumpTarget,
+} from "./chat/composerTelemetryDialog.logic";
 import { ThreadTimeline } from "./chat/ThreadTimeline";
 import { TimelinePendingUserInput } from "./chat/TimelinePendingUserInput";
 import { NativeChildWorkDialog } from "./chat/NativeChildWorkDialog";
@@ -1583,20 +1593,41 @@ export default function ChatView(props: ChatViewProps) {
           activeThread.modelSelection.model,
         )
       : undefined;
+  const activeServerModel = activeThread
+    ? activeProviderStatus?.models.find((model) => model.slug === activeThread.modelSelection.model)
+    : undefined;
   const activeContextWindow =
-    rawActiveContextWindow === null || activeCustomModelOverride === undefined
-      ? rawActiveContextWindow
+    rawActiveContextWindow === null
+      ? null
       : (() => {
           const nextMax =
-            activeCustomModelOverride.maxContextTokens ?? rawActiveContextWindow.maxTokens ?? null;
-          const nextThreshold =
-            activeCustomModelOverride.autoCompactThreshold ??
-            rawActiveContextWindow.autoCompactThreshold ??
+            activeCustomModelOverride?.maxContextTokens ??
+            rawActiveContextWindow.maxTokens ??
+            activeServerModel?.maxContextTokens ??
             null;
-          const nextSource =
-            activeCustomModelOverride.autoCompactThreshold !== undefined
+          const allowAutoCompact = rawActiveContextWindow.compactsAutomatically !== false;
+          const nextThreshold = !allowAutoCompact
+            ? null
+            : (activeCustomModelOverride?.autoCompactThreshold ??
+              rawActiveContextWindow.autoCompactThreshold ??
+              activeServerModel?.autoCompactThreshold ??
+              null);
+          const nextSource = !allowAutoCompact
+            ? null
+            : activeCustomModelOverride?.autoCompactThreshold !== undefined
               ? ("override" as const)
-              : (rawActiveContextWindow.autoCompactThresholdSource ?? null);
+              : rawActiveContextWindow.autoCompactThreshold != null
+                ? (rawActiveContextWindow.autoCompactThresholdSource ?? null)
+                : activeServerModel?.autoCompactThreshold !== undefined
+                  ? ("protocol" as const)
+                  : null;
+          if (
+            nextMax === rawActiveContextWindow.maxTokens &&
+            nextThreshold === rawActiveContextWindow.autoCompactThreshold &&
+            nextSource === rawActiveContextWindow.autoCompactThresholdSource
+          ) {
+            return rawActiveContextWindow;
+          }
           const nextUsedPct =
             nextMax !== null && nextMax > 0
               ? Math.min(100, (rawActiveContextWindow.usedTokens / nextMax) * 100)
@@ -1614,9 +1645,6 @@ export default function ChatView(props: ChatViewProps) {
             autoCompactThresholdSource: nextSource,
           };
         })();
-  const activeServerModel = activeThread
-    ? activeProviderStatus?.models.find((model) => model.slug === activeThread.modelSelection.model)
-    : undefined;
   const rawPostCompactionPendingContext =
     activeContextWindow === null
       ? derivePostCompactionPendingContext(
@@ -1630,7 +1658,11 @@ export default function ChatView(props: ChatViewProps) {
               activeCustomModelOverride?.autoCompactThreshold ??
               activeServerModel?.autoCompactThreshold,
             autoCompactThresholdSource:
-              activeCustomModelOverride?.autoCompactThreshold !== undefined ? "override" : null,
+              activeCustomModelOverride?.autoCompactThreshold !== undefined
+                ? "override"
+                : activeServerModel?.autoCompactThreshold !== undefined
+                  ? "protocol"
+                  : null,
           },
         )
       : null;
@@ -2683,6 +2715,24 @@ export default function ChatView(props: ChatViewProps) {
     hasMoreHistory: serverThreadHistory.hasMoreHistory,
     latestUserMessageAt: serverThread?.latestUserMessageAt ?? null,
   });
+  const [telemetryJumpRequest, setTelemetryJumpRequest] =
+    useState<TelemetryTimelineJumpRequest | null>(null);
+  const telemetryJumpSeqRef = useRef(0);
+  const onOpenTelemetryChangedFileStable = useStableCallback((file: TelemetryChangedFileRow) => {
+    if (file.latestRunId !== null && !embedded) {
+      onOpenTurnDiffStable(RunId.make(file.latestRunId), file.path);
+      return;
+    }
+    openFileSurfaceStable(file.path);
+  });
+  const onJumpToTelemetryTargetStable = useStableCallback((target: TelemetryJumpTarget) => {
+    if (target.unloaded) return;
+    telemetryJumpSeqRef.current += 1;
+    setTelemetryJumpRequest({
+      key: `${activeThreadKey ?? ""}:${telemetryJumpSeqRef.current}`,
+      target,
+    });
+  });
   const pendingHandoffSelection =
     (composerModelSelectionApplies ? composerSelectedModelSelection : null) ??
     activeThread?.modelSelection;
@@ -3725,6 +3775,7 @@ export default function ChatView(props: ChatViewProps) {
                   detailLoading={threadDetailLoading}
                   citationRequest={citationRequest}
                   citationHistory={citationHistory}
+                  telemetryJumpRequest={telemetryJumpRequest}
                   onCiteAssistantText={citeAssistantTextStable}
                   onReplyToResponse={replyToResponseStable}
                   {...(activeProject
@@ -4189,9 +4240,22 @@ export default function ChatView(props: ChatViewProps) {
                       </ComposerSurface.Shell>
                     </div>
                     <ComposerTelemetryBar
+                      runs={serverProjection?.runs}
                       historyIncomplete={
                         serverThreadHistory.hasMoreHistory || serverThreadHistory.error !== null
                       }
+                      isForkThread={
+                        serverProjection?.thread.lineage.relationshipToParent === "fork"
+                      }
+                      awaitingApproval={
+                        activePendingApproval !== null ||
+                        activePendingUserInput !== null ||
+                        activeThreadShell?.hasPendingUserInput === true
+                      }
+                      loadedSubagentTokensByThreadId={readLoadedSubagentTokensByThreadId(
+                        serverProjection?.subagents,
+                        displayedThreadRef?.environmentId ?? activeThread.environmentId,
+                      )}
                       telemetry={serverProjection?.telemetry}
                       providerTurns={serverProjection?.providerTurns}
                       turnItems={serverProjection?.turnItems}
@@ -4225,6 +4289,8 @@ export default function ChatView(props: ChatViewProps) {
                         serverConfig?.settings.agentPresets,
                       )}
                       onSelectThread={onOpenRelatedThreadStable}
+                      onOpenChangedFile={onOpenTelemetryChangedFileStable}
+                      onJumpToTarget={onJumpToTelemetryTargetStable}
                     />
                     <div
                       aria-hidden
@@ -4342,19 +4408,25 @@ export default function ChatView(props: ChatViewProps) {
                     projection: serverProjection,
                     turnItems: serverVisibleTurnItems,
                     modelConfig: (() => {
-                      const serverModel = activeProviderStatus?.models.find(
-                        (model) => model.slug === activeThread.modelSelection.model,
-                      );
                       const maxContextTokens =
                         activeCustomModelOverride?.maxContextTokens ??
-                        serverModel?.maxContextTokens;
+                        activeServerModel?.maxContextTokens;
                       const autoCompactThreshold =
                         activeCustomModelOverride?.autoCompactThreshold ??
-                        serverModel?.autoCompactThreshold;
+                        activeServerModel?.autoCompactThreshold;
+                      const autoCompactThresholdSource =
+                        activeCustomModelOverride?.autoCompactThreshold !== undefined
+                          ? ("override" as const)
+                          : activeServerModel?.autoCompactThreshold !== undefined
+                            ? ("protocol" as const)
+                            : undefined;
                       return maxContextTokens !== undefined || autoCompactThreshold !== undefined
                         ? {
                             ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
                             ...(autoCompactThreshold !== undefined ? { autoCompactThreshold } : {}),
+                            ...(autoCompactThresholdSource !== undefined
+                              ? { autoCompactThresholdSource }
+                              : {}),
                           }
                         : null;
                     })(),
@@ -4496,4 +4568,57 @@ function preventMiddleClickPasteOutsideEditable(event: ReactMouseEvent) {
 function PreviewSessionSync(props: { readonly threadRef: ScopedThreadRef }) {
   usePreviewSession(props.threadRef);
   return null;
+}
+
+function readLoadedSubagentTotalTokens(ref: ScopedThreadRef): number | null {
+  const nodes = appAtomRegistry.getNodes();
+  const candidates = [
+    nodes.get(environmentThreadDetails.quietThreadAtom(ref)),
+    nodes.get(environmentThreadDetails.threadAtom(ref)),
+  ];
+  for (const node of candidates) {
+    if (!node || node.currentState() === "removed") continue;
+    const raw: unknown = Option.getOrUndefined(node.valueOption());
+    if (raw === null || typeof raw !== "object" || !("projection" in raw)) continue;
+    const projection = (raw as { readonly projection?: unknown }).projection;
+    if (projection === null || typeof projection !== "object" || !("telemetry" in projection)) {
+      continue;
+    }
+    const telemetry = (
+      projection as {
+        readonly telemetry?: {
+          readonly totalInputTokens?: unknown;
+          readonly totalOutputTokens?: unknown;
+        };
+      }
+    ).telemetry;
+    if (!telemetry) continue;
+    const input = typeof telemetry.totalInputTokens === "number" ? telemetry.totalInputTokens : 0;
+    const output =
+      typeof telemetry.totalOutputTokens === "number" ? telemetry.totalOutputTokens : 0;
+    const total = Math.max(0, input) + Math.max(0, output);
+    if (total > 0) return total;
+  }
+  return null;
+}
+
+function readLoadedSubagentTokensByThreadId(
+  subagents: ReadonlyArray<OrchestrationV2Subagent> | undefined,
+  defaultEnvironmentId: EnvironmentId,
+): ReadonlyMap<string, number> | undefined {
+  if (!subagents || subagents.length === 0) return undefined;
+  let result: Map<string, number> | undefined;
+  for (const subagent of subagents) {
+    const targetThreadId = subagent.remoteChild?.threadId ?? subagent.childThreadId;
+    if (!targetThreadId) continue;
+    const total = readLoadedSubagentTotalTokens({
+      environmentId: subagent.remoteChild?.environmentId ?? defaultEnvironmentId,
+      threadId: targetThreadId,
+    });
+    if (total !== null) {
+      result ??= new Map();
+      result.set(targetThreadId, total);
+    }
+  }
+  return result;
 }

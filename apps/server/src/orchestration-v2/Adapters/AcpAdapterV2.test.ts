@@ -944,6 +944,7 @@ function assertReinjectedInstructions(
 
 const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
   environment: Readonly<Record<string, string>>,
+  nativeSupported?: boolean,
 ) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const path = yield* Path.Path;
@@ -961,7 +962,9 @@ const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
     flavor: {
       driver: ACP_TEST_DRIVER,
       capabilities: AcpProviderCapabilitiesV2,
-      compactViaAdvertisedCommand: true,
+      ...(nativeSupported === undefined
+        ? { compactViaAdvertisedCommand: true }
+        : { compactSession: { supported: () => nativeSupported, compact: () => Effect.void } }),
       onAvailableCommandsUpdate: () => Deferred.succeed(commandsPublished, undefined),
       makeRuntime: makeMockRuntime({
         childProcessSpawner,
@@ -999,12 +1002,12 @@ const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
     });
   return {
     runtime,
-    compact: (otherSession = false) =>
+    compact: (otherSession = false, command?: string) =>
       Effect.gen(function* () {
         const compactThread = runtime.compactThread;
         assert.isDefined(compactThread, "compactThread must be wired for compactCommand");
         return yield* Effect.exit(
-          compactThread!(
+          (command === undefined ? compactThread! : runtime.startTurn)(
             makeTurnInput({
               threadId,
               providerThread: otherSession
@@ -1021,7 +1024,7 @@ const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
               runtimePolicy,
               now,
               ordinal: ++ordinal,
-              messageText: "Compact the conversation.",
+              messageText: command ?? "Compact the conversation.",
             }),
           ),
         );
@@ -2772,48 +2775,52 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  it.live.each([false, true])(
-    "sends a bare /compact prompt with protocol compaction %s",
-    (structured) =>
-      Effect.gen(function* () {
-        const harness = yield* makeAdvertisedCompactionHarness({
-          COOP_CODE_ACP_AVAILABLE_COMMANDS: "compact,plan",
-          COOP_CODE_ACP_COMPACTION_PROMPT_ORDINALS: structured ? "1" : "",
-        });
-        const compacted = yield* harness.compact();
-        assert.isTrue(Exit.isSuccess(compacted));
-        assert.deepEqual(yield* harness.nextPromptTexts(), [{ type: "text", text: "/compact" }]);
-        const events = yield* harness.runtime.events.pipe(
-          Stream.takeUntil((event) => event.type === "turn.terminal"),
-          Stream.runCollect,
-        );
-        assert.isTrue(
-          events.some(
-            (event) =>
-              event.type === "provider_thread.updated" &&
-              event.providerThread.contextUsage === null,
-          ),
-        );
-        assert.isTrue(
-          events.some(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "compaction" &&
-              event.turnItem.status === "completed" &&
-              event.turnItem.trigger === "manual" &&
-              event.turnItem.title === (structured ? "Compact context" : "Context compacted"),
-          ),
-        );
-        assert.lengthOf(
-          events.filter(
-            (event) =>
-              event.type === "turn_item.updated" &&
-              event.turnItem.type === "compaction" &&
-              event.turnItem.status === "completed",
-          ),
-          1,
-        );
-      }).pipe(Effect.provide(layerTest)),
+  it.live.each([
+    { structured: false, command: undefined },
+    { structured: true, command: undefined },
+    { structured: false, command: "/compact keep the plan" },
+    { structured: true, command: "/compact keep the plan" },
+  ])("sends /compact ($command) with protocol compaction $structured", ({ structured, command }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeAdvertisedCompactionHarness({
+        COOP_CODE_ACP_AVAILABLE_COMMANDS: "compact,plan",
+        COOP_CODE_ACP_COMPACTION_PROMPT_ORDINALS: structured ? "1" : "",
+      });
+      const compacted = yield* harness.compact(false, command);
+      assert.isTrue(Exit.isSuccess(compacted));
+      assert.deepEqual(yield* harness.nextPromptTexts(), [
+        { type: "text", text: command ?? "/compact" },
+      ]);
+      const events = yield* harness.runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+      );
+      assert.isTrue(
+        events.some(
+          (event) =>
+            event.type === "provider_thread.updated" && event.providerThread.contextUsage === null,
+        ),
+      );
+      assert.isTrue(
+        events.some(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "compaction" &&
+            event.turnItem.status === "completed" &&
+            event.turnItem.trigger === "manual" &&
+            event.turnItem.title === (structured ? "Compact context" : "Context compacted"),
+        ),
+      );
+      assert.lengthOf(
+        events.filter(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "compaction" &&
+            event.turnItem.status === "completed",
+        ),
+        1,
+      );
+    }).pipe(Effect.provide(layerTest)),
   );
 
   it.live.each([
@@ -2843,7 +2850,32 @@ describe("AcpAdapterV2", () => {
             (error as ProviderAdapter.ProviderAdapterTurnStartError).cause,
             ProviderAdapter.ProviderCompactionUnsupportedError,
           );
+          const focused = yield* harness.compact(true, "/compact keep the plan");
+          const rejected = Exit.isFailure(focused) ? Cause.squash(focused.cause) : undefined;
+          assert.instanceOf(rejected, ProviderAdapter.ProviderAdapterTurnStartError);
+          assert.instanceOf(
+            (rejected as ProviderAdapter.ProviderAdapterTurnStartError).cause,
+            ProviderAdapter.ProviderCompactionUnsupportedError,
+          );
         }
+      }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.live.each([true, false])(
+    "rejects instructions when only parameterless native compact is configured (supported %s)",
+    (supported) =>
+      Effect.gen(function* () {
+        const harness = yield* makeAdvertisedCompactionHarness(
+          { COOP_CODE_ACP_AVAILABLE_COMMANDS: "plan" },
+          supported,
+        );
+        const result = yield* harness.compact(false, "/compact preserve tests");
+        const error = Exit.isFailure(result) ? Cause.squash(result.cause) : undefined;
+        assert.instanceOf(error, ProviderAdapter.ProviderAdapterTurnStartError);
+        assert.instanceOf(
+          (error as ProviderAdapter.ProviderAdapterTurnStartError).cause,
+          ProviderAdapter.ProviderCompactionUnsupportedError,
+        );
       }).pipe(Effect.provide(layerTest)),
   );
 
@@ -3754,7 +3786,7 @@ describe("AcpAdapterV2", () => {
         let report!: AcpAdapterV2ExtensionContext["reportExternalCompaction"];
         let notify!: (notification: EffectAcpSchema.SessionNotification) => Effect.Effect<void>;
         let prompt = Effect.void;
-        const confirmations: number[] = [];
+        let checkpoint: string | undefined;
         const adapter = yield* makeAcpAdapterV2({
           instanceId,
           selfInvocation: yield* resolveSelfInvocation(),
@@ -3766,8 +3798,8 @@ describe("AcpAdapterV2", () => {
               Effect.sync(() => {
                 report = context.reportExternalCompaction;
               }),
-            confirmImplicitCompaction: ({ previousUsedTokens, usedTokens }) => {
-              confirmations.push(previousUsedTokens);
+            confirmImplicitCompaction: ({ usedTokens }) => {
+              if (checkpoint) return Effect.succeed({ compactionKey: checkpoint });
               if (usedTokens === 10_000) return Effect.succeed(null);
               if (usedTokens === 20_000) return Effect.die("unreadable");
               if (usedTokens === 40_000)
@@ -3819,6 +3851,7 @@ describe("AcpAdapterV2", () => {
         const external = (compactionKey: string, trigger: "manual" | "auto" = "auto") =>
           Effect.suspend(() => report({ sessionId, compactionKey, trigger }));
         let ordinal = 0;
+        let maxItemOrdinal = 0;
         const run = Effect.fn("test.runCompactionTurn")(function* (
           updates: Effect.Effect<void>,
           text = "Continue",
@@ -3837,11 +3870,13 @@ describe("AcpAdapterV2", () => {
             Stream.takeUntil((event) => event.type === "turn.terminal"),
             Stream.runCollect,
           );
-          return Array.from(events).flatMap((event) =>
-            event.type === "turn_item.updated" && event.turnItem.type === "compaction"
-              ? [event.turnItem]
-              : [],
-          );
+          return Array.from(events).flatMap((event) => {
+            if (event.type !== "turn_item.updated") return [];
+            maxItemOrdinal = Math.max(maxItemOrdinal, event.turnItem.ordinal);
+            return event.turnItem.type === "compaction"
+              ? [{ ...event.turnItem, sessionScoped: event.sessionScoped }]
+              : [];
+          });
         });
         const confirmed = yield* run(
           Effect.all([usage(512_000), usage(522_000), usage(40_000)], { discard: true }),
@@ -3854,6 +3889,12 @@ describe("AcpAdapterV2", () => {
           beforeTokenCount: 512_000,
           afterTokenCount: 40_000,
         });
+        assert.isAbove(confirmed[0]!.ordinal, 100);
+        const firstMax = maxItemOrdinal;
+        yield* external("after-first");
+        const [afterFirst] = yield* run(Effect.void);
+        assert.isAbove(afterFirst!.ordinal, firstMax);
+        assert.include(afterFirst, { runId: null, sessionScoped: true });
         assert.isEmpty(yield* run(usage(522_000).pipe(Effect.andThen(usage(40_000)))));
         assert.isEmpty(yield* run(usage(100_000).pipe(Effect.andThen(usage(10_000)))));
         const fallback = yield* run(
@@ -3898,6 +3939,7 @@ describe("AcpAdapterV2", () => {
         assert.lengthOf(patch, 1);
         assert.include(patch[0], {
           id: early[0]!.id,
+          sessionScoped: true,
           providerTurnId: early[0]!.providerTurnId,
           beforeTokenCount: 120_000,
           afterTokenCount: 30_000,
@@ -3927,8 +3969,91 @@ describe("AcpAdapterV2", () => {
         yield* usage(0);
         const idle = yield* run(Effect.void);
         assert.lengthOf(idle, 1);
-        assert.include(idle[0], { id: waiting[0]!.id, afterTokenCount: 0 });
-        assert.deepEqual(confirmations, [522_000, 522_000, 100_000, 100_000, 100_000, 64_000]);
+        assert.include(idle[0], { id: waiting[0]!.id, afterTokenCount: 0, sessionScoped: true });
+        const protocol = () =>
+          notify({
+            sessionId,
+            update: {
+              sessionUpdate: "compaction_update",
+              compactionId: "idle-protocol",
+              status: "completed",
+              _meta: { trigger: "manual", preTokens: 8000, postTokens: 6000 },
+            },
+          });
+        yield* protocol();
+        yield* protocol();
+        yield* usage(6000);
+        yield* external("idle-external");
+        yield* external("idle-external");
+        yield* usage(5000);
+        const runless = yield* run(Effect.void);
+        assert.lengthOf(runless, 3);
+        for (const item of runless) {
+          assert.include(item, {
+            runId: null,
+            nodeId: null,
+            providerTurnId: null,
+            providerThreadId: providerThread.id,
+            status: "completed",
+          });
+        }
+        assert.include(runless[0], {
+          trigger: "manual",
+          beforeTokenCount: 8000,
+          afterTokenCount: 6000,
+        });
+        assert.notProperty(runless[1]!, "afterTokenCount");
+        assert.include(runless[2], {
+          id: runless[1]!.id,
+          beforeTokenCount: 6000,
+          afterTokenCount: 5000,
+        });
+        assert.isEmpty(yield* run(usage(4900)));
+        checkpoint = "small";
+        const small = yield* run(usage(4800).pipe(Effect.andThen(usage(5100))));
+        assert.lengthOf(small, 1);
+        assert.include(small[0], {
+          trigger: "auto",
+          beforeTokenCount: 4900,
+          afterTokenCount: 4800,
+        });
+        checkpoint = undefined;
+        const late = yield* run(
+          usage(4700).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                checkpoint = "late-checkpoint";
+              }),
+            ),
+          ),
+        );
+        assert.lengthOf(late, 1);
+        assert.include(late[0], { beforeTokenCount: 5100, afterTokenCount: 4700 });
+        checkpoint = "no-drop";
+        const pending = yield* run(usage(5200));
+        assert.lengthOf(pending, 1);
+        assert.notProperty(pending[0]!, "afterTokenCount");
+        const patched = yield* run(usage(5200).pipe(Effect.andThen(usage(4500))));
+        assert.lengthOf(patched, 1);
+        assert.include(patched[0], { id: pending[0]!.id, afterTokenCount: 4500 });
+        checkpoint = "expired";
+        const [expired] = yield* run(usage(100_000));
+        checkpoint = undefined;
+        const growth = yield* run(usage(110_000).pipe(Effect.andThen(usage(30_000))));
+        assert.lengthOf(growth, 1);
+        assert.notEqual(growth[0]!.id, expired!.id);
+        assert.include(growth[0], { beforeTokenCount: 110_000, afterTokenCount: 30_000 });
+
+        for (let index = 0; index < 101; index++) yield* external(`burst-${index}`);
+        const burst = yield* run(usage(120_000).pipe(Effect.andThen(usage(35_000))));
+        assert.lengthOf(burst, 102);
+        assert.isNotNull(burst.at(-1)!.runId);
+        for (const [index, item] of burst.entries()) {
+          assert.isAbove(
+            item.ordinal,
+            index === 0 ? growth[0]!.ordinal : burst[index - 1]!.ordinal,
+          );
+        }
       }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 

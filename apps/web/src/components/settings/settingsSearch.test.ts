@@ -75,6 +75,12 @@ describe("searchSettings", () => {
         scope: "environment-defaults",
       });
     }
+    for (const query of ["subagent", "subagent completion"]) {
+      expect(searchSettings(query)[0]).toMatchObject({
+        id: "subagent-completion-notifications",
+        to: "/settings/general",
+      });
+    }
   });
 
   it("hides the Secrets page from nav and search while the secrets feature is disabled", () => {

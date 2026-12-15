@@ -1073,6 +1073,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
         });
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const liveAgent = yield* Ref.make<CursorLiveAgent | null>(null);
+        const summaryArchiveCounts = new Map<string, number>();
         // What the native conversation was told since it started or was last compacted.
         const told = yield* Ref.make<{
           readonly agent: string;
@@ -2442,17 +2443,31 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           const { providerThread, threadId, runId, rootNodeId } = input.context.input;
           const beforeTokenCount = providerThread.contextUsage?.usedTokens;
           const afterTokenCount = contextUsage?.usedTokens;
-          const manual = input.status === "completed" && input.compacted === true;
-          const auto =
-            input.status === "completed" &&
+          const agent = input.context.session.agentId;
+          const previousCount = summaryArchiveCounts.get(agent);
+          const count = contextUsage?.summaryArchiveCount;
+          const completed = input.status === "completed";
+          if (count !== undefined && (completed || previousCount === undefined)) {
+            summaryArchiveCounts.set(agent, count);
+          }
+          const archiveDelta =
+            count !== undefined && previousCount !== undefined ? count - previousCount : 0;
+          const manual = completed && input.compacted === true;
+          const largeDrop =
             beforeTokenCount !== undefined &&
             beforeTokenCount >= 32_000 &&
             afterTokenCount !== undefined &&
             afterTokenCount >= 0 &&
             afterTokenCount < beforeTokenCount * 0.5 &&
             beforeTokenCount - afterTokenCount >= 32_000;
-          if (manual || auto) {
-            const nativeItemId = `${input.context.run.runId}:compaction`;
+          const compactions = completed ? Math.max(archiveDelta, manual || largeDrop ? 1 : 0) : 0;
+          if (compactions > 0 && !manual) {
+            yield* Ref.set(told, { agent, orchestration: false, device: false });
+          }
+          for (let index = 0; index < compactions; index++) {
+            const last = index === compactions - 1;
+            const isManual = manual && last;
+            const nativeItemId = `${input.context.run.runId}:compaction${index ? `:${index}` : ""}`;
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver: CursorAgentSdk.CURSOR_PROVIDER,
@@ -2471,12 +2486,12 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
                 ordinal: yield* resolveItemOrdinal(input.context, nativeItemId),
                 type: "compaction",
                 driver: CursorAgentSdk.CURSOR_PROVIDER,
-                trigger: manual ? "manual" : "auto",
-                beforeTokenCount,
-                afterTokenCount,
+                trigger: isManual ? "manual" : "auto",
+                beforeTokenCount: index === 0 ? beforeTokenCount : undefined,
+                afterTokenCount: last ? afterTokenCount : undefined,
                 status: "completed",
                 title: "Context compacted",
-                startedAt: manual ? input.context.startedAt : completedAt,
+                startedAt: isManual ? input.context.startedAt : completedAt,
                 completedAt,
                 updatedAt: completedAt,
               },
@@ -2486,7 +2501,8 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             contextUsage === undefined
               ? undefined
               : {
-                  ...contextUsage,
+                  usedTokens: contextUsage.usedTokens,
+                  maxTokens: contextUsage.maxTokens,
                   updatedAt: DateTime.formatIso(completedAt),
                 };
           yield* emitProviderEvent({
@@ -3361,6 +3377,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
               // The kept turns may predate a compaction, so the instructions are sent again.
               const forgetConversation = (agent: string) =>
                 Effect.all([
+                  Effect.sync(() => summaryArchiveCounts.delete(agent)),
                   Ref.set(told, { agent, orchestration: false, device: false }),
                   Ref.set(interruptedPrompt, null),
                   Ref.set(resumedAgent, null),

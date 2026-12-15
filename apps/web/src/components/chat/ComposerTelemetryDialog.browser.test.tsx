@@ -4,8 +4,9 @@ import {
   NodeId,
   ProviderDriverKind,
   ProviderInstanceId,
-  ProviderTurnId,
+  RunId,
   ThreadId,
+  type AutoCompactThresholdSource,
   type OrchestrationV2Subagent,
   type ServerProviderSkill,
 } from "@coop-code/contracts";
@@ -14,11 +15,16 @@ import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
-import { deriveComposerTelemetry } from "./composerTelemetry.logic";
+import { computeContextUsagePill } from "./ContextUsageMiniPill";
+import { deriveComposerTelemetry, formatCompactTokenCount } from "./composerTelemetry.logic";
 import type {
   ComposerTelemetryDialogLogicInput,
   ComposerTelemetryDialogViewModel as MockDialogViewModel,
 } from "./composerTelemetryDialog.logic";
+import {
+  describeThreadContextBudget,
+  resolveThreadContextBudget,
+} from "./threadDetailsContext.logic";
 
 const mockState = vi.hoisted(() => ({
   derive: vi.fn<(input: ComposerTelemetryDialogLogicInput) => MockDialogViewModel>(),
@@ -38,67 +44,141 @@ const DT = DateTime.makeUnsafe("2026-06-01T11:55:00.000Z");
 function makeBaseTelemetry() {
   return deriveComposerTelemetry({
     telemetry: {
-      turnCount: 4,
-      stepCount: 14,
-      totalInputTokens: 120_000,
-      totalCachedInputTokens: 84_000,
-      totalOutputTokens: 8_000,
-      totalOutputDurationMs: 20_000,
-      timedOutputTokens: 8_000,
+      turnCount: 39,
+      stepCount: 1748,
+      totalInputTokens: 398_400,
+      totalCachedInputTokens: 385_651,
+      totalOutputTokens: 12_800,
+      totalOutputDurationMs: 53_333,
+      timedOutputTokens: 12_800,
       compactionCount: 2,
     },
-    contextWindow: { usedTokens: 90_000, maxTokens: 200_000, autoCompactThreshold: 170_000 },
+    contextWindow: { usedTokens: 194_560, maxTokens: 512_000, autoCompactThreshold: 400_000 },
   });
+}
+
+function makeEmptyBucket(id: MockDialogViewModel["toolDistribution"][number]["id"]) {
+  return {
+    id,
+    count: 0,
+    failedCount: 0,
+    percent: 0,
+    estimatedTokens: 0,
+    suspectedLoopCount: 0,
+    calls: [],
+    tools: [],
+    topObjects: [],
+    omittedCount: 0,
+    fileCount: 0,
+    additions: 0,
+    deletions: 0,
+  };
+}
+
+function makeMockContext(input: {
+  readonly usedTokens: number | null;
+  readonly modelMaxTokens: number;
+  readonly presetMaxContextTokens?: number | null;
+  readonly autoCompactThreshold?: number | null;
+  readonly autoCompactThresholdSource?: AutoCompactThresholdSource | null;
+  readonly isCompactedPending?: boolean;
+  readonly beforeTokenCount?: number | null;
+}): MockDialogViewModel["context"] {
+  const isCompactedPending = input.isCompactedPending === true;
+  const budget = resolveThreadContextBudget({
+    usedTokens: input.usedTokens,
+    modelMaxTokens: input.modelMaxTokens,
+    presetMaxContextTokens: input.presetMaxContextTokens ?? null,
+    autoCompactThreshold: input.autoCompactThreshold ?? null,
+    autoCompactThresholdSource:
+      input.autoCompactThreshold != null ? (input.autoCompactThresholdSource ?? null) : null,
+  });
+  const pill = computeContextUsagePill(input.usedTokens, budget.compactBudgetTokens);
+  const description = describeThreadContextBudget(
+    budget,
+    input.usedTokens,
+    formatCompactTokenCount,
+  );
+  return {
+    hasWindow: pill.hasRatio,
+    hasUsedOnly:
+      !pill.hasRatio &&
+      typeof input.usedTokens === "number" &&
+      Number.isFinite(input.usedTokens) &&
+      input.usedTokens > 0,
+    isCompactedPending,
+    beforeTokenCount: isCompactedPending ? (input.beforeTokenCount ?? null) : null,
+    usedTokens: input.usedTokens,
+    maxTokens: budget.effectiveMaxTokens,
+    modelMaxTokens: budget.modelMaxTokens,
+    presetCap: budget.presetCap,
+    usesPresetCap: budget.usesPresetCap,
+    compactBudgetTokens: budget.compactBudgetTokens,
+    ratio: pill.ratio,
+    percent: pill.percent,
+    precisePercentLabel: `${(pill.ratio * 100).toFixed(1)}%`,
+    tone: pill.tone,
+    fillColor: pill.fillColor,
+    availableTokens: budget.space.available,
+    availablePercent: budget.availablePercent,
+    hasReachedCompactBudget: budget.hasReachedCompactBudget,
+    hasReachedAutoCompact: budget.hasReachedAutoCompact,
+    effectiveCompactAt: budget.effectiveCompactAt,
+    autoCompactThresholdSource: budget.autoCompactThresholdSource,
+    autoCompactSourceLabel: description.sourceLabel,
+    description,
+  };
 }
 
 function makeBaseViewModel(overrides: Partial<MockDialogViewModel> = {}): MockDialogViewModel {
   return {
-    cacheHitRateLabel: "70.0%",
-    context: {
-      hasWindow: true,
-      hasUsedOnly: false,
-      isCompactedPending: false,
-      beforeTokenCount: null,
-      usedTokens: 90_000,
-      maxTokens: 200_000,
-      compactBudgetTokens: 170_000,
-      ratio: 0.45,
-      percent: 45,
-      precisePercentLabel: "45.0%",
-      compactRatio: 90_000 / 170_000,
-      compactPercent: 53,
-      compactPrecisePercentLabel: "52.9%",
-      tone: "normal",
-      fillColor: "#10b981",
-      bufferTokens: 30_000,
-      freeTokens: 80_000,
-      effectiveCompactAt: 170_000,
-      autoCompactThresholdSource: "observed",
-      autoCompactSourceLabel: "Observed",
-      untilAutoCompactTokens: 80_000,
+    header: {
+      status: "idle",
+      activeActionKind: null,
+      activeActionDetail: null,
+      activeStepElapsedMs: null,
+      scopeKind: "full_thread",
+      loadedTurnCount: 39,
+      totalTurnCount: 39,
     },
+    metricStrip: {
+      turnCount: 39,
+      stepCount: 1748,
+      contextPercent: 38,
+      isCompactedPending: false,
+      cacheHitRateLabel: "96.8%",
+      tokensPerSecondLabel: "240",
+      totalDurationMs: 3_720_000,
+    },
+    cacheHitRateLabel: "96.8%",
+    context: makeMockContext({
+      usedTokens: 194_560,
+      modelMaxTokens: 512_000,
+      autoCompactThreshold: 400_000,
+      autoCompactThresholdSource: "observed",
+    }),
     tokenBreakdown: {
-      totalTokens: 128_000,
+      totalTokens: 411_200,
       rows: [
         {
           id: "cached_input",
-          tokens: 84_000,
-          percent: 65.6,
-          percentLabel: "65.6%",
+          tokens: 385_651,
+          percent: 93.8,
+          percentLabel: "93.8%",
           color: "var(--info)",
         },
         {
           id: "uncached_input",
-          tokens: 36_000,
-          percent: 28.1,
-          percentLabel: "28.1%",
+          tokens: 12_749,
+          percent: 3.1,
+          percentLabel: "3.1%",
           color: "var(--warning)",
         },
         {
           id: "output",
-          tokens: 8_000,
-          percent: 6.3,
-          percentLabel: "6.3%",
+          tokens: 12_800,
+          percent: 3.1,
+          percentLabel: "3.1%",
           color: "var(--text-secondary)",
         },
       ],
@@ -106,67 +186,34 @@ function makeBaseViewModel(overrides: Partial<MockDialogViewModel> = {}): MockDi
       ownershipRows: [],
     },
     usageLimits: { cards: [], unavailableMessage: null },
+    topSlowSteps: [],
+    topTokenSteps: [],
+    changedFiles: { totalFiles: 0, totalAdditions: 0, totalDeletions: 0, files: [] },
+    compaction: { totalCount: 0, loadedCount: 0, unloadedEarlierCount: 0, latest: null },
     toolDistribution: [
-      {
-        id: "file_read_search",
-        count: 0,
-        failedCount: 0,
-        percent: 0,
-        estimatedTokens: 0,
-        tools: [],
-        topObjects: [],
-        omittedCount: 0,
-        additions: 0,
-        deletions: 0,
-        fileCount: 0,
-      },
-      {
-        id: "terminal_commands",
-        count: 0,
-        failedCount: 0,
-        percent: 0,
-        estimatedTokens: 0,
-        tools: [],
-        topObjects: [],
-        omittedCount: 0,
-        additions: 0,
-        deletions: 0,
-        fileCount: 0,
-      },
-      {
-        id: "code_edits_writes",
-        count: 0,
-        failedCount: 0,
-        percent: 0,
-        estimatedTokens: 0,
-        tools: [],
-        topObjects: [],
-        omittedCount: 0,
-        additions: 0,
-        deletions: 0,
-        fileCount: 0,
-      },
-      {
-        id: "subagents_mcp",
-        count: 0,
-        failedCount: 0,
-        percent: 0,
-        estimatedTokens: 0,
-        tools: [],
-        topObjects: [],
-        omittedCount: 0,
-        additions: 0,
-        deletions: 0,
-        fileCount: 0,
-      },
+      makeEmptyBucket("file_read_search"),
+      makeEmptyBucket("terminal_commands"),
+      makeEmptyBucket("code_edits_writes"),
+      makeEmptyBucket("subagents_mcp"),
     ],
     skillsAndCompaction: { enabledSkillNames: [], triggeredSkillNames: [], latestCompaction: null },
     compactionHistory: [],
     skillRows: [],
     subagentRows: [],
+    subagentsSummary: {
+      totalCount: 0,
+      loadedCount: 0,
+      runningCount: 0,
+      failedCount: 0,
+      completedCount: 0,
+    },
     turnTrends: [],
     timing: { outputMs: null, toolMs: null, otherMs: null },
     anomalies: {
+      totalCount: 0,
+      dominantKind: null,
+      dominantCount: 0,
+      latestTurnOrdinal: null,
       counts: { error: 0, retry: 0, tool_failure: 0, interrupted: 0, failed: 0 },
       items: [],
     },
@@ -181,19 +228,15 @@ function setup(overrides: Partial<MockDialogViewModel> = {}) {
   return { viewModel, model: makeBaseTelemetry() };
 }
 
-function makeSkill(
-  index: number,
-  overrides: Partial<ServerProviderSkill> = {},
-): ServerProviderSkill {
+function makeSkill(index: number): ServerProviderSkill {
   return {
     name: `skill-${index}`,
     displayName: `Skill ${index}`,
-    description: `Detailed description for skill ${index}`,
-    shortDescription: `Short summary ${index}`,
+    description: `Description for skill ${index}`,
+    shortDescription: `Summary ${index}`,
     path: `/workspace/.skills/skill-${index}/SKILL.md`,
     scope: index % 2 === 0 ? "workspace" : "user",
     enabled: true,
-    ...overrides,
   };
 }
 
@@ -213,9 +256,9 @@ function makeSubagent(
     providerThreadId: null,
     childThreadId: ThreadId.make(`child-${index}`),
     nativeTaskRef: null,
-    prompt: `Investigate module ${index} thoroughly and report back`,
-    title: `Subagent task ${index}`,
-    model: null,
+    prompt: `Investigate module ${index}`,
+    title: `Wave 2B - Audit module ${index}`,
+    model: "gpt-5.4",
     status: "completed",
     result: null,
     startedAt: DT,
@@ -226,513 +269,570 @@ function makeSubagent(
 }
 
 describe("ComposerTelemetryDialog", () => {
-  it("shows latest compaction from history, expands all history with 2-line summary toggle, and distinguishes pending vs unreported", async () => {
-    const longSummary =
-      "Condensed earlier repository exploration, schema analysis, test fixture design, and rollout checklist into a compact state snapshot for continuation.";
+  it("supports 4-tab click and arrow-key navigation, remembers active tab, and handles anomaly banner jumps", async () => {
+    const onOpenChange = vi.fn();
+    const onJumpToTarget = vi.fn();
     const { model } = setup({
-      compactionHistory: [
-        {
-          beforeTokenCount: 180_000,
-          afterTokenCount: null,
-          savedTokens: null,
-          savedPercentLabel: null,
-          id: "first",
-          completedAtMs: NOW - 15 * 60_000,
-          turnOrdinal: 2,
-          trigger: "manual",
-          summary: longSummary,
-        },
-        {
-          beforeTokenCount: 160_000,
-          afterTokenCount: 40_000,
-          savedTokens: 120_000,
-          savedPercentLabel: "75%",
-          id: "second",
-          completedAtMs: NOW - 5 * 60_000,
-          turnOrdinal: 5,
-          trigger: "auto",
-          summary: "Trimmed verbose build logs and kept active diff context.",
-        },
-      ],
-    });
-
-    await using screen = await render(
-      <ComposerTelemetryDialog open onOpenChange={() => {}} model={model} now={NOW} />,
-    );
-    const dialog = page.getByRole("dialog");
-    await expect.element(dialog.getByText(/160K → 40K/)).toBeVisible();
-    await expect.element(dialog.getByText("(-75%)")).toBeVisible();
-    await expect.element(dialog.getByText(/Turn 5/)).toBeVisible();
-    await expect
-      .element(dialog.getByText("80K tokens until auto-compaction (170K · Observed)"))
-      .toBeVisible();
-    await expect.element(dialog.getByText(longSummary)).not.toBeInTheDocument();
-
-    const badgeButton = dialog.getByRole("button", { name: /Compacted 2x/i });
-    await badgeButton.click();
-    await expect.element(badgeButton).toHaveAttribute("aria-expanded", "true");
-    await expect.element(dialog.getByText(/Turn 2/)).toBeVisible();
-    await expect.element(dialog.getByText(/Post-compaction usage not reported/)).toBeVisible();
-    const summaryEl = dialog.getByText(longSummary);
-    await expect.element(summaryEl).toHaveClass("line-clamp-2");
-    await dialog.getByRole("button", { name: "Show more" }).first().click();
-    await expect.element(summaryEl).not.toHaveClass("line-clamp-2");
-    await dialog.getByRole("button", { name: "Show less" }).first().click();
-    await expect.element(summaryEl).toHaveClass("line-clamp-2");
-    await dialog.getByRole("button", { name: /Last compaction/i }).click();
-    await expect.element(dialog.getByText(longSummary)).not.toBeInTheDocument();
-
-    // Non-pending afterTokenCount=null vs pending afterTokenCount=null
-    const base = makeBaseViewModel();
-    mockState.derive.mockReturnValue({
-      ...base,
-      context: { ...base.context, isCompactedPending: true, hasWindow: false, usedTokens: null },
-      compactionHistory: [
-        {
-          beforeTokenCount: 190_000,
-          afterTokenCount: null,
-          savedTokens: null,
-          savedPercentLabel: null,
-          id: "third",
-          completedAtMs: NOW - 60_000,
-          turnOrdinal: 6,
-          trigger: "auto",
-          summary: null,
-        },
-      ],
-    });
-    await screen.rerender(
-      <ComposerTelemetryDialog open onOpenChange={() => {}} model={model} now={NOW} />,
-    );
-    await expect
-      .element(dialog.getByText("Before compaction 190K · Waiting for next reply"))
-      .toBeVisible();
-  });
-
-  it("drills into tool buckets via keyboard and click, translates subagent tool, and shows file count when edits lack line diff", async () => {
-    const { model } = setup({
-      toolDistribution: [
-        {
-          id: "file_read_search",
-          count: 8,
-          failedCount: 1,
-          percent: 40,
-          estimatedTokens: 2_400,
-          omittedCount: 3,
-          additions: 0,
-          deletions: 0,
-          fileCount: 0,
-          tools: [
-            { name: "read_file", count: 8, failedCount: 1, percent: 100, estimatedTokens: 2_400 },
-          ],
-          topObjects: [
-            {
-              label: "src/ChatView.tsx",
-              count: 5,
-              failedCount: 0,
-              percent: 62.5,
-              estimatedTokens: 1_500,
-              durationMs: null,
-              exitCode: null,
-              fileCount: 1,
-              additions: 0,
-              deletions: 0,
-              status: null,
-            },
-          ],
-        },
-        {
-          id: "terminal_commands",
-          count: 3,
-          failedCount: 1,
-          percent: 15,
-          estimatedTokens: 900,
-          omittedCount: 0,
-          additions: 0,
-          deletions: 0,
-          fileCount: 0,
-          tools: [{ name: "bash", count: 3, failedCount: 1, percent: 100, estimatedTokens: 900 }],
-          topObjects: [
-            {
-              label: "vp test run",
-              count: 1,
-              failedCount: 1,
-              percent: 33.3,
-              estimatedTokens: 400,
-              durationMs: 3_200,
-              exitCode: 1,
-              fileCount: 0,
-              additions: 0,
-              deletions: 0,
-              status: "failed",
-            },
-          ],
-        },
-        {
-          id: "code_edits_writes",
-          count: 4,
-          failedCount: 0,
-          percent: 20,
-          estimatedTokens: 600,
-          omittedCount: 0,
-          additions: 0,
-          deletions: 0,
-          fileCount: 3,
-          tools: [
-            { name: "edit_file", count: 4, failedCount: 0, percent: 100, estimatedTokens: 600 },
-          ],
-          topObjects: [
-            {
-              label: "src/Dialog.tsx",
-              count: 2,
-              failedCount: 0,
-              percent: 50,
-              estimatedTokens: 300,
-              durationMs: null,
-              exitCode: null,
-              fileCount: 1,
-              additions: 12,
-              deletions: 4,
-              status: null,
-            },
-          ],
-        },
-        {
-          id: "subagents_mcp",
-          count: 5,
-          failedCount: 0,
-          percent: 25,
-          estimatedTokens: 1_200,
-          omittedCount: 0,
-          additions: 0,
-          deletions: 0,
-          fileCount: 0,
-          tools: [
-            { name: "subagent", count: 2, failedCount: 0, percent: 40, estimatedTokens: 500 },
-          ],
-          topObjects: [
-            {
-              label: "github-mcp",
-              count: 3,
-              failedCount: 0,
-              percent: 60,
-              estimatedTokens: 700,
-              durationMs: 1_400,
-              exitCode: null,
-              fileCount: 0,
-              additions: 0,
-              deletions: 0,
-              status: "completed",
-            },
-          ],
-        },
-      ],
-    });
-
-    await using _screen = await render(
-      <ComposerTelemetryDialog open onOpenChange={() => {}} model={model} now={NOW} />,
-    );
-    const dialog = page.getByRole("dialog");
-
-    const editsBtn = dialog.getByRole("button", { name: /Code edits & writes/i });
-    await expect.element(editsBtn).toHaveAttribute("aria-expanded", "false");
-    await expect.element(editsBtn.getByText("3 files")).toBeVisible();
-
-    const readBtn = dialog.getByRole("button", { name: /File reads & search/i });
-    await readBtn.click();
-    await expect.element(readBtn).toHaveAttribute("aria-expanded", "true");
-    await expect
-      .element(dialog.getByText("Estimates use loaded text only. 3 large outputs omitted."))
-      .toBeVisible();
-    await expect.element(dialog.getByText("read_file")).toBeVisible();
-    await expect.element(dialog.getByText("src/ChatView.tsx")).toBeVisible();
-
-    const termBtn = dialog.getByRole("button", { name: /Terminal & commands/i });
-    (termBtn.element() as HTMLElement).focus();
-    await userEvent.keyboard("{Enter}");
-    await expect.element(termBtn).toHaveAttribute("aria-expanded", "true");
-    await expect.element(dialog.getByText("vp test run")).toBeVisible();
-    await expect.element(dialog.getByText("exit 1")).toBeVisible();
-
-    const subMcpBtn = dialog.getByRole("button", { name: /Subagents & MCP/i });
-    await subMcpBtn.click();
-    await expect.element(dialog.getByText("Subagent", { exact: true })).toBeVisible();
-    await expect.element(dialog.getByText("github-mcp")).toBeVisible();
-  });
-
-  it("highlights triggered skills while keeping untriggered ones, expands past 6 bidirectionally, and shows skill details", async () => {
-    const skills = Array.from({ length: 8 }, (_, idx) => ({
-      skill: makeSkill(idx + 1),
-      count: idx < 2 ? 3 - idx : 0,
-    }));
-    const { model } = setup({ skillRows: skills });
-
-    await using _screen = await render(
-      <ComposerTelemetryDialog open onOpenChange={() => {}} model={model} now={NOW} />,
-    );
-    const dialog = page.getByRole("dialog");
-
-    await expect.element(dialog.getByRole("button", { name: /Skill 1/ })).toBeVisible();
-    await expect.element(dialog.getByRole("button", { name: /Skill 3/ })).toBeVisible();
-    await expect.element(dialog.getByRole("button", { name: /Skill 7/ })).not.toBeInTheDocument();
-
-    const moreBtn = dialog.getByRole("button", { name: /Show 2 more/i });
-    await moreBtn.click();
-    await expect.element(dialog.getByRole("button", { name: /Skill 8/ })).toBeVisible();
-
-    await dialog.getByRole("button", { name: /Skill 1/ }).click();
-    await expect.element(dialog.getByText("skill-1")).toBeVisible();
-    await expect.element(dialog.getByText("Short summary 1")).toBeVisible();
-    await expect.element(dialog.getByText("/workspace/.skills/skill-1/SKILL.md")).toBeVisible();
-    await expect.element(dialog.getByText("user")).toBeVisible();
-    await expect.element(dialog.getByText(/3 triggers/)).toBeVisible();
-
-    await dialog.getByRole("button", { name: /Show less/i }).click();
-    await expect.element(dialog.getByRole("button", { name: /Skill 8/ })).not.toBeInTheDocument();
-  });
-
-  it("forwards providerTurns and onSelectThread from bar, expands subagents past 5, and closes before navigating local or remote child", async () => {
-    const remoteEnvId = EnvironmentId.make("remote-vps");
-    const remoteThreadId = ThreadId.make("remote-child-1");
-    const subagents = [
-      makeSubagent(1, {
-        title: null,
-        prompt: "Audit authentication middleware and verify all edge cases across handlers",
-        executedModel: "gpt-5.4-codex",
-        connectionRetry: { attempt: 2, maxAttempts: 3, retryDelayMs: 1_000 },
-      }),
-      makeSubagent(2, {
-        childThreadId: null,
-        remoteChild: { environmentId: remoteEnvId, threadId: remoteThreadId, label: "Build VPS" },
-        model: "claude-sonnet-4-5",
+      header: {
         status: "running",
-      }),
-      ...Array.from({ length: 5 }, (_, idx) =>
-        makeSubagent(idx + 3, {
-          model: null,
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("codex-1"),
-            model: "fallback-model",
+        activeActionKind: "tool",
+        activeActionDetail: "Running tests",
+        activeStepElapsedMs: 12_000,
+        scopeKind: "loaded_window",
+        loadedTurnCount: 15,
+        totalTurnCount: 39,
+      },
+      anomalies: {
+        totalCount: 2,
+        dominantKind: "tool_failure",
+        dominantCount: 2,
+        latestTurnOrdinal: 31,
+        counts: { error: 0, retry: 0, tool_failure: 2, interrupted: 0, failed: 0 },
+        items: [
+          {
+            id: "a-1",
+            kind: "tool_failure",
+            title: "vp test",
+            message: "exit 1",
+            turnOrdinal: 31,
+            stepOrdinal: 42,
+            atMs: NOW - 15_000,
+            jumpTarget: {
+              turnItemId: "item-42",
+              providerTurnId: "pt-31",
+              runId: "run-31",
+              turnOrdinal: 31,
+              unloaded: false,
+            },
           },
-        }),
-      ),
-    ];
-    const { model } = setup();
-    const actual = await vi.importActual<typeof import("./composerTelemetryDialog.logic")>(
-      "./composerTelemetryDialog.logic",
-    );
-    mockState.derive.mockImplementation(actual.deriveComposerTelemetryDialogModel);
-
-    const callOrder: string[] = [];
-    const onSelectThread = vi.fn((threadId: ThreadId, envId?: EnvironmentId) => {
-      callOrder.push(`select:${threadId}:${envId ?? "local"}`);
+          {
+            id: "a-2",
+            kind: "tool_failure",
+            title: "old lint",
+            message: "earlier failure",
+            turnOrdinal: 4,
+            stepOrdinal: 5,
+            atMs: NOW - 900_000,
+            jumpTarget: {
+              turnItemId: "item-5",
+              providerTurnId: "pt-4",
+              runId: "run-4",
+              turnOrdinal: 4,
+              unloaded: true,
+            },
+          },
+        ],
+      },
     });
-    const providerTurns = [
-      { id: ProviderTurnId.make("turn-1"), status: "completed" as const, ordinal: 1 },
-    ];
-    const telemetry = {
-      turnCount: 2,
-      stepCount: 5,
-      totalInputTokens: 10_000,
-      totalCachedInputTokens: 5_000,
-      totalOutputTokens: 1_000,
-      totalOutputDurationMs: 2_000,
-    };
 
     await using screen = await render(
-      <ComposerTelemetryBar
-        telemetry={telemetry}
-        providerTurns={providerTurns}
-        subagents={subagents}
-        onSelectThread={onSelectThread}
+      <ComposerTelemetryDialog
+        open
+        onOpenChange={onOpenChange}
+        model={model}
+        now={NOW}
+        onJumpToTarget={onJumpToTarget}
       />,
     );
-    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
-    await screen.getByRole("button").click();
 
     const dialog = page.getByRole("dialog");
-    await expect.element(dialog).toBeVisible();
-    expect(mockState.derive).toHaveBeenCalledWith(
-      expect.objectContaining({ providerTurns, telemetry }),
-    );
-    await expect.element(dialog.getByText(/Audit authentication middleware/)).toBeVisible();
-    await expect.element(dialog.getByText("gpt-5.4-codex")).toBeVisible();
-    await expect.element(dialog.getByText("Retry 2/3")).toBeVisible();
-    await expect.element(dialog.getByText("Subagent task 6")).not.toBeInTheDocument();
+    await expect.element(dialog.getByText("Running")).toBeVisible();
+    await expect.element(dialog.getByText("Running tests · 12s")).toBeVisible();
+    await expect.element(dialog.getByText("38%")).toBeVisible();
+    await expect.element(dialog.getByText("96.8%")).toBeVisible();
 
-    await dialog.getByRole("button", { name: /Show 2 more/i }).click();
-    await expect.element(dialog.getByText("Subagent task 7")).toBeVisible();
-    await expect.element(dialog.getByText("fallback-model").first()).toBeVisible();
+    const overviewTab = dialog.getByRole("tab", { name: "Overview" });
+    const tokensTab = dialog.getByRole("tab", { name: "Tokens" });
+    const toolsTab = dialog.getByRole("tab", { name: "Tools" });
+    await expect.element(overviewTab).toHaveAttribute("aria-selected", "true");
 
-    await dialog.getByRole("button", { name: /Subagent task 2/ }).click();
-    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
-    expect(onSelectThread).toHaveBeenCalledWith(remoteThreadId, remoteEnvId);
+    await userEvent.click(overviewTab);
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.element(tokensTab).toHaveAttribute("aria-selected", "true");
+    await expect
+      .element(dialog.getByText("Provider did not report cost or quota data"))
+      .toBeVisible();
+    await expect.element(dialog.getByText("398,400")).toBeVisible();
 
-    // Direct dialog test verifies close order before select and hides subagents on subagent threads
-    callOrder.length = 0;
-    const onOpenChange = vi.fn((next: boolean) => {
-      callOrder.push(`open:${next}`);
-    });
+    await userEvent.keyboard("{ArrowRight}");
+    await expect.element(toolsTab).toHaveAttribute("aria-selected", "true");
+
+    // Unmounting and remounting preserves the last active tab ("tools").
+    await screen.rerender(<div />);
     await screen.rerender(
       <ComposerTelemetryDialog
         open
         onOpenChange={onOpenChange}
-        onSelectThread={onSelectThread}
-        subagents={subagents}
         model={model}
         now={NOW}
-      />,
-    );
-    await page
-      .getByRole("dialog")
-      .getByRole("button", { name: /Audit authentication middleware/ })
-      .click();
-    expect(callOrder).toEqual(["open:false", "select:child-1:local"]);
-
-    await screen.rerender(
-      <ComposerTelemetryDialog
-        open
-        onOpenChange={onOpenChange}
-        onSelectThread={onSelectThread}
-        isSubagentThread
-        subagents={subagents}
-        model={model}
-        now={NOW}
+        onJumpToTarget={onJumpToTarget}
       />,
     );
     await expect
-      .element(page.getByRole("dialog").getByText("Subagent task 2"))
-      .not.toBeInTheDocument();
+      .element(dialog.getByRole("tab", { name: "Tools" }))
+      .toHaveAttribute("aria-selected", "true");
+
+    await userEvent.click(dialog.getByRole("button", { name: /2 anomalies/i }));
+    const jumpButtons = dialog.getByRole("button", { name: "Jump" });
+    await expect.element(jumpButtons.nth(1)).toBeDisabled();
+    await userEvent.click(jumpButtons.nth(0));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onJumpToTarget).toHaveBeenCalledWith(
+      expect.objectContaining({ turnItemId: "item-42", unloaded: false }),
+    );
+
+    // Reset remembered tab to Overview for subsequent tests.
+    await userEvent.click(dialog.getByRole("tab", { name: "Overview" }));
   });
 
-  it("renders turn trend SVG, timing stacked bar, health/anomaly drill-down, and reported vs estimated cost", async () => {
+  it("renders overview trends with compaction/warning markers and switches top 5 steps", async () => {
+    const onOpenChange = vi.fn();
+    const onJumpToTarget = vi.fn();
     const { model } = setup({
+      timing: { outputMs: 12_000, toolMs: 18_000, otherMs: 6_000 },
       turnTrends: [
         {
-          turnId: "t1",
+          turnId: "pt-1",
           turnOrdinal: 1,
-          usedTokens: 60_000,
-          maxTokens: 200_000,
-          inputTokens: 50_000,
-          outputTokens: 2_000,
-          cacheHitPercent: 40,
+          totalTurnTokens: 48_000,
+          usedTokens: 48_000,
+          maxTokens: 512_000,
+          inputTokens: 45_000,
+          outputTokens: 3_000,
+          cacheHitPercent: 92,
+          cacheDropPoints: null,
           durationMs: 4_000,
           compacted: false,
           warning: false,
+          jumpTarget: {
+            turnItemId: null,
+            providerTurnId: "pt-1",
+            runId: "run-1",
+            turnOrdinal: 1,
+            unloaded: false,
+          },
         },
         {
-          turnId: "t2",
+          turnId: "pt-2",
           turnOrdinal: 2,
-          usedTokens: 175_000,
-          maxTokens: 200_000,
-          inputTokens: 120_000,
-          outputTokens: 4_500,
-          cacheHitPercent: 82.5,
-          durationMs: 9_200,
+          totalTurnTokens: 96_000,
+          usedTokens: 96_000,
+          maxTokens: 512_000,
+          inputTokens: 90_000,
+          outputTokens: 6_000,
+          cacheHitPercent: 45,
+          cacheDropPoints: 47,
+          durationMs: 8_000,
           compacted: true,
           warning: true,
+          jumpTarget: {
+            turnItemId: null,
+            providerTurnId: "pt-2",
+            runId: "run-2",
+            turnOrdinal: 2,
+            unloaded: false,
+          },
         },
       ],
-      timing: { outputMs: 12_000, toolMs: 8_000, otherMs: 5_000 },
-      anomalies: {
-        counts: { error: 1, retry: 1, tool_failure: 0, interrupted: 0, failed: 0 },
-        items: [
-          {
-            kind: "error",
-            title: "Provider timeout",
-            message: "Upstream gateway timed out after 30s",
+      topSlowSteps: [
+        {
+          itemId: "slow-1",
+          stepOrdinal: 19,
+          turnOrdinal: 2,
+          toolName: "bash",
+          detailLabel: "vp test run",
+          durationMs: 14_200,
+          estimatedTokens: 3_200,
+          failed: false,
+          jumpTarget: {
+            turnItemId: "slow-1",
+            providerTurnId: "pt-2",
+            runId: "run-2",
             turnOrdinal: 2,
-            atMs: NOW - 120_000,
+            unloaded: false,
+          },
+        },
+      ],
+      topTokenSteps: [
+        {
+          itemId: "tok-1",
+          stepOrdinal: 8,
+          turnOrdinal: 1,
+          toolName: "read_file",
+          detailLabel: "ChatView.tsx",
+          durationMs: 900,
+          estimatedTokens: 28_400,
+          failed: false,
+          jumpTarget: {
+            turnItemId: "tok-1",
+            providerTurnId: "pt-1",
+            runId: "run-1",
+            turnOrdinal: 1,
+            unloaded: false,
+          },
+        },
+      ],
+    });
+
+    await using _screen = await render(
+      <ComposerTelemetryDialog
+        open
+        onOpenChange={onOpenChange}
+        model={model}
+        now={NOW}
+        onJumpToTarget={onJumpToTarget}
+      />,
+    );
+
+    const dialog = page.getByRole("dialog");
+    await expect.element(dialog.getByText("Token composition")).toBeVisible();
+    await expect.element(dialog.getByText("Time breakdown")).toBeVisible();
+    await expect
+      .element(dialog.getByRole("img", { name: "Turn token usage and cache hit rate" }))
+      .toBeVisible();
+    await expect.element(dialog.getByText("Compact").first()).toBeVisible();
+    await expect.element(dialog.getByText("vp test run")).toBeVisible();
+
+    await userEvent.click(dialog.getByRole("button", { name: "Most tokens" }));
+    await expect.element(dialog.getByText("ChatView.tsx")).toBeVisible();
+    await userEvent.click(dialog.getByRole("button", { name: /ChatView\.tsx/i }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onJumpToTarget).toHaveBeenCalledWith(expect.objectContaining({ turnItemId: "tok-1" }));
+  });
+
+  it("renders tool loops, changed file click callback, skills expand, and unloaded compaction state", async () => {
+    const onOpenChange = vi.fn();
+    const onOpenChangedFile = vi.fn();
+    const onJumpToTarget = vi.fn();
+    const { model } = setup({
+      toolDistribution: [
+        makeEmptyBucket("file_read_search"),
+        {
+          ...makeEmptyBucket("terminal_commands"),
+          count: 4,
+          failedCount: 2,
+          percent: 100,
+          estimatedTokens: 6_400,
+          suspectedLoopCount: 2,
+          omittedCount: 1,
+          calls: [
+            {
+              itemId: "cmd-1",
+              stepOrdinal: 12,
+              turnOrdinal: 3,
+              toolName: "bash",
+              label: "pnpm test",
+              durationMs: 3_100,
+              estimatedTokens: 4_200,
+              failed: true,
+              exitCode: 1,
+              omitted: true,
+              loopStreak: 3,
+              jumpTarget: {
+                turnItemId: "cmd-1",
+                providerTurnId: "pt-3",
+                runId: "run-3",
+                turnOrdinal: 3,
+                unloaded: false,
+              },
+            },
+          ],
+        },
+        makeEmptyBucket("code_edits_writes"),
+        makeEmptyBucket("subagents_mcp"),
+      ],
+      changedFiles: {
+        totalFiles: 1,
+        totalAdditions: 42,
+        totalDeletions: 12,
+        files: [
+          {
+            path: "apps/web/src/components/ChatView.tsx",
+            editCount: 2,
+            additions: 42,
+            deletions: 12,
+            latestRunId: "run-3",
+            latestTurnItemId: "edit-1",
+          },
+        ],
+      },
+      skillRows: Array.from({ length: 8 }, (_, idx) => ({
+        skill: makeSkill(idx + 1),
+        count: idx === 0 ? 3 : 0,
+      })),
+      compaction: {
+        totalCount: 3,
+        loadedCount: 0,
+        unloadedEarlierCount: 3,
+        latest: {
+          beforeTokenCount: 160_000,
+          afterTokenCount: 48_000,
+          savedTokens: 112_000,
+          savedPercentLabel: "70%",
+          trigger: "auto",
+          completedAtMs: NOW - 300_000,
+          turnOrdinal: 10,
+        },
+      },
+    });
+
+    await using _screen = await render(
+      <ComposerTelemetryDialog
+        open
+        onOpenChange={onOpenChange}
+        model={model}
+        now={NOW}
+        onOpenChangedFile={onOpenChangedFile}
+        onJumpToTarget={onJumpToTarget}
+      />,
+    );
+
+    const dialog = page.getByRole("dialog");
+    await userEvent.click(dialog.getByRole("tab", { name: "Tools" }));
+    await expect.element(dialog.getByText("Loop ×2")).toBeVisible();
+    await userEvent.click(dialog.getByRole("button", { name: /Terminal commands/i }));
+    await expect.element(dialog.getByText("Suspected loop")).toBeVisible();
+    await expect.element(dialog.getByText(/omitted output/i)).toBeVisible();
+
+    await userEvent.click(dialog.getByRole("button", { name: /1 changed file/i }));
+    await userEvent.click(dialog.getByRole("button", { name: /ChatView\.tsx/i }));
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onOpenChangedFile).toHaveBeenCalledWith(
+      expect.objectContaining({
+        path: "apps/web/src/components/ChatView.tsx",
+        latestRunId: "run-3",
+      }),
+    );
+
+    await expect.element(dialog.getByText("Skill 7")).not.toBeInTheDocument();
+    await userEvent.click(dialog.getByRole("button", { name: "+2" }));
+    await expect.element(dialog.getByText("Skill 7")).toBeVisible();
+    await expect
+      .element(dialog.getByText(/3 earlier compactions are outside loaded history/i))
+      .toBeVisible();
+    await expect.element(dialog.getByText("Latest compaction")).toBeVisible();
+    await expect.element(dialog.getByText("-70%")).toBeVisible();
+    await userEvent.click(dialog.getByRole("tab", { name: "Overview" }));
+  });
+
+  it("renders full subagent table without truncating to 5 rows and wires ComposerTelemetryBar props", async () => {
+    const onSelectThread = vi.fn();
+    const onOpenChangedFile = vi.fn();
+    const onJumpToTarget = vi.fn();
+    const remoteEnv = EnvironmentId.make("env-remote");
+    const remoteThread = ThreadId.make("remote-child-7");
+
+    const rows = Array.from({ length: 7 }, (_, i) => {
+      const idx = i + 1;
+      const isRemote = idx === 7;
+      const subagent = makeSubagent(idx, {
+        status: idx === 1 ? "running" : idx === 2 ? "failed" : "completed",
+        ...(isRemote
+          ? {
+              childThreadId: null,
+              remoteChild: {
+                environmentId: remoteEnv,
+                threadId: remoteThread,
+                label: "Remote VPS",
+                title: "Wave 2B - Audit module 7",
+              },
+            }
+          : {}),
+      });
+      return {
+        subagent,
+        displayTitle: `Audit module ${idx}`,
+        fullTitle: `Wave 2B - Audit module ${idx}`,
+        modelLabel: "gpt-5.4",
+        durationMs: idx * 5_000,
+        totalTokens: idx === 1 ? 18_400 : null,
+        statusGroup:
+          idx === 1
+            ? ("active" as const)
+            : idx === 2
+              ? ("failed" as const)
+              : ("completed" as const),
+      };
+    });
+
+    setup({
+      subagentRows: rows,
+      subagentsSummary: {
+        totalCount: 7,
+        loadedCount: 7,
+        runningCount: 1,
+        failedCount: 1,
+        completedCount: 5,
+      },
+    });
+
+    const runs = [{ id: RunId.make("run-1"), status: "completed" }] as const;
+    const loadedMap = new Map<string, number>([["child-1", 18_400]]);
+
+    await using _screen = await render(
+      <ComposerTelemetryBar
+        runs={runs}
+        isForkThread
+        awaitingApproval
+        loadedSubagentTokensByThreadId={loadedMap}
+        telemetry={{
+          turnCount: 39,
+          stepCount: 1748,
+          totalInputTokens: 398_400,
+          totalCachedInputTokens: 385_651,
+          totalOutputTokens: 12_800,
+          totalOutputDurationMs: 53_333,
+          timedOutputTokens: 12_800,
+          compactionCount: 0,
+        }}
+        subagents={rows.map((row) => row.subagent)}
+        onSelectThread={onSelectThread}
+        onOpenChangedFile={onOpenChangedFile}
+        onJumpToTarget={onJumpToTarget}
+      />,
+    );
+
+    expect(mockState.derive).not.toHaveBeenCalled();
+    await userEvent.click(page.getByRole("button", { name: /39 turns/i }));
+    expect(mockState.derive).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runs,
+        isForkThread: true,
+        awaitingApproval: true,
+        loadedSubagentTokensByThreadId: loadedMap,
+      }),
+    );
+
+    const dialog = page.getByRole("dialog");
+    await userEvent.click(dialog.getByRole("tab", { name: "Subagents" }));
+    await expect.element(dialog.getByText(/7 subagents/i)).toBeVisible();
+    await expect.element(dialog.getByText("Audit module 1")).toBeVisible();
+    await expect.element(dialog.getByText("18.4K")).toBeVisible();
+    await expect.element(dialog.getByText("Audit module 7")).toBeVisible();
+
+    await userEvent.click(dialog.getByRole("button", { name: "Audit module 7" }));
+    await expect.element(dialog).not.toBeInTheDocument();
+    expect(onSelectThread).toHaveBeenCalledWith(remoteThread, remoteEnv);
+
+    // Restore remembered tab to Overview so test ordering stays independent.
+    await userEvent.click(page.getByRole("button", { name: /39 turns/i }));
+    await userEvent.click(page.getByRole("dialog").getByRole("tab", { name: "Overview" }));
+  });
+
+  it("displays reported currency cost, cache savings, ownership split, and compacted-pending context on Tokens tab", async () => {
+    const { model } = setup({
+      context: makeMockContext({
+        usedTokens: null,
+        modelMaxTokens: 512_000,
+        autoCompactThreshold: 400_000,
+        autoCompactThresholdSource: "observed",
+        isCompactedPending: true,
+        beforeTokenCount: 185_000,
+      }),
+      tokenBreakdown: {
+        ...makeBaseViewModel().tokenBreakdown,
+        showSubagentSplit: true,
+        ownershipRows: [
+          {
+            id: "main_thread",
+            tokens: 300_000,
+            percent: 73.0,
+            percentLabel: "73.0%",
+            color: "var(--emerald-accent)",
           },
           {
-            kind: "retry",
-            title: "Automatic retry",
-            message: "Retried request after transient 502",
-            turnOrdinal: 2,
-            atMs: NOW - 110_000,
+            id: "subagents",
+            tokens: 111_200,
+            percent: 27.0,
+            percentLabel: "27.0%",
+            color: "var(--warning)",
           },
         ],
       },
       cost: {
         reported: { amount: 1.45, currency: "EUR" },
-        estimatedCostUsd: 0.99,
-        cacheSavingsUsd: 0.42,
+        estimatedCostUsd: 2.1,
+        cacheSavingsUsd: 0.85,
       },
     });
 
     await using screen = await render(
-      <ComposerTelemetryDialog open onOpenChange={() => {}} model={model} now={NOW} />,
+      <ComposerTelemetryDialog open onOpenChange={vi.fn()} model={model} now={NOW} />,
     );
+
     const dialog = page.getByRole("dialog");
-
-    // Trend SVG interactive hover & click
-    await userEvent.hover(dialog.getByRole("button", { name: /Turn 1/i }));
-    await expect.element(dialog.getByText(/Input 50K/)).toBeVisible();
-    const turn2Btn = dialog.getByRole("button", { name: /Turn 2/i });
-    await turn2Btn.click();
-    await expect.element(dialog.getByText(/Input 120K/)).toBeVisible();
-    await expect.element(dialog.getByText(/82\.5%/)).toBeVisible();
-    await expect.element(dialog.getByText(/Output 4\.5K/)).toBeVisible();
-    await expect.element(dialog.getByText(/9\.2s/)).toBeVisible();
-
-    // Timing 3-segment legend
-    await expect.element(dialog.getByText("Model", { exact: true })).toBeVisible();
-    await expect.element(dialog.getByText("Tools", { exact: true })).toBeVisible();
-    await expect.element(dialog.getByText("Approvals & subagents")).toBeVisible();
-
-    // Health anomaly badge & drill-down
-    await expect.element(dialog.getByText("Provider timeout")).not.toBeInTheDocument();
-    const issueBadge = dialog.getByRole("button", { name: /2 issues/i });
-    await issueBadge.click();
-    await expect.element(dialog.getByText("Provider timeout")).toBeVisible();
-    await expect.element(dialog.getByText("Upstream gateway timed out after 30s")).toBeVisible();
-    await expect.element(dialog.getByText("Turn 2 · 2m ago")).toBeVisible();
-
-    // Reported EUR takes precedence over estimated USD; cache savings uses USD
-    await expect.element(dialog.getByText(/€1\.45/)).toBeVisible();
-    await expect.element(dialog.getByText(/\$0\.99/)).not.toBeInTheDocument();
-    await expect.element(dialog.getByText(/Saved \$0\.42/)).toBeVisible();
-
-    // Re-render with healthy state, estimated cost fallback, <2 trends, and 0 timing
-    mockState.derive.mockReturnValue(
-      makeBaseViewModel({
-        turnTrends: [
-          {
-            turnId: "t1",
-            turnOrdinal: 1,
-            usedTokens: 40_000,
-            maxTokens: 200_000,
-            inputTokens: 30_000,
-            outputTokens: 1_000,
-            cacheHitPercent: 50,
-            durationMs: 2_000,
-            compacted: false,
-            warning: false,
-          },
-        ],
-        timing: { outputMs: 0, toolMs: 0, otherMs: 0 },
-        cost: { reported: null, estimatedCostUsd: 0.75, cacheSavingsUsd: null },
-      }),
-    );
-    await screen.rerender(
-      <ComposerTelemetryDialog open onOpenChange={() => {}} model={model} now={NOW} />,
-    );
-    await expect.element(dialog.getByText("Healthy · No tool failures or retries")).toBeVisible();
-    await expect.element(dialog.getByText(/\$0\.75/)).toBeVisible();
-    await expect.element(dialog.getByText("Approvals & subagents")).not.toBeInTheDocument();
-    await expect.element(dialog.getByText("Turn trends")).not.toBeInTheDocument();
-    await screen.rerender(
-      <ComposerTelemetryDialog
-        open
-        historyIncomplete
-        onOpenChange={() => {}}
-        model={model}
-        now={NOW}
-      />,
-    );
+    await userEvent.click(dialog.getByRole("tab", { name: "Tokens" }));
+    await expect.element(dialog.getByText("Compacted / 400K")).toBeVisible();
     await expect
-      .element(dialog.getByText("Healthy · No tool failures or retries"))
-      .not.toBeInTheDocument();
-    await expect.element(dialog.getByText(/only cover loaded history/)).toBeVisible();
+      .element(dialog.getByText("Context usage updates after the next reply."))
+      .toBeVisible();
+    await expect
+      .element(dialog.getByText("Counted against observed auto-compact 400K · Model window 512K"))
+      .toBeVisible();
+    await expect.element(dialog.getByText("Main thread vs subagents")).toBeVisible();
+    await expect.element(dialog.getByText(/€1\.45|1\.45/)).toBeVisible();
+    await expect.element(dialog.getByText(/Saved \$0\.85 from cache/i)).toBeVisible();
+
+    const { model: freeModel } = setup({
+      context: makeMockContext({
+        usedTokens: 194_560,
+        modelMaxTokens: 512_000,
+      }),
+      cost: {
+        reported: { amount: 0, currency: "USD" },
+        estimatedCostUsd: 2.1,
+        cacheSavingsUsd: null,
+      },
+    });
+    await screen.rerender(
+      <ComposerTelemetryDialog open onOpenChange={vi.fn()} model={freeModel} now={NOW} />,
+    );
+    await expect.element(dialog.getByText("$0.00")).toBeVisible();
+    await expect.element(dialog.getByText("Reported")).toBeVisible();
+    await expect.element(dialog.getByText("$2.10")).not.toBeInTheDocument();
+    await expect.element(dialog.getByText("194.6K / 512K")).toBeVisible();
+    await expect.element(dialog.getByText("Model window 512K")).toBeVisible();
+    await expect.element(dialog.getByText("38% used")).toBeVisible();
+    await expect.element(dialog.getByText("Free space: 317.4K (62%)")).toBeVisible();
+
+    const { model: calibratedModel } = setup({
+      context: makeMockContext({
+        usedTokens: 194_560,
+        modelMaxTokens: 512_000,
+        autoCompactThreshold: 400_000,
+        autoCompactThresholdSource: "observed",
+      }),
+    });
+    await screen.rerender(
+      <ComposerTelemetryDialog open onOpenChange={vi.fn()} model={calibratedModel} now={NOW} />,
+    );
+    await expect.element(dialog.getByText("194.6K / 400K")).toBeVisible();
+    await expect.element(dialog.getByText("49% used")).toBeVisible();
+    await expect
+      .element(dialog.getByText("Available before auto-compact: 205.4K (51%)"))
+      .toBeVisible();
+    await expect
+      .element(dialog.getByText("Counted against observed auto-compact 400K · Model window 512K"))
+      .toBeVisible();
+
+    const { model: overshootModel } = setup({
+      context: makeMockContext({
+        usedTokens: 430_000,
+        modelMaxTokens: 512_000,
+        autoCompactThreshold: 400_000,
+        autoCompactThresholdSource: "observed",
+      }),
+    });
+    await screen.rerender(
+      <ComposerTelemetryDialog open onOpenChange={vi.fn()} model={overshootModel} now={NOW} />,
+    );
+    await expect.element(dialog.getByText("430K / 400K")).toBeVisible();
+    await expect.element(dialog.getByText("100% used")).toBeVisible();
+    await expect.element(dialog.getByText("Available before auto-compact: 0 (0%)")).toBeVisible();
+    await expect
+      .element(dialog.getByText("Reached estimated auto-compact threshold"))
+      .toBeVisible();
+
+    await userEvent.click(dialog.getByRole("tab", { name: "Overview" }));
   });
 });

@@ -23,9 +23,14 @@ import {
   computeContextUsagePill,
   type ContextUsageTone,
 } from "./ContextUsageMiniPill";
-import type { ComposerTelemetryInput, ComposerTelemetryModel } from "./composerTelemetry.logic";
 import {
-  formatAutoCompactThresholdSourceLabel,
+  formatCompactTokenCount,
+  telemetryScope,
+  type ComposerTelemetryInput,
+  type ComposerTelemetryModel,
+} from "./composerTelemetry.logic";
+import {
+  describeThreadContextBudget,
   resolveThreadContextBudget,
 } from "./threadDetailsContext.logic";
 
@@ -52,6 +57,10 @@ export interface TelemetryDialogContextWindow {
 }
 
 export interface ComposerTelemetryDialogLogicInput {
+  readonly runs?: ComposerTelemetryInput["runs"];
+  readonly isForkThread?: boolean | undefined;
+  readonly awaitingApproval?: boolean | undefined;
+  readonly loadedSubagentTokensByThreadId?: ReadonlyMap<string, number> | undefined;
   readonly providerTurns?: ComposerTelemetryInput["providerTurns"];
   readonly historyIncomplete?: boolean | undefined;
   readonly telemetry?: OrchestrationV2ThreadTelemetry | undefined;
@@ -107,7 +116,90 @@ export interface TelemetryToolObject extends TelemetryToolStats {
   readonly status: string | null;
 }
 
+export type TelemetryTabId = "overview" | "tokens" | "tools" | "subagents";
+export type TelemetryHeaderStatusKind = "running" | "idle" | "awaiting_approval" | "error";
+export type TelemetryActiveActionKind =
+  | "tool"
+  | "subagent"
+  | "approval"
+  | "compacting"
+  | "thinking"
+  | null;
+export type TelemetryScopeKind =
+  | "full_thread"
+  | "loaded_window"
+  | "fork_branch"
+  | "fork_loaded_window";
+
+export interface TelemetryJumpTarget {
+  readonly turnItemId: string | null;
+  readonly providerTurnId: string | null;
+  readonly runId: string | null;
+  readonly turnOrdinal: number | null;
+  readonly unloaded: boolean;
+}
+
+export interface TelemetryHeaderModel {
+  readonly status: TelemetryHeaderStatusKind;
+  readonly activeActionKind: TelemetryActiveActionKind;
+  readonly activeActionDetail: string | null;
+  readonly activeStepElapsedMs: number | null;
+  readonly scopeKind: TelemetryScopeKind;
+  readonly loadedTurnCount: number;
+  readonly totalTurnCount: number;
+}
+
+export interface TelemetryMetricStripModel {
+  readonly turnCount: number;
+  readonly stepCount: number;
+  readonly contextPercent: number | null;
+  readonly isCompactedPending: boolean;
+  readonly cacheHitRateLabel: string | null;
+  readonly tokensPerSecondLabel: string | null;
+  readonly totalDurationMs: number | null;
+}
+
+export interface TelemetryTopStepRow {
+  readonly itemId: string;
+  readonly stepOrdinal: number;
+  readonly turnOrdinal: number | null;
+  readonly toolName: string;
+  readonly detailLabel: string;
+  readonly durationMs: number | null;
+  readonly estimatedTokens: number;
+  readonly failed: boolean;
+  readonly jumpTarget: TelemetryJumpTarget;
+}
+
+export interface TelemetryToolCallRow extends Omit<TelemetryTopStepRow, "detailLabel"> {
+  readonly label: string;
+  readonly exitCode: number | null;
+  readonly omitted: boolean;
+  readonly loopStreak: number | null;
+}
+
+export interface TelemetryChangedFileRow {
+  readonly path: string;
+  readonly editCount: number;
+  readonly additions: number;
+  readonly deletions: number;
+  readonly latestRunId: string | null;
+  readonly latestTurnItemId: string | null;
+}
+
+export interface TelemetrySubagentRow {
+  readonly subagent: OrchestrationV2Subagent;
+  readonly displayTitle: string;
+  readonly fullTitle: string;
+  readonly modelLabel: string | null;
+  readonly durationMs: number | null;
+  readonly totalTokens: number | null;
+  readonly statusGroup: "active" | "failed" | "completed";
+}
+
 export interface ToolDistributionBucket extends TelemetryToolStats {
+  readonly suspectedLoopCount: number;
+  readonly calls: readonly TelemetryToolCallRow[];
   readonly id: "file_read_search" | "terminal_commands" | "code_edits_writes" | "subagents_mcp";
   readonly tools: readonly (TelemetryToolStats & { readonly name: string })[];
   readonly topObjects: readonly TelemetryToolObject[];
@@ -133,6 +225,9 @@ export interface TelemetryCompactionRow extends LatestCompactionSummary {
 }
 
 export interface TelemetryTurnTrend {
+  readonly totalTurnTokens: number;
+  readonly cacheDropPoints: number | null;
+  readonly jumpTarget: TelemetryJumpTarget;
   readonly turnId: string;
   readonly turnOrdinal: number;
   readonly usedTokens: number | null;
@@ -147,7 +242,10 @@ export interface TelemetryTurnTrend {
 
 export type TelemetryAnomalyKind = "error" | "retry" | "tool_failure" | "interrupted" | "failed";
 
-interface TelemetryAnomaly {
+export interface TelemetryAnomaly {
+  readonly id: string;
+  readonly stepOrdinal: number | null;
+  readonly jumpTarget: TelemetryJumpTarget | null;
   readonly title: string;
   readonly kind: TelemetryAnomalyKind;
   readonly turnOrdinal: number | null;
@@ -156,6 +254,28 @@ interface TelemetryAnomaly {
 }
 
 export interface ComposerTelemetryDialogViewModel extends ReturnType<typeof deriveDialogBase> {
+  readonly header: TelemetryHeaderModel;
+  readonly metricStrip: TelemetryMetricStripModel;
+  readonly topSlowSteps: readonly TelemetryTopStepRow[];
+  readonly topTokenSteps: readonly TelemetryTopStepRow[];
+  readonly changedFiles: {
+    readonly totalFiles: number;
+    readonly totalAdditions: number;
+    readonly totalDeletions: number;
+    readonly files: readonly TelemetryChangedFileRow[];
+  };
+  readonly compaction: {
+    readonly totalCount: number;
+    readonly loadedCount: number;
+    readonly unloadedEarlierCount: number;
+    readonly latest:
+      | (LatestCompactionSummary & {
+          readonly trigger: CompactionTrigger | null;
+          readonly completedAtMs: number | null;
+          readonly turnOrdinal: number | null;
+        })
+      | null;
+  };
   readonly toolDistribution: readonly ToolDistributionBucket[];
   readonly skillsAndCompaction: {
     readonly enabledSkillNames: readonly string[];
@@ -164,10 +284,14 @@ export interface ComposerTelemetryDialogViewModel extends ReturnType<typeof deri
   };
   readonly compactionHistory: readonly TelemetryCompactionRow[];
   readonly skillRows: readonly { readonly skill: ServerProviderSkill; readonly count: number }[];
-  readonly subagentRows: readonly {
-    readonly subagent: OrchestrationV2Subagent;
-    readonly durationMs: number | null;
-  }[];
+  readonly subagentRows: readonly TelemetrySubagentRow[];
+  readonly subagentsSummary: {
+    readonly totalCount: number;
+    readonly loadedCount: number;
+    readonly runningCount: number;
+    readonly failedCount: number;
+    readonly completedCount: number;
+  };
   readonly turnTrends: readonly TelemetryTurnTrend[];
   readonly timing: {
     readonly outputMs: number | null;
@@ -175,6 +299,10 @@ export interface ComposerTelemetryDialogViewModel extends ReturnType<typeof deri
     readonly otherMs: number | null;
   };
   readonly anomalies: {
+    readonly totalCount: number;
+    readonly dominantKind: TelemetryAnomalyKind | null;
+    readonly dominantCount: number;
+    readonly latestTurnOrdinal: number | null;
     readonly counts: Readonly<Record<TelemetryAnomalyKind, number>>;
     readonly items: readonly TelemetryAnomaly[];
   };
@@ -353,9 +481,7 @@ function interval(
   now: number,
 ): Interval | null {
   const start = epoch(row.startedAt);
-  const end =
-    epoch(row.completedAt) ??
-    (row.status === "running" || row.status === "waiting" || row.status === "pending" ? now : null);
+  const end = epoch(row.completedAt) ?? (isActive(row.status) ? now : null);
   return start !== null && end !== null && end >= start ? [start, end] : null;
 }
 
@@ -478,9 +604,10 @@ function buildSkillRows(
   return rows;
 }
 
-function compactSummary(
-  item: Extract<TelemetryDialogTurnItem, { type: "compaction" }>,
-): LatestCompactionSummary {
+function compactSummary(item: {
+  beforeTokenCount?: number | null | undefined;
+  afterTokenCount?: number | null | undefined;
+}): LatestCompactionSummary {
   const before = item.beforeTokenCount ?? null;
   const after = item.afterTokenCount ?? null;
   const savedTokens = before !== null && after !== null ? Math.max(0, before - after) : null;
@@ -495,8 +622,14 @@ function compactSummary(
   };
 }
 
-function buildTrends(turns: readonly DialogTurn[], compacted: Set<string>, now: number) {
+function buildTrends(
+  turns: readonly DialogTurn[],
+  compacted: Set<string>,
+  now: number,
+  targetForTurn: (turn: DialogTurn) => TelemetryJumpTarget,
+) {
   const trends: TelemetryTurnTrend[] = [];
+  let previous: number | null = null;
   for (const turn of turns) {
     const usage = turn.turnTokenUsage;
     const snapshot = turn.tokenUsage;
@@ -508,8 +641,16 @@ function buildTrends(turns: readonly DialogTurn[], compacted: Set<string>, now: 
     const cached = inputUsage?.cachedInputTokens;
     const cacheHitPercent =
       inputTokens && cached !== undefined ? toPercent(cached, inputTokens) : null;
-    const previous = trends.at(-1)?.cacheHitPercent;
+    const cacheDropPoints =
+      previous !== null && cacheHitPercent !== null
+        ? Math.max(0, Number((previous - cacheHitPercent).toFixed(10)))
+        : null;
+    const valid = inputTokens !== null && inputTokens >= 4000 && cacheHitPercent !== null;
+    if (valid) previous = cacheHitPercent;
     trends.push({
+      totalTurnTokens: (inputTokens ?? 0) + (outputTokens ?? 0),
+      cacheDropPoints,
+      jumpTarget: targetForTurn(turn),
       turnId: turn.id,
       turnOrdinal: turn.ordinal,
       usedTokens,
@@ -519,11 +660,7 @@ function buildTrends(turns: readonly DialogTurn[], compacted: Set<string>, now: 
       cacheHitPercent,
       durationMs: duration(interval(turn, now)),
       compacted: compacted.has(turn.id),
-      warning:
-        inputTokens !== null &&
-        inputTokens >= 10000 &&
-        cacheHitPercent !== null &&
-        (cacheHitPercent < 40 || (previous != null && previous - cacheHitPercent >= 25 - 1e-10)),
+      warning: valid && cacheDropPoints !== null && cacheDropPoints > 20,
     });
   }
   return trends;
@@ -536,6 +673,8 @@ function stats() {
 function bucket(id: BucketId) {
   return {
     id,
+    suspectedLoopCount: 0,
+    calls: [] as TelemetryToolCallRow[],
     ...stats(),
     tools: new Map<string, ReturnType<typeof stats>>(),
     objects: new Map<string, ReturnType<typeof objectStats>>(),
@@ -614,6 +753,8 @@ function finishBucket(entry: ReturnType<typeof bucket>, total: number): ToolDist
   return {
     id: entry.id,
     ...finishStats(entry, total),
+    suspectedLoopCount: entry.suspectedLoopCount,
+    calls: entry.calls,
     tools,
     topObjects,
     omittedCount: entry.omittedCount,
@@ -621,6 +762,12 @@ function finishBucket(entry: ReturnType<typeof bucket>, total: number): ToolDist
     additions: entry.additions,
     deletions: entry.deletions,
   };
+}
+
+function dynamicPath(item: Extract<ToolItem, { type: "dynamic_tool" }>) {
+  if (item.viewedImagePath) return item.viewedImagePath;
+  if (typeof item.input === "string" && /[\r\n]/.test(item.input)) return "";
+  return field(item.input, "file_path", "filePath", "file", "filename", "path");
 }
 
 function describeTool(item: Exclude<ToolItem, ChildItem>) {
@@ -676,20 +823,11 @@ function describeTool(item: Exclude<ToolItem, ChildItem>) {
             ? (Reflect.get(output, "exitCode") ?? Reflect.get(output, "exit_code"))
             : null;
         if (typeof code === "number" && Number.isInteger(code)) exitCode = code;
+      } else if (id === "code_edits_writes") {
+        labels = [dynamicPath(item)];
       } else {
         labels = [
-          item.viewedImagePath ??
-            field(
-              payload,
-              "file_path",
-              "filePath",
-              "file",
-              "pattern",
-              "query",
-              "path",
-              "filename",
-              "url",
-            ),
+          item.viewedImagePath ?? (field(payload, "pattern", "query", "url") || dynamicPath(item)),
         ];
       }
       break;
@@ -732,8 +870,10 @@ function addTool(
   record(tool);
   entry.tools.set(call.name, tool);
   if (call.omitted) entry.omittedCount++;
-  entry.additions += call.additions;
-  entry.deletions += call.deletions;
+  if (!call.failed) {
+    entry.additions += call.additions;
+    entry.deletions += call.deletions;
+  }
   for (const label of new Set(call.labels)) {
     if (!label) continue;
     const objectKey = key ?? label;
@@ -744,8 +884,8 @@ function addTool(
     obj.exitCode = call.exitCode;
     obj.status = call.failed ? "failed" : status;
     if (entry.id === "file_read_search" && /read|view|cat|open/i.test(call.name)) obj.fileCount = 1;
-    if (entry.id === "code_edits_writes") {
-      entry.files.add(label);
+    if (entry.id === "code_edits_writes" && !call.failed) {
+      entry.files.add(fileKey(label));
       obj.fileCount = 1;
       if (call.labels.length === 1) {
         obj.additions += call.additions;
@@ -754,15 +894,236 @@ function addTool(
     }
     entry.objects.set(objectKey, obj);
   }
+  return chars ? Math.max(1, Math.round(chars / 4)) : 0;
+}
+
+function fileKey(path: string) {
+  return /^\/?[a-z]:[\\/]/i.test(path) ? normalizePath(path) : path.replaceAll("\\", "/");
+}
+
+function recordEdits(
+  files: Map<string, TelemetryChangedFileRow>,
+  item: ToolItem,
+  call: ReturnType<typeof describeTool>,
+) {
+  const paths = new Map<string, string>();
+  for (const path of call.labels) {
+    if (path) paths.set(fileKey(path), path);
+  }
+  for (const [key, path] of paths) {
+    const prev = files.get(key);
+    // Multi-file items only report line counts for the entire patch.
+    files.delete(key);
+    files.set(key, {
+      path,
+      editCount: (prev?.editCount ?? 0) + 1,
+      additions: (prev?.additions ?? 0) + (paths.size === 1 ? call.additions : 0),
+      deletions: (prev?.deletions ?? 0) + (paths.size === 1 ? call.deletions : 0),
+      latestRunId: item.runId,
+      latestTurnItemId: item.id,
+    });
+  }
+}
+
+function stableArgs(value: unknown): string {
+  return JSON.stringify(value, (_, part: unknown) => {
+    if (!part || typeof part !== "object" || Array.isArray(part)) return part;
+    return Object.fromEntries(Object.entries(part).sort(([a], [b]) => a.localeCompare(b)));
+  });
+}
+
+function toolSignature(item: ToolItem, call: ReturnType<typeof describeTool>) {
+  const tool = item.type === "dynamic_tool" ? (item.toolName ?? call.name) : call.name;
+  const key = tool
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  const prefix =
+    (item.type === "dynamic_tool" ? (item.toolSource?.key ?? "") : "") + "\0" + key + "\0";
+  if (call.id === "terminal_commands" && call.labels[0]) {
+    return prefix + call.labels[0].trim().replace(/\s+/g, " ");
+  }
+  if (item.type === "file_change") return prefix + call.labels.map(normalizePath).sort().join("\0");
+  if (item.type === "dynamic_tool" && call.id !== "subagents_mcp") {
+    const path = dynamicPath(item);
+    const query =
+      typeof item.input === "object" ? field(item.input, "pattern", "query", "url") : "";
+    if (query && call.id === "file_read_search") {
+      return prefix + normalizePath(path) + "\0" + query.replace(/\s+/g, " ");
+    }
+    if (path) return prefix + normalizePath(path);
+    if (call.labels[0]) return prefix + call.labels[0].trim().replace(/\s+/g, " ");
+  }
+  if (item.type === "file_search" || item.type === "web_search") {
+    return prefix + call.labels.map((label) => label.trim().replace(/\s+/g, " ")).join("\0");
+  }
+  return prefix + stableArgs(call.payload);
+}
+
+type LoadedCall = {
+  bucket: ReturnType<typeof bucket>;
+  signature: string;
+  row: TelemetryToolCallRow;
+};
+
+function rankCalls(calls: LoadedCall[]) {
+  calls.sort((a, b) => a.row.stepOrdinal - b.row.stepOrdinal);
+  const steps: TelemetryTopStepRow[] = [];
+  for (let i = 0; i < calls.length;) {
+    const first = calls[i]!;
+    let end = i + 1;
+    while (end < calls.length && calls[end]!.signature === first.signature) end++;
+    const loopStreak = end - i >= 3 ? end - i : null;
+    if (loopStreak) first.bucket.suspectedLoopCount++;
+    for (; i < end; i++) {
+      const { bucket, row } = calls[i]!;
+      bucket.calls.push(loopStreak ? { ...row, loopStreak } : row);
+      steps.push({
+        itemId: row.itemId,
+        stepOrdinal: row.stepOrdinal,
+        turnOrdinal: row.turnOrdinal,
+        toolName: row.toolName,
+        detailLabel: row.label,
+        durationMs: row.durationMs,
+        estimatedTokens: row.estimatedTokens,
+        failed: row.failed,
+        jumpTarget: row.jumpTarget,
+      });
+    }
+  }
+  return {
+    topSlowSteps: steps
+      .filter((s) => s.durationMs !== null)
+      .sort((a, b) => b.durationMs! - a.durationMs!)
+      .slice(0, 5),
+    topTokenSteps: steps.sort((a, b) => b.estimatedTokens - a.estimatedTokens).slice(0, 5),
+  };
+}
+
+function sortSubagents(rows: TelemetrySubagentRow[]) {
+  const order = { active: 0, failed: 1, completed: 2 };
+  rows.sort((a, b) => order[a.statusGroup] - order[b.statusGroup]);
+  if (rows.length < 2) return rows;
+  const first = rows[0]!.fullTitle;
+  let length = first.length;
+  for (const row of rows) {
+    let i = 0;
+    while (i < length && first[i] === row.fullTitle[i]) i++;
+    length = i;
+  }
+  while (length >= 4 && !/[\s:：\]】/|·–—-]/u.test(first[length - 1]!)) length--;
+  if (length < 4 || rows.some((row) => !row.fullTitle.slice(length).trim())) return rows;
+  return rows.map((row) => ({ ...row, displayTitle: row.fullTitle.slice(length).trim() }));
+}
+
+function isActive(status: string) {
+  return ["pending", "preparing", "starting", "running", "waiting"].includes(status);
+}
+
+function currentAction(
+  input: ComposerTelemetryDialogLogicInput,
+  turns: DialogTurn[],
+  items: TelemetryDialogTurnItem[],
+  children: Map<ChildItem["subagentId"], OrchestrationV2Subagent>,
+  now: number,
+) {
+  const runs = input.runs?.filter((run) => run.status !== "rolled_back") ?? [];
+  const activeTurn = turns.findLast((turn) => isActive(turn.status));
+  const activeRun = runs.findLast((run) => isActive(run.status));
+  const startedAt = activeRun && "startedAt" in activeRun ? activeRun.startedAt : null;
+  const runStart = DateTime.isDateTime(startedAt)
+    ? DateTime.toEpochMillis(startedAt)
+    : typeof startedAt === "string"
+      ? epoch(startedAt)
+      : null;
+  type Action = { kind: TelemetryActiveActionKind; detail: string | null; start: number | null };
+  let action: Action | undefined;
+  let approval: Action | undefined;
+  const select = (candidate: Action) => {
+    if (!action || (candidate.start ?? -Infinity) >= (action.start ?? -Infinity))
+      action = candidate;
+  };
+  for (const item of items) {
+    if (!isActive(item.status) || item.type === "user_message") continue;
+    const start = epoch(item.startedAt);
+    switch (item.type) {
+      case "approval_request":
+        approval = { kind: "approval", detail: item.title ?? item.requestKind, start };
+        break;
+      case "subagent":
+        if (!children.has(item.subagentId))
+          select({ kind: "subagent", detail: item.title || item.prompt, start });
+        break;
+      case "compaction":
+        select({ kind: "compacting", detail: item.title ?? item.trigger ?? null, start });
+        break;
+      case "command_execution":
+      case "dynamic_tool":
+      case "file_change":
+      case "file_search":
+      case "web_search": {
+        const tool = describeTool(item);
+        select({ kind: "tool", detail: tool.labels[0] || tool.name, start });
+        break;
+      }
+      default:
+        select({ kind: "thinking", detail: item.title, start });
+    }
+  }
+  for (const child of children.values()) {
+    if (isActive(child.status)) {
+      select({
+        kind: "subagent",
+        detail: child.title || child.prompt,
+        start: epoch(child.startedAt),
+      });
+    }
+  }
+  const current =
+    approval ??
+    (input.awaitingApproval
+      ? { kind: "approval" as const, detail: null, start: null }
+      : (action ??
+        (activeTurn || activeRun
+          ? {
+              kind: "thinking" as const,
+              detail: null,
+              start: epoch(activeTurn?.startedAt) ?? runStart,
+            }
+          : null)));
+  const lastTurn = runs.findLast((run) => run.status !== "queued") ?? turns.at(-1);
+  const lastItem = items.at(-1);
+  const failed = lastTurn
+    ? lastTurn.status === "failed"
+    : lastItem
+      ? lastItem.status === "failed" || (lastItem.type === "error" && !lastItem.retry)
+      : Array.from(children.values()).at(-1)?.status === "failed";
+  const status: TelemetryHeaderStatusKind =
+    current?.kind === "approval"
+      ? "awaiting_approval"
+      : current
+        ? "running"
+        : failed
+          ? "error"
+          : "idle";
+  return {
+    status,
+    activeActionKind: current?.kind ?? null,
+    activeActionDetail: current?.detail?.trim().slice(0, 120) || null,
+    activeStepElapsedMs: current?.start != null ? Math.max(0, now - current.start) : null,
+  };
 }
 
 function buildActivity(input: ComposerTelemetryDialogLogicInput) {
-  const items = Array.from(
-    new Map((input.turnItems ?? []).map((item) => [item.id, item])).values(),
-  ).sort((a, b) => a.ordinal - b.ordinal);
+  const retained = telemetryScope(input.runs);
+  const items = Array.from(new Map((input.turnItems ?? []).map((item) => [item.id, item])).values())
+    .filter(retained)
+    .sort((a, b) => a.ordinal - b.ordinal);
   const turns = Array.from(
     new Map((input.providerTurns ?? []).map((turn) => [turn.id, turn])).values(),
-  ).sort((a, b) => a.ordinal - b.ordinal);
+  )
+    .filter(retained)
+    .sort((a, b) => a.ordinal - b.ordinal);
   const ordinals = new Map(turns.map((turn) => [turn.id, turn.ordinal]));
   const incomplete =
     input.historyIncomplete ||
@@ -771,6 +1132,34 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     !incomplete || !item?.providerTurnId || ordinals.has(item.providerTurnId);
   const turnOrdinal = (item: TelemetryDialogTurnItem | undefined) =>
     item?.providerTurnId ? (ordinals.get(item.providerTurnId) ?? null) : null;
+  const steps = new Map<string, number>();
+  const firstItems = new Map<string, TelemetryDialogTurnItem>();
+  const childItems = new Map<ChildItem["subagentId"], ChildItem>();
+  for (const item of items) {
+    if (item.type !== "user_message") steps.set(item.id, steps.size + 1);
+    if (item.type === "subagent") childItems.set(item.subagentId, item);
+    if (item.providerTurnId) {
+      const first = firstItems.get(item.providerTurnId);
+      if (!first || first.type === "user_message") firstItems.set(item.providerTurnId, item);
+    }
+  }
+  const itemTarget = (item: TelemetryDialogTurnItem): TelemetryJumpTarget => ({
+    turnItemId: item.id,
+    providerTurnId: item.providerTurnId,
+    runId: item.runId,
+    turnOrdinal: turnOrdinal(item),
+    unloaded: false,
+  });
+  const targetForTurn = (turn: DialogTurn): TelemetryJumpTarget => {
+    const item = firstItems.get(turn.id);
+    return {
+      turnItemId: item?.id ?? null,
+      providerTurnId: turn.id,
+      runId: turn.runId ?? item?.runId ?? null,
+      turnOrdinal: turn.ordinal,
+      unloaded: !item,
+    };
+  };
   let output = incomplete
     ? 0
     : Math.max(input.telemetry?.totalOutputDurationMs ?? 0, input.model.totalOutputDurationMs);
@@ -786,38 +1175,120 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     subagents_mcp: bucket("subagents_mcp"),
   };
   const counts = { error: 0, retry: 0, tool_failure: 0, interrupted: 0, failed: 0 };
+  const files = new Map<string, TelemetryChangedFileRow>();
+  const calls: LoadedCall[] = [];
+  function collectCall(
+    item: ToolItem | undefined,
+    call: ReturnType<typeof describeTool>,
+    span: Interval | null,
+    status: string,
+    key?: string,
+  ) {
+    const bucket = buckets[call.id];
+    const estimatedTokens = addTool(bucket, call, span, status, key);
+    if (!item) return;
+    if (call.id === "code_edits_writes" && !call.failed) recordEdits(files, item, call);
+    calls.push({
+      bucket,
+      signature: toolSignature(item, call),
+      row: {
+        itemId: item.id,
+        stepOrdinal: steps.get(item.id)!,
+        turnOrdinal: turnOrdinal(item),
+        toolName: call.name,
+        label: (call.labels.join(", ") || call.name).slice(0, 180),
+        durationMs: duration(span),
+        estimatedTokens,
+        failed: call.failed,
+        jumpTarget: itemTarget(item),
+        exitCode: call.exitCode,
+        omitted: call.omitted,
+        loopStreak: null,
+      },
+    });
+  }
   const anomalies: TelemetryAnomaly[] = [];
   function anomaly(
     kind: TelemetryAnomalyKind,
     title: string,
     message: string,
-    turnOrdinal: number | null,
+    jumpTarget: TelemetryJumpTarget,
     atMs: number | null,
+    sourceId: string,
   ) {
     counts[kind]++;
     anomalies.push({
+      id: `${kind}:${sourceId}`,
+      stepOrdinal: jumpTarget.turnItemId ? (steps.get(jumpTarget.turnItemId) ?? null) : null,
+      jumpTarget,
       kind,
       title: title.slice(0, 120),
       message: message.slice(0, 300),
-      turnOrdinal,
+      turnOrdinal: jumpTarget.turnOrdinal,
       atMs,
     });
   }
-  const childItems = new Map<ChildItem["subagentId"], ChildItem>();
-  const children = new Map((input.subagents ?? []).map((child) => [child.id, child]));
-  const subagentRows = [];
+  const excludedChildren = new Set<ChildItem["subagentId"]>();
+  for (const item of input.turnItems ?? []) {
+    if (item.type === "subagent" && !childItems.has(item.subagentId) && !retained(item))
+      excludedChildren.add(item.subagentId);
+  }
+  const children = new Map(
+    (input.subagents ?? [])
+      .filter((child) => retained(child) && !excludedChildren.has(child.id))
+      .map((child) => [child.id, child]),
+  );
+  let effectiveNow = input.now;
+  const observeTime = (value: unknown) => {
+    const ms = DateTime.isDateTime(value)
+      ? DateTime.toEpochMillis(value)
+      : typeof value === "string"
+        ? epoch(value)
+        : null;
+    if (ms !== null && ms > effectiveNow) effectiveNow = ms;
+  };
+  for (const run of input.runs ?? []) {
+    if (run.status === "rolled_back") continue;
+    if ("startedAt" in run) observeTime(run.startedAt);
+    if ("updatedAt" in run) observeTime(run.updatedAt);
+    if ("completedAt" in run) observeTime(run.completedAt);
+  }
   for (const turn of turns) {
-    const span = interval(turn, input.now);
+    observeTime(turn.startedAt);
+    observeTime(turn.completedAt);
+  }
+  for (const item of items) {
+    observeTime(item.startedAt);
+    if ("updatedAt" in item) observeTime(item.updatedAt);
+    observeTime(item.completedAt);
+  }
+  for (const child of children.values()) {
+    observeTime(child.startedAt);
+    observeTime(child.updatedAt);
+    observeTime(child.completedAt);
+  }
+  const subagentRows: TelemetrySubagentRow[] = [];
+  let runningCount = 0;
+  let failedCount = 0;
+  for (const turn of turns) {
+    const span = interval(turn, effectiveNow);
     if (span) turnSpans.push(span);
     if (incomplete) {
       const ms = turn.turnTokenUsage?.outputDurationMs ?? turn.tokenUsage?.outputDurationMs ?? 0;
       if (Number.isFinite(ms) && ms > 0) output += ms;
     }
     const kind = terminalFailure(turn.status);
-    if (kind) anomaly(kind, "", "", turn.ordinal, epoch(turn.completedAt) ?? epoch(turn.startedAt));
+    if (kind)
+      anomaly(
+        kind,
+        "",
+        "",
+        targetForTurn(turn),
+        epoch(turn.completedAt) ?? epoch(turn.startedAt),
+        "turn:" + turn.id,
+      );
   }
   for (const item of items) {
-    const ordinal = turnOrdinal(item);
     const atMs =
       epoch(item.completedAt) ??
       ("updatedAt" in item ? epoch(item.updatedAt) : null) ??
@@ -834,27 +1305,25 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
           item.retry ? "retry" : "error",
           item.title ?? item.failure.code ?? item.failure.class,
           item.failure.message,
-          ordinal,
+          itemTarget(item),
           atMs,
+          "item:" + item.id,
         );
         break;
       case "approval_request": {
-        const span = interval(item, input.now);
+        const span = interval(item, effectiveNow);
         if (span && inScope(item)) otherSpans.push(span);
         break;
       }
-      case "subagent":
-        childItems.set(item.subagentId, item);
-        break;
       case "command_execution":
       case "file_change":
       case "file_search":
       case "web_search":
       case "dynamic_tool": {
         const call = describeTool(item);
-        const span = interval(item, input.now);
+        const span = interval(item, effectiveNow);
         if (span && inScope(item)) toolSpans.push(span);
-        addTool(buckets[call.id], call, span, item.status);
+        collectCall(item, call, span, item.status);
         const kind = call.failed ? "tool_failure" : terminalFailure(item.status);
         if (kind) {
           const label = call.labels[0] || call.name;
@@ -863,8 +1332,9 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
             kind,
             item.title ?? label,
             detail || (call.exitCode !== null ? "exit " + call.exitCode : ""),
-            ordinal,
+            itemTarget(item),
             atMs,
+            "item:" + item.id,
           );
         }
         break;
@@ -876,26 +1346,55 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     const child = children.get(id);
     const row = child ?? item;
     if (!row) continue;
-    const span = interval(row, input.now) ?? (item ? interval(item, input.now) : null);
+    const span = interval(row, effectiveNow) ?? (item ? interval(item, effectiveNow) : null);
     if (span && inScope(item)) otherSpans.push(span);
-    if (child && !input.isSubagentThread)
-      subagentRows.push({ subagent: child, durationMs: duration(span) });
+    if (child && !input.isSubagentThread) {
+      const threadId = child.remoteChild?.threadId ?? child.childThreadId;
+      const fullTitle = child.title || child.prompt || child.id;
+      const childRow: TelemetrySubagentRow = {
+        subagent: child,
+        fullTitle,
+        displayTitle: fullTitle,
+        durationMs: duration(span),
+        modelLabel: child.executedModel ?? child.modelSelection?.model ?? child.model,
+        totalTokens: threadId
+          ? (input.loadedSubagentTokensByThreadId?.get(threadId) ?? null)
+          : null,
+        statusGroup: isActive(child.status)
+          ? "active"
+          : terminalFailure(child.status)
+            ? "failed"
+            : "completed",
+      };
+      subagentRows.push(childRow);
+      if (childRow.statusGroup === "active") runningCount++;
+      if (childRow.statusGroup === "failed") failedCount++;
+    }
     const label = child?.title || item?.title || row.prompt || "";
-    const ordinal = turnOrdinal(item);
+    const target = item
+      ? itemTarget(item)
+      : {
+          turnItemId: null,
+          providerTurnId: null,
+          runId: row.runId,
+          turnOrdinal: null,
+          unloaded: true,
+        };
     const atMs = epoch(row.completedAt) ?? epoch(row.updatedAt);
     const result = row.result ?? item?.result;
     const kind = terminalFailure(row.status);
-    if (kind) anomaly(kind, label, result || row.progress || "", ordinal, atMs);
+    if (kind) anomaly(kind, label, result || row.progress || "", target, atMs, "child:" + id);
     if (child?.connectionRetry)
       anomaly(
         "retry",
         label,
         child.progress || String(child.connectionRetry.attempt),
-        ordinal,
+        target,
         epoch(child.updatedAt),
+        "child:" + id,
       );
-    addTool(
-      buckets.subagents_mcp,
+    collectCall(
+      item,
       {
         id: "subagents_mcp",
         name: "subagent",
@@ -929,8 +1428,32 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     trigger: item.trigger ?? null,
     summary: item.summary ?? null,
   }));
-  const latest = compactions.at(-1);
-  const latestCompaction = latest ? compactSummary(latest) : null;
+  const snapshot = input.telemetry?.latestCompaction;
+  const earlier = snapshot && retained(snapshot) ? snapshot : null;
+  const pending = input.postCompactionPending ?? input.model.postCompactionPending;
+  const compactionCount = Math.max(
+    input.model.compactionCount,
+    compactionHistory.length,
+    earlier || pending ? 1 : 0,
+  );
+  const lastLoaded = compactionHistory.at(-1);
+  const latestCompaction =
+    compactionCount > 0
+      ? compactSummary(
+          lastLoaded ??
+            earlier ?? {
+              beforeTokenCount: pending?.beforeTokenCount ?? undefined,
+            },
+        )
+      : null;
+  const latest =
+    lastLoaded ??
+    (latestCompaction && {
+      ...latestCompaction,
+      trigger: earlier?.trigger ?? null,
+      completedAtMs: epoch(earlier ? earlier.completedAt : pending?.compactedAt),
+      turnOrdinal: earlier?.providerTurnId ? (ordinals.get(earlier.providerTurnId) ?? null) : null,
+    });
   const allBuckets = Object.values(buckets);
   const total = allBuckets.reduce((sum, b) => sum + b.count, 0);
   const skillRows = buildSkillRows(items, input.skills ?? []);
@@ -939,15 +1462,72 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
   const triggeredSkillNames = skillRows
     .filter((row) => row.count > 0)
     .map(({ skill }) => skill.displayName ?? skill.name);
+  anomalies.sort(
+    (a, b) =>
+      (b.atMs ?? 0) - (a.atMs ?? 0) ||
+      (b.turnOrdinal ?? 0) - (a.turnOrdinal ?? 0) ||
+      (b.stepOrdinal ?? 0) - (a.stepOrdinal ?? 0),
+  );
+  let dominantKind: TelemetryAnomalyKind | null = null;
+  let dominantCount = 0;
+  for (const { kind } of anomalies) {
+    if (counts[kind] > dominantCount) {
+      dominantKind = kind;
+      dominantCount = counts[kind];
+    }
+  }
+  const header: TelemetryHeaderModel = {
+    ...currentAction(input, turns, items, children, effectiveNow),
+    scopeKind: input.isForkThread
+      ? incomplete
+        ? "fork_loaded_window"
+        : "fork_branch"
+      : incomplete
+        ? "loaded_window"
+        : "full_thread",
+    loadedTurnCount: turns.length,
+    totalTurnCount: Math.max(input.model.turnCount, input.telemetry?.turnCount ?? 0, turns.length),
+  };
   return {
+    header,
+    totalDurationMs: turnSpans.length ? unionMs(turnSpans) : null,
+    ...rankCalls(calls),
+    changedFiles: {
+      totalFiles: files.size,
+      totalAdditions: buckets.code_edits_writes.additions,
+      totalDeletions: buckets.code_edits_writes.deletions,
+      files: Array.from(files.values()).reverse(),
+    },
+    compaction: {
+      totalCount: compactionCount,
+      loadedCount: compactions.length,
+      unloadedEarlierCount: compactionCount - compactions.length,
+      latest,
+    },
     toolDistribution: allBuckets.map((b) => finishBucket(b, total)),
     skillsAndCompaction: { enabledSkillNames, triggeredSkillNames, latestCompaction },
     skillRows,
     compactionHistory,
-    subagentRows,
-    turnTrends: buildTrends(turns, compacted, input.now),
+    subagentRows: sortSubagents(subagentRows),
+    subagentsSummary: {
+      totalCount: input.isSubagentThread
+        ? 0
+        : Math.max(input.model.subagentCount, subagentRows.length),
+      loadedCount: subagentRows.length,
+      runningCount,
+      failedCount,
+      completedCount: subagentRows.length - runningCount - failedCount,
+    },
+    turnTrends: buildTrends(turns, compacted, effectiveNow, targetForTurn),
     timing: timing(output, incomplete, turnSpans, toolSpans, otherSpans),
-    anomalies: { counts, items: anomalies.sort((a, b) => (b.atMs ?? 0) - (a.atMs ?? 0)) },
+    anomalies: {
+      counts,
+      items: anomalies,
+      totalCount: anomalies.length,
+      dominantKind,
+      dominantCount,
+      latestTurnOrdinal: anomalies.find((row) => row.turnOrdinal !== null)?.turnOrdinal ?? null,
+    },
   };
 }
 
@@ -990,17 +1570,13 @@ function deriveDialogBase(input: ComposerTelemetryDialogLogicInput) {
     autoCompactThreshold: rawCompactAt,
     autoCompactThresholdSource: rawCompactAt !== null ? rawCompactSource : null,
   });
-  const effectiveMaxTokens = budget.effectiveMaxTokens;
-  const rawContextPill = computeContextUsagePill(usedTokens, effectiveMaxTokens);
   const compactContextPill = computeContextUsagePill(usedTokens, budget.compactBudgetTokens);
-  const autoCompactSourceLabel = formatAutoCompactThresholdSourceLabel(
-    budget.autoCompactThresholdSource,
+  const description = describeThreadContextBudget(
+    budget,
+    usedTokens,
+    formatCompactTokenCount,
     input.resolveMessage,
   );
-  const untilAutoCompactTokens =
-    budget.effectiveCompactAt !== null && usedTokens !== null
-      ? Math.max(0, budget.effectiveCompactAt - usedTokens)
-      : null;
 
   const cachedInputTokens = Math.min(model.totalCachedInputTokens, model.totalInputTokens);
   const uncachedInputTokens = Math.max(0, model.totalInputTokens - cachedInputTokens);
@@ -1047,9 +1623,9 @@ function deriveDialogBase(input: ComposerTelemetryDialogLogicInput) {
   return {
     cacheHitRateLabel,
     context: {
-      hasWindow: rawContextPill.hasRatio,
+      hasWindow: compactContextPill.hasRatio,
       hasUsedOnly:
-        !rawContextPill.hasRatio &&
+        !compactContextPill.hasRatio &&
         typeof usedTokens === "number" &&
         Number.isFinite(usedTokens) &&
         usedTokens > 0,
@@ -1058,22 +1634,24 @@ function deriveDialogBase(input: ComposerTelemetryDialogLogicInput) {
         ? (input.postCompactionPending?.beforeTokenCount ?? null)
         : null,
       usedTokens,
-      maxTokens: effectiveMaxTokens,
+      maxTokens: budget.effectiveMaxTokens,
+      modelMaxTokens: budget.modelMaxTokens,
+      presetCap: budget.presetCap,
+      usesPresetCap: budget.usesPresetCap,
       compactBudgetTokens: budget.compactBudgetTokens,
-      ratio: rawContextPill.ratio,
-      percent: rawContextPill.percent,
-      precisePercentLabel: `${(rawContextPill.ratio * 100).toFixed(1)}%`,
-      compactRatio: compactContextPill.ratio,
-      compactPercent: compactContextPill.percent,
-      compactPrecisePercentLabel: `${(compactContextPill.ratio * 100).toFixed(1)}%`,
+      ratio: compactContextPill.ratio,
+      percent: budget.usedPercent,
+      precisePercentLabel: `${(compactContextPill.ratio * 100).toFixed(1)}%`,
       tone: compactContextPill.tone,
       fillColor: compactContextPill.fillColor,
-      bufferTokens: budget.space.buffer,
-      freeTokens: budget.space.free,
+      availableTokens: budget.space.available,
+      availablePercent: budget.availablePercent,
+      hasReachedCompactBudget: budget.hasReachedCompactBudget,
+      hasReachedAutoCompact: budget.hasReachedAutoCompact,
       effectiveCompactAt: budget.effectiveCompactAt,
       autoCompactThresholdSource: budget.autoCompactThresholdSource,
-      autoCompactSourceLabel,
-      untilAutoCompactTokens,
+      autoCompactSourceLabel: description.sourceLabel,
+      description,
     },
     tokenBreakdown: {
       totalTokens,
@@ -1088,9 +1666,20 @@ function deriveDialogBase(input: ComposerTelemetryDialogLogicInput) {
 export function deriveComposerTelemetryDialogModel(
   input: ComposerTelemetryDialogLogicInput,
 ): ComposerTelemetryDialogViewModel {
+  const base = deriveDialogBase(input);
+  const { totalDurationMs, ...activity } = buildActivity(input);
   return {
-    ...deriveDialogBase(input),
-    ...buildActivity(input),
+    ...base,
+    ...activity,
+    metricStrip: {
+      turnCount: input.model.turnCount,
+      stepCount: input.model.stepCount,
+      contextPercent: base.context.hasWindow ? base.context.percent : null,
+      isCompactedPending: base.context.isCompactedPending,
+      cacheHitRateLabel: base.cacheHitRateLabel,
+      tokensPerSecondLabel: input.model.tokensPerSecondLabel,
+      totalDurationMs,
+    },
     cost: {
       reported: input.contextWindow?.cost ?? null,
       estimatedCostUsd: input.telemetry?.estimatedCostUsd ?? null,

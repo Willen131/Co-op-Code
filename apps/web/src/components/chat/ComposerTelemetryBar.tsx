@@ -19,10 +19,12 @@ import {
 } from "./composerTelemetry.logic";
 import { ComposerTelemetryDialog } from "./ComposerTelemetryDialog";
 import type {
+  TelemetryChangedFileRow,
   TelemetryDialogContextWindow,
   TelemetryDialogTurnItem,
+  TelemetryJumpTarget,
 } from "./composerTelemetryDialog.logic";
-import { formatAutoCompactThresholdSourceLabel } from "./threadDetailsContext.logic";
+import { describeThreadContextBudget } from "./threadDetailsContext.logic";
 
 const RING_RADIUS = 5.5;
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS;
@@ -33,6 +35,9 @@ export interface ComposerTelemetryBarProps extends Omit<
 > {
   readonly turnItems?: ReadonlyArray<TelemetryDialogTurnItem> | undefined;
   readonly historyIncomplete?: boolean | undefined;
+  readonly isForkThread?: boolean | undefined;
+  readonly awaitingApproval?: boolean | undefined;
+  readonly loadedSubagentTokensByThreadId?: ReadonlyMap<string, number> | undefined;
   readonly contextWindow?: TelemetryDialogContextWindow | null | undefined;
   readonly subagents?: ReadonlyArray<OrchestrationV2Subagent> | undefined;
   readonly activeProviderInstanceId?: ProviderInstanceId | null | undefined;
@@ -45,6 +50,8 @@ export interface ComposerTelemetryBarProps extends Omit<
   readonly onSelectThread?:
     | ((threadId: ThreadId, environmentId?: EnvironmentId) => void)
     | undefined;
+  readonly onOpenChangedFile?: ((file: TelemetryChangedFileRow) => void) | undefined;
+  readonly onJumpToTarget?: ((target: TelemetryJumpTarget) => void) | undefined;
 }
 
 export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
@@ -55,6 +62,7 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
   const [dialogOpenedAt, setDialogOpenedAt] = useState<number | null>(null);
 
   const model = deriveComposerTelemetry({
+    runs: props.runs,
     telemetry: props.telemetry,
     providerTurns: props.providerTurns,
     turnItems: props.turnItems,
@@ -183,6 +191,24 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
     "-mx-1 inline-flex max-w-full cursor-pointer flex-wrap items-center gap-x-3 gap-y-0.5 rounded-md px-1 py-0.5 text-left text-2xs leading-4 text-text-muted tabular-nums transition-colors duration-150 hover:text-foreground/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60 motion-reduce:transition-none";
 
   const openDialog = () => setDialogOpenedAt(Date.now());
+  const contextUsageDescription =
+    model.contextUsage !== null
+      ? describeThreadContextBudget(
+          model.contextUsage.budget,
+          model.contextUsage.usedTokens,
+          formatCompactTokenCount,
+          messages,
+        )
+      : null;
+  const pendingContextDescription =
+    model.postCompactionPending !== null
+      ? describeThreadContextBudget(
+          model.postCompactionPending.budget,
+          null,
+          formatCompactTokenCount,
+          messages,
+        )
+      : null;
 
   return (
     <div
@@ -242,29 +268,8 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
                 <>
                   <span className="text-text-muted">{gt("Context window")}</span>
                   <span className="text-right font-medium">
-                    {model.contextUsage.effectiveCompactAt !== null
-                      ? (() => {
-                          const sourceLabel = formatAutoCompactThresholdSourceLabel(
-                            model.contextUsage.autoCompactThresholdSource,
-                            messages,
-                          );
-                          const used = formatCompactTokenCount(model.contextUsage.usedTokens);
-                          const compactAt = formatCompactTokenCount(
-                            model.contextUsage.effectiveCompactAt,
-                          );
-                          const modelMax = formatCompactTokenCount(model.contextUsage.maxTokens);
-                          return sourceLabel !== null
-                            ? gt(
-                                "{used} / {compactAt} (auto-compact, {source}) · Model max {modelMax}",
-                                { used, compactAt, source: sourceLabel, modelMax },
-                              )
-                            : gt("{used} / {compactAt} (auto-compact) · Model max {modelMax}", {
-                                used,
-                                compactAt,
-                                modelMax,
-                              });
-                        })()
-                      : `${formatCompactTokenCount(model.contextUsage.usedTokens)} / ${formatCompactTokenCount(model.contextUsage.maxTokens)} (${model.contextUsage.label})`}
+                    {contextUsageDescription?.summaryTooltip ??
+                      `${formatCompactTokenCount(model.contextUsage.usedTokens)} / ${formatCompactTokenCount(model.contextUsage.budgetTokens)} (${model.contextUsage.label})`}
                   </span>
                 </>
               ) : model.contextUsedOnlyTokens !== null ? (
@@ -279,37 +284,9 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
                   <span className="text-text-muted">{gt("Context window")}</span>
                   <span className="flex flex-col items-end gap-0.5 text-right font-medium">
                     <span>{gt("Context usage updates after the next reply.")}</span>
-                    {model.postCompactionPending.effectiveCompactAt !== null &&
-                    model.postCompactionPending.maxTokens !== null ? (
+                    {pendingContextDescription?.pendingLimitCaption != null ? (
                       <span className="font-normal text-text-muted">
-                        {(() => {
-                          const sourceLabel = formatAutoCompactThresholdSourceLabel(
-                            model.postCompactionPending.autoCompactThresholdSource,
-                            messages,
-                          );
-                          const compactAt = formatCompactTokenCount(
-                            model.postCompactionPending.effectiveCompactAt,
-                          );
-                          const max = formatCompactTokenCount(
-                            model.postCompactionPending.maxTokens,
-                          );
-                          return sourceLabel !== null
-                            ? gt("Auto-compact at {compactAt} ({source}) · Model max {max}", {
-                                compactAt,
-                                source: sourceLabel,
-                                max,
-                              })
-                            : gt("Auto-compact at {compactAt} · Model max {max}", {
-                                compactAt,
-                                max,
-                              });
-                        })()}
-                      </span>
-                    ) : model.postCompactionPending.maxTokens !== null ? (
-                      <span className="font-normal text-text-muted">
-                        {gt("Limit {max}", {
-                          max: formatCompactTokenCount(model.postCompactionPending.maxTokens),
-                        })}
+                        {pendingContextDescription.pendingLimitCaption}
                       </span>
                     ) : null}
                     {model.postCompactionPending.beforeTokenCount !== null ? (
@@ -339,7 +316,11 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
       )}
       {dialogOpenedAt !== null ? (
         <ComposerTelemetryDialog
+          runs={props.runs}
           historyIncomplete={props.historyIncomplete}
+          isForkThread={props.isForkThread}
+          awaitingApproval={props.awaitingApproval}
+          loadedSubagentTokensByThreadId={props.loadedSubagentTokensByThreadId}
           open
           onOpenChange={(nextOpen) => {
             if (!nextOpen) setDialogOpenedAt(null);
@@ -360,6 +341,8 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
           activeModelLabel={props.activeModelLabel}
           skills={props.skills}
           onSelectThread={props.onSelectThread}
+          onOpenChangedFile={props.onOpenChangedFile}
+          onJumpToTarget={props.onJumpToTarget}
           now={dialogOpenedAt}
         />
       ) : null}

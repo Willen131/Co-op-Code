@@ -17,6 +17,7 @@ import {
   type DedupedBodySource,
 } from "@coop-code/shared/orchestrationV2DedupedBodies";
 import { createOrchestrationV2TurnItemVisibility } from "@coop-code/shared/orchestrationV2Timeline";
+import * as DateTime from "effect/DateTime";
 
 export type ApplyOrchestrationV2ProjectionEventOptions = {
   readonly partialTimeline?: boolean;
@@ -74,6 +75,60 @@ function findRunFromTail(
     if (candidate.id === runId) return candidate;
   }
   return undefined;
+}
+
+type CompactionItem = Extract<OrchestrationV2TurnItem, { type: "compaction" }>;
+
+function completedCompaction(
+  draft: MutableProjection,
+  item: OrchestrationV2TurnItem | undefined,
+): item is CompactionItem {
+  return (
+    item?.type === "compaction" &&
+    item.status === "completed" &&
+    (item.runId === null || findRunFromTail(draft.runs, item.runId)?.status !== "rolled_back")
+  );
+}
+
+function updateCompactions(draft: MutableProjection, delta: number, refreshLatest: boolean) {
+  const base = draft.telemetry ?? EMPTY_THREAD_TELEMETRY;
+  let latestCompaction = base.latestCompaction;
+  if (refreshLatest) {
+    let latest: CompactionItem | undefined;
+    const rolledBack = new Set(
+      draft.runs.filter((run) => run.status === "rolled_back").map((run) => run.id),
+    );
+    for (const item of draft.turnItems) {
+      if (
+        item.type !== "compaction" ||
+        item.status !== "completed" ||
+        (item.runId !== null && rolledBack.has(item.runId))
+      )
+        continue;
+      if (
+        !latest ||
+        item.ordinal > latest.ordinal ||
+        (item.ordinal === latest.ordinal &&
+          DateTime.toEpochMillis(item.updatedAt) > DateTime.toEpochMillis(latest.updatedAt))
+      ) {
+        latest = item;
+      }
+    }
+    latestCompaction = latest && {
+      itemId: latest.id,
+      runId: latest.runId,
+      providerTurnId: latest.providerTurnId,
+      trigger: latest.trigger,
+      beforeTokenCount: latest.beforeTokenCount,
+      afterTokenCount: latest.afterTokenCount,
+      completedAt: latest.completedAt,
+    };
+  }
+  draft.telemetry = {
+    ...base,
+    compactionCount: Math.max(0, toNonNegativeInt(base.compactionCount) + delta),
+    latestCompaction,
+  };
 }
 
 function isVisibilityAffectingRunStatus(status: OrchestrationV2Run["status"]): boolean {
@@ -224,6 +279,9 @@ function shouldDropMissingPartialTurnItem(
   const rows = projection.visibleTurnItems;
   for (let i = rows.length - 1; i >= 0; i -= 1) {
     if (rows[i]!.sourceItemId === item.id) return false;
+  }
+  if (item.type === "compaction") {
+    return false;
   }
   if (item.runId === null) {
     return isBelowPartialWindow(projection, item, latestLocalTurnOrdinal);
@@ -633,6 +691,21 @@ function applyEventStep(
       upsertEntityInDraft(batch, OWNED_RUNS, "runs", event.payload, index);
       const previousStatus = previousRun?.status;
       const nextStatus = event.payload.status;
+      if ((previousStatus === "rolled_back") !== (nextStatus === "rolled_back")) {
+        let delta = 0;
+        for (const item of batch.draft.turnItems) {
+          if (
+            item.runId === event.payload.id &&
+            item.type === "compaction" &&
+            item.status === "completed"
+          )
+            delta++;
+        }
+        const wasLatest = batch.draft.telemetry?.latestCompaction?.runId === event.payload.id;
+        const rollback = nextStatus === "rolled_back";
+        const countDelta = rollback ? -(delta || (wasLatest ? 1 : 0)) : delta;
+        if (delta || wasLatest) updateCompactions(batch.draft, countDelta, !rollback || wasLatest);
+      }
       if (
         previousStatus !== nextStatus &&
         (isVisibilityAffectingRunStatus(nextStatus) ||
@@ -833,7 +906,11 @@ function applyEventStep(
             ? itemIndex
             : -2;
       }
-      if (payload.type !== "user_message") {
+      const alreadyRecordedLatestCompaction =
+        previous === undefined &&
+        payload.type === "compaction" &&
+        batch.draft.telemetry?.latestCompaction?.itemId === payload.id;
+      if (payload.type !== "user_message" && !alreadyRecordedLatestCompaction) {
         let incrementStep = false;
         if (payload.providerTurnId !== null) {
           if (itemIndex === -1) {
@@ -862,18 +939,14 @@ function applyEventStep(
       }
       if (payload.type === "compaction" || previous?.type === "compaction") {
         const wasCompletedCompaction =
-          previous?.type === "compaction" && previous.status === "completed";
-        const isCompletedCompaction =
-          payload.type === "compaction" && payload.status === "completed";
-        if (wasCompletedCompaction !== isCompletedCompaction) {
-          const base = batch.draft.telemetry ?? EMPTY_THREAD_TELEMETRY;
-          batch.draft.telemetry = {
-            ...base,
-            compactionCount: Math.max(
-              0,
-              toNonNegativeInt(base.compactionCount) + (isCompletedCompaction ? 1 : -1),
-            ),
-          };
+          completedCompaction(batch.draft, previous) || alreadyRecordedLatestCompaction;
+        const isCompletedCompaction = completedCompaction(batch.draft, payload);
+        if (wasCompletedCompaction || isCompletedCompaction) {
+          updateCompactions(
+            batch.draft,
+            Number(isCompletedCompaction) - Number(wasCompletedCompaction),
+            isCompletedCompaction || batch.draft.telemetry?.latestCompaction?.itemId === payload.id,
+          );
         }
       }
       // Only interrupt requests can change another item's visibility.

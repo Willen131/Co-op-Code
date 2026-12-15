@@ -356,10 +356,18 @@ describe("resolveIdleCompaction", () => {
 
 describe("ClientSettings notifications", () => {
   it("requires opt-in when existing settings omit notification preferences", () => {
-    expect(decodeClientSettings({}).notificationMode).toBe("off");
-    expect(decodeClientSettings({}).inAppNotificationsEnabled).toBe(false);
-    expect(decodeClientSettingsPatch({})).not.toHaveProperty("inAppNotificationsEnabled");
-    expect(decodeClientSettingsPatch({})).not.toHaveProperty("notificationMode");
+    const settings = decodeClientSettings({});
+    expect(settings.notificationMode).toBe("off");
+    expect(settings.inAppNotificationsEnabled).toBe(false);
+    expect(settings.subagentCompletionNotificationsEnabled).toBe(false);
+
+    const patch = decodeClientSettingsPatch({});
+    expect(patch).not.toHaveProperty("inAppNotificationsEnabled");
+    expect(patch).not.toHaveProperty("notificationMode");
+    expect(patch).not.toHaveProperty("subagentCompletionNotificationsEnabled");
+    expect(decodeClientSettingsPatch({ subagentCompletionNotificationsEnabled: true })).toEqual({
+      subagentCompletionNotificationsEnabled: true,
+    });
   });
 });
 

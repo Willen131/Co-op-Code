@@ -14169,7 +14169,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                     runId,
                     nodeId,
                     providerThreadId: null,
-                    providerTurnId: null,
+                    providerTurnId: status === "completed" ? rootTurn2Id : null,
                     nativeItemRef: null,
                     parentItemId: null,
                     ordinal: 10 + ordinal,
@@ -14180,6 +14180,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
                     updatedAt: now,
                     type: "compaction",
                     driver,
+                    trigger: "auto",
+                    beforeTokenCount: 100,
+                    afterTokenCount: 0,
+                    summary: "Excluded from telemetry",
                   },
                 }),
               ),
@@ -14245,10 +14249,54 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           totalOutputDurationMs: 1_500,
           timedOutputTokens: 60,
           compactionCount: 1,
+          latestCompaction: {
+            itemId: TurnItemId.make("item:telemetry-compact:ok"),
+            runId: RunId.make("run:telemetry-compact:ok"),
+            providerTurnId: rootTurn2Id,
+            trigger: "auto",
+            beforeTokenCount: 100,
+            afterTokenCount: 0,
+            completedAt: now,
+          },
           subagentInputTokens: 490,
           subagentCachedInputTokens: 80,
           subagentOutputTokens: 160,
           subagentCount: 2,
+        });
+
+        const runlessId = TurnItemId.make("item:telemetry-compact:runless");
+        yield* store.apply({
+          id: EventId.make("event:telemetry-compact:item:runless"),
+          type: "turn-item.updated",
+          threadId: rootId,
+          driver,
+          occurredAt: now,
+          payload: {
+            id: runlessId,
+            threadId: rootId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 14,
+            status: "completed",
+            title: "Compact",
+            startedAt: now,
+            completedAt: null,
+            updatedAt: now,
+            type: "compaction",
+            driver,
+          },
+        });
+        const runless = yield* store.getThreadProjection(rootId);
+        assert.equal(runless.telemetry?.compactionCount, 2);
+        assert.deepEqual(runless.telemetry?.latestCompaction, {
+          itemId: runlessId,
+          runId: null,
+          providerTurnId: null,
+          completedAt: null,
         });
 
         // Querying a child subagent thread directly reports only its own stats and zeroes all subagent* fields.

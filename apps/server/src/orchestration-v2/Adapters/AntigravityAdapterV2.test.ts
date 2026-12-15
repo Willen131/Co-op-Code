@@ -84,14 +84,17 @@ describe("AntigravityAdapterV2 flavor", () => {
       const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
       yield* fs.makeDirectory(conversations, { recursive: true });
       const makeChecks = () => {
-        const { confirmImplicitCompaction, watchPromptOutcome } = makeAntigravityAcpAdapterFlavor({
-          ...flavorOptions,
-          profileDirectory,
-        });
+        const { confirmImplicitCompaction, watchPromptOutcome, resetCompactionBaseline } =
+          makeAntigravityAcpAdapterFlavor({
+            ...flavorOptions,
+            profileDirectory,
+          });
         assert.isDefined(confirmImplicitCompaction);
         assert.isDefined(watchPromptOutcome);
+        assert.isDefined(resetCompactionBaseline);
         return {
           watch: watchPromptOutcome,
+          reset: resetCompactionBaseline,
           check: (sessionId: string) =>
             confirmImplicitCompaction({
               sessionId,
@@ -128,9 +131,13 @@ describe("AntigravityAdapterV2 flavor", () => {
       yield* rebuilt.watch("a");
       write("a", "INSERT INTO steps VALUES (7, 15)");
       assert.isNull(yield* rebuilt.check("a"));
-      // A manual /compact writes a checkpoint without triggering an implicit check.
+      // A checkpoint can reach disk after the previous turn's final read.
       yield* rebuilt.watch("a");
       write("a", "INSERT INTO steps VALUES (8, 23), (10, 15)");
+      yield* rebuilt.watch("a");
+      assert.deepEqual(yield* rebuilt.check("a"), { compactionKey: "antigravity-checkpoint:8" });
+      // The explicit /compact already has a manual item.
+      rebuilt.reset("a");
       yield* rebuilt.watch("a");
       write("a", "INSERT INTO steps VALUES (9, 23)");
       assert.isNull(yield* rebuilt.check("a"));
@@ -1644,37 +1651,64 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
     }).pipe(Effect.provide(layerSession)),
   );
 
-  it.effect("ends a continuation run whose replayed reply launched a subagent", () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      // No records: nothing proves a child is at work, so none may hold a run open.
-      const profile = yield* fileSystem.makeTempDirectoryScoped({
-        prefix: "coop-antigravity-kids-",
-      });
-      const { usage, offers, send, startTurn, throughTerminal } =
-        yield* openSessionWithRunningCommand({}, profile);
-      yield* startTurn(1, false);
-      yield* throughTerminal;
-      yield* send({
-        sessionUpdate: "tool_call",
-        toolCallId: "call_follow_up",
-        kind: "other",
-        title: "Run invoke_subagent",
-        status: "completed",
-        rawInput: { TypeName: "research", Role: "Checker", Prompt: "Check it" },
-      });
-      yield* send({
-        sessionUpdate: "agent_message_chunk",
-        content: { type: "text", text: "Started a checker." },
-      });
-      yield* send(usage);
-      assert.lengthOf(offers, 1, "the agent's own reply must wake the thread");
-      yield* offers[0]!.dispatchIfCurrent!(Effect.void);
-      yield* startTurn(2, true);
-      yield* TestClock.adjust("3 seconds");
-      const terminal = (yield* throughTerminal).at(-1);
-      assert.equal(terminal?.type === "turn.terminal" && terminal.status, "completed");
-    }).pipe(Effect.provide(layerSession)),
+  it.effect.each([
+    { step: 23, status: "completed" },
+    { step: 17, status: "failed" },
+  ] as const)(
+    "checks step $step when a continuation's replayed reply launched a subagent",
+    ({ step, status }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        // No records: nothing proves a child is at work, so none may hold a run open.
+        const profile = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: "coop-antigravity-kids-",
+        });
+        const path = yield* Path.Path;
+        const conversations = path.join(profile, "antigravity-acp", "conversations");
+        yield* fileSystem.makeDirectory(conversations, { recursive: true });
+        const { usage, offers, send, startTurn, throughTerminal } =
+          yield* openSessionWithRunningCommand({}, profile);
+        yield* startTurn(1, false);
+        yield* throughTerminal;
+        yield* send({
+          sessionUpdate: "tool_call",
+          toolCallId: "call_follow_up",
+          kind: "other",
+          title: "Run invoke_subagent",
+          status: "completed",
+          rawInput: { TypeName: "research", Role: "Checker", Prompt: "Check it" },
+        });
+        yield* send({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Started a checker." },
+        });
+        yield* send(usage);
+        assert.lengthOf(offers, 1, "the agent's own reply must wake the thread");
+        yield* offers[0]!.dispatchIfCurrent!(Effect.void);
+        yield* startTurn(2, true);
+        const db = new NodeSqlite.DatabaseSync(path.join(conversations, "mock-session-1.db"));
+        try {
+          db.exec(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)",
+          );
+          db.prepare("INSERT INTO steps VALUES (1, ?, NULL)").run(step);
+        } finally {
+          db.close();
+        }
+        yield* TestClock.adjust("3 seconds");
+        const events = yield* throughTerminal;
+        const terminal = events.at(-1);
+        assert.equal(terminal?.type === "turn.terminal" && terminal.status, status);
+        assert.lengthOf(
+          events.filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "compaction" &&
+              event.turnItem.trigger === "auto",
+          ),
+          step === 23 ? 1 : 0,
+        );
+      }).pipe(Effect.provide(layerSession)),
   );
 
   it.effect.each([

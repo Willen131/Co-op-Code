@@ -4,6 +4,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderTurnId,
+  RunId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
@@ -69,6 +70,46 @@ function makeProvider(
 }
 
 describe("deriveComposerTelemetryDialogModel", () => {
+  it("clamps the ratio at auto-compact while retaining actual usage in the summary", () => {
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      presetMaxContextTokens: 700_000,
+      contextWindow: {
+        usedTokens: 530_000,
+        maxTokens: 1_000_000,
+        autoCompactThreshold: 521_500,
+        autoCompactThresholdSource: "observed",
+      },
+    });
+    expect(dialog.context).toMatchObject({
+      ratio: 1,
+      percent: 100,
+      precisePercentLabel: "100.0%",
+      availableTokens: 0,
+      availablePercent: 0,
+      modelMaxTokens: 1_000_000,
+      presetCap: 700_000,
+      usesPresetCap: true,
+      hasReachedCompactBudget: true,
+      hasReachedAutoCompact: true,
+      description: {
+        overshootNotice: "Reached estimated auto-compact threshold",
+        summaryTooltip: expect.stringContaining("530K / 521.5K (100%)"),
+      },
+    });
+    expect(dialog.metricStrip.contextPercent).toBe(100);
+
+    const halfPercent = deriveComposerTelemetryDialogModel({
+      ...base,
+      contextWindow: { usedTokens: 29_000, maxTokens: 200_000 },
+    });
+    expect(halfPercent.context.percent).toBe(15);
+    expect(halfPercent.context.availablePercent).toBe(85);
+    expect(halfPercent.context.percent + halfPercent.context.availablePercent).toBe(100);
+    expect(halfPercent.metricStrip.contextPercent).toBe(15);
+    expect(halfPercent.context.description.summaryTooltip).toBe("29K / 200K (15%)");
+  });
+
   it("computes 0.0% cache rate when input tokens exist, context budget, and main/subagent split", () => {
     const model = deriveComposerTelemetry({
       telemetry: {
@@ -100,9 +141,10 @@ describe("deriveComposerTelemetryDialogModel", () => {
     expect(dialog.cacheHitRateLabel).toBe("0.0%");
     expect(dialog.context.tone).toBe("warning");
     expect(dialog.context.fillColor).toBe(CONTEXT_USAGE_COLOR_WARNING);
-    expect(dialog.context.precisePercentLabel).toBe("71.1%");
-    expect(dialog.context.bufferTokens).toBe(30_000);
-    expect(dialog.context.untilAutoCompactTokens).toBe(27_800);
+    expect(dialog.context.precisePercentLabel).toBe("83.6%");
+    expect(dialog.context.availableTokens).toBe(27_800);
+    expect(dialog.context.availablePercent).toBe(16);
+    expect(dialog.metricStrip.contextPercent).toBe(84);
 
     expect(dialog.tokenBreakdown.showSubagentSplit).toBe(true);
     expect(dialog.tokenBreakdown.ownershipRows.map((row) => [row.id, row.tokens])).toEqual([
@@ -312,7 +354,44 @@ describe("deriveComposerTelemetryDialogModel", () => {
       turnItems,
       subagents: [child, child],
     });
-    expect(failed.subagentRows).toEqual([{ subagent: child, durationMs: 400 }]);
+    expect(failed.subagentRows).toMatchObject([
+      { subagent: child, durationMs: 400, statusGroup: "failed" },
+    ]);
+    const childThreadId = ThreadId.make("local");
+    const grouped = deriveComposerTelemetryDialogModel({
+      ...base,
+      runs: [{ id: "old", status: "rolled_back" }],
+      loadedSubagentTokensByThreadId: new Map([[childThreadId, 123]]),
+      subagents: [
+        { ...subagents[0]!, title: "Wave 1 - Inspect" },
+        { ...child, id: NodeId.make("failed"), title: "Wave 1 - Implement" },
+        {
+          ...child,
+          id: NodeId.make("active"),
+          status: "waiting",
+          title: "Wave 1 - Index",
+          completedAt: null,
+          childThreadId,
+        },
+        { ...child, id: NodeId.make("old"), runId: RunId.make("old") },
+      ],
+    });
+    expect(grouped.subagentRows.map((r) => [r.displayTitle, r.totalTokens])).toEqual([
+      ["Index", 123],
+      ["Implement", null],
+      ["Inspect", null],
+    ]);
+    expect(grouped.subagentsSummary).toMatchObject({
+      totalCount: 3,
+      runningCount: 1,
+      failedCount: 1,
+      completedCount: 1,
+    });
+    expect(grouped.header).toMatchObject({
+      status: "running",
+      activeActionKind: "subagent",
+      activeStepElapsedMs: 9900,
+    });
     expect(failed.toolDistribution[3]).toMatchObject({
       count: 2,
       failedCount: 1,
@@ -416,18 +495,113 @@ describe("deriveComposerTelemetryDialogModel", () => {
     expect(dialog.turnTrends.map((t) => [t.turnOrdinal, t.warning])).toEqual([
       [3, false],
       [4, true],
-      [5, false],
-      [6, true],
+      [5, true],
+      [6, false],
       [7, false],
       [9, false],
     ]);
     expect(dialog.turnTrends.at(-1)?.cacheHitPercent).toBeNull();
+    const thresholds = deriveComposerTelemetryDialogModel({
+      ...base,
+      providerTurns: [
+        turn(1, 3600, 4000),
+        turn(2, 2800, 4000),
+        turn(3, 0, 3999),
+        turn(4, 1999, 4000),
+      ],
+    });
+    expect(thresholds.turnTrends.map((row) => row.warning)).toEqual([false, false, false, true]);
+    expect(thresholds.turnTrends.at(-1)?.cacheDropPoints).toBeCloseTo(20.025);
+    expect(thresholds.turnTrends[0]?.jumpTarget.unloaded).toBe(true);
     expect(dialog.turnTrends[1]).toMatchObject({
       usedTokens: 30000,
       outputTokens: 8,
+      totalTurnTokens: 10008,
+      cacheDropPoints: 25,
+      jumpTarget: { turnItemId: "c", unloaded: false },
       cacheHitPercent: 65,
       compacted: true,
     });
+  });
+
+  it("keeps earlier compaction evidence when rolled back activity is still loaded", () => {
+    const runId = RunId.make("old");
+    const telemetry = {
+      turnCount: 7,
+      stepCount: 10,
+      totalInputTokens: 0,
+      totalCachedInputTokens: 0,
+      totalOutputTokens: 0,
+      totalOutputDurationMs: 0,
+      compactionCount: 3,
+      latestCompaction: {
+        itemId: TurnItemId.make("previous"),
+        runId: null,
+        completedAt: DT,
+        beforeTokenCount: 1000,
+        afterTokenCount: 0,
+      },
+    };
+    const input = {
+      ...base,
+      telemetry,
+      model: deriveComposerTelemetry({ telemetry }),
+      runs: [{ id: runId, status: "rolled_back" }],
+      isForkThread: true,
+    };
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...input,
+      providerTurns: [{ id: ProviderTurnId.make("old"), runId, ordinal: 8, status: "failed" }],
+      turnItems: [
+        { ...baseItemFields("c", 1), runId, type: "compaction", driver: null },
+        { ...baseItemFields("f", 2), runId, type: "file_change", fileName: "a", status: "failed" },
+      ],
+    });
+    expect(dialog.header).toMatchObject({
+      status: "idle",
+      scopeKind: "fork_loaded_window",
+      loadedTurnCount: 0,
+    });
+    expect(dialog.anomalies.totalCount).toBe(0);
+    expect(dialog.toolDistribution[2]?.count).toBe(0);
+    const loaded = deriveComposerTelemetryDialogModel({
+      ...input,
+      turnItems: [
+        { ...baseItemFields("new", 4), type: "compaction", driver: null, beforeTokenCount: 50 },
+      ],
+    });
+    expect(loaded.compaction).toMatchObject({
+      loadedCount: 1,
+      unloadedEarlierCount: 2,
+      latest: { beforeTokenCount: 50 },
+    });
+    expect(loaded.skillsAndCompaction.latestCompaction?.beforeTokenCount).toBe(50);
+    expect(dialog.compaction).toMatchObject({
+      totalCount: 3,
+      loadedCount: 0,
+      unloadedEarlierCount: 3,
+      latest: { savedTokens: 1000 },
+    });
+    const pending = deriveComposerTelemetryDialogModel({
+      ...base,
+      postCompactionPending: {
+        status: "compacted_pending",
+        beforeTokenCount: 90,
+        compactedAt: "2026-06-01T12:00:00Z",
+        maxTokens: 100,
+        autoCompactThreshold: 80,
+        autoCompactThresholdSource: "protocol",
+        compactsAutomatically: true,
+      },
+    });
+    expect(pending.context.description).toMatchObject({
+      pendingLimitCaption: "Counted against provider auto-compact 80 · Model window 100",
+      summaryTooltip: null,
+      overshootNotice: null,
+    });
+    expect(pending.metricStrip.contextPercent).toBeNull();
+    expect(pending.compaction).toMatchObject({ totalCount: 1, latest: { beforeTokenCount: 90 } });
+    expect(pending.skillsAndCompaction.latestCompaction?.beforeTokenCount).toBe(90);
   });
 
   it("counts exact skill invocations once per item across path formats", () => {
@@ -526,6 +700,22 @@ describe("deriveComposerTelemetryDialogModel", () => {
       ],
     });
     const [read, commands, edits, mcp] = dialog.toolDistribution;
+    expect(dialog.topSlowSteps).toHaveLength(5);
+    expect(dialog.topSlowSteps[0]).toMatchObject({
+      itemId: "cmd4",
+      stepOrdinal: 5,
+      durationMs: 900,
+    });
+    expect(dialog.topTokenSteps[0]).toMatchObject({ itemId: "cmd5", detailLabel: "cmd 5" });
+    expect(dialog.changedFiles).toMatchObject({
+      totalFiles: 2,
+      totalAdditions: 5,
+      totalDeletions: 2,
+      files: [
+        { path: "b", editCount: 1 },
+        { path: "a", editCount: 2, latestTurnItemId: "f" },
+      ],
+    });
     expect(read?.topObjects[0]).toMatchObject({ label: "src/a", fileCount: 1 });
     expect(commands).toMatchObject({ count: 7, failedCount: 1, omittedCount: 1 });
     expect(commands?.topObjects).toHaveLength(5);
@@ -546,6 +736,198 @@ describe("deriveComposerTelemetryDialogModel", () => {
     expect(mcp).toMatchObject({ omittedCount: 1, tools: [{ name: "Docs" }] });
     expect(dialog.toolDistribution.reduce((sum, b) => sum + b.percent, 0)).toBeCloseTo(100);
     expect(dialog.anomalies.counts.tool_failure).toBe(1);
+  });
+
+  it("marks consecutive equal arguments across tools, links failures and unions live turns", () => {
+    const providerTurnId = ProviderTurnId.make("turn");
+    const commands = ["git  status", " git status ", "git status", "git diff", "git status"];
+    const input = {
+      ...base,
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("first"),
+          ordinal: 1,
+          status: "completed" as const,
+          startedAt: at(0),
+          completedAt: at(4000),
+        },
+        { id: providerTurnId, ordinal: 2, status: "running" as const, startedAt: at(3000) },
+      ],
+      contextWindow: { usedTokens: 40, maxTokens: 100, autoCompactThreshold: 50 },
+      turnItems: [
+        ...commands.map((input, i) => ({
+          ...baseItemFields("cmd" + i, i),
+          type: "command_execution" as const,
+          input,
+          providerTurnId,
+          exitCode: i < 3 ? 1 : 0,
+        })),
+        ...["F:\\src\\a", "/F:/src/a", "f:/src/a"].map((path, i) => ({
+          ...baseItemFields("read" + i, i + 5),
+          type: "dynamic_tool" as const,
+          input: { path },
+          toolName: "Read",
+          providerTurnId,
+        })),
+        {
+          ...baseItemFields("live", 8),
+          type: "command_execution" as const,
+          input: "git status",
+          providerTurnId,
+          startedAt: at(8000),
+          status: "running" as const,
+        },
+      ],
+    };
+    const dialog = deriveComposerTelemetryDialogModel(input);
+    expect(dialog.header).toMatchObject({
+      status: "running",
+      activeActionKind: "tool",
+      activeActionDetail: "git status",
+      activeStepElapsedMs: 2000,
+    });
+    expect(dialog.metricStrip).toMatchObject({ totalDurationMs: 10000, contextPercent: 80 });
+    expect(dialog.toolDistribution[1]?.calls.map((c) => c.loopStreak)).toEqual([
+      3,
+      3,
+      3,
+      null,
+      null,
+      null,
+    ]);
+    expect(dialog.toolDistribution[0]?.suspectedLoopCount).toBeGreaterThan(0);
+    expect(dialog.anomalies).toMatchObject({
+      totalCount: 3,
+      dominantKind: "tool_failure",
+      dominantCount: 3,
+      latestTurnOrdinal: 2,
+    });
+    expect(dialog.anomalies.items).toContainEqual(
+      expect.objectContaining({
+        stepOrdinal: 2,
+        jumpTarget: expect.objectContaining({ turnItemId: "cmd1", unloaded: false }),
+      }),
+    );
+    expect(
+      deriveComposerTelemetryDialogModel({ ...input, awaitingApproval: true }).header,
+    ).toMatchObject({ status: "awaiting_approval", activeActionKind: "approval" });
+  });
+
+  it("distinguishes searches at the same path, stable MCP arguments and multi-file edits", () => {
+    const runId = RunId.make("current");
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      turnItems: [
+        ...["foo", "bar", "baz"].map((query, i) => ({
+          ...baseItemFields("search" + i, i),
+          type: "dynamic_tool" as const,
+          input: { path: "src", query },
+          toolName: "Search",
+        })),
+        ...[
+          { a: 1, b: 2 },
+          { b: 2, a: 1 },
+          { a: 1, b: 2 },
+        ].map((input, i) => ({
+          ...baseItemFields("generic" + i, i + 3),
+          type: "dynamic_tool" as const,
+          input,
+          toolName: "mcp__svc__lookup",
+        })),
+        {
+          ...baseItemFields("multi", 6),
+          type: "file_change",
+          fileName: "patch",
+          additions: 10,
+          deletions: 3,
+          changes: [
+            { path: "F:\\src\\a", operation: "create" },
+            { path: "b", operation: "update" },
+          ],
+        },
+        {
+          ...baseItemFields("edit", 7),
+          type: "dynamic_tool",
+          runId,
+          toolName: "Edit",
+          input: { file_path: "/F:/src/a" },
+        },
+        {
+          ...baseItemFields("patch", 8),
+          type: "dynamic_tool",
+          toolName: "apply_patch",
+          input: { pattern: "replace this text" },
+        },
+      ],
+    });
+    expect(dialog.toolDistribution[0]?.suspectedLoopCount).toBe(0);
+    expect(dialog.toolDistribution[3]?.calls.map((call) => call.loopStreak)).toEqual([3, 3, 3]);
+    expect(dialog.changedFiles).toMatchObject({
+      totalFiles: 2,
+      totalAdditions: 10,
+      totalDeletions: 3,
+      files: [{ editCount: 2, latestRunId: runId, latestTurnItemId: "edit" }, { path: "b" }],
+    });
+  });
+
+  it("tracks the current action and the latest terminal state when steps are not loaded", () => {
+    const runs = [{ id: "live", status: "running", startedAt: at(1000) }];
+    expect(deriveComposerTelemetryDialogModel({ ...base, runs }).header).toMatchObject({
+      status: "running",
+      activeActionKind: "thinking",
+      activeStepElapsedMs: 9000,
+    });
+    const compact = {
+      ...baseItemFields("active", 5),
+      type: "compaction" as const,
+      driver: null,
+      status: "running" as const,
+      startedAt: at(11_000),
+    };
+    expect(
+      deriveComposerTelemetryDialogModel({ ...base, runs, turnItems: [compact] }).header,
+    ).toMatchObject({ activeActionKind: "compacting", activeStepElapsedMs: 0 });
+    expect(
+      deriveComposerTelemetryDialogModel({
+        ...base,
+        runs,
+        turnItems: [
+          compact,
+          {
+            ...baseItemFields("approval", 6),
+            type: "approval_request",
+            requestKind: "command",
+            requestId: RuntimeRequestId.make("approval"),
+            status: "waiting",
+            startedAt: at(7000),
+          },
+        ],
+      }).header,
+    ).toMatchObject({ status: "awaiting_approval", activeStepElapsedMs: 4000 });
+    const failed = { id: ProviderTurnId.make("failed"), ordinal: 4, status: "failed" as const };
+    const dialog = deriveComposerTelemetryDialogModel({ ...base, providerTurns: [failed] });
+    expect(dialog.header.status).toBe("error");
+    expect(dialog.anomalies.items[0]).toMatchObject({
+      stepOrdinal: null,
+      jumpTarget: {
+        providerTurnId: "failed",
+        turnOrdinal: 4,
+        unloaded: true,
+      },
+    });
+    expect(
+      deriveComposerTelemetryDialogModel({
+        ...base,
+        providerTurns: [
+          failed,
+          {
+            id: ProviderTurnId.make("recovered"),
+            ordinal: 5,
+            status: "completed",
+          },
+        ],
+      }).header.status,
+    ).toBe("idle");
   });
 
   it("keeps the latest tool status and orders compactions by completion across pages", () => {
@@ -768,5 +1150,118 @@ describe("deriveComposerTelemetryDialogModel", () => {
       estimatedCostUsd: null,
       cacheSavingsUsd: null,
     });
+  });
+
+  it("treats idle subagents as settled, excludes failed writes from changedFiles, and guards post-open active steps", () => {
+    const okRunId = RunId.make("run-ok");
+    const failRunId = RunId.make("run-fail");
+    const idleChild: OrchestrationV2Subagent = {
+      id: NodeId.make("sub-idle"),
+      threadId: ThreadId.make("thread-1"),
+      runId: okRunId,
+      parentNodeId: NodeId.make("root"),
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: ProviderDriverKind.make("cursor"),
+      providerInstanceId: ProviderInstanceId.make("cursor-1"),
+      providerThreadId: null,
+      childThreadId: null,
+      nativeTaskRef: null,
+      prompt: "check docs",
+      title: "Idle worker",
+      model: null,
+      status: "idle",
+      result: "done",
+      startedAt: at(1000),
+      completedAt: at(3000),
+      updatedAt: at(3000),
+    };
+    const settled = deriveComposerTelemetryDialogModel({
+      ...base,
+      subagents: [idleChild],
+      turnItems: [
+        {
+          ...baseItemFields("edit-ok", 1),
+          runId: okRunId,
+          type: "file_change",
+          fileName: "src/app.ts",
+          additions: 10,
+          deletions: 2,
+          status: "completed",
+        },
+        {
+          ...baseItemFields("edit-fail-same", 2),
+          runId: failRunId,
+          type: "file_change",
+          fileName: "src/app.ts",
+          additions: 99,
+          deletions: 44,
+          status: "failed",
+        },
+        {
+          ...baseItemFields("edit-fail-new", 3),
+          runId: failRunId,
+          type: "dynamic_tool",
+          toolName: "Edit",
+          input: { file_path: "src/never-written.ts" },
+          status: "failed",
+        },
+      ],
+    });
+    expect(
+      deriveComposerTelemetryDialogModel({ ...base, subagents: [idleChild] }).header,
+    ).toMatchObject({ status: "idle", activeActionKind: null });
+    expect(settled.header).toMatchObject({ activeActionKind: null });
+    expect(settled.subagentRows).toMatchObject([{ statusGroup: "completed", durationMs: 2000 }]);
+    expect(settled.subagentsSummary).toMatchObject({
+      totalCount: 1,
+      runningCount: 0,
+      failedCount: 0,
+      completedCount: 1,
+    });
+    expect(settled.changedFiles).toMatchObject({
+      totalFiles: 1,
+      totalAdditions: 10,
+      totalDeletions: 2,
+      files: [
+        { path: "src/app.ts", editCount: 1, latestRunId: okRunId, latestTurnItemId: "edit-ok" },
+      ],
+    });
+    expect(settled.toolDistribution[2]).toMatchObject({
+      count: 3,
+      failedCount: 2,
+      fileCount: 1,
+      additions: 10,
+      deletions: 2,
+    });
+
+    const postOpen = deriveComposerTelemetryDialogModel({
+      ...base,
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("live-turn"),
+          ordinal: 1,
+          status: "running",
+          startedAt: at(12_000),
+        },
+      ],
+      turnItems: [
+        {
+          ...baseItemFields("post-open-cmd", 1),
+          type: "command_execution",
+          input: "vp test",
+          status: "running",
+          startedAt: at(12_000),
+          updatedAt: at(15_000),
+        },
+      ],
+    });
+    expect(postOpen.header).toMatchObject({
+      status: "running",
+      activeActionKind: "tool",
+      activeStepElapsedMs: 3000,
+    });
+    expect(postOpen.metricStrip.totalDurationMs).toBe(3000);
+    expect(postOpen.toolDistribution[1]?.calls[0]?.durationMs).toBe(3000);
   });
 });

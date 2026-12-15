@@ -1,16 +1,20 @@
 import type { AnyRouter } from "@tanstack/react-router";
-import { EnvironmentId } from "@coop-code/contracts";
+import { scopedThreadKey } from "@coop-code/client-runtime/environment";
+import { EnvironmentId, ThreadId } from "@coop-code/contracts";
+import { threadKey } from "@coop-code/client-runtime/state/entities";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
 import { fakeTimers, stubGlobal } from "../../test/render";
+import { useUiStateStore } from "../uiStateStore";
 import { RELEASED_COMPLETION_GRACE_MS } from "./ThreadNotificationCoordinator.logic";
 
 const state = vi.hoisted(() => ({
   mode: "notifications",
   inApp: false,
+  subagentCompletion: false,
   toast: vi.fn(),
   closeToast: vi.fn(),
   shells: null as unknown as { set: (id: string, value: unknown) => void },
@@ -59,9 +63,9 @@ vi.mock(import("../state/threads"), async (original) => {
     ...actual,
     environmentThreadShells: {
       ...actual.environmentThreadShells,
-      pendingSubagentRequestsAtom: (() => noRequestsAtom) as never,
+      pendingSubagentRequestsAtom: ((id: string) => requestsAtom(id)) as never,
       get delegatedUnderParentAtom() {
-        return noDelegatedAtom as never;
+        return delegatedAtom as never;
       },
     },
   };
@@ -75,6 +79,7 @@ vi.mock(import("../hooks/useSettings"), async (original) => ({
   getClientSettings: (() => ({
     notificationMode: state.mode,
     inAppNotificationsEnabled: state.inApp,
+    subagentCompletionNotificationsEnabled: state.subagentCompletion,
   })) as never,
 }));
 vi.mock(import("../threadNotifications"), async (original) => ({
@@ -89,8 +94,8 @@ import { startThreadNotifications } from "./ThreadNotificationCoordinator";
 let registry: AtomRegistry.AtomRegistry;
 const shellAtom = Atom.family((_id: string) => Atom.make<unknown>(null));
 const environmentIdsAtom = Atom.make<ReadonlyArray<string>>([]);
-const noRequestsAtom = Atom.make(new Map());
-const noDelegatedAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
+const requestsAtom = Atom.family((_id: string) => Atom.make(new Map<string, string>()));
+const delegatedAtom = Atom.make<ReadonlySet<string>>(new Set<string>());
 state.shells = { set: (id, value) => registry.set(shellAtom(id), value) };
 
 class TestNotification extends EventTarget {
@@ -198,7 +203,9 @@ function setup() {
   stack.defer(() => testRegistry.dispose());
   state.mode = "notifications";
   state.inApp = false;
+  state.subagentCompletion = false;
   state.settingsListeners.clear();
+  useUiStateStore.setState({ threadLastVisitedAtById: {} });
   registry.set(environmentIdsAtom, ["one", "two"]);
   state.shells.set("one", shell());
   state.shells.set("two", shell());
@@ -441,15 +448,268 @@ it("opening a thread or removing its environment closes only its in-app toasts, 
   );
   state.shells.set("two", shell(completed));
   expect(state.toast).toHaveBeenCalledTimes(4);
+  expect(state.badge).toHaveBeenLastCalledWith(3);
 
   app.openThread("one", "thread");
   expect(state.closeToast.mock.calls).toEqual([["one-completed"], ["one-approval"]]);
+  expect(state.badge).toHaveBeenLastCalledWith(3);
 
   app.setEnvironmentIds(["one"]);
   expect(state.closeToast.mock.calls.slice(2)).toEqual([["two-completed"]]);
+  expect(state.badge).toHaveBeenLastCalledWith(2);
 
   state.mode = "off";
   state.inApp = false;
   app.changeSettings();
   expect(state.closeToast.mock.calls.slice(3)).toEqual([["one-other"]]);
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+});
+
+const parent = toV2ThreadShell({ ...thread, title: " Parent " });
+const done = { ...parent, status: "completed", latestRunCompletedAt: SHELL_NOW };
+const child = {
+  ...parent,
+  id: "child",
+  title: "Child",
+  lineage: { rootThreadId: parent.id, parentThreadId: parent.id, relationshipToParent: "subagent" },
+};
+function publish(
+  id: string,
+  ...threads: ReadonlyArray<{ id: string; status: string } & Record<string, unknown>>
+) {
+  state.shells.set(id, { status: "live", snapshot: Option.some({ threads }) });
+}
+
+it("holds an unchanged parent through child runs and background work but forwards requests", async () => {
+  await using app = setup();
+  app.start();
+  publish("one", done, child);
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+  registry.set(requestsAtom("one"), new Map([[parent.id, "approval"]]));
+  expect(TestNotification.sent.map((n) => n.title)).toEqual(["Approval needed"]);
+  registry.set(requestsAtom("one"), new Map());
+  const waiting = { ...child, status: "completed", pendingBackgroundTasks: [{ kind: "subagent" }] };
+  const visitedWhileWaiting = {
+    ...done,
+    lastVisitedAt: DateTime.makeUnsafe("2026-09-13T07:00:05Z"),
+  };
+  app.openThread("one", parent.id);
+  publish("one", visitedWhileWaiting, waiting);
+  app.openThread("two", parent.id);
+  expect(TestNotification.sent).toHaveLength(1);
+  publish("one", visitedWhileWaiting, { ...child, status: "completed" });
+  expect(TestNotification.sent.map((n) => n.title)).toEqual([
+    "Approval needed",
+    "Thread completed",
+  ]);
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+});
+
+it.each(["finish", "disconnect", "remove"])(
+  "releases a linked parent on child %s",
+  async (event) => {
+    await using app = setup();
+    const delegated = {
+      ...parent,
+      id: child.id,
+      title: child.title,
+      delegatedFrom: { environmentId: "one", threadId: parent.id },
+    };
+    registry.set(
+      delegatedAtom,
+      new Set([
+        threadKey({
+          environmentId: EnvironmentId.make("two"),
+          threadId: ThreadId.make(child.id),
+        }),
+      ]),
+    );
+    publish("two", delegated);
+    app.start();
+    publish("one", done);
+    expect(TestNotification.sent).toHaveLength(0);
+    if (event === "finish") publish("two", { ...delegated, status: "completed" });
+    else if (event === "remove") app.setEnvironmentIds(["one"]);
+    else state.shells.set("two", { status: "cached" });
+    expect(TestNotification.sent.map((n) => n.title)).toEqual(["Thread completed"]);
+  },
+);
+
+it.each([{ kind: "command", awaited: true }, { kind: "subagent" }])(
+  "waits for $kind before announcing a plan",
+  async (task) => {
+    await using app = setup();
+    app.start();
+    const plan = { ...done, interactionMode: "plan", hasActionableProposedPlan: true };
+    const held = { ...plan, pendingBackgroundTasks: [task] };
+    publish("one", held);
+    expect(TestNotification.sent).toHaveLength(0);
+    expect(state.badge).toHaveBeenLastCalledWith(0);
+    publish("one", plan);
+    expect(TestNotification.sent.map((n) => n.title)).toEqual(["Plan ready"]);
+  },
+);
+
+it("tracks child history while disabled and only presents new completions and failures", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  publish("one", parent, child);
+  app.start();
+  const finished = {
+    ...child,
+    status: "completed",
+    latestRunCompletedAt: SHELL_NOW,
+    latestRunBackgroundWake: true,
+  };
+  publish("one", parent, finished);
+  state.subagentCompletion = true;
+  app.changeSettings();
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  publish("one", parent, { ...finished, latestRunBackgroundWake: false });
+  for (const kind of ["command", "user_input"]) {
+    const asking = { ...child, pendingRuntimeRequest: { id: kind, kind, createdAt: SHELL_NOW } };
+    publish("one", parent, asking);
+  }
+  const limited = { ...child, status: "failed", lastErrorClass: "usage_limit" };
+  publish("one", parent, limited);
+  expect(TestNotification.sent).toHaveLength(0);
+  publish("one", parent, child);
+  publish("one", parent, {
+    ...finished,
+    latestRunBackgroundWake: false,
+    latestRunCompletedAt: DateTime.makeUnsafe("2026-09-13T07:05:00Z"),
+  });
+  const notification = TestNotification.sent[0]!;
+  expect(notification.title).toBe("Subagent completed");
+  expect(notification.options.body).toBe("Parent · Child");
+  notification.dispatchEvent(new Event("click"));
+  expect(notification.close).toHaveBeenCalled();
+  const route = {
+    to: "/$environmentId/$threadId",
+    params: { environmentId: "one", threadId: "child" },
+  };
+  expect(state.navigate).toHaveBeenCalledWith(route);
+  state.inApp = true;
+  focused = true;
+  app.changeSettings();
+  state.toast.mockReturnValueOnce("failure");
+  publish("one", { ...child, status: "failed" });
+  const toast = state.toast.mock.calls[0]![0];
+  expect(toast).toMatchObject({ title: "Subagent failed", description: "Child" });
+  toast.actionProps.onClick();
+  expect(state.closeToast).toHaveBeenCalledWith("failure");
+  expect(state.navigate).toHaveBeenLastCalledWith(route);
+  expect(state.badge.mock.calls).toEqual([[0]]);
+});
+
+it("retains unread badges on focus and dismisses only the opened thread", async () => {
+  await using app = setup();
+  state.inApp = true;
+  app.start();
+  publish("one", done);
+  publish("two", done);
+  expect(state.badge.mock.calls).toEqual([[0], [1], [2]]);
+  focused = true;
+  window.dispatchEvent(new Event("focus"));
+  expect(state.badge).toHaveBeenLastCalledWith(2);
+  app.openThread("one", parent.id);
+  expect(TestNotification.sent[0]!.close).toHaveBeenCalledOnce();
+  expect(TestNotification.sent[1]!.close).not.toHaveBeenCalled();
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+  app.openThread("two", parent.id);
+  expect(TestNotification.sent[1]!.close).toHaveBeenCalledOnce();
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+});
+
+it("counts a null-visit session completion and respects server and local mark-unread", async () => {
+  await using app = setup();
+  app.openThread("one", parent.id);
+  app.start();
+  publish("one", done);
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+  const read = { ...done, lastVisitedAt: SHELL_NOW };
+  publish("one", read);
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+  focused = true;
+  window.dispatchEvent(new Event("focus"));
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+  const unread = { ...done, lastVisitedAt: DateTime.makeUnsafe("2026-09-13T06:59:59Z") };
+  app.openThread("two", parent.id);
+  publish("one", unread);
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+  const legacyKey = scopedThreadKey({
+    environmentId: EnvironmentId.make("two"),
+    threadId: ThreadId.make(parent.id),
+  });
+  const { lastVisitedAt: _omitted, ...legacyDone } = done;
+  publish("two", legacyDone);
+  useUiStateStore.getState().markThreadVisited(legacyKey, "2026-09-13T07:00:00.000Z");
+  app.openThread("one", parent.id);
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+  useUiStateStore.getState().markThreadUnread(legacyKey, "2026-09-13T07:00:00.000Z");
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+});
+
+it("keeps an opened plan seen after server acknowledgement and honors a visit rewind", async () => {
+  await using app = setup();
+  const plan = { ...done, interactionMode: "plan", hasActionableProposedPlan: true };
+  publish("one", plan);
+  app.start();
+  focused = true;
+  app.openThread("one", parent.id);
+  app.openThread("two", parent.id);
+  publish("one", { ...plan, lastVisitedAt: SHELL_NOW });
+  expect(state.badge.mock.calls).toEqual([[1], [0]]);
+  publish("one", plan);
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+});
+
+it("uses the controller title across nested linked agents and ignores side chats", async () => {
+  await using app = setup();
+  state.subagentCompletion = true;
+  const linked = {
+    ...parent,
+    id: "remote",
+    title: "Remote",
+    delegatedFrom: { environmentId: "one", threadId: child.id },
+  };
+  const side = {
+    ...child,
+    id: "side",
+    lineage: { ...child.lineage, relationshipToParent: null, sideChat: true },
+  };
+  registry.set(
+    delegatedAtom,
+    new Set([
+      threadKey({
+        environmentId: EnvironmentId.make("two"),
+        threadId: ThreadId.make(linked.id),
+      }),
+    ]),
+  );
+  publish("one", parent, child, side);
+  publish("two", linked);
+  app.start();
+  publish("one", parent, child, { ...side, status: "failed" });
+  publish("two", { ...linked, status: "failed" });
+  expect(TestNotification.sent.map((n) => [n.title, n.options.body])).toEqual([
+    ["Subagent failed", "Parent · Remote"],
+  ]);
+  expect(state.badge.mock.calls).toEqual([[0]]);
+});
+
+it("avoids badge flicker on focused completion and deduplicates streaming updates", async () => {
+  await using app = setup();
+  focused = true;
+  app.start();
+  app.openThread("one", parent.id);
+  publish("one", done);
+  focused = false;
+  window.dispatchEvent(new Event("blur"));
+  expect(state.badge.mock.calls).toEqual([[0]]);
+  focused = true;
+  state.shells.set("one", shell({ hasPendingApprovals: true }));
+  state.shells.set("one", shell({ hasPendingUserInput: true }));
+  for (let i = 0; i < 4; i++) publish("two", { ...parent, itemCount: i });
+  expect(state.badge.mock.calls).toEqual([[0], [1]]);
 });

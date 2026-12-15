@@ -5,13 +5,14 @@ import type {
 import {
   contextConnectors,
   deriveContextOutputGroups,
-  formatAutoCompactThresholdSourceLabel,
+  describeThreadContextBudget,
   resolveThreadContextBudget,
   resolveThreadPresetMaxContextTokens,
   type ContextOutputFile,
 } from "./threadDetailsContext.logic";
 import { BookOpenIcon, ChevronRightIcon, FileTextIcon, PlugIcon } from "lucide-react";
 import type {
+  AutoCompactThresholdSource,
   EnvironmentId,
   ProviderInstanceId,
   ScopedThreadRef,
@@ -29,6 +30,7 @@ import { createContext, useContext, useMemo, useState } from "react";
 
 import { Tooltip, TooltipTrigger, TooltipPopup } from "../ui/tooltip";
 import { useRightPanelStore } from "../../rightPanelStore";
+import { formatCompactTokenCount } from "./composerTelemetry.logic";
 import { computeContextUsagePill, ContextUsageMiniPill } from "./ContextUsageMiniPill";
 import { InspectorSection } from "./InspectorSection";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
@@ -47,6 +49,7 @@ export interface ThreadDetailsUsageInput {
     | {
         readonly maxContextTokens?: number | undefined;
         readonly autoCompactThreshold?: number | undefined;
+        readonly autoCompactThresholdSource?: AutoCompactThresholdSource | null | undefined;
       }
     | null
     | undefined;
@@ -59,33 +62,6 @@ export interface ThreadDetailsUsageInput {
   readonly workspaceRoot?: string | undefined;
   readonly gitCwd?: string | null | undefined;
   readonly onOpenFile?: ((relativePath: string) => void) | undefined;
-}
-
-interface ContextSegment {
-  readonly id: string;
-  readonly label: string;
-  readonly tokens: number;
-  readonly color: string;
-}
-
-function contextTrack(segments: readonly ContextSegment[], capacity: number): string | undefined {
-  const visible = segments.filter((segment) => segment.tokens > 0);
-  const span = Math.max(
-    capacity,
-    visible.reduce((total, segment) => total + segment.tokens, 0),
-  );
-  const stops: string[] = [];
-  let end = 0;
-  for (const [index, segment] of visible.entries()) {
-    const next = visible[index + 1];
-    end += (segment.tokens / span) * 100;
-    const blend = next
-      ? Math.min(0.35, (segment.tokens / span) * 20, (next.tokens / span) * 20)
-      : 0;
-    stops.push(`${segment.color} ${end - blend}%`);
-    if (next) stops.push(`${next.color} ${end + blend}%`);
-  }
-  return stops.length > 1 ? `linear-gradient(to right, ${stops.join(", ")})` : visible[0]?.color;
 }
 
 export const ContextSkillLaunch = createContext<(() => void) | null>(null);
@@ -179,12 +155,6 @@ export function ThreadDetailsContext({
   const messages = useMessages();
   const launchSkills = useContext(ContextSkillLaunch);
   const d = details;
-  const formatTokens = (value: number) =>
-    value >= 1e6
-      ? `${(value / 1e6).toFixed(value % 1e6 === 0 ? 0 : 1)}M`
-      : value >= 1e3
-        ? `${(value / 1e3).toFixed(1).replace(/\.0$/, "")}k`
-        : String(Math.round(value));
 
   const pendingCompaction = usage === null ? (d?.postCompactionPending ?? null) : null;
   const modelMaxTokens =
@@ -206,7 +176,7 @@ export function ThreadDetailsContext({
       : pendingCompaction?.autoCompactThreshold != null
         ? pendingCompaction.autoCompactThresholdSource
         : d?.modelConfig?.autoCompactThreshold != null
-          ? ("override" as const)
+          ? (d.modelConfig.autoCompactThresholdSource ?? ("override" as const))
           : null;
   const presetMaxContextTokens =
     d?.presetMaxContextTokens ?? resolveThreadPresetMaxContextTokens(d?.threadTags);
@@ -217,44 +187,32 @@ export function ThreadDetailsContext({
     autoCompactThreshold: rawCompactAt,
     autoCompactThresholdSource: rawCompactAt !== null ? rawCompactSource : null,
   });
-  const maxTokens = budget.effectiveMaxTokens;
-  const compactAt = budget.effectiveCompactAt;
   const compactBudget = budget.compactBudgetTokens;
-  const compactUsedPct = budget.compactUsedPercent;
-  const autoCompactSourceLabel = formatAutoCompactThresholdSourceLabel(
-    budget.autoCompactThresholdSource,
-    messages,
-  );
-  const space = budget.space;
-  const formatPct = (value: number) =>
-    maxTokens ? Math.min(100, (100 * value) / maxTokens).toFixed(1) + "%" : "–";
-  const rows: ContextSegment[] =
+  const pill = computeContextUsagePill(used, compactBudget);
+  const description = describeThreadContextBudget(budget, used, formatCompactTokenCount, messages);
+  const captionText =
+    used == null && pendingCompaction != null
+      ? description.pendingLimitCaption
+      : description.caption;
+  const rows =
     used == null
       ? []
       : [
           {
-            id: "used",
+            id: "used" as const,
             label: gt("Used"),
             tokens: used,
-            color: computeContextUsagePill(used, compactBudget).fillColor,
+            color: pill.fillColor,
+            percentLabel: compactBudget > 0 ? `${budget.usedPercent}%` : "–",
           },
-          ...(space.buffer > 0
+          ...(compactBudget > 0
             ? [
                 {
-                  id: "buffer",
-                  label: gt("Auto-compaction buffer"),
-                  tokens: space.buffer,
-                  color: "var(--text-faint)",
-                },
-              ]
-            : []),
-          ...(maxTokens > 0
-            ? [
-                {
-                  id: "free",
-                  label: gt("Free space"),
-                  tokens: space.free,
+                  id: "available" as const,
+                  label: description.availableLabel,
+                  tokens: budget.space.available,
                   color: "var(--bg-track)",
+                  percentLabel: `${budget.availablePercent}%`,
                 },
               ]
             : []),
@@ -315,23 +273,8 @@ export function ThreadDetailsContext({
               <TooltipPopup side="top">
                 <div className="flex flex-col gap-0.5 text-2xs tabular-nums">
                   <span>{gt("Context usage updates after the next reply.")}</span>
-                  {compactAt != null ? (
-                    <span className="text-text-muted">
-                      {autoCompactSourceLabel !== null
-                        ? gt("Auto-compact at {compactAt} ({source}) · Model max {max}", {
-                            compactAt: formatTokens(compactAt),
-                            source: autoCompactSourceLabel,
-                            max: formatTokens(maxTokens),
-                          })
-                        : gt("Auto-compact at {compactAt} · Model max {max}", {
-                            compactAt: formatTokens(compactAt),
-                            max: formatTokens(maxTokens),
-                          })}
-                    </span>
-                  ) : maxTokens > 0 ? (
-                    <span className="text-text-muted">
-                      {gt("Limit {max}", { max: formatTokens(maxTokens) })}
-                    </span>
+                  {description.pendingLimitCaption !== null ? (
+                    <span className="text-text-muted">{description.pendingLimitCaption}</span>
                   ) : null}
                 </div>
               </TooltipPopup>
@@ -339,32 +282,9 @@ export function ThreadDetailsContext({
           ) : (
             <ContextUsageMiniPill
               usedTokens={used}
-              maxTokens={compactBudget}
-              {...(used != null && compactBudget
-                ? {
-                    tooltipLabel:
-                      compactAt != null
-                        ? autoCompactSourceLabel !== null
-                          ? gt(
-                              "{used} / {compactAt} (auto-compact, {source}) · Model max {modelMax}",
-                              {
-                                used: formatTokens(used),
-                                compactAt: formatTokens(compactAt),
-                                source: autoCompactSourceLabel,
-                                modelMax: formatTokens(maxTokens),
-                              },
-                            )
-                          : gt("{used} / {compactAt} (auto-compact) · Model max {modelMax}", {
-                              used: formatTokens(used),
-                              compactAt: formatTokens(compactAt),
-                              modelMax: formatTokens(maxTokens),
-                            })
-                        : gt("{used} / {max} ({percent}%)", {
-                            used: formatTokens(used),
-                            max: formatTokens(maxTokens),
-                            percent: compactUsedPct,
-                          }),
-                  }
+              maxTokens={budget.compactBudgetTokens}
+              {...(description.summaryTooltip !== null
+                ? { tooltipLabel: description.summaryTooltip }
                 : {})}
             />
           )
@@ -378,8 +298,8 @@ export function ThreadDetailsContext({
                   ? gt("Compacted")
                   : "–"
                 : !compactBudget
-                  ? formatTokens(used)
-                  : gt("{percent}% used", { percent: compactUsedPct })}
+                  ? formatCompactTokenCount(used)
+                  : gt("{percent}% used", { percent: budget.usedPercent })}
             </span>
             <span className="text-xs tabular-nums text-text-muted">
               {!compactBudget
@@ -388,14 +308,20 @@ export function ThreadDetailsContext({
                     ? gt("Compacted")
                     : "–"
                   : gt("Used")
-                : `${used == null ? (pendingCompaction != null ? gt("Compacted") : "–") : formatTokens(used)} / ${formatTokens(compactBudget)}`}
+                : `${used == null ? (pendingCompaction != null ? gt("Compacted") : "–") : formatCompactTokenCount(used)} / ${formatCompactTokenCount(compactBudget)}`}
             </span>
           </div>
-          <div
-            aria-hidden
-            className="h-1.5 w-full overflow-hidden rounded-full bg-track"
-            style={{ background: contextTrack(rows, maxTokens) }}
-          />
+          <div aria-hidden className="h-1.5 w-full overflow-hidden rounded-full bg-track">
+            {used != null && pill.hasRatio && pill.ratio > 0 ? (
+              <div
+                className="h-full rounded-full"
+                style={{
+                  width: `${Math.min(100, Math.max(0, pill.ratio * 100)).toFixed(1)}%`,
+                  backgroundColor: pill.fillColor,
+                }}
+              />
+            ) : null}
+          </div>
           {used == null && pendingCompaction != null ? (
             <span className="text-2xs text-text-muted">
               {gt("Context usage updates after the next reply.")}
@@ -408,51 +334,53 @@ export function ThreadDetailsContext({
                 aria-label={gt("{label}: {count} tokens ({percent})", {
                   label: row.label,
                   count: row.tokens,
-                  percent: formatPct(row.tokens),
+                  percent: row.percentLabel,
                 })}
                 className="flex min-h-6 items-center justify-between gap-2"
               >
                 <div className="flex min-w-0 items-center gap-2">
                   <span
-                    className="size-2 shrink-0 rounded-full"
+                    className={
+                      row.id === "available"
+                        ? "size-2 shrink-0 rounded-full ring-1 ring-inset ring-border/50"
+                        : "size-2 shrink-0 rounded-full"
+                    }
                     style={{ backgroundColor: row.color }}
                   />
                   <span className="truncate text-text-muted">{row.label}</span>
                 </div>
                 <div className="flex shrink-0 items-center gap-3 tabular-nums">
-                  <span className="text-text-muted">{formatTokens(row.tokens)}</span>
+                  <span className="text-text-muted">{formatCompactTokenCount(row.tokens)}</span>
                   <span className="w-11 text-right font-medium text-text-primary">
-                    {formatPct(row.tokens)}
+                    {row.percentLabel}
                   </span>
                 </div>
               </div>
             ))}
           </div>
-          {compactAt != null ? (
-            <span className="text-2xs tabular-nums text-muted-foreground">
-              {autoCompactSourceLabel !== null
-                ? gt("Auto-compact at {compactAt} ({source}) · Model max {max}", {
-                    compactAt: formatTokens(compactAt),
-                    source: autoCompactSourceLabel,
-                    max: formatTokens(maxTokens),
-                  })
-                : gt("Auto-compact at {compactAt} · Model max {max}", {
-                    compactAt: formatTokens(compactAt),
-                    max: formatTokens(maxTokens),
-                  })}
-            </span>
+          {description.overshootNotice !== null ? (
+            <span className="text-2xs font-medium text-warning">{description.overshootNotice}</span>
           ) : null}
-          {budget.usesPresetCap && budget.presetCap !== null ? (
-            <span className="text-2xs tabular-nums text-muted-foreground">
-              {budget.modelMaxTokens > 0
-                ? gt("Preset cap {presetCap} · Model window {modelWindow}", {
-                    presetCap: formatTokens(budget.presetCap),
-                    modelWindow: formatTokens(budget.modelMaxTokens),
-                  })
-                : gt("Preset cap {presetCap}", {
-                    presetCap: formatTokens(budget.presetCap),
-                  })}
-            </span>
+          {captionText !== null ? (
+            description.tooltip !== null ? (
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span
+                      tabIndex={0}
+                      className="inline-flex w-fit cursor-help text-2xs tabular-nums text-muted-foreground underline decoration-dotted underline-offset-3 focus-visible:outline-none"
+                    />
+                  }
+                >
+                  {captionText}
+                </TooltipTrigger>
+                <TooltipPopup side="top">
+                  <div className="max-w-64 text-2xs leading-relaxed">{description.tooltip}</div>
+                </TooltipPopup>
+              </Tooltip>
+            ) : (
+              <span className="text-2xs tabular-nums text-muted-foreground">{captionText}</span>
+            )
           ) : null}
           {lastTurnUsage.length > 0 ? (
             <div className="grid gap-1 border-t border-hairline pt-2">
@@ -461,18 +389,13 @@ export function ThreadDetailsContext({
                 {lastTurnUsage.map(({ label, tokens }) => (
                   <div key={label} className="flex min-w-0 justify-between gap-1">
                     <dt className="truncate">{label}</dt>
-                    <dd className="shrink-0 tabular-nums">{formatTokens(tokens ?? 0)}</dd>
+                    <dd className="shrink-0 tabular-nums">
+                      {formatCompactTokenCount(tokens ?? 0)}
+                    </dd>
                   </div>
                 ))}
               </dl>
             </div>
-          ) : null}
-          {compactAt != null && used != null ? (
-            <span className="tabular-nums text-text-muted">
-              {gt("{count} tokens until auto-compaction", {
-                count: formatTokens(Math.max(0, compactAt - used)),
-              })}
-            </span>
           ) : null}
           <div className="flex flex-wrap items-center justify-between gap-2">
             {launchSkills && (

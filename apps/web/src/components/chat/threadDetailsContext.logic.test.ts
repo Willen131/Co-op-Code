@@ -7,16 +7,19 @@ import {
   contextOutputs,
   contextSpace,
   deriveContextOutputGroups,
+  describeThreadContextBudget,
   formatAutoCompactThresholdSourceLabel,
   resolveThreadContextBudget,
   resolveThreadPresetMaxContextTokens,
 } from "./threadDetailsContext.logic";
 
-it("counts the auto-compaction buffer only within remaining capacity", () => {
-  expect(contextSpace(120, 1_000, 900)).toEqual({ free: 780, buffer: 100 });
-  expect(contextSpace(950, 1_000, 900)).toEqual({ free: 0, buffer: 50 });
-  expect(contextSpace(1_050, 1_000, 900)).toEqual({ free: 0, buffer: 0 });
-  expect(contextSpace(120, 1_000, null)).toEqual({ free: 880, buffer: 0 });
+it("splits only the usable budget into bounded used and available tokens", () => {
+  expect(contextSpace(120, 900)).toEqual({ used: 120, available: 780 });
+  expect(contextSpace(950, 900)).toEqual({ used: 900, available: 0 });
+  for (const invalid of [-1, NaN, Infinity]) {
+    expect(contextSpace(invalid, 900)).toEqual({ used: 0, available: 900 });
+    expect(contextSpace(120, invalid)).toEqual({ used: 0, available: 0 });
+  }
 });
 
 it("lists reported integrations once and omits other tool sources", () => {
@@ -97,9 +100,11 @@ it("computes context budget with preset cap, overflow clamping, and model window
     autoCompactThresholdSource: null,
     compactBudgetTokens: 128_000,
     compactUsedPercent: 39,
-    rawUsedPercent: 39,
     usedPercent: 39,
-    space: { free: 78_400, buffer: 0 },
+    availablePercent: 61,
+    hasReachedCompactBudget: false,
+    hasReachedAutoCompact: false,
+    space: { used: 49_600, available: 78_400 },
   });
 
   expect(
@@ -118,9 +123,11 @@ it("computes context budget with preset cap, overflow clamping, and model window
     autoCompactThresholdSource: null,
     compactBudgetTokens: 110_000,
     compactUsedPercent: 100,
-    rawUsedPercent: 100,
     usedPercent: 100,
-    space: { free: 0, buffer: 0 },
+    availablePercent: 0,
+    hasReachedCompactBudget: true,
+    hasReachedAutoCompact: true,
+    space: { used: 110_000, available: 0 },
   });
 
   expect(
@@ -139,9 +146,11 @@ it("computes context budget with preset cap, overflow clamping, and model window
     autoCompactThresholdSource: null,
     compactBudgetTokens: 128_000,
     compactUsedPercent: 39,
-    rawUsedPercent: 39,
     usedPercent: 39,
-    space: { free: 78_400, buffer: 0 },
+    availablePercent: 61,
+    hasReachedCompactBudget: false,
+    hasReachedAutoCompact: false,
+    space: { used: 49_600, available: 78_400 },
   });
 
   expect(
@@ -160,9 +169,11 @@ it("computes context budget with preset cap, overflow clamping, and model window
     autoCompactThresholdSource: null,
     compactBudgetTokens: 110_000,
     compactUsedPercent: 45,
-    rawUsedPercent: 39,
-    usedPercent: 39,
-    space: { free: 60_400, buffer: 18_000 },
+    usedPercent: 45,
+    availablePercent: 55,
+    hasReachedCompactBudget: false,
+    hasReachedAutoCompact: false,
+    space: { used: 49_600, available: 60_400 },
   });
 
   expect(
@@ -181,9 +192,11 @@ it("computes context budget with preset cap, overflow clamping, and model window
     autoCompactThresholdSource: null,
     compactBudgetTokens: 900_000,
     compactUsedPercent: 6,
-    rawUsedPercent: 5,
-    usedPercent: 5,
-    space: { free: 850_400, buffer: 100_000 },
+    usedPercent: 6,
+    availablePercent: 94,
+    hasReachedCompactBudget: false,
+    hasReachedAutoCompact: false,
+    space: { used: 49_600, available: 850_400 },
   });
 });
 
@@ -198,7 +211,7 @@ it("separates physical max window from effective auto-compact budget and leaves 
   expect(antigravity.effectiveCompactAt).toBe(524_288);
   expect(antigravity.compactBudgetTokens).toBe(524_288);
   expect(antigravity.compactUsedPercent).toBe(90);
-  expect(antigravity.rawUsedPercent).toBe(45);
+  expect(antigravity.usedPercent + antigravity.availablePercent).toBe(100);
   expect(antigravity.autoCompactThresholdSource).toBe("observed");
 
   const unknownWindow = resolveThreadContextBudget({
@@ -210,13 +223,107 @@ it("separates physical max window from effective auto-compact budget and leaves 
   expect(unknownWindow.effectiveCompactAt).toBeNull();
   expect(unknownWindow.compactBudgetTokens).toBe(0);
   expect(unknownWindow.compactUsedPercent).toBe(0);
-  expect(unknownWindow.rawUsedPercent).toBe(0);
+  expect(unknownWindow.availablePercent).toBe(0);
+  expect(describeThreadContextBudget(unknownWindow, 42_000, String)).toMatchObject({
+    kind: "none",
+    pendingLimitCaption: null,
+    summaryTooltip: null,
+    overshootNotice: null,
+  });
 
   expect(formatAutoCompactThresholdSourceLabel("override")).toBe("Manual override");
   expect(formatAutoCompactThresholdSourceLabel("protocol")).toBe("Protocol reported");
   expect(formatAutoCompactThresholdSourceLabel("config")).toBe("Local config");
   expect(formatAutoCompactThresholdSourceLabel("observed")).toBe("Observed calibration");
   expect(formatAutoCompactThresholdSourceLabel(null)).toBeNull();
+});
+
+it.each([
+  ["observed", "observed", "earlier runs"],
+  ["protocol", "provider", "provider reports"],
+  ["config", "configured", "local config"],
+  ["override", "custom", "custom model setting"],
+  [null, "", "with auto-compaction"],
+] as const)("distinguishes %s thresholds from presets and windows", (source, label, reason) => {
+  for (const [modelMaxTokens, presetMaxContextTokens] of [
+    [1000, null],
+    [1000, 800],
+    [0, 800],
+  ] as const) {
+    const budget = resolveThreadContextBudget({
+      usedTokens: 601,
+      modelMaxTokens,
+      presetMaxContextTokens,
+      autoCompactThreshold: 600,
+      autoCompactThresholdSource: source,
+    });
+    const description = describeThreadContextBudget(budget, 601, String);
+    expect(description.kind).toBe(`auto_compact_${source ?? "generic"}`);
+    expect(description.sourceLabel).toBe(formatAutoCompactThresholdSourceLabel(source));
+    expect(description.availableLabel).toBe("Available before auto-compact");
+    expect(description.windowLabel).toBe(modelMaxTokens ? "Model window 1000" : null);
+    const caption = [
+      `Counted against ${label ? label + " " : ""}auto-compact 600`,
+      presetMaxContextTokens ? "Preset cap 800" : null,
+      modelMaxTokens ? "Model window 1000" : null,
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    expect(description.caption).toBe(caption);
+    expect(description.pendingLimitCaption).toBe(caption);
+    expect(description.tooltip).toContain(reason);
+    expect(description.tooltip?.includes("model window")).toBe(modelMaxTokens > 0);
+    expect(description.tooltip?.includes("800")).toBe(presetMaxContextTokens !== null);
+    const notice =
+      source === "observed"
+        ? "Reached estimated auto-compact threshold"
+        : "Reached auto-compact threshold";
+    expect(description.summaryTooltip).toBe(`601 / 600 (100%) · ${notice} · ${caption}`);
+  }
+});
+
+it("uses actual tokens for threshold notices even when the percentage rounds to 100", () => {
+  for (const usedTokens of [521_499, 521_500, 530_000]) {
+    const budget = resolveThreadContextBudget({
+      usedTokens,
+      modelMaxTokens: 1_000_000,
+      autoCompactThreshold: 521_500,
+    });
+    expect(budget.usedPercent).toBe(100);
+    expect(budget.availablePercent).toBe(0);
+    expect(budget.hasReachedAutoCompact).toBe(usedTokens >= 521_500);
+    expect(budget.hasReachedCompactBudget).toBe(usedTokens >= 521_500);
+    expect(budget.space.available).toBe(usedTokens < 521_500 ? 1 : 0);
+  }
+});
+
+it("distinguishes model and preset limits at equality and while usage is unknown", () => {
+  for (const modelMaxTokens of [0, 1000]) {
+    const budget = resolveThreadContextBudget({
+      usedTokens: 800,
+      modelMaxTokens,
+      presetMaxContextTokens: 800,
+    });
+    expect(describeThreadContextBudget(budget, 800, String)).toMatchObject({
+      kind: "preset_cap",
+      overshootNotice: "Reached preset context cap",
+      caption: modelMaxTokens ? "Preset cap 800 · Model window 1000" : "Preset cap 800",
+    });
+  }
+  for (const usedTokens of [null, undefined, NaN, -1, Infinity, 0, 999, 1000]) {
+    const budget = resolveThreadContextBudget({ usedTokens, modelMaxTokens: 1000 });
+    expect(budget.hasReachedAutoCompact).toBe(false);
+    const description = describeThreadContextBudget(budget, usedTokens, String);
+    expect(description).toMatchObject({
+      kind: "model_window",
+      availableLabel: "Free space",
+      pendingLimitCaption: "Model window 1000",
+      overshootNotice: usedTokens === 1000 ? "Reached context window limit" : null,
+    });
+    expect(description.summaryTooltip !== null).toBe(
+      usedTokens === 0 || usedTokens === 999 || usedTokens === 1000,
+    );
+  }
 });
 
 it("parses expanded extensions, markdown angle/title destinations, and rejects schemes and noise segments", () => {

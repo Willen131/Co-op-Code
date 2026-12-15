@@ -219,6 +219,9 @@ export function makeAntigravityCompactionCheck(profileDirectory: string) {
   );
   return {
     confirmImplicitCompaction,
+    resetCompactionBaseline: (sessionId: string) => {
+      watermarks.delete(sessionId);
+    },
     watchPromptOutcome: (sessionId: string) =>
       watchAntigravityPromptOutcome(profileDirectory, sessionId, watermarks),
   };
@@ -235,7 +238,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
   sessionId: string,
   watermarks?: Map<string, PromptWatermark>,
 ) {
-  watermarks?.delete(sessionId);
+  const previous = watermarks?.get(sessionId);
   const typedOnly = (result: EffectAcpSchema.PromptResponse) =>
     DateTime.now.pipe(Effect.map((now) => turnFailure(result.stopReason, undefined, now)));
   if (!NATIVE_SESSION_ID.test(sessionId)) return typedOnly;
@@ -261,6 +264,7 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
     catch: sessionLogError,
   }).pipe(Effect.orElseSucceed(() => undefined));
   if (before === undefined) {
+    watermarks?.delete(sessionId);
     yield* Effect.logWarning("The Antigravity session log is not this session's own file.");
     return typedOnly;
   }
@@ -271,13 +275,20 @@ export const watchAntigravityPromptOutcome = Effect.fn("AntigravityTurnOutcome.w
       Effect.orElseSucceed(() => undefined),
     ));
   if (startIndex === undefined || !Number.isSafeInteger(startIndex)) {
+    watermarks?.delete(sessionId);
     yield* Effect.logWarning("Could not read the Antigravity session log before the prompt.");
     return typedOnly;
   }
+  // A checkpoint may have committed between the last settlement and this prompt.
+  const sameDatabase =
+    previous?.root === before.root &&
+    (previous.identity === undefined ||
+      (previous.identity.dev === before.identity?.dev &&
+        previous.identity.ino === before.identity.ino));
   watermarks?.set(sessionId, {
     root: before.root,
     identity: before.identity && { dev: before.identity.dev, ino: before.identity.ino },
-    index: startIndex,
+    index: sameDatabase ? previous.index : startIndex,
   });
   return Effect.fn("AntigravityTurnOutcome.check")(function* (
     result: EffectAcpSchema.PromptResponse,

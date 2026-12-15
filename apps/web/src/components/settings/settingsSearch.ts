@@ -833,6 +833,14 @@ export const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("notification toast popup completion input approval failure")],
   },
   {
+    id: "subagent-completion-notifications",
+    title: msg("Notify when subagents finish"),
+    to: "/settings/general",
+    searchTerms: [
+      msg("notification subagent child delegated completion failed parent toast alert"),
+    ],
+  },
+  {
     id: "language",
     title: msg("Language"),
     to: "/settings/general",
