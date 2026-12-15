@@ -404,6 +404,11 @@ function sessionScopedArtifactThreadId(
         ? event.node.threadId
         : undefined;
     case "turn_item.updated":
+      if (event.turnItem.type === "compaction")
+        return (event.turnItem.runId === null && event.turnItem.providerTurnId === null) ||
+          event.sessionScoped === true
+          ? event.turnItem.threadId
+          : undefined;
       if (event.turnItem.type === "command_execution")
         return event.sessionScoped === true ? event.turnItem.threadId : undefined;
       return event.turnItem.runId === null &&
@@ -3393,7 +3398,7 @@ export const layerWithOptions = (
                       providerThreadId: event.providerThreadId,
                     });
                   }
-                  // Requests and recovered background commands can arrive before a run subscribes.
+                  // Session artifacts can arrive when no run is subscribed.
                   const threadId = sessionScopedArtifactThreadId(event);
                   if (threadId !== undefined) {
                     yield* Effect.gen(function* () {
@@ -3404,7 +3409,8 @@ export const layerWithOptions = (
                         current?.runtime !== entry.runtime ||
                         ((event.type === "provider_thread.updated" ||
                           (event.type === "turn_item.updated" &&
-                            event.turnItem.type === "command_execution")) &&
+                            (event.turnItem.type === "command_execution" ||
+                              event.turnItem.type === "compaction"))) &&
                           !current.attachedThreadIds.has(threadId))
                       )
                         return;

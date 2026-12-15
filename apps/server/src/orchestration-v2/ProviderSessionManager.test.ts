@@ -4547,7 +4547,7 @@ it.effect(
 );
 
 it.effect(
-  "ProviderSessionManagerV2 persists session-scoped requests and recovered commands without a run",
+  "ProviderSessionManagerV2 persists session-scoped requests, recovered commands and compactions without a run",
   () =>
     Effect.gen(function* () {
       const state = yield* Ref.make(emptyState);
@@ -4629,6 +4629,39 @@ it.effect(
           }),
           runId: idAllocator.derive.run({ threadId, ordinal: 1 }),
         };
+        const idle = {
+          type: "turn_item.updated",
+          driver: CODEX_DRIVER,
+          turnItem: {
+            id: TurnItemId.make("idle-compaction"),
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: providerThread.id,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 101,
+            type: "compaction",
+            driver: CODEX_DRIVER,
+            status: "completed",
+            title: "Context compacted",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          },
+        } as const satisfies ProviderAdapter.ProviderAdapterV2Event;
+        const previous = {
+          ...idle,
+          sessionScoped: true,
+          turnItem: {
+            ...idle.turnItem,
+            id: TurnItemId.make("previous-compaction"),
+            runId: anchored.runId,
+            ordinal: 100,
+            beforeTokenCount: 8000,
+          },
+        };
         const commandEvents = [
           {
             type: "turn_item.updated" as const,
@@ -4686,6 +4719,17 @@ it.effect(
         assert.isDefined(adapterEvents);
         yield* Queue.offerAll(adapterEvents!, [
           ...commandEvents,
+          previous,
+          idle,
+          { ...previous, turnItem: { ...previous.turnItem, afterTokenCount: 5000 } },
+          {
+            ...idle,
+            turnItem: {
+              ...idle.turnItem,
+              id: TurnItemId.make("unattached"),
+              threadId: otherThreadId,
+            },
+          },
           {
             type: "turn_item.updated",
             driver: CODEX_DRIVER,
@@ -4732,6 +4776,15 @@ it.effect(
           { runId: anchored.runId, output: "retained" },
         );
         assert.isEmpty(projection.runs);
+        assert.equal(projection.telemetry?.compactionCount, 2);
+        assert.deepInclude(projection.telemetry?.latestCompaction, {
+          itemId: idle.turnItem.id,
+          runId: null,
+        });
+        assert.deepInclude(
+          projection.turnItems.find((item) => item.id === previous.turnItem.id),
+          { runId: anchored.runId, beforeTokenCount: 8000, afterTokenCount: 5000 },
+        );
         const unrelated = yield* projectionStore.getThreadProjection(otherThreadId);
         assert.isEmpty(unrelated.turnItems);
         assert.isEmpty(unrelated.providerThreads);

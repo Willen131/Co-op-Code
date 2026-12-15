@@ -155,11 +155,13 @@ export interface CursorAgentSdkRun {
 export interface CursorContextUsage {
   readonly usedTokens: number;
   readonly maxTokens: number;
+  readonly summaryArchiveCount?: number;
 }
 
 // The SDK types a checkpoint as `unknown`; Cursor keeps the conversation's context fill on it.
 const CursorCheckpoint = Schema.Struct({
   tokenDetails: Schema.Struct({ usedTokens: NonNegativeInt, maxTokens: NonNegativeInt }),
+  summaryArchives: Schema.optional(Schema.Array(Schema.Unknown)),
 });
 const decodeCursorCheckpoint = Schema.decodeUnknownOption(CursorCheckpoint);
 
@@ -954,9 +956,12 @@ export const makeCursorAgentSdkRunner = Effect.fn("makeCursorAgentSdkRunner")(fu
           catch: (cause) => runnerError(cause, "agent.checkpoint.load"),
         }).pipe(
           Effect.map((checkpoint) => {
-            const usage = Option.getOrUndefined(decodeCursorCheckpoint(checkpoint))?.tokenDetails;
+            const decoded = Option.getOrUndefined(decodeCursorCheckpoint(checkpoint));
             // An unset protobuf message reads as zeros.
-            return usage === undefined || usage.maxTokens === 0 ? undefined : usage;
+            if (decoded === undefined || decoded.tokenDetails.maxTokens === 0) return undefined;
+            return decoded.summaryArchives === undefined
+              ? decoded.tokenDetails
+              : { ...decoded.tokenDetails, summaryArchiveCount: decoded.summaryArchives.length };
           }),
         ),
         runCheckpointed: (runId) =>

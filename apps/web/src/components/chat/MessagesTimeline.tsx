@@ -89,11 +89,13 @@ import {
   resolveTimelineMinimapVisibleRange,
   resolveTimelineMinimapHitStripWidth,
   TIMELINE_MINIMAP_TARGET_OFFSET,
+  timelineEntryRunId,
   timelineTurnFoldRunIdsByEntryId,
   liveAnswerPreview,
   type MessagesTimelineRow,
   type TimelineLatestRun,
 } from "./MessagesTimeline.logic";
+import type { TelemetryJumpTarget } from "./composerTelemetryDialog.logic";
 import { type ThreadFindMatch } from "./threadFind";
 import { useThreadFindNavigation } from "./useThreadFindNavigation";
 import { TooltipScrollDismissArea } from "../ui/tooltip";
@@ -222,6 +224,11 @@ export interface MessagesTimelineHistoryControls {
   readonly onLoadEarlier: (throughEntryId?: string) => void;
 }
 
+export interface TelemetryTimelineJumpRequest {
+  readonly key: string;
+  readonly target: TelemetryJumpTarget;
+}
+
 interface MessagesTimelineProps {
   historicalTaskProgress?: (messageId: MessageId) => TaskProgress | null;
   pendingApprovals?: ReadonlyArray<PendingApproval>;
@@ -231,6 +238,7 @@ interface MessagesTimelineProps {
   onRespondToApproval?: TimelineRowSharedState["onRespondToApproval"];
   citationRequest?: AssistantCitationRequest | null;
   citationHistory?: CitedHistory;
+  telemetryJumpRequest?: TelemetryTimelineJumpRequest | null;
   onCiteAssistantText?: (
     citation: AssistantCitation,
     sourceAnchor: AssistantCitationSourceAnchor,
@@ -360,6 +368,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   onRespondToApproval,
   citationRequest = null,
   citationHistory = CITED_HISTORY_LOADING,
+  telemetryJumpRequest = null,
   onCiteAssistantText,
   onReplyToResponse,
   isWorking,
@@ -720,6 +729,44 @@ const ConversationTimeline = memo(function ConversationTimeline({
     if (citedAttempt?.status === "superseded") {
       setExpandedAttemptIds((previous) =>
         previous.has(citedAttempt.id) ? previous : new Set(previous).add(citedAttempt.id),
+      );
+    }
+  }
+  const [telemetryExpandedFor, setTelemetryExpandedFor] = useState<string | null>(null);
+  if (!telemetryJumpRequest && telemetryExpandedFor !== null) setTelemetryExpandedFor(null);
+  const telemetryTargetMatch =
+    telemetryJumpRequest && telemetryExpandedFor !== telemetryJumpRequest.key
+      ? findTelemetryJumpEntry(timelineEntries, telemetryJumpRequest.target)
+      : null;
+  if (telemetryJumpRequest && telemetryTargetMatch) {
+    const foldRunId = (
+      findFoldRunIds ??
+      timelineTurnFoldRunIdsByEntryId({
+        timelineEntries,
+        latestRun,
+        runningRunId,
+        isWorking,
+        runlessWorkActive,
+        toolCallVisibility,
+        revealedMessageId,
+      })
+    ).get(telemetryTargetMatch.entry.id);
+    setTelemetryExpandedFor(telemetryJumpRequest.key);
+    if (foldRunId) {
+      setExpandedRunIds((previous) =>
+        previous.has(foldRunId) ? previous : new Set(previous).add(foldRunId),
+      );
+    }
+    if (telemetryTargetMatch.entry.attempt?.status === "superseded") {
+      const attemptId = telemetryTargetMatch.entry.attempt.id;
+      setExpandedAttemptIds((previous) =>
+        previous.has(attemptId) ? previous : new Set(previous).add(attemptId),
+      );
+    }
+    if (telemetryTargetMatch.workGroupId !== null) {
+      const groupId = telemetryTargetMatch.workGroupId;
+      setExpandedWorkGroupIds((previous) =>
+        previous.has(groupId) ? previous : new Set(previous).add(groupId),
       );
     }
   }
@@ -1341,6 +1388,42 @@ const ConversationTimeline = memo(function ConversationTimeline({
     contentInsetEndAdjustment,
   });
 
+  const [telemetryWorkGroupExpandedFor, setTelemetryWorkGroupExpandedFor] = useState<string | null>(
+    null,
+  );
+  if (!telemetryJumpRequest && telemetryWorkGroupExpandedFor !== null) {
+    setTelemetryWorkGroupExpandedFor(null);
+  }
+  const pendingTelemetryWorkGroupId =
+    telemetryJumpRequest && telemetryWorkGroupExpandedFor !== telemetryJumpRequest.key
+      ? (findTelemetryJumpRow(rows, timelineEntries, telemetryJumpRequest.target)
+          ?.unexpandedWorkGroupId ?? null)
+      : null;
+  if (telemetryJumpRequest && pendingTelemetryWorkGroupId !== null) {
+    setTelemetryWorkGroupExpandedFor(telemetryJumpRequest.key);
+    setExpandedWorkGroupIds((previous) =>
+      previous.has(pendingTelemetryWorkGroupId)
+        ? previous
+        : new Set(previous).add(pendingTelemetryWorkGroupId),
+    );
+  }
+
+  const scrolledTelemetryJumpKeyRef = useRef<string | null>(null);
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- scrolls the virtualized list to a requested telemetry jump target once its containing folds expand
+  useLayoutEffect(() => {
+    if (!telemetryJumpRequest) return;
+    if (scrolledTelemetryJumpKeyRef.current === telemetryJumpRequest.key) return;
+    const match = findTelemetryJumpRow(rows, timelineEntries, telemetryJumpRequest.target);
+    if (!match || match.unexpandedWorkGroupId !== null || match.rowIndex < 0) return;
+    scrolledTelemetryJumpKeyRef.current = telemetryJumpRequest.key;
+    viewportRef.current?.navigate({ releasesFollow: true });
+    void listRef.current?.scrollToIndex({
+      index: match.rowIndex,
+      animated: !window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+      viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
+    });
+  }, [listRef, rows, telemetryJumpRequest, timelineEntries, viewportRef]);
+
   // LegendList moves rows one commit late; per-row providers prevent thread context leaks.
   const onAudioPlaybackChange = (rowId: string, event: SyntheticEvent) => {
     const audio = event.target;
@@ -1557,6 +1640,134 @@ function TimelineHistoryControl(props: MessagesTimelineHistoryControls) {
 
 function isMessageRow(row: MessagesTimelineRow) {
   return row.kind === "message" && row.message.role !== "system";
+}
+
+function entryMatchesTurnItemId(entry: TimelineEntry, turnItemId: string): boolean {
+  if (entry.id === turnItemId) return true;
+  if (entry.kind === "message") {
+    return (
+      entry.projectedItem?.sourceItemId === turnItemId ||
+      entry.projectedItem?.item.id === turnItemId
+    );
+  }
+  if (entry.kind === "work") {
+    return (
+      entry.entry.id === turnItemId ||
+      entry.entry.projectedItem?.sourceItemId === turnItemId ||
+      entry.entry.projectedItem?.item.id === turnItemId
+    );
+  }
+  if (entry.kind === "mcp-app") return entry.itemId === turnItemId;
+  return false;
+}
+
+function entryMatchesProviderTurnId(entry: TimelineEntry, providerTurnId: string): boolean {
+  if (entry.kind === "message") {
+    return entry.projectedItem?.item.providerTurnId === providerTurnId;
+  }
+  if (entry.kind === "work") {
+    return entry.entry.projectedItem?.item.providerTurnId === providerTurnId;
+  }
+  return false;
+}
+
+function findTelemetryJumpEntry(
+  entries: ReadonlyArray<TimelineEntry>,
+  target: TelemetryJumpTarget,
+): { readonly entry: TimelineEntry; readonly workGroupId: string | null } | null {
+  let index = -1;
+  if (target.turnItemId !== null) {
+    index = entries.findIndex((entry) => entryMatchesTurnItemId(entry, target.turnItemId!));
+  }
+  if (index < 0 && target.providerTurnId !== null) {
+    index = entries.findIndex((entry) => entryMatchesProviderTurnId(entry, target.providerTurnId!));
+  }
+  if (index < 0 && target.runId !== null) {
+    index = entries.findIndex((entry) => timelineEntryRunId(entry) === target.runId);
+  }
+  if (index < 0) return null;
+  const entry = entries[index]!;
+  let workGroupId: string | null = null;
+  if (entry.kind === "work") {
+    let cursor = index;
+    const runId = entry.entry.runId ?? null;
+    const attemptId = entry.attempt?.id;
+    while (cursor > 0) {
+      const prev = entries[cursor - 1]!;
+      if (
+        prev.kind !== "work" ||
+        (prev.entry.runId ?? null) !== runId ||
+        prev.attempt?.id !== attemptId
+      ) {
+        break;
+      }
+      cursor -= 1;
+    }
+    workGroupId = `work-group:${entries[cursor]!.id}`;
+  }
+  return { entry, workGroupId };
+}
+
+function findTelemetryJumpRow(
+  rows: ReadonlyArray<MessagesTimelineRow>,
+  entries: ReadonlyArray<TimelineEntry>,
+  target: TelemetryJumpTarget,
+): { readonly rowIndex: number; readonly unexpandedWorkGroupId: string | null } | null {
+  const matched = findTelemetryJumpEntry(entries, target);
+  const entryId = matched?.entry.id ?? null;
+  const turnItemId = target.turnItemId;
+
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!;
+    if (entryId !== null && row.id === entryId) {
+      return { rowIndex: i, unexpandedWorkGroupId: null };
+    }
+    if (row.kind === "work") {
+      const hit = row.groupedEntries.some(
+        (item) =>
+          (entryId !== null && item.id === entryId) ||
+          (turnItemId !== null &&
+            (item.id === turnItemId ||
+              item.projectedItem?.sourceItemId === turnItemId ||
+              item.projectedItem?.item.id === turnItemId)),
+      );
+      if (hit) return { rowIndex: i, unexpandedWorkGroupId: null };
+    } else if (row.kind === "work-live") {
+      const hit = row.groupedEntries.some(
+        (item) =>
+          (entryId !== null && item.id === entryId) ||
+          (turnItemId !== null &&
+            (item.id === turnItemId ||
+              item.projectedItem?.sourceItemId === turnItemId ||
+              item.projectedItem?.item.id === turnItemId)),
+      );
+      if (hit) {
+        return row.expanded
+          ? { rowIndex: i, unexpandedWorkGroupId: null }
+          : { rowIndex: i, unexpandedWorkGroupId: row.groupId };
+      }
+    }
+  }
+  if (matched?.workGroupId !== null && matched?.workGroupId !== undefined) {
+    const toggleIdx = rows.findIndex(
+      (row) => row.kind === "work-toggle" && row.groupId === matched.workGroupId,
+    );
+    if (toggleIdx >= 0) {
+      const toggleRow = rows[toggleIdx]!;
+      return toggleRow.kind === "work-toggle" && !toggleRow.expanded
+        ? { rowIndex: toggleIdx, unexpandedWorkGroupId: toggleRow.groupId }
+        : { rowIndex: toggleIdx, unexpandedWorkGroupId: null };
+    }
+  }
+  if (target.runId !== null) {
+    const runIdx = rows.findIndex(
+      (row) =>
+        (row.kind === "message" && row.message.runId === target.runId) ||
+        (row.kind === "turn-fold" && row.runId === target.runId),
+    );
+    if (runIdx >= 0) return { rowIndex: runIdx, unexpandedWorkGroupId: null };
+  }
+  return null;
 }
 
 // LegendList recycles a row's container once it leaves the draw buffer, which

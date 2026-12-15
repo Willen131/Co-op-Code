@@ -343,7 +343,11 @@ describe("deriveComposerTelemetry", () => {
     expect(calibrated.contextUsage?.effectiveCompactAt).toBe(524_288);
     expect(calibrated.contextUsage?.maxTokens).toBe(1_048_576);
     expect(calibrated.contextUsage?.autoCompactThresholdSource).toBe("observed");
-    expect(calibrated.contextUsage?.rawUsedPercent).toBe(45);
+    expect(calibrated.contextUsage?.budget).toMatchObject({
+      usedPercent: 90,
+      availablePercent: 10,
+      space: { used: 473_000, available: 51_288 },
+    });
 
     // Unknown maxTokens never renders a fake percentage; it exposes only used tokens.
     const unknownMax = withWindow(473_000, null);
@@ -505,6 +509,21 @@ describe("deriveComposerTelemetry", () => {
   });
 
   it("merges telemetry.compactionCount with completed compaction items", () => {
+    const tokenUsage = { usedTokens: 500, inputTokens: 500, updatedAt: "2026-06-01T12:00:00Z" };
+    expect(
+      deriveComposerTelemetry({
+        runs: [{ id: "old", status: "rolled_back" }],
+        providerTurns: [
+          { id: turnId("old"), runId: "old", ordinal: 1, status: "running", tokenUsage },
+        ],
+        liveTokenUsage: tokenUsage,
+        turnItems: [
+          { type: "compaction", runId: "old", providerTurnId: null, status: "completed" },
+          { type: "compaction", runId: null, providerTurnId: null, status: "completed" },
+          { type: "command_execution", runId: "old", providerTurnId: null, status: "running" },
+        ],
+      }),
+    ).toMatchObject({ compactionCount: 1, turnCount: 0, stepCount: 0, totalTokens: 0 });
     expect(
       deriveComposerTelemetry({
         turnItems: [{ type: "compaction", providerTurnId: null, status: "running" }],
@@ -549,6 +568,12 @@ describe("deriveComposerTelemetry", () => {
     expect(pendingModel.contextUsage).toBeNull();
     expect(pendingModel.contextUsedOnlyLabel).toBeNull();
     expect(pendingModel.postCompactionPending).toEqual({
+      budget: expect.objectContaining({
+        compactBudgetTokens: 524_288,
+        autoCompactThresholdSource: "observed",
+        modelMaxTokens: 1_048_576,
+        hasReachedAutoCompact: false,
+      }),
       maxTokens: 1_048_576,
       budgetTokens: 524_288,
       effectiveCompactAt: 524_288,
@@ -557,6 +582,7 @@ describe("deriveComposerTelemetry", () => {
       compactedAt: "2026-06-01T12:00:00.000Z",
     });
 
+    expect(pendingModel.compactionCount).toBeGreaterThanOrEqual(1);
     const manualOnlyPending = deriveComposerTelemetry({
       contextWindow: null,
       postCompactionPending: {
@@ -566,6 +592,12 @@ describe("deriveComposerTelemetry", () => {
       presetMaxContextTokens: 256_000,
     });
     expect(manualOnlyPending.postCompactionPending).toEqual({
+      budget: expect.objectContaining({
+        modelMaxTokens: 1_048_576,
+        presetCap: 256_000,
+        compactBudgetTokens: 256_000,
+        effectiveCompactAt: null,
+      }),
       maxTokens: 256_000,
       budgetTokens: 256_000,
       effectiveCompactAt: null,

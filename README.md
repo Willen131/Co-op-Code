@@ -10,6 +10,12 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 - **多智能体支持**。Code 模式统一管理项目、智能体会话、终端和 Git 改动。
 - **独立的 Chat 浏览器**。在桌面端打开 AI 网站，重启应用后可继续使用已登录的会话。
 
+## v0.1.26 更新
+
+- **遥测弹窗分标签页与压缩详情**：将输入框遥测弹窗拆分为概览、Token、工具、技能/压缩与子智能体标签页，支持展示最近一次完成的压缩详情（含会话级与无运行压缩记录）；ACP 支持带指令的 `/compact`，Antigravity 同步捕获轮次末尾之后的检查点。
+- **未读会话角标保留与子智能体通知设置**：按会话统计未读的完成、计划、失败与审批请求，仅在打开对应会话时清除角标和提示，窗口重新获得焦点时不再清空角标，并补齐 Windows 覆盖图标说明；新增子智能体完成通知开关与设置搜索项。
+- **自动压缩阈值回退**：当模型覆盖未提供自动压缩阈值或模型不自动压缩时，自动回退至服务端提供的阈值展示。
+
 ## v0.1.25 更新
 
 - **费用估算与压缩后 Token 统计**：按模型费率表在输入框遥测弹窗中展示每轮与会话估算费用及缓存节省金额（无定价模型自动留空）；关联 ACP、Antigravity、Codex、OpenCode 的压缩后用量回落，准确记录跨轮、手动与原生检查点的压缩后 Token 数。
@@ -90,10 +96,10 @@ Co-op Code 是一款本地优先的编程多智能体桌面应用。你可以在
 
 | 平台               | 版本       | 下载                                                                                                                        |
 | ------------------ | ---------- | --------------------------------------------------------------------------------------------------------------------------- |
-| Windows x64 电脑端 | **0.1.25** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.25/Co-op-Code-0.1.25-x64.exe)   |
+| Windows x64 电脑端 | **0.1.26** | [下载 Windows 安装包（EXE）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.26/Co-op-Code-0.1.26-x64.exe)   |
 | Android 手机端     | **1.3.5**  | [下载 Android 安装包（APK）](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.24/Co-op-Code-Mobile-1.3.5.apk) |
 
-Windows 安装包与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.25/SHA256SUMS.txt) 位于 [v0.1.25 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.25)，Android 1.3.5 安装包位于 [v0.1.24 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.24)。
+Windows 安装包与 [SHA256SUMS.txt](https://github.com/Willen131/Co-op-Code/releases/download/v0.1.26/SHA256SUMS.txt) 位于 [v0.1.26 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.26)，Android 1.3.5 安装包位于 [v0.1.24 发布页](https://github.com/Willen131/Co-op-Code/releases/tag/v0.1.24)。
 
 Windows 安装包由本项目自行构建，未使用商业代码签名证书。首次打开时，若 Windows SmartScreen 提示且你已核对下载来源和校验值，可点击「更多信息 → 仍要运行」。Code 模式所用的智能体需要在本机单独安装和配置。
 

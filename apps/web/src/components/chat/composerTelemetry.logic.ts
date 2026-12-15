@@ -36,11 +36,14 @@ type TelemetryProviderTurn = Pick<
   OrchestrationV2ProviderTurn,
   "id" | "status" | "ordinal" | "tokenUsage" | "turnTokenUsage"
 > & {
+  readonly runId?: string | null | undefined;
   readonly startedAt?: TelemetryTimestamp;
   readonly completedAt?: TelemetryTimestamp;
 };
 
-type TelemetryTurnItem = Pick<OrchestrationV2TurnItem, "type" | "providerTurnId" | "status">;
+type TelemetryTurnItem = Pick<OrchestrationV2TurnItem, "type" | "providerTurnId" | "status"> & {
+  readonly runId?: string | null | undefined;
+};
 
 interface TokenUsageDelta {
   readonly inputTokens?: number | undefined;
@@ -50,6 +53,7 @@ interface TokenUsageDelta {
 }
 
 export interface ComposerTelemetryInput {
+  readonly runs?: ReadonlyArray<{ readonly id: string; readonly status: string }> | undefined;
   readonly telemetry?: OrchestrationV2ThreadTelemetry | undefined;
   readonly providerTurns?: ReadonlyArray<TelemetryProviderTurn> | undefined;
   readonly turnItems?: ReadonlyArray<TelemetryTurnItem> | undefined;
@@ -126,7 +130,16 @@ export function formatCompactTokenCount(value: number): string {
   return String(safe);
 }
 
+export function telemetryScope(runs: ComposerTelemetryInput["runs"]) {
+  const rolledBack = new Set(
+    runs?.filter((run) => run.status === "rolled_back").map((run) => run.id),
+  );
+  return (row: { readonly runId?: string | null | undefined; readonly status?: string }) =>
+    row.status !== "rolled_back" && (row.runId == null || !rolledBack.has(row.runId));
+}
+
 export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
+  const retained = telemetryScope(input.runs);
   const turns = input.providerTurns ?? [];
   const items = input.turnItems ?? [];
   const baseTelemetry = input.telemetry;
@@ -135,8 +148,20 @@ export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
   const completedTurns: TelemetryProviderTurn[] = [];
   let latestActiveTurn: TelemetryProviderTurn | undefined;
   let hasCompletedTurns = toNonNegativeFinite(baseTelemetry?.turnCount) > 0;
+  let liveUsage = input.liveTokenUsage;
 
   for (const turn of turns) {
+    if (!retained(turn)) {
+      if (
+        liveUsage &&
+        (liveUsage === turn.tokenUsage ||
+          (liveUsage.updatedAt === turn.tokenUsage?.updatedAt &&
+            liveUsage.usedTokens === turn.tokenUsage?.usedTokens))
+      ) {
+        liveUsage = null;
+      }
+      continue;
+    }
     if (isActiveStatus(turn.status)) {
       if (isActiveTurnStatus(turn.status)) {
         activeTurnIds.add(turn.id);
@@ -155,6 +180,7 @@ export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
   let loadedCompletedCompactions = 0;
   const toolWaitingTurnIds = new Set<string>();
   for (const item of items) {
+    if (!retained(item)) continue;
     if (item.providerTurnId !== null && TOOL_WAITING_ITEM_TYPES.has(item.type)) {
       toolWaitingTurnIds.add(item.providerTurnId);
     }
@@ -196,18 +222,17 @@ export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
 
   // latestProviderTurnTokenUsage may return the prior completed turn before an active turn reports.
   const isLiveFromCompletedTurn =
-    input.liveTokenUsage != null &&
-    turns.some(
+    liveUsage != null &&
+    completedTurns.some(
       (turn) =>
-        !isActiveStatus(turn.status) &&
-        (turn.tokenUsage === input.liveTokenUsage ||
-          (turn.tokenUsage !== undefined &&
-            turn.tokenUsage.updatedAt === input.liveTokenUsage?.updatedAt &&
-            turn.tokenUsage.usedTokens === input.liveTokenUsage?.usedTokens)),
+        turn.tokenUsage === liveUsage ||
+        (turn.tokenUsage !== undefined &&
+          turn.tokenUsage.updatedAt === liveUsage?.updatedAt &&
+          turn.tokenUsage.usedTokens === liveUsage?.usedTokens),
     );
 
   if (activeTurns.length > 0) {
-    const effectiveLive = isLiveFromCompletedTurn ? null : (input.liveTokenUsage ?? null);
+    const effectiveLive = isLiveFromCompletedTurn ? null : (liveUsage ?? null);
     for (const turn of activeTurns) {
       const turnUsage = selectTurnUsageSource(turn);
       if (turn === latestActiveTurn) {
@@ -216,8 +241,8 @@ export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
         addUsage(turnUsage, turn);
       }
     }
-  } else if (!hasCompletedTurns && input.liveTokenUsage != null) {
-    addUsage(input.liveTokenUsage);
+  } else if (!hasCompletedTurns && liveUsage != null) {
+    addUsage(liveUsage);
   }
 
   const turnCount = toNonNegativeFinite(baseTelemetry?.turnCount) + activeTurnIds.size;
@@ -276,10 +301,14 @@ export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
   const timedOutputTokens = baseTimedOutput + deltaTimedOutput + completedFallbackTimedOutput;
   const totalOutputDurationMs = baseDurationMs + deltaDurationMs + completedFallbackDurationMs;
 
-  const compactionCount =
-    baseTelemetry?.compactionCount !== undefined
-      ? Math.max(toNonNegativeFinite(baseTelemetry.compactionCount), loadedCompletedCompactions)
-      : loadedCompletedCompactions;
+  const compactionCount = Math.max(
+    toNonNegativeFinite(baseTelemetry?.compactionCount),
+    loadedCompletedCompactions,
+    (baseTelemetry?.latestCompaction && retained(baseTelemetry.latestCompaction)) ||
+      input.postCompactionPending
+      ? 1
+      : 0,
+  );
 
   const showTurnSteps = turnCount > 0 || stepCount > 0;
   let tokensPerSecondLabel: string | null = null;
@@ -323,8 +352,8 @@ export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
   const contextUsage = contextPill.hasRatio
     ? {
         ratio: contextPill.ratio,
-        percent: contextPill.percent,
-        label: contextPill.label,
+        percent: budget.usedPercent,
+        label: `${budget.usedPercent}%`,
         precisePercentLabel: `${(contextPill.ratio * 100).toFixed(1)}%`,
         tone: contextPill.tone,
         fillColor: contextPill.fillColor,
@@ -333,7 +362,7 @@ export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
         budgetTokens: budget.compactBudgetTokens,
         effectiveCompactAt: budget.effectiveCompactAt,
         autoCompactThresholdSource: budget.autoCompactThresholdSource,
-        rawUsedPercent: budget.rawUsedPercent,
+        budget,
       }
     : null;
   const contextUsedOnlyTokens =
@@ -359,6 +388,7 @@ export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
                 : null,
           });
           return {
+            budget: pendingBudget,
             maxTokens:
               pendingBudget.effectiveMaxTokens > 0 ? pendingBudget.effectiveMaxTokens : null,
             budgetTokens:

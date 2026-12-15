@@ -350,6 +350,24 @@ export function GeneralSettingsPanel() {
             />
           }
         />
+        <SettingsRow
+          {...setting("subagent-completion-notifications")}
+          description={
+            <T>
+              Send a separate notification with the parent thread name when a subagent finishes or
+              fails.
+            </T>
+          }
+          control={
+            <Switch
+              checked={settings.subagentCompletionNotificationsEnabled}
+              onCheckedChange={(checked) =>
+                updateSettings({ subagentCompletionNotificationsEnabled: checked })
+              }
+              aria-label={gt("Notify when subagents finish")}
+            />
+          }
+        />
       </SettingsSection>
 
       <SettingsSection id="sidebar" title={gt("Sidebar")}>

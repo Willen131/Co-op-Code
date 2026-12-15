@@ -59,7 +59,7 @@ export function computeContextUsagePill(
   }
 
   const ratio = Math.min(1, Math.max(0, safeUsed / maxTokens));
-  const percent = Math.round(ratio * 100);
+  const percent = Math.min(100, Math.round((100 * safeUsed) / maxTokens));
   const tone: ContextUsageTone = ratio >= 0.85 ? "critical" : ratio >= 0.65 ? "warning" : "normal";
   const fillColor =
     tone === "critical"

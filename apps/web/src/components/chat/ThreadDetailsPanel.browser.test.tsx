@@ -281,9 +281,9 @@ it("shows preset context cap budget and model window caption when tagged with co
   );
   const contextSection = page.getByRole("region", { name: "Context" });
   await expect.element(contextSection.getByText("39% used")).toBeVisible();
-  await expect.element(contextSection.getByText("49.6k / 128k")).toBeVisible();
-  await expect.element(contextSection.getByText("78.4k")).toBeVisible();
-  await expect.element(contextSection.getByText("Preset cap 128k · Model window 1M")).toBeVisible();
+  await expect.element(contextSection.getByText("49.6K / 128K")).toBeVisible();
+  await expect.element(contextSection.getByText("78.4K")).toBeVisible();
+  await expect.element(contextSection.getByText("Preset cap 128K · Model window 1M")).toBeVisible();
 });
 
 it("keeps model window budget when no preset context cap is set", async () => {
@@ -301,6 +301,137 @@ it("keeps model window budget when no preset context cap is set", async () => {
   );
   const contextSection = page.getByRole("region", { name: "Context" });
   await expect.element(contextSection.getByText("5% used")).toBeVisible();
-  await expect.element(contextSection.getByText("49.6k / 1M")).toBeVisible();
+  await expect.element(contextSection.getByText("49.6K / 1M")).toBeVisible();
   await expect.element(contextSection.getByText(/Preset cap/)).not.toBeInTheDocument();
+});
+
+it("measures remaining context against observed auto-compact without buffer or duplicate countdown", async () => {
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain" });
+  await using _screen = await render(
+    <Panel
+      fixture={fixture}
+      usage={{
+        providerInstanceId: null,
+        providers: [],
+        sources: [],
+        contextWindow: {
+          ...contextWindowSnapshot,
+          maxTokens: 1_048_576,
+          autoCompactThreshold: 521_500,
+          autoCompactThresholdSource: "observed",
+        },
+      }}
+    />,
+  );
+  const contextSection = page.getByRole("region", { name: "Context" });
+  await expect.element(contextSection.getByText("10% used")).toBeVisible();
+  await expect.element(contextSection.getByText("49.6K / 521.5K")).toBeVisible();
+  await expect.element(contextSection.getByLabelText("Used: 49600 tokens (10%)")).toBeVisible();
+  await expect
+    .element(contextSection.getByLabelText("Available before auto-compact: 471900 tokens (90%)"))
+    .toBeVisible();
+  await expect.element(contextSection.getByText("Auto-compaction buffer")).not.toBeInTheDocument();
+  await expect.element(contextSection.getByText(/until auto-compaction/i)).not.toBeInTheDocument();
+  await expect
+    .element(
+      contextSection.getByText("Counted against observed auto-compact 521.5K · Model window 1M"),
+    )
+    .toBeVisible();
+});
+
+it("shows 100% used, 0 available, and overshoot notice when usage reaches auto-compact", async () => {
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain" });
+  await using _screen = await render(
+    <Panel
+      fixture={fixture}
+      usage={{
+        providerInstanceId: null,
+        providers: [],
+        sources: [],
+        contextWindow: {
+          ...contextWindowSnapshot,
+          usedTokens: 530_000,
+          maxTokens: 1_048_576,
+          autoCompactThreshold: 521_500,
+          autoCompactThresholdSource: "observed",
+        },
+      }}
+    />,
+  );
+  const contextSection = page.getByRole("region", { name: "Context" });
+  await expect.element(contextSection.getByText("100% used")).toBeVisible();
+  await expect.element(contextSection.getByText("530K / 521.5K")).toBeVisible();
+  await expect
+    .element(contextSection.getByLabelText("Available before auto-compact: 0 tokens (0%)"))
+    .toBeVisible();
+  await expect
+    .element(contextSection.getByText("Reached estimated auto-compact threshold"))
+    .toBeVisible();
+});
+
+it("shows preset cap and nominal model window alongside observed auto-compact", async () => {
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain" });
+  await using _screen = await render(
+    <Panel
+      fixture={fixture}
+      usage={{
+        providerInstanceId: null,
+        providers: [],
+        sources: [],
+        contextWindow: {
+          ...contextWindowSnapshot,
+          maxTokens: 1_048_576,
+          autoCompactThreshold: 96_000,
+          autoCompactThresholdSource: "observed",
+        },
+        threadTags: ["coop:max-tokens:128000"],
+      }}
+    />,
+  );
+  const contextSection = page.getByRole("region", { name: "Context" });
+  await expect.element(contextSection.getByText("52% used")).toBeVisible();
+  await expect.element(contextSection.getByText("49.6K / 96K")).toBeVisible();
+  await expect
+    .element(
+      contextSection.getByText(
+        "Counted against observed auto-compact 96K · Preset cap 128K · Model window 1M",
+      ),
+    )
+    .toBeVisible();
+  await expect.element(contextSection.getByText(/Model window 128K/)).not.toBeInTheDocument();
+});
+
+it("keeps auto-compact caption and compacted header while post-compaction usage is pending", async () => {
+  using fixture = setup({ workspaceRoot: "/work/plain", folder: "/work/plain" });
+  await using _screen = await render(
+    <Panel
+      fixture={fixture}
+      usage={{
+        providerInstanceId: null,
+        providers: [],
+        sources: [],
+        contextWindow: null,
+        postCompactionPending: {
+          status: "compacted_pending",
+          maxTokens: 1_048_576,
+          beforeTokenCount: 521_500,
+          compactedAt: "2026-12-08T00:00:00.000Z",
+          autoCompactThreshold: 521_500,
+          autoCompactThresholdSource: "observed",
+          compactsAutomatically: true,
+        },
+      }}
+    />,
+  );
+  const contextSection = page.getByRole("region", { name: "Context" });
+  await expect.element(contextSection.getByText("Compacted", { exact: true })).toBeVisible();
+  await expect.element(contextSection.getByText("Compacted / 521.5K")).toBeVisible();
+  await expect
+    .element(contextSection.getByText("Context usage updates after the next reply."))
+    .toBeVisible();
+  await expect
+    .element(
+      contextSection.getByText("Counted against observed auto-compact 521.5K · Model window 1M"),
+    )
+    .toBeVisible();
 });

@@ -1566,6 +1566,60 @@ describe("visibility guards and batched projection events", () => {
       } as OrchestrationV2DomainEvent,
     ]);
     expect(afterCompleted?.telemetry?.compactionCount).toBe(1);
+    const updateRun = (status: OrchestrationV2Run["status"]) =>
+      ({
+        id: "run-" + status,
+        threadId,
+        occurredAt: now,
+        type: "run.updated",
+        payload: { ...run, status },
+      }) as OrchestrationV2DomainEvent;
+    const updateCompact = (ordinal: number, owner: typeof runId | null, afterTokenCount = 0) =>
+      ({
+        id: "compact-" + ordinal,
+        threadId,
+        occurredAt: now,
+        type: "turn-item.updated",
+        payload: {
+          ...compactionItem("completed"),
+          id: TurnItemId.make("compact-" + ordinal),
+          ordinal,
+          runId: owner,
+          beforeTokenCount: 100,
+          afterTokenCount,
+          trigger: "manual",
+          summary: "not part of telemetry",
+        },
+      }) as OrchestrationV2DomainEvent;
+    const rolledBack = applyOrchestrationV2ProjectionEvents(afterCompleted, [
+      updateCompact(3, runId),
+      updateCompact(2, null),
+      updateRun("rolled_back"),
+      updateRun("rolled_back"),
+      updateCompact(4, runId),
+      updateCompact(3, runId, 10),
+    ]);
+    expect(rolledBack?.telemetry?.compactionCount).toBe(1);
+    expect(rolledBack?.telemetry?.latestCompaction).toEqual({
+      itemId: "compact-2",
+      runId: null,
+      providerTurnId: null,
+      beforeTokenCount: 100,
+      afterTokenCount: 0,
+      trigger: "manual",
+      completedAt: now,
+    });
+    const restored = applyOrchestrationV2ProjectionEvents(rolledBack, [
+      updateRun("completed"),
+      updateRun("completed"),
+      updateCompact(4, runId, 20),
+      updateCompact(2, null),
+    ]);
+    expect(restored?.telemetry).toMatchObject({
+      compactionCount: 4,
+      latestCompaction: { itemId: "compact-4", afterTokenCount: 20 },
+    });
+    expect(afterCompleted?.telemetry?.latestCompaction?.itemId).toBe("telemetry-compaction-1");
 
     const afterReverted = applyOrchestrationV2ProjectionEvent(afterCompleted, {
       id: "ev-compact-fail",
@@ -1575,6 +1629,7 @@ describe("visibility guards and batched projection events", () => {
       payload: compactionItem("failed"),
     } as OrchestrationV2DomainEvent);
     expect(afterReverted?.telemetry?.compactionCount).toBe(0);
+    expect(afterReverted?.telemetry?.latestCompaction).toBeUndefined();
 
     const untimedTurn = applyOrchestrationV2ProjectionEvent(afterReverted, {
       id: "ev-untimed-turn",
@@ -1602,5 +1657,82 @@ describe("visibility guards and batched projection events", () => {
     } as OrchestrationV2DomainEvent);
     expect(untimedTurn?.telemetry?.totalOutputTokens).toBe(75);
     expect(untimedTurn?.telemetry?.timedOutputTokens).toBe(0);
+
+    const unloadedLatestProjection: OrchestrationV2ThreadProjection = {
+      ...emptyProjection,
+      runs: [run],
+      turnItems: [commandItem("window-latest", "ok", 300)],
+      visibleTurnItems: [
+        {
+          position: 0,
+          visibility: "local",
+          sourceThreadId: threadId,
+          sourceItemId: TurnItemId.make("window-latest"),
+          item: commandItem("window-latest", "ok", 300),
+        },
+      ],
+      telemetry: {
+        turnCount: 3,
+        stepCount: 5,
+        totalInputTokens: 0,
+        totalCachedInputTokens: 0,
+        totalOutputTokens: 0,
+        totalOutputDurationMs: 0,
+        timedOutputTokens: 0,
+        compactionCount: 1,
+        latestCompaction: {
+          itemId: TurnItemId.make("unloaded-compact"),
+          runId,
+          providerTurnId: null,
+          trigger: "auto",
+          beforeTokenCount: 120_000,
+          completedAt: now,
+        },
+        subagentInputTokens: 0,
+        subagentCachedInputTokens: 0,
+        subagentOutputTokens: 0,
+        subagentCount: 0,
+      },
+    };
+    const backfilled = applyOrchestrationV2ProjectionEvent(
+      unloadedLatestProjection,
+      {
+        id: "ev-compact-backfill",
+        type: "turn-item.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...compactionItem("completed"),
+          id: TurnItemId.make("unloaded-compact"),
+          ordinal: 50,
+          runId,
+          beforeTokenCount: 120_000,
+          afterTokenCount: 35_000,
+        },
+      } as OrchestrationV2DomainEvent,
+      { partialTimeline: true, latestLocalTurnOrdinal: 300 },
+    );
+    expect(backfilled?.telemetry?.compactionCount).toBe(1);
+    expect(backfilled?.telemetry?.stepCount).toBe(5);
+    expect(backfilled?.telemetry?.latestCompaction?.afterTokenCount).toBe(35_000);
+
+    const rolledBackUnloaded = applyOrchestrationV2ProjectionEvent(
+      unloadedLatestProjection,
+      updateRun("rolled_back"),
+      { partialTimeline: true, latestLocalTurnOrdinal: 300 },
+    );
+    expect(rolledBackUnloaded?.telemetry?.compactionCount).toBe(0);
+    expect(rolledBackUnloaded?.telemetry?.latestCompaction).toBeUndefined();
+
+    const idleCompactionInPartial = applyOrchestrationV2ProjectionEvent(
+      rolledBackUnloaded,
+      updateCompact(1, null, 28_000),
+      { partialTimeline: true, latestLocalTurnOrdinal: 300 },
+    );
+    expect(idleCompactionInPartial?.telemetry?.compactionCount).toBe(1);
+    expect(idleCompactionInPartial?.telemetry?.latestCompaction).toMatchObject({
+      itemId: "compact-1",
+      afterTokenCount: 28_000,
+    });
   });
 });

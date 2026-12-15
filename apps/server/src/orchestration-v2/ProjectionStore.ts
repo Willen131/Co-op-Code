@@ -69,6 +69,7 @@ import {
   OrchestrationV2ContextTransferJson as OrchestrationV2ContextTransferJsonSchema,
   OrchestrationV2ConversationMessageJson as OrchestrationV2ConversationMessageJsonSchema,
   OrchestrationV2ExecutionNodeJson as OrchestrationV2ExecutionNodeJsonSchema,
+  OrchestrationV2LatestCompactionJson,
   OrchestrationV2PlanArtifact as OrchestrationV2PlanArtifactSchema,
   OrchestrationV2ProviderSessionJson as OrchestrationV2ProviderSessionJsonSchema,
   OrchestrationV2ProviderThreadJson as OrchestrationV2ProviderThreadJsonSchema,
@@ -1834,6 +1835,9 @@ const decodeMessagePayload = Schema.decodeUnknownEffect(
 );
 const decodePlanJson = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2PlanArtifactSchema),
+);
+const decodeLatestCompaction = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2LatestCompactionJson),
 );
 const decodeStoredTurnItem = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
@@ -5064,6 +5068,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 readonly total_output_duration_ms: number | null;
                 readonly timed_output_tokens: number | null;
                 readonly compaction_count: number | null;
+                readonly latest_compaction: string | null;
                 readonly subagent_input_tokens: number | null;
                 readonly subagent_cached_input_tokens: number | null;
                 readonly subagent_output_tokens: number | null;
@@ -5122,6 +5127,22 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND NOT EXISTS (
                   SELECT 1 FROM orchestration_v2_projection_threads AS dt
                   WHERE dt.thread_id = s.child_thread_id AND dt.deleted_at IS NOT NULL
+                )
+            ),
+            completed_compactions AS (
+              SELECT ti.turn_item_id, ti.ordinal, ti.updated_at
+              FROM orchestration_v2_projection_turn_items AS ti
+              WHERE ti.thread_id = ${threadId}
+                AND ti.type = 'compaction'
+                AND ti.status = 'completed'
+                AND (
+                  ti.run_id IS NULL
+                  OR NOT EXISTS (
+                    SELECT 1
+                    FROM orchestration_v2_projection_runs AS r
+                    WHERE r.run_id = ti.run_id
+                      AND r.status = 'rolled_back'
+                  )
                 )
             ),
             settled_turns AS (
@@ -5223,22 +5244,27 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               COALESCE(SUM(st.out_tok), 0) AS total_output_tokens,
               COALESCE(SUM(CASE WHEN st.out_tok > 0 THEN st.eff_dur ELSE 0 END), 0) AS total_output_duration_ms,
               COALESCE(SUM(CASE WHEN st.out_tok > 0 AND st.eff_dur > 0 THEN st.out_tok ELSE 0 END), 0) AS timed_output_tokens,
-              COALESCE((
-                SELECT COUNT(*)
-                FROM orchestration_v2_projection_turn_items AS ti
-                WHERE ti.thread_id = ${threadId}
-                  AND ti.type = 'compaction'
-                  AND ti.status = 'completed'
-                  AND (
-                    ti.run_id IS NULL
-                    OR NOT EXISTS (
-                      SELECT 1
-                      FROM orchestration_v2_projection_runs AS r
-                      WHERE r.run_id = ti.run_id
-                        AND r.status = 'rolled_back'
-                    )
+              (SELECT COUNT(*) FROM completed_compactions) AS compaction_count,
+              (
+                SELECT json_patch(
+                  json_object(
+                    'itemId', ti.turn_item_id,
+                    'runId', ti.run_id,
+                    'providerTurnId', ti.provider_turn_id,
+                    'completedAt', json_extract(ti.payload_json, '$.completedAt')
+                  ),
+                  json_object(
+                    'trigger', json_extract(ti.payload_json, '$.trigger'),
+                    'beforeTokenCount', json_extract(ti.payload_json, '$.beforeTokenCount'),
+                    'afterTokenCount', json_extract(ti.payload_json, '$.afterTokenCount')
                   )
-              ), 0) AS compaction_count,
+                )
+                FROM orchestration_v2_projection_turn_items AS ti
+                WHERE ti.turn_item_id = (
+                  SELECT turn_item_id FROM completed_compactions
+                  ORDER BY ordinal DESC, updated_at DESC LIMIT 1
+                )
+              ) AS latest_compaction,
               CASE WHEN (SELECT flag FROM is_subagent) = 1
                 THEN 0
                 ELSE MAX(0, COALESCE((SELECT input_tokens FROM descendant_usage), 0) + COALESCE(SUM(st.other_in_tok), 0))
@@ -5337,6 +5363,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         const orderedMessages = sortMessagesByTurnItemOrder(messages, turnItems, messageOrdinals);
         const nonNegativeInt = (value: number | null | undefined) =>
           typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+        const latestCompaction = telemetryRows?.[0]?.latest_compaction;
         const telemetry: OrchestrationV2ThreadTelemetry | undefined =
           telemetryRows === undefined
             ? undefined
@@ -5349,6 +5376,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 totalOutputDurationMs: nonNegativeInt(telemetryRows[0]?.total_output_duration_ms),
                 timedOutputTokens: nonNegativeInt(telemetryRows[0]?.timed_output_tokens),
                 compactionCount: nonNegativeInt(telemetryRows[0]?.compaction_count),
+                ...(latestCompaction == null
+                  ? {}
+                  : { latestCompaction: yield* decodeLatestCompaction(latestCompaction) }),
                 subagentInputTokens: nonNegativeInt(telemetryRows[0]?.subagent_input_tokens),
                 subagentCachedInputTokens: nonNegativeInt(
                   telemetryRows[0]?.subagent_cached_input_tokens,

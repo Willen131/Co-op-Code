@@ -982,6 +982,10 @@ describe("CursorAdapterV2", () => {
       const rewoundAfter: Array<string> = [];
       let rewindFails = false;
       let createdAgents = 0;
+      let summaryArchiveCount = 1;
+      let failRun = false;
+      const autoIds = new Set<string>();
+      let autoCompactions = 0;
       const instanceId = ProviderInstanceId.make("cursor");
       const threadId = ThreadId.make("cursor-device-thread");
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
@@ -1012,6 +1016,11 @@ describe("CursorAdapterV2", () => {
             const agentId = openInput.agentId ?? `native-cursor-device-${++createdAgents}`;
             return Effect.succeed({
               agentId,
+              readContextUsage: Effect.sync(() => ({
+                usedTokens: 8000,
+                maxTokens: 200_000,
+                summaryArchiveCount,
+              })),
               listMessages: Effect.succeed([]),
               close: Effect.void,
               rewindAfterRun: (runId) =>
@@ -1035,7 +1044,9 @@ describe("CursorAdapterV2", () => {
                     wait: Effect.succeed({
                       id: runId,
                       requestId: `native-request-${sentMessages.length}`,
-                      status: "finished" as const,
+                      ...(failRun
+                        ? { status: "error" as const, error: { message: "Run failed" } }
+                        : { status: "finished" as const }),
                       model: { id: "composer-2.5" },
                       durationMs: 1,
                     }),
@@ -1115,6 +1126,16 @@ describe("CursorAdapterV2", () => {
         const providerTurn = events.findLast((event) => event.type === "provider_turn.updated");
         if (providerTurn?.type === "provider_turn.updated")
           lastProviderTurn = providerTurn.providerTurn;
+        for (const event of events) {
+          if (
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "compaction" &&
+            event.turnItem.trigger === "auto"
+          ) {
+            autoCompactions++;
+            autoIds.add(event.turnItem.id);
+          }
+        }
         const sent = sentMessages.at(-1)!;
         return {
           orchestration: sent.includes("## Co-op Code orchestration"),
@@ -1137,6 +1158,24 @@ describe("CursorAdapterV2", () => {
       yield* setDeviceAccess(true);
       assert.deepEqual(yield* send(), told(false, true), "device access turned on later");
       assert.deepEqual(yield* send(), told(false, false));
+      assert.equal(autoCompactions, 0);
+      summaryArchiveCount++;
+      assert.deepEqual(yield* send(), told(false, false));
+      assert.equal(autoCompactions, 1);
+      assert.deepEqual(yield* send(), told(true, true), "automatic compaction drops instructions");
+      assert.equal(autoCompactions, 1);
+
+      failRun = true;
+      summaryArchiveCount += 2;
+      yield* send();
+      assert.equal(lastProviderTurn?.status, "failed");
+      assert.equal(autoCompactions, 1);
+      failRun = false;
+      yield* send();
+      assert.equal(autoCompactions, 3);
+      assert.equal(autoIds.size, 3);
+      assert.deepEqual(yield* send(), told(true, true));
+      assert.equal(autoCompactions, 3);
 
       const keptTurn = lastProviderTurn!;
       yield* send();

@@ -2210,6 +2210,17 @@ const ProjectedProviderTurn = Schema.Struct({
   usageEstimate: Schema.optional(UsageEstimate),
 });
 
+export const OrchestrationV2LatestCompaction = Schema.Struct({
+  itemId: TurnItemId,
+  runId: Schema.NullOr(RunId),
+  providerTurnId: Schema.optional(Schema.NullOr(ProviderTurnId)),
+  trigger: Schema.optional(CompactionTrigger),
+  beforeTokenCount: Schema.optional(NonNegativeInt),
+  afterTokenCount: Schema.optional(NonNegativeInt),
+  completedAt: Schema.NullOr(Schema.DateTimeUtc),
+});
+export type OrchestrationV2LatestCompaction = typeof OrchestrationV2LatestCompaction.Type;
+
 export const OrchestrationV2ThreadTelemetry = Schema.Struct({
   estimatedCostUsd: Schema.optional(UsageEstimate.fields.estimatedCostUsd),
   cacheSavingsUsd: Schema.optional(UsageEstimate.fields.cacheSavingsUsd),
@@ -2221,6 +2232,7 @@ export const OrchestrationV2ThreadTelemetry = Schema.Struct({
   totalOutputDurationMs: NonNegativeInt,
   timedOutputTokens: Schema.optional(NonNegativeInt),
   compactionCount: Schema.optional(NonNegativeInt),
+  latestCompaction: Schema.optional(OrchestrationV2LatestCompaction),
   subagentInputTokens: Schema.optional(NonNegativeInt),
   subagentCachedInputTokens: Schema.optional(NonNegativeInt),
   subagentOutputTokens: Schema.optional(NonNegativeInt),
@@ -2925,9 +2937,19 @@ export const OrchestrationV2ProjectedTurnItemJson = OrchestrationV2ProjectedTurn
 );
 export type OrchestrationV2ProjectedTurnItemJson = typeof OrchestrationV2ProjectedTurnItemJson.Type;
 
+export const OrchestrationV2LatestCompactionJson = OrchestrationV2LatestCompaction.mapFields(
+  (fields) => ({ ...fields, completedAt: Schema.NullOr(Schema.DateTimeUtcFromString) }),
+);
+
 export const OrchestrationV2ThreadProjectionJson = OrchestrationV2ThreadProjection.mapFields(
   (fields) => ({
     ...fields,
+    telemetry: Schema.optional(
+      OrchestrationV2ThreadTelemetry.mapFields((telemetry) => ({
+        ...telemetry,
+        latestCompaction: Schema.optional(OrchestrationV2LatestCompactionJson),
+      })),
+    ),
     thread: OrchestrationV2AppThreadJson,
     runs: Schema.Array(OrchestrationV2RunJson),
     attempts: Schema.Array(OrchestrationV2RunAttemptJson),
