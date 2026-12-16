@@ -1,4 +1,5 @@
 import { ThreadId, type WorktreeSetupSnapshot } from "@coop-code/contracts";
+import { summarizeToolGroup } from "@coop-code/client-runtime/work-log/presentation";
 import {
   CheckpointRef,
   NodeId,
@@ -5214,6 +5215,71 @@ describe("isTimelineMinimapTurnVisible", () => {
     expect(isTimelineMinimapTurnVisible(500, undefined, 200, 210)).toBe(false);
     expect(isTimelineMinimapTurnVisible(10, 500, 500, 510)).toBe(false);
     expect(isTimelineMinimapTurnVisible(10, 500, null, null)).toBe(false);
+  });
+});
+
+describe("skill read labels", () => {
+  const entry = {
+    id: "skill",
+    createdAt: "2026-09-19T00:00:00.000Z",
+    label: "Read file",
+    tone: "tool",
+    itemType: "dynamic_tool",
+    toolLifecycleStatus: "completed",
+    requestKind: "file-read",
+  } as const;
+
+  it.each([
+    "/providers/antigravity/hash/config/skills/plan/SKILL.md",
+    "/F:/project/.agents/skills/plan/SKILL.md",
+    ".agents/skills/plan/SKILL.md",
+    "$HOME/.agents/skills/plan/SKILL.md",
+    "/plugins/example/skills/plan/SKILL.md",
+    "/user/skills/plan/SKILL.md.coop-disabled",
+  ])("keeps the skill label for %s before workspace shortening", (path) => {
+    const read = { ...entry, changedFiles: [path], toolData: { input: { AbsolutePath: path } } };
+    expect(workEntryDisplayLabel(read, path.slice(0, path.lastIndexOf("/")))).toBe("Skill: plan");
+    expect(summarizeToolGroup([read]).summary).toBe("Skill: plan");
+    const rows = deriveMessagesTimelineRows({
+      timelineEntries: [{ kind: "work", id: entry.id, entry: read, createdAt: entry.createdAt }],
+      latestRun: null,
+      isWorking: false,
+      turnDiffSummaries: [],
+      supportsConversationRollback: false,
+    });
+    expect(rows[0]).toMatchObject({ kind: "work", displayLabel: "Skill: plan" });
+  });
+
+  it("deduplicates equivalent paths before labeling a single skill read", () => {
+    const read = {
+      ...entry,
+      changedFiles: ["skills/plan/SKILL.md:3", "skills\\plan\\SKILL.md#L2-L8"],
+    };
+    expect(workEntryDisplayLabel(read, undefined)).toBe("Skill: plan");
+    expect(summarizeToolGroup([read]).summary).toBe("Skill: plan");
+  });
+
+  it.each([
+    "write_to_file",
+    "multi_replace_file_content",
+    "Grep",
+    "grep_search",
+    "find_by_name",
+    "Glob",
+  ])("rejects %s even with a broad file-read request", (toolName) => {
+    const work = { ...entry, toolData: { toolName, input: { path: "skills/plan/SKILL.md" } } };
+    expect(workEntryDisplayLabel(work, undefined)).not.toContain("Skill:");
+    expect(summarizeToolGroup([work]).summary).not.toContain("Skill:");
+  });
+
+  it("does not promote ordinary files or multi-file reads to skill calls", () => {
+    for (const changedFiles of [
+      ["docs/SKILL.md"],
+      ["src/skills/index.ts"],
+      ["skills/plan/SKILL.md", "README.md"],
+    ]) {
+      expect(workEntryDisplayLabel({ ...entry, changedFiles }, undefined)).not.toContain("Skill:");
+    }
   });
 });
 

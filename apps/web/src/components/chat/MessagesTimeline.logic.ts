@@ -24,11 +24,13 @@ import {
   normalizeCompactToolLabel,
   resolvePlanToolWorkEntrySummary,
   resolveWorkEntryToolPresentation,
+  skillReadLabel,
   summarizeToolGroup,
   toolGroupAction,
   toolGroupSummaryKind,
   contextCompactionTokenCounts,
   workEntriesViewedImagePaths,
+  workEntryReadRawPaths,
   type ToolGroupSummaryKind,
   liveThoughtLine,
   workEntryHiddenByToolCallVisibility,
@@ -75,7 +77,6 @@ import { mcpAppReferencesEqual, type McpAppReference } from "@coop-code/shared/m
 import { formatDuration } from "@coop-code/shared/orchestrationTimingCopy";
 import { formatWorkspaceRelativePath } from "../../filePathDisplay";
 import { m, type MessageResolver } from "../../i18n/messages";
-import { collectToolFilePaths } from "@coop-code/shared/toolActivity";
 import {
   dynamicToolTitle,
   formatReadToolLabel,
@@ -113,6 +114,9 @@ function singleToolCallLabel(entry: WorkLogEntry, resolve: MessageResolver): str
   if (planSummary) return planSummary;
   const toolPresentation = resolveWorkEntryToolPresentation(normalized, "completed", resolve);
   if (toolPresentation) return toolPresentation.displayName;
+  if (toolGroupAction(normalized) === "read") {
+    return workEntryDisplayLabel(normalized, undefined, resolve);
+  }
   const item = normalized.structuredPayload;
   const title =
     item?.type === "dynamic_tool"
@@ -130,24 +134,6 @@ function workEntryToolDataRecord(entry: WorkLogEntry): Record<string, unknown> |
     !Array.isArray(entry.toolData)
     ? (entry.toolData as Record<string, unknown>)
     : undefined;
-}
-
-function workEntryReadRawPaths(entry: WorkLogEntry): readonly string[] {
-  const normalized = unwrapCoopGatewayWorkEntry(entry);
-  const fromChanged = normalized.changedFiles ?? [];
-  if (fromChanged.length > 0) return fromChanged;
-  const structured = normalized.structuredPayload;
-  if (structured?.type === "dynamic_tool") {
-    const structuredPaths = collectToolFilePaths({ input: structured.input });
-    if (structuredPaths.length > 0) return structuredPaths;
-  }
-  return collectToolFilePaths(workEntryToolDataRecord(normalized));
-}
-
-function workEntryReadPaths(entry: WorkLogEntry, workspaceRoot: string | undefined): string[] {
-  return workEntryReadRawPaths(entry).map((filePath) =>
-    formatWorkspaceRelativePath(filePath, workspaceRoot),
-  );
 }
 
 /** Components pass `useMessages()` so the label follows a language switch. */
@@ -175,9 +161,16 @@ export function workEntryDisplayLabel(
         : formatSearchToolLabel(workEntryToolDataRecord(entry), resolve);
     if (searchLabel) return searchLabel;
   }
-  const readPaths = action === "read" ? workEntryReadPaths(entry, workspaceRoot) : [];
-  if (action === "read" && readPaths[0]) {
-    return formatReadToolLabel(readPaths[0], readPaths.length - 1, resolve);
+  const readPaths = action === "read" ? workEntryReadRawPaths(entry) : [];
+  if (readPaths[0]) {
+    return (
+      skillReadLabel(readPaths, resolve) ??
+      formatReadToolLabel(
+        formatWorkspaceRelativePath(readPaths[0], workspaceRoot),
+        readPaths.length - 1,
+        resolve,
+      )
+    );
   }
   const providerRetry =
     entry.projectedItem?.item.type === "error" && entry.projectedItem.item.retry !== undefined;

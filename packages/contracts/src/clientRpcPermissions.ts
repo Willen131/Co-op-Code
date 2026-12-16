@@ -44,6 +44,7 @@ export function pairedPhoneRpcScope(method: string): AuthEnvironmentScope | unde
 
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
+  [WS_METHODS.providerResetContextCalibration]: AuthSettingsWriteScope,
   [WS_METHODS.providerAuthRemoveMethod]: AuthProvidersManageScope,
   [WS_METHODS.serverRefreshUsageMonitor]: AuthProvidersManageScope,
   [WS_METHODS.serverSetUsageMonitorCredential]: AuthProvidersManageScope,

@@ -7,6 +7,7 @@ import type {
   OrchestrationProjectShell,
   OrchestrationV2ProviderGoal,
   OrchestrationV2RunStatus,
+  OrchestrationV2RuntimeRequestParentReviewStatus,
   OrchestrationV2ProviderFailureClass,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadShell,
@@ -169,6 +170,8 @@ export interface EnvironmentThreadShell {
   readonly latestUserMessageAt: string | null;
   readonly latestUserAuthoredMessageAt?: string | null;
   readonly hasPendingApprovals: boolean;
+  readonly pendingApprovalParentReviewStatus?: OrchestrationV2RuntimeRequestParentReviewStatus;
+  readonly pendingDelegatedWake?: boolean;
   readonly hasPendingUserInput: boolean;
   readonly pendingQuestionPreview?: string;
   readonly pendingUserInputAt?: string | null;
@@ -237,8 +240,13 @@ function terminalRunStatus(status: OrchestrationV2RunStatus): boolean {
 // server suppresses the roster while an interruptible activity run exists, so a
 // remaining roster is stronger than checkpoint-oriented waiting.
 export function shellRuntime(thread: OrchestrationV2ThreadShell): ThreadRuntimeSummary | null {
+  const delegatedWakeParksAtIdle =
+    thread.pendingDelegatedWake === true &&
+    (thread.activityRunStatus ?? null) === null &&
+    !threadRunStatusIsActive(thread.status);
   const parkAtIdle =
-    backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) &&
+    (delegatedWakeParksAtIdle ||
+      backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) &&
     thread.status !== "failed";
   if (thread.latestRunId === null && !parkAtIdle) {
     return null;
@@ -323,6 +331,10 @@ export function presentThreadShell(
     ...(thread.latestUserAuthoredMessageAt === undefined
       ? {}
       : { latestUserAuthoredMessageAt: nullableIso(thread.latestUserAuthoredMessageAt) }),
+    ...(thread.pendingRuntimeRequest?.parentReviewStatus !== undefined && {
+      pendingApprovalParentReviewStatus: thread.pendingRuntimeRequest.parentReviewStatus,
+    }),
+    pendingDelegatedWake: thread.pendingDelegatedWake === true,
     hasPendingApprovals:
       thread.pendingRuntimeRequest !== null &&
       thread.pendingRuntimeRequest.kind !== "user_input" &&

@@ -1150,6 +1150,38 @@ export function createServerEnvironmentAtoms<R, E>(
     hiddenThreadTagsAtom,
     usageModelFilterAtom,
     providersValueAtom,
+    resetProviderContextCalibration: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:reset-context-calibration",
+      tag: WS_METHODS.providerResetContextCalibration,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
+      },
+    }),
+    listProviderSkills: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:skills-list",
+      tag: WS_METHODS.providerSkillsList,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
+      },
+    }),
+    readProviderSkillDetail: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:skills-detail",
+      tag: WS_METHODS.providerSkillsDetail,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
+      },
+    }),
+    readProviderSkillBundledFile: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:provider:skills-read-bundled-file",
+      tag: WS_METHODS.providerSkillsReadBundledFile,
+      concurrency: {
+        mode: "singleFlight",
+        key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
+      },
+    }),
     providerAuthState: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:provider:auth-state",
       tag: WS_METHODS.providerAuthSubscribe,

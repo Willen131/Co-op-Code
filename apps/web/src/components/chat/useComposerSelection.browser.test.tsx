@@ -5,6 +5,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  type RuntimeMode,
   ThreadId,
   type ServerProvider,
 } from "@coop-code/contracts";
@@ -205,4 +206,106 @@ it("saves a pick of a seeded model the started thread does not show", async () =
       }),
     ),
   );
+});
+
+function RuntimeModePicker(props: {
+  thread: EnvironmentThreadShell;
+  setThreadRuntimeMode: NonNullable<
+    Parameters<typeof useComposerSelection>[0]["setThreadRuntimeMode"]
+  >;
+}) {
+  const target = scopeThreadRef(environmentId, props.thread.id);
+  const draftRuntimeMode = useComposerDraftStore(
+    (store) => store.getComposerDraft(target)?.runtimeMode ?? null,
+  );
+  const effectiveMode = draftRuntimeMode ?? props.thread.runtimeMode;
+  const { handleRuntimeModeChangeStable } = useComposerSelection({
+    environmentId,
+    composerDraftTarget: target,
+    draftThread: null,
+    activeThread: props.thread,
+    activeRuntime: null,
+    activeProjectSettings: { settings: { newWorktreesStartFromOrigin: false } },
+    settings: DEFAULT_UNIFIED_SETTINGS,
+    providerStatuses: providers,
+    lockedProvider: null,
+    supportsProviderSwitchingViaHandoff: true,
+    multipleModelSelections: null,
+    runtimeMode: effectiveMode,
+    isServerThread: true,
+    isLocalDraftThread: false,
+    setThreadRuntimeMode: props.setThreadRuntimeMode,
+    canOverrideServerThreadEnvMode: false,
+    setPendingServerThreadEnvModeEntry: () => {},
+    setPendingServerThreadStartFromOriginByThreadId: () => {},
+    scheduleComposerFocus: () => {},
+  });
+  return (
+    <div>
+      <span data-testid="mode">{effectiveMode}</span>
+      <button type="button" onClick={() => handleRuntimeModeChangeStable("full-access")}>
+        Switch to full-access
+      </button>
+      <button type="button" onClick={() => handleRuntimeModeChangeStable("auto")}>
+        Switch to auto
+      </button>
+    </div>
+  );
+}
+
+it("rolls back to the last confirmed mode after two consecutive runtime mode switch failures", async () => {
+  setup();
+  const pending: Array<(result: AtomCommandResult<unknown, unknown>) => void> = [];
+  const setThreadRuntimeMode = vi.fn(
+    () =>
+      new Promise<AtomCommandResult<unknown, unknown>>((resolve) => {
+        pending.push(resolve);
+      }),
+  );
+  const thread = {
+    ...cursorThread("thread-runtime-double-fail"),
+    runtimeMode: "approval-required" as RuntimeMode,
+  } as EnvironmentThreadShell;
+  const target = scopeThreadRef(environmentId, thread.id);
+  await using screen = await render(
+    <RuntimeModePicker thread={thread} setThreadRuntimeMode={setThreadRuntimeMode} />,
+  );
+
+  await screen.getByRole("button", { name: "Switch to full-access" }).click();
+  await expect.element(screen.getByTestId("mode")).toHaveTextContent("full-access");
+  await screen.getByRole("button", { name: "Switch to auto" }).click();
+  await expect.element(screen.getByTestId("mode")).toHaveTextContent("auto");
+  expect(setThreadRuntimeMode).toHaveBeenCalledTimes(2);
+
+  pending[0]!(AsyncResult.failure(Cause.fail(new Error("first failed"))));
+  await expect.element(screen.getByTestId("mode")).toHaveTextContent("auto");
+
+  pending[1]!(AsyncResult.failure(Cause.fail(new Error("second failed"))));
+  await expect.element(screen.getByTestId("mode")).toHaveTextContent("approval-required");
+  expect(useComposerDraftStore.getState().getComposerDraft(target)?.runtimeMode ?? null).toBeNull();
+});
+
+it("rolls back to the first succeeded mode when a second concurrent switch fails", async () => {
+  setup();
+  const pending: Array<(result: AtomCommandResult<unknown, unknown>) => void> = [];
+  const setThreadRuntimeMode = vi.fn(
+    () =>
+      new Promise<AtomCommandResult<unknown, unknown>>((resolve) => {
+        pending.push(resolve);
+      }),
+  );
+  const thread = {
+    ...cursorThread("thread-runtime-first-ok-second-fail"),
+    runtimeMode: "approval-required" as RuntimeMode,
+  } as EnvironmentThreadShell;
+  await using screen = await render(
+    <RuntimeModePicker thread={thread} setThreadRuntimeMode={setThreadRuntimeMode} />,
+  );
+
+  await screen.getByRole("button", { name: "Switch to full-access" }).click();
+  await screen.getByRole("button", { name: "Switch to auto" }).click();
+  pending[0]!(AsyncResult.success(undefined));
+  await expect.element(screen.getByTestId("mode")).toHaveTextContent("auto");
+  pending[1]!(AsyncResult.failure(Cause.fail(new Error("second failed"))));
+  await expect.element(screen.getByTestId("mode")).toHaveTextContent("full-access");
 });

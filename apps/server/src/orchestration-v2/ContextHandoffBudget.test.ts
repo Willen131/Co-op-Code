@@ -298,6 +298,8 @@ describe("handoff budget", () => {
       usedTokens: 37_321,
       maxTokens: 258_400,
       autoCompactThreshold: 32_000,
+      autoCompactThresholdSource: "observed" as const,
+      compactsAutomatically: true,
     };
     assert.isNull(
       contextUsageForHandoff({
@@ -323,7 +325,7 @@ describe("handoff budget", () => {
         reuseTelemetry: true,
         previousUsage: previous,
       }),
-      { usedTokens: 37_321, maxTokens: 258_400 },
+      previous,
     );
     assert.deepEqual(
       contextUsageForHandoff({
@@ -345,6 +347,24 @@ describe("handoff budget", () => {
       { usedTokens: 30_000, maxTokens: 1_000_000 },
     );
 
+    assert.equal(
+      handoffBudget({
+        tokenCap: 16_000,
+        userText: "Continue",
+        attachments: [],
+        nativeContextEstimate: 0,
+        providerThread: {
+          ...providerThread,
+          contextUsage: {
+            ...previous,
+            maxTokens: 2_000_000,
+            usedTokens: 180_000,
+            autoCompactThreshold: 200_000,
+          },
+        },
+      }),
+      0,
+    );
     const preserved = contextUsageForHandoff({
       sameNativeThread: true,
       sameSelection: false,

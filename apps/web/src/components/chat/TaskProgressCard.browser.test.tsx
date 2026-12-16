@@ -25,6 +25,7 @@ function makeSubagent(
   id: string,
   title: string,
   status: "completed" | "running" | "failed",
+  driver: ProviderDriverKind = ProviderDriverKind.make("codex"),
 ): OrchestrationV2Subagent {
   return {
     id: NodeId.make(`sub-${id}`),
@@ -33,8 +34,8 @@ function makeSubagent(
     parentNodeId: rootNodeId,
     origin: "app_owned",
     createdBy: "agent",
-    driver: ProviderDriverKind.make("codex"),
-    providerInstanceId: ProviderInstanceId.make("codex"),
+    driver,
+    providerInstanceId: ProviderInstanceId.make(driver),
     providerThreadId: null,
     childThreadId: ThreadId.make(`child-${id}`),
     nativeTaskRef: null,
@@ -199,8 +200,8 @@ it("folds completed-only delegated tasks until expanded and unmounts them when c
   const progress = buildProgress({
     status: "completed",
     subagents: [
-      makeSubagent("audit", "Audit auth flow", "completed"),
-      makeSubagent("docs", "Check release notes", "completed"),
+      makeSubagent("audit", "Audit auth flow", "completed", ProviderDriverKind.make("antigravity")),
+      makeSubagent("docs", "Check release notes", "completed", ProviderDriverKind.make("codex")),
     ],
   });
   await using screen = await render(
@@ -228,6 +229,15 @@ it("folds completed-only delegated tasks until expanded and unmounts them when c
   const docsButton = withinBody.getByRole("button", { name: "Check release notes" });
   await expect.element(auditButton).toBeVisible();
   await expect.element(docsButton).toBeVisible();
+  expect(
+    auditButton
+      .element()
+      .closest("li")
+      ?.querySelector('[data-thread-relationship-icon="antigravity"]'),
+  ).not.toBeNull();
+  expect(
+    docsButton.element().closest("li")?.querySelector('[data-thread-relationship-icon="codex"]'),
+  ).not.toBeNull();
   expect(body.querySelectorAll("ul")).toHaveLength(1);
 
   await userEvent.click(auditButton);

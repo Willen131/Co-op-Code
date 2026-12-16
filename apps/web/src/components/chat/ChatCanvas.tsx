@@ -49,6 +49,7 @@ export function ChatCanvas({
   preview,
   composerOverlayElement,
   detailsCardTopInset = 0,
+  detailsCardEnabled = true,
   children,
   ...props
 }: Omit<ComponentProps<"div">, "className" | "style" | "ref"> & {
@@ -59,6 +60,7 @@ export function ChatCanvas({
   preview: ChatCanvasPreview | null;
   composerOverlayElement: HTMLElement | null;
   detailsCardTopInset?: number;
+  detailsCardEnabled?: boolean;
 }) {
   const elementRef = useRef<HTMLDivElement | null>(null);
   const widthProbeRef = useRef<HTMLDivElement | null>(null);
@@ -107,6 +109,8 @@ export function ChatCanvas({
       const canvasBounds = element.getBoundingClientRect();
       const findBarBounds = findBar?.getBoundingClientRect();
       const styles = getComputedStyle(probe);
+      const gutterElement =
+        timelineElement ?? element.querySelector<HTMLElement>("[data-draft-hero-overlay='true']");
       store.getState().setMeasurements({
         findBar:
           detailsCardTopInset > 0
@@ -124,8 +128,8 @@ export function ChatCanvas({
         maxChatWidth: Number.parseFloat(styles.width),
         minChatWidth: Number.parseFloat(styles.minWidth),
         composerHeight: composerOverlayElement?.getBoundingClientRect().height ?? 0,
-        timelineGutter: timelineElement
-          ? (timelineElement.offsetWidth - timelineElement.clientWidth) / 2
+        timelineGutter: gutterElement
+          ? (gutterElement.offsetWidth - gutterElement.clientWidth) / 2
           : 0,
       });
     };
@@ -133,7 +137,14 @@ export function ChatCanvas({
     const observed: Element[] = [element, probe, detailsProbe];
     if (findBar) observed.push(findBar);
     if (composerOverlayElement) observed.push(composerOverlayElement);
-    if (timelineElement) observed.push(timelineElement);
+    if (timelineElement) {
+      observed.push(timelineElement);
+    } else {
+      const draftHeroOverlay = element.querySelector<HTMLElement>(
+        "[data-draft-hero-overlay='true']",
+      );
+      if (draftHeroOverlay) observed.push(draftHeroOverlay);
+    }
     const stopObserving = observeResize(observed, measure);
     return () => {
       disposed = true;
@@ -141,7 +152,7 @@ export function ChatCanvas({
     };
   }, [store, composerOverlayElement, timelineElement, detailsCardTopInset]);
   const detailsCardInlineOpen = useRightPanelStore((state) =>
-    threadRef === null
+    !detailsCardEnabled || threadRef === null
       ? false
       : selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, threadRef, "inline"),
   );
@@ -151,6 +162,7 @@ export function ChatCanvas({
     threadRef,
     preview,
     detailsCardInlineOpen,
+    detailsCardEnabled,
   });
   const context = {
     container: model.container,
@@ -166,6 +178,7 @@ export function ChatCanvas({
     detailsCardPlacement: model.detailsCardPlacement,
   };
   const { layout } = context;
+  const { timelineScrollbar } = model;
   return (
     <ChatCanvasContext value={context}>
       <div
@@ -173,12 +186,20 @@ export function ChatCanvas({
         ref={elementRef}
         data-chat-canvas
         data-preview-overlaps-chat={layout.overlapsChat || undefined}
+        data-timeline-scrollbar-inset={timelineScrollbar.insetEnd > 0 ? "true" : undefined}
         className="relative flex min-h-0 min-w-0 flex-1 flex-col"
         style={
           {
             "--chat-timeline-gutter": `${measurements.timelineGutter}px`,
             "--chat-lane-inset-start": `${layout.chat.insetStart}px`,
             "--chat-lane-inset-end": `${layout.chat.insetEnd}px`,
+            "--chat-timeline-scrollbar-inset-end": `${timelineScrollbar.insetEnd}px`,
+            ...(timelineScrollbar.paddingStart !== null && timelineScrollbar.paddingEnd !== null
+              ? {
+                  "--chat-timeline-padding-start": `${timelineScrollbar.paddingStart}px`,
+                  "--chat-timeline-padding-end": `${timelineScrollbar.paddingEnd}px`,
+                }
+              : {}),
           } as CSSProperties
         }
       >

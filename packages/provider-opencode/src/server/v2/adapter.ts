@@ -40,6 +40,7 @@ import {
   type ModelSelection,
   type PlanId,
   type ProviderApprovalDecision,
+  type ProviderApprovalFullAccessOverride,
   type ProviderInstanceId,
   type RunId,
   type RuntimeRequestId,
@@ -431,7 +432,7 @@ type TurnTerminal =
 type Rule = Permission.Rule;
 type RulesPolicy = Pick<
   ProviderAdapter.ProviderAdapterV2RuntimePolicy,
-  "runtimeMode" | "interactionMode"
+  "runtimeMode" | "interactionMode" | "approvalPolicy" | "sandboxPolicy"
 >;
 type NativeForm = EventOf<"form.created">["data"]["form"];
 
@@ -447,6 +448,7 @@ interface PendingRequest {
     | {
         readonly type: "permission";
         readonly id: string;
+        readonly fullAccessOverride?: ProviderApprovalFullAccessOverride;
         readonly action: string;
         readonly resources: ReadonlyArray<string>;
         readonly save: ReadonlyArray<string>;
@@ -476,23 +478,49 @@ const mcpRules = (mcpServerName: string | null): ReadonlyArray<Rule> =>
         { action: `${mcpServerName}_*`, resource: "*", effect: "allow" },
       ];
 
+const readOnly = (policy: RulesPolicy) =>
+  P.hasProperty(policy.sandboxPolicy, "type") && policy.sandboxPolicy.type === "readOnly";
+
+const explicitAsk = (policy: RulesPolicy) =>
+  policy.approvalPolicy !== undefined && policy.approvalPolicy !== "never";
+
+const interactiveActions = new Set([
+  "user_input",
+  "form",
+  "auth_refresh",
+  "mcp-elicitation",
+  "secret_request",
+  "link_request",
+]);
+
+const requiresReview = (policy: RulesPolicy) =>
+  policy.interactionMode === "plan" || readOnly(policy) || explicitAsk(policy);
+
+const unrestricted = (policy: RulesPolicy) =>
+  policy.runtimeMode === "full-access" && !requiresReview(policy);
+
 const sessionRules = (
   policy: RulesPolicy,
   paths: ReadonlyArray<Rule>,
   grants: ReadonlyArray<Rule>,
   mcpServerName: string | null,
 ): ReadonlyArray<Rule> => [
-  ...(policy.runtimeMode === "full-access"
+  ...(unrestricted(policy)
     ? [rule("*", "allow")]
     : [
         rule("shell", "ask"),
-        rule("edit", policy.runtimeMode === "auto-accept-edits" ? "allow" : "ask"),
+        rule(
+          "edit",
+          readOnly(policy) || policy.interactionMode === "plan"
+            ? "deny"
+            : policy.runtimeMode === "auto-accept-edits" && !explicitAsk(policy)
+              ? "allow"
+              : "ask",
+        ),
         rule("external_directory", "ask"),
       ]),
-  ...grants,
-  // Plan edits are re-allowed only for plan paths; free-tier sessions refuse denied shell/read.
-  ...(policy.interactionMode === "plan" ? [rule("edit", "deny")] : []),
-  ...paths,
+  ...(requiresReview(policy) ? [] : grants),
+  ...paths.filter((entry) => entry.action !== "edit" || !requiresReview(policy)),
   ...mcpRules(mcpServerName),
 ];
 
@@ -2557,15 +2585,21 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     const settleRequest = Effect.fnUntraced(function* (
       entry: PendingRequest,
       status: "resolved" | "cancelled",
+      automatic?: "accept" | "gone",
     ) {
-      if (!(yield* forgetRequest(entry)) || entry.answering) return;
+      if ((entry.answering && automatic === undefined) || !(yield* forgetRequest(entry))) return;
       const now = yield* DateTime.now;
       const itemStatus = status === "resolved" ? "completed" : "cancelled";
       yield* emit({
         type: "runtime_request.updated",
         driver,
         threadId: entry.turn.input.threadId,
-        runtimeRequest: { ...entry.request, status, resolvedAt: now },
+        runtimeRequest: {
+          ...entry.request,
+          status,
+          resolvedAt: now,
+          ...(automatic === "accept" ? { decision: automatic } : {}),
+        },
       });
       yield* emit({
         type: "node.updated",
@@ -2577,6 +2611,92 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         driver,
         turnItem: { ...entry.item, status: itemStatus, completedAt: now, updatedAt: now },
       });
+    });
+
+    const workspaceEdit = Effect.fn("OpenCode2Adapter.workspaceEdit")(function* (
+      directory: string,
+      resources: ReadonlyArray<string>,
+    ) {
+      if (!resources.length || resources.length > 256) return false;
+      const root = yield* fileSystem
+        .realPath(directory)
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (!root) return false;
+      for (const resource of resources) {
+        if (!resource.trim() || /[*?\0]|(^|[\\/])\.\.([\\/]|$)|^~/.test(resource)) return false;
+        const target = paths.resolve(directory, resource);
+        // A missing leaf can be a new file or a dangling link. Only the former inherits the parent.
+        let actual = yield* fileSystem.realPath(target).pipe(Effect.orElseSucceed(() => undefined));
+        if (!actual) {
+          const leaf = yield* Effect.result(fileSystem.lstat(target));
+          if (leaf._tag === "Success" || leaf.failure.reason._tag !== "NotFound") return false;
+          actual = yield* fileSystem
+            .realPath(paths.dirname(target))
+            .pipe(Effect.orElseSucceed(() => undefined));
+        }
+        if (!actual) return false;
+        const relative = paths.relative(root, actual);
+        if (
+          relative === ".." ||
+          relative.startsWith(".." + paths.sep) ||
+          paths.isAbsolute(relative)
+        )
+          return false;
+      }
+      return true;
+    });
+
+    const approvePermission = Effect.fn("OpenCode2Adapter.approvePermission")(function* (
+      entry: PendingRequest,
+      policy: RulesPolicy,
+    ) {
+      const { native, item } = entry;
+      if (
+        native.type !== "permission" ||
+        interactiveActions.has(native.action) ||
+        item.type !== "approval_request" ||
+        item.fullAccessOverride !== undefined ||
+        entry.answering ||
+        requiresReview(policy)
+      )
+        return;
+      if (
+        !unrestricted(policy) &&
+        !(
+          policy.runtimeMode === "auto-accept-edits" &&
+          native.action === "edit" &&
+          (yield* workspaceEdit(rootOf(entry.state).directory, native.resources))
+        )
+      )
+        return;
+      if (entry.answering || pending.get(entry.request.id) !== entry) return;
+      entry.answering = true;
+      yield* client.permission
+        .reply({
+          sessionID: Session.ID.make(entry.sessionId),
+          requestID: Permission.ID.make(native.id),
+          decision: "once",
+        })
+        .pipe(
+          Effect.as(true),
+          Effect.catchTags({
+            PermissionNotFoundError: () => Effect.succeed(false),
+            SessionNotFoundError: () => Effect.succeed(false),
+          }),
+          Effect.timeout(REQUEST_REPLY_TIMEOUT),
+          Effect.flatMap((delivered) =>
+            Effect.uninterruptible(
+              delivered
+                ? settleRequest(entry, "resolved", "accept")
+                : settleRequest(entry, "cancelled", "gone"),
+            ),
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              entry.answering = false;
+            }),
+          ),
+        );
     });
 
     const stopStaleRequest = (
@@ -2705,6 +2825,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               ...base,
               title: native.type === "permission" ? native.action : null,
               type: "approval_request",
+              ...(native.type === "permission" && native.fullAccessOverride !== undefined
+                ? { fullAccessOverride: native.fullAccessOverride }
+                : {}),
               requestId,
               requestKind: body.requestKind,
               prompt: body.prompt,
@@ -2717,7 +2840,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
               requestId,
               questions: body.questions,
             };
-      pending.set(requestId, {
+      const entry: PendingRequest = {
         request,
         item,
         node,
@@ -2726,7 +2849,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         sessionId,
         answering: false,
         native,
-      });
+      };
+      pending.set(requestId, entry);
       yield* emit({ type: "node.updated", driver, node });
       yield* emit({ type: "turn_item.updated", driver, turnItem: item });
       // A response can commit as soon as the actionable request is published.
@@ -2737,6 +2861,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         runtimeRequest: request,
       });
       yield* setSessionStatus("waiting", null);
+      yield* approvePermission(entry, rootOf(state).policy).pipe(Effect.ignore({ log: true }));
     });
 
     const onPermissionAsked = Effect.fnUntraced(function* (data: Permission.Request) {
@@ -2744,9 +2869,23 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       const toolName =
         data.source === undefined ? undefined : turn?.tools.get(data.source.id)?.name;
       const save = data.save ?? [];
+      const topLevel = stringField(data, "fullAccessOverride");
+      const override =
+        topLevel === "ask_rule" || topLevel === "provider_check"
+          ? topLevel
+          : stringField(data.metadata, "fullAccessOverride");
       yield* showRequest(
         data.sessionID,
-        { type: "permission", id: data.id, action: data.action, resources: data.resources, save },
+        {
+          type: "permission",
+          id: data.id,
+          action: data.action,
+          resources: data.resources,
+          save,
+          ...(override === "ask_rule" || override === "provider_check"
+            ? { fullAccessOverride: override }
+            : {}),
+        },
         {
           type: "approval_request",
           requestKind: openCodePermissionRequestKind(data.action, toolName),
@@ -4184,10 +4323,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       appThreadId: string | null,
     ) {
       const plan = policy.interactionMode === "plan";
-      const paths =
-        policy.runtimeMode === "full-access" && !plan
-          ? []
-          : yield* pathsFor(thread.directory, plan ? [thread.agent, "plan"] : [thread.agent]);
+      const paths = unrestricted(policy)
+        ? []
+        : yield* pathsFor(thread.directory, plan ? [thread.agent, "plan"] : [thread.agent]);
       return sessionRules(
         policy,
         paths,
@@ -4197,6 +4335,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
     });
 
     const writeRules = Effect.fnUntraced(function* (state: ThreadState, policy: RulesPolicy) {
+      if (
+        state.policy.runtimeMode !== policy.runtimeMode ||
+        state.policy.interactionMode !== policy.interactionMode ||
+        requiresReview(policy)
+      )
+        state.grants.length = 0;
       const rules = yield* rulesFor(state, policy, rootOf(state).providerThread.appThreadId);
       if (!sameRules(state.rules, rules)) {
         yield* client.session.update({
@@ -5387,6 +5531,30 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
         }
         if (state.mcp !== undefined) yield* removeMcp(state.mcp);
       }),
+      applyRuntimePolicy: Effect.fn("OpenCode2Adapter.applyRuntimePolicy")(
+        function* ({ providerThread, runtimePolicy }) {
+          const state = threads.get(yield* sessionIdOf(providerThread));
+          if (state === undefined || state.providerThread.id !== providerThread.id) return;
+          yield* writeRules(state, runtimePolicy);
+          for (const call of runningCalls(state)) {
+            if (call.child !== undefined) yield* writeRules(call.child, runtimePolicy);
+          }
+          for (const entry of pending.values()) {
+            if (rootOf(entry.state) === state) yield* approvePermission(entry, runtimePolicy);
+          }
+        },
+        (effect, { providerThread }) =>
+          exclusive(providerThread)(lock.withPermit(effect)).pipe(
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver,
+                  detail: "Could not apply the OpenCode runtime policy",
+                  cause,
+                }),
+            ),
+          ),
+      ),
       respondToRuntimeRequest: Effect.fn("OpenCode2Adapter.respondToRuntimeRequest")(
         function* (requestInput) {
           const entry = pending.get(requestInput.requestId);

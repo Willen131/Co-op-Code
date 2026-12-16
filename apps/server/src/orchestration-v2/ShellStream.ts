@@ -954,6 +954,7 @@ type CheckedThreadShellKey =
   | "latestRunCompletedAt"
   | "latestRunStopRequested"
   | "latestRunBackgroundWake"
+  | "pendingDelegatedWake"
   | "activeRunId"
   | "activityRunStartedAt"
   | "activityRunStatus"
@@ -1045,6 +1046,9 @@ function sameThreadShellIgnoringUpdatedAt(
     left.blockedOnThreadWait !== right.blockedOnThreadWait ||
     left.latestRunStopRequested !== right.latestRunStopRequested ||
     left.latestRunBackgroundWake !== right.latestRunBackgroundWake ||
+    left.pendingDelegatedWake !== right.pendingDelegatedWake ||
+    left.pendingRuntimeRequest?.parentReviewStatus !==
+      right.pendingRuntimeRequest?.parentReviewStatus ||
     left.settledOverride !== right.settledOverride ||
     left.lastError !== right.lastError ||
     left.lastErrorClass !== right.lastErrorClass ||

@@ -12,6 +12,14 @@ import type {
   ThreadTokenUsageSnapshot,
   UsageLimitSourceSnapshots,
 } from "@coop-code/contracts";
+import {
+  collectToolFilePaths,
+  detectSkillToolInvocation,
+  isFileReadTool,
+  normalizeSkillFilePath,
+  parseSkillFilePath,
+  singleToolFilePath,
+} from "@coop-code/shared/toolActivity";
 import { collectProviderUsageLimits, remainingPercent } from "@coop-code/shared/usageLimits";
 import { formatResetsIn } from "@coop-code/shared/usageLimitsCopy";
 import * as DateTime from "effect/DateTime";
@@ -25,6 +33,7 @@ import {
 } from "./ContextUsageMiniPill";
 import {
   formatCompactTokenCount,
+  telemetryOutputRate,
   telemetryScope,
   type ComposerTelemetryInput,
   type ComposerTelemetryModel,
@@ -57,6 +66,14 @@ export interface TelemetryDialogContextWindow {
 }
 
 export interface ComposerTelemetryDialogLogicInput {
+  readonly checkpoints?:
+    | ReadonlyArray<
+        Pick<
+          ThreadStructure["checkpoints"][number],
+          "id" | "runId" | "status" | "files" | "filesTotal"
+        >
+      >
+    | undefined;
   readonly runs?: ComposerTelemetryInput["runs"];
   readonly isForkThread?: boolean | undefined;
   readonly awaitingApproval?: boolean | undefined;
@@ -150,6 +167,13 @@ export interface TelemetryHeaderModel {
 }
 
 export interface TelemetryMetricStripModel {
+  readonly cacheHitRatePercent: number | null;
+  readonly recentSpeedSeries: readonly (number | null)[];
+  readonly timingSegments: readonly {
+    readonly id: "model" | "tool" | "approval";
+    readonly percent: number;
+    readonly durationMs: number;
+  }[];
   readonly turnCount: number;
   readonly stepCount: number;
   readonly contextPercent: number | null;
@@ -160,6 +184,8 @@ export interface TelemetryMetricStripModel {
 }
 
 export interface TelemetryTopStepRow {
+  readonly bucketId: TelemetryToolBucketId;
+  readonly sharePercent: number;
   readonly itemId: string;
   readonly stepOrdinal: number;
   readonly turnOrdinal: number | null;
@@ -171,7 +197,10 @@ export interface TelemetryTopStepRow {
   readonly jumpTarget: TelemetryJumpTarget;
 }
 
-export interface TelemetryToolCallRow extends Omit<TelemetryTopStepRow, "detailLabel"> {
+export interface TelemetryToolCallRow extends Omit<
+  TelemetryTopStepRow,
+  "detailLabel" | "bucketId" | "sharePercent"
+> {
   readonly label: string;
   readonly exitCode: number | null;
   readonly omitted: boolean;
@@ -181,13 +210,22 @@ export interface TelemetryToolCallRow extends Omit<TelemetryTopStepRow, "detailL
 export interface TelemetryChangedFileRow {
   readonly path: string;
   readonly editCount: number;
-  readonly additions: number;
-  readonly deletions: number;
+  readonly additions: number | null;
+  readonly deletions: number | null;
   readonly latestRunId: string | null;
   readonly latestTurnItemId: string | null;
 }
 
+export type TelemetrySubagentStatusBucket = "running" | "failed" | "completed" | "interrupted";
+
 export interface TelemetrySubagentRow {
+  readonly statusBucket: TelemetrySubagentStatusBucket;
+  readonly timelineRange: {
+    readonly startMs: number;
+    readonly endMs: number;
+    readonly leftPercent: number;
+    readonly widthPercent: number;
+  } | null;
   readonly subagent: OrchestrationV2Subagent;
   readonly displayTitle: string;
   readonly fullTitle: string;
@@ -198,6 +236,7 @@ export interface TelemetrySubagentRow {
 }
 
 export interface ToolDistributionBucket extends TelemetryToolStats {
+  readonly maxRatioPercent: number;
   readonly suspectedLoopCount: number;
   readonly calls: readonly TelemetryToolCallRow[];
   readonly id: "file_read_search" | "terminal_commands" | "code_edits_writes" | "subagents_mcp";
@@ -225,6 +264,10 @@ export interface TelemetryCompactionRow extends LatestCompactionSummary {
 }
 
 export interface TelemetryTurnTrend {
+  readonly cachedInputTokens: number | null;
+  readonly uncachedInputTokens: number | null;
+  readonly hasAnomaly: boolean;
+  readonly anomalyCount: number;
   readonly totalTurnTokens: number;
   readonly cacheDropPoints: number | null;
   readonly jumpTarget: TelemetryJumpTarget;
@@ -240,7 +283,14 @@ export interface TelemetryTurnTrend {
   readonly warning: boolean;
 }
 
-export type TelemetryAnomalyKind = "error" | "retry" | "tool_failure" | "interrupted" | "failed";
+export type TelemetryAnomalyKind =
+  | "error"
+  | "retry"
+  | "tool_failure"
+  | "interrupted"
+  | "failed"
+  | "suspected_loop"
+  | "cache_drop";
 
 export interface TelemetryAnomaly {
   readonly id: string;
@@ -253,7 +303,30 @@ export interface TelemetryAnomaly {
   readonly message: string;
 }
 
-export interface ComposerTelemetryDialogViewModel extends ReturnType<typeof deriveDialogBase> {
+export interface TelemetrySkillRow {
+  readonly skill: ServerProviderSkill;
+  readonly count: number;
+  readonly key: string;
+  readonly enabled: boolean;
+  readonly firstTriggerTarget: TelemetryJumpTarget | null;
+  readonly mainCount: number;
+  readonly subagentCount: number;
+}
+
+export type ComposerTelemetryViewModel = ComposerTelemetryDialogModel;
+
+export interface ComposerTelemetryDialogModel extends Omit<
+  ReturnType<typeof deriveDialogBase>,
+  "cacheHitRatePercent"
+> {
+  readonly costAndQuotaHasData: boolean;
+  readonly changedFilesSummary: {
+    readonly totalFiles: number;
+    readonly additions: number | null;
+    readonly deletions: number | null;
+    readonly hasLineStats: boolean;
+    readonly isPartial: boolean;
+  };
   readonly header: TelemetryHeaderModel;
   readonly metricStrip: TelemetryMetricStripModel;
   readonly topSlowSteps: readonly TelemetryTopStepRow[];
@@ -283,9 +356,26 @@ export interface ComposerTelemetryDialogViewModel extends ReturnType<typeof deri
     readonly latestCompaction: LatestCompactionSummary | null;
   };
   readonly compactionHistory: readonly TelemetryCompactionRow[];
-  readonly skillRows: readonly { readonly skill: ServerProviderSkill; readonly count: number }[];
+  readonly skillRows: readonly TelemetrySkillRow[];
+  readonly skillsSummary: {
+    readonly totalCount: number;
+    readonly enabledCount: number;
+    readonly disabledCount: number;
+    readonly triggeredCount: number;
+    readonly mainTriggeredCount: number;
+    readonly subagentTriggeredCount: number;
+  };
   readonly subagentRows: readonly TelemetrySubagentRow[];
   readonly subagentsSummary: {
+    readonly interruptedCount: number;
+    readonly descendantThreadCount: number;
+    readonly hideTokenColumn: boolean;
+    readonly maxRowTokens: number;
+    readonly timeline: {
+      readonly minStartMs: number;
+      readonly maxEndMs: number;
+      readonly spanMs: number;
+    } | null;
     readonly totalCount: number;
     readonly loadedCount: number;
     readonly runningCount: number;
@@ -299,6 +389,13 @@ export interface ComposerTelemetryDialogViewModel extends ReturnType<typeof deri
     readonly otherMs: number | null;
   };
   readonly anomalies: {
+    readonly hasAnySignal: boolean;
+    readonly capsules: {
+      readonly toolFailures: number;
+      readonly suspectedLoops: number;
+      readonly cacheDrops: number;
+      readonly otherErrors: number;
+    };
     readonly totalCount: number;
     readonly dominantKind: TelemetryAnomalyKind | null;
     readonly dominantCount: number;
@@ -467,7 +564,8 @@ type ToolItem = Extract<
   }
 >;
 type ChildItem = Extract<ToolItem, { type: "subagent" }>;
-type BucketId = ToolDistributionBucket["id"];
+export type TelemetryToolBucketId = ToolDistributionBucket["id"];
+type BucketId = TelemetryToolBucketId;
 type Interval = readonly [number, number];
 
 function epoch(value: DialogTurn["startedAt"]) {
@@ -530,6 +628,12 @@ function field(value: unknown, ...keys: string[]) {
       const part: unknown = Reflect.get(value, key);
       if (typeof part === "string" && part.trim()) return part.trim();
     }
+    const aliases = keys.map((key) => key.toLowerCase());
+    for (const key of Object.keys(value)) {
+      if (!aliases.includes(key.toLowerCase())) continue;
+      const part: unknown = Reflect.get(value, key);
+      if (typeof part === "string" && part.trim()) return part.trim();
+    }
   }
   return "";
 }
@@ -541,65 +645,197 @@ function normalizePath(path: string) {
     .toLowerCase();
 }
 
+type MutableSkillRow = { -readonly [K in keyof TelemetrySkillRow]: TelemetrySkillRow[K] };
+
+const skillScopes = ["project", "user", "plugin", "builtin", "system"];
+
+function skillScope(row: MutableSkillRow) {
+  const scope = row.skill.scope?.toLowerCase() ?? "";
+  return scope === "repo" ? "project" : scope;
+}
+
+function skillMirrorRoot(key: string, pluginName: string | undefined) {
+  if (pluginName === "coop-user-agents-skills") return { scope: "user", root: ".agents" };
+  if (pluginName) return { scope: "plugin", root: "plugins/" + pluginName };
+  const root = key.split("/").slice(0, -3).join("/");
+  if (/(?:^|\/)builtin$/.test(root)) return { scope: "builtin", root: "builtin" };
+  if (/(?:^|\/)antigravity-cli$/.test(root)) return { scope: "user", root: "antigravity-cli" };
+  if (/(?:^|\/)providers\/antigravity\/[^/]+\/config$/.test(root)) {
+    return { scope: "user", root: "config" };
+  }
+  return undefined;
+}
+
+function skillIndex(rows: MutableSkillRow[]) {
+  const names = new Map<string, MutableSkillRow[]>();
+  const paths = new Map<string, MutableSkillRow>();
+  const directories = new Map<string, MutableSkillRow[]>();
+  const rank = (row: MutableSkillRow) => {
+    const scope = skillScopes.indexOf(skillScope(row));
+    return scope < 0 ? skillScopes.length : scope;
+  };
+  for (const row of rows) {
+    const name = row.skill.name.toLowerCase();
+    const matches = names.get(name) ?? [];
+    matches.push(row);
+    names.set(name, matches);
+    const parsed = parseSkillFilePath(row.key, { allowDisabledSuffix: true });
+    if (!parsed) continue;
+    paths.set(parsed.normalizedPath, row);
+    const siblings = directories.get(parsed.skillDirName) ?? [];
+    siblings.push(row);
+    directories.set(parsed.skillDirName, siblings);
+  }
+  for (const matches of names.values()) {
+    matches.sort(
+      (a, b) =>
+        Number(b.enabled) - Number(a.enabled) || rank(a) - rank(b) || a.key.localeCompare(b.key),
+    );
+  }
+  function byPath(path: string) {
+    const parsed = parseSkillFilePath(path, { allowDisabledSuffix: true });
+    if (!parsed) return;
+    const key = parsed.normalizedPath;
+    const historical = parsed.isDisabledFile
+      ? key.slice(0, -".coop-disabled".length)
+      : key + ".coop-disabled";
+    const exact = paths.get(key) ?? paths.get(historical);
+    if (exact || !parsed.isKnownSkillsLayout) return exact;
+    const candidates = directories.get(parsed.skillDirName);
+    if (!candidates) return;
+    const mirror = skillMirrorRoot(key, parsed.pluginName);
+    if (candidates.length === 1 && (!mirror || !candidates[0]!.skill.scope)) return candidates[0];
+    const scope =
+      mirror?.scope ??
+      (key.startsWith("~/") ? "user" : !/^(?:\/|[a-z]:\/)/.test(key) ? "project" : null);
+    const scoped = candidates.filter((row) => skillScope(row) === scope);
+    if (scoped.length === 1) return scoped[0];
+    const suffix = mirror
+      ? "/" + mirror.root + "/skills/" + parsed.skillDirName + "/skill.md"
+      : "/" + key.replace(/^~?\//, "").replace(/\.coop-disabled$/, "");
+    const matching = (scoped.length ? scoped : candidates).filter((row) =>
+      row.key.replace(/\.coop-disabled$/, "").endsWith(suffix),
+    );
+    return matching.length === 1 ? matching[0] : undefined;
+  }
+  return { names, byPath };
+}
+
 function buildSkillRows(
   items: readonly TelemetryDialogTurnItem[],
   skills: readonly ServerProviderSkill[],
+  itemTarget: (item: TelemetryDialogTurnItem) => TelemetryJumpTarget,
+  children: ReadonlyMap<ChildItem["subagentId"], OrchestrationV2Subagent>,
+  childItems: ReadonlyMap<ChildItem["subagentId"], ChildItem>,
+  isSubagentThread = false,
 ) {
-  const rows = skills.filter((skill) => skill.enabled).map((skill) => ({ skill, count: 0 }));
+  const rows: MutableSkillRow[] = skills.map((skill) => ({
+    skill,
+    key: normalizeSkillFilePath(skill.path) || `${skill.scope}::${skill.name.toLowerCase()}`,
+    enabled: skill.enabled,
+    count: 0,
+    mainCount: 0,
+    subagentCount: 0,
+    firstTriggerTarget: null,
+  }));
   if (!rows.length) return rows;
-  const names = new Map(rows.map((row) => [row.skill.name.toLowerCase(), row]));
-  const paths = new Map(rows.map((row) => [normalizePath(row.skill.path), row]));
+  const { names, byPath } = skillIndex(rows);
+  const childThreads = new Set<string>();
+  for (const child of children.values()) {
+    const thread = child.remoteChild?.threadId ?? child.childThreadId;
+    if (thread) childThreads.add(thread);
+  }
+  const childItemIds = new Set<string>();
+  for (const child of childItems.values()) {
+    childItemIds.add(child.id);
+    const thread = child.remoteChild?.threadId ?? child.childThreadId;
+    if (thread) childThreads.add(thread);
+  }
   for (const item of items) {
+    const fromChild =
+      isSubagentThread ||
+      childThreads.has(item.threadId) ||
+      (item.nodeId != null && (children.has(item.nodeId) || childItems.has(item.nodeId))) ||
+      (item.parentItemId != null && childItemIds.has(item.parentItemId));
+    if (!isSubagentThread && fromChild) childItemIds.add(item.id);
     if (
       item.type !== "user_message" &&
       item.type !== "command_execution" &&
       item.type !== "dynamic_tool"
     )
       continue;
-    const hits = new Set<(typeof rows)[number]>();
+    const hits = new Set<MutableSkillRow>();
     const matchName = (text: string) => {
-      const row = names.get(text.toLowerCase());
-      if (row) hits.add(row);
+      const matches = names.get(text.toLowerCase());
+      if (matches && !matches.some((row) => hits.has(row))) hits.add(matches[0]!);
     };
     const matchPath = (text: string) => {
-      const row = paths.get(normalizePath(text));
-      if (row && text) hits.add(row);
+      const row = byPath(text);
+      if (row) hits.add(row);
     };
     const matchCommand = (text: string) => {
       if (
         !/skill\.md/i.test(text) ||
-        !/(?:^|[\s;|&("'=])(?:cat|bat|head|tail|less|more|sed|awk|type|gc|get-content|read_file|readfile(?:sync)?|read_text|open)\b/i.test(
+        !/(?:^|[\s;|&("'=\\/])(?:cat|bat|head|tail|less|more|sed|awk|type|gc|get-content|read_file|readfile(?:sync)?|read_text|open|nl|rg|grep|python[\d.]*|node)(?:\.exe)?(?=[\s<("'])/i.test(
           text,
         )
       )
         return;
-      for (const match of text.matchAll(/"([^"]+)"|'([^']+)'|[^\s"'|;&()]+/g)) {
-        matchPath(match[1] ?? match[2] ?? match[0]);
+      for (const match of text.matchAll(
+        /"([^"\r\n]*skill\.md(?:\.coop-disabled)?)"|'([^'\r\n]*skill\.md(?:\.coop-disabled)?)'|[^\s"'|;&()=<>]+/gi,
+      )) {
+        if (/skill\.md/i.test(match[0])) matchPath(match[1] ?? match[2] ?? match[0]);
       }
     };
     if (item.type === "user_message") {
-      for (const token of item.text.matchAll(
-        /(?:^|[\s([,，。])[$/]([\w.:-]+)(?=$|[\s)\],!?,，。！？]|[.](?:\s|$))/g,
+      for (const match of item.text.matchAll(
+        /\[The user invoked this skill\. Follow the instructions at:\s*([^\]\r\n]+)\]/gi,
       )) {
-        matchName(token[1]!.replace(/\.$/, ""));
+        matchPath(match[1]!);
+      }
+      for (const token of item.text.matchAll(/(?:^|[^\w./\\-])[$/]([\w.:-]+)(?![\w./\\-])/g)) {
+        matchName(token[1]!.replace(/[.:]+$/, ""));
       }
     } else if (item.type === "command_execution") {
       matchCommand(item.input);
     } else if (item.type === "dynamic_tool") {
-      const name = item.toolName ?? "";
+      const name = item.toolName ?? item.title ?? "";
       const skillTool = /(?:^|[._-])skill(?:$|[._-])/i.test(name);
-      if (skillTool) {
-        const arg = field(item.input, "skill", "skillName", "skill_name", "name");
-        matchName(arg);
-        matchPath(arg);
+      if (skillTool || isFileReadTool(name)) {
+        const paths = collectToolFilePaths(item.input);
+        if (!paths.length) {
+          const path = field(
+            item.input,
+            "path",
+            "absolutePath",
+            "targetFile",
+            "file_path",
+            "filePath",
+            "skillPath",
+            "skill_path",
+            "file",
+          );
+          if (path) paths.push(path);
+        }
+        const path = singleToolFilePath(paths);
+        if (paths.length && !path) continue;
+        if (path) matchPath(path);
+        if (skillTool && !hits.size) {
+          const invocation = detectSkillToolInvocation({ toolName: name, input: item.input });
+          const arg =
+            invocation?.name ?? field(item.input, "skill", "skillName", "skill_name", "name");
+          matchPath(arg);
+          if (!hits.size) matchName(arg);
+        }
       }
-      if (skillTool || /read|view|open/i.test(name))
-        matchPath(
-          field(item.input, "path", "file_path", "filePath", "skillPath", "skill_path", "file"),
-        );
       if (TERMINAL_TOOL_RE.test(name)) matchCommand(field(item.input, "command", "cmd", "input"));
     }
-    for (const row of hits) row.count++;
+    for (const row of hits) {
+      row.firstTriggerTarget ??= itemTarget(item);
+      row.count++;
+      if (fromChild) row.subagentCount++;
+      else row.mainCount++;
+    }
   }
   return rows;
 }
@@ -628,7 +864,7 @@ function buildTrends(
   now: number,
   targetForTurn: (turn: DialogTurn) => TelemetryJumpTarget,
 ) {
-  const trends: TelemetryTurnTrend[] = [];
+  const trends: Omit<TelemetryTurnTrend, "hasAnomaly" | "anomalyCount">[] = [];
   let previous: number | null = null;
   for (const turn of turns) {
     const usage = turn.turnTokenUsage;
@@ -639,6 +875,8 @@ function buildTrends(
     const usedTokens = snapshot?.usedTokens ?? inputTokens;
     if (usedTokens === null && outputTokens === null) continue;
     const cached = inputUsage?.cachedInputTokens;
+    const cachedInputTokens =
+      inputTokens == null || cached == null ? null : Math.min(inputTokens, cached);
     const cacheHitPercent =
       inputTokens && cached !== undefined ? toPercent(cached, inputTokens) : null;
     const cacheDropPoints =
@@ -648,6 +886,9 @@ function buildTrends(
     const valid = inputTokens !== null && inputTokens >= 4000 && cacheHitPercent !== null;
     if (valid) previous = cacheHitPercent;
     trends.push({
+      cachedInputTokens,
+      uncachedInputTokens:
+        inputTokens === null || cachedInputTokens === null ? null : inputTokens - cachedInputTokens,
       totalTurnTokens: (inputTokens ?? 0) + (outputTokens ?? 0),
       cacheDropPoints,
       jumpTarget: targetForTurn(turn),
@@ -711,7 +952,11 @@ function finishStats(
   };
 }
 
-function finishBucket(entry: ReturnType<typeof bucket>, total: number): ToolDistributionBucket {
+function finishBucket(
+  entry: ReturnType<typeof bucket>,
+  total: number,
+  max: number,
+): ToolDistributionBucket {
   const tools = Array.from(entry.tools, ([name, tool]) => ({
     name,
     ...finishStats(tool, entry.count),
@@ -752,6 +997,7 @@ function finishBucket(entry: ReturnType<typeof bucket>, total: number): ToolDist
   }));
   return {
     id: entry.id,
+    maxRatioPercent: toPercent(entry.count, max),
     ...finishStats(entry, total),
     suspectedLoopCount: entry.suspectedLoopCount,
     calls: entry.calls,
@@ -898,31 +1144,182 @@ function addTool(
 }
 
 function fileKey(path: string) {
-  return /^\/?[a-z]:[\\/]/i.test(path) ? normalizePath(path) : path.replaceAll("\\", "/");
+  const relative = path.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "");
+  return /^\/?[a-z]:\//i.test(relative) ? normalizePath(relative) : relative;
 }
 
-function recordEdits(
-  files: Map<string, TelemetryChangedFileRow>,
-  item: ToolItem,
-  call: ReturnType<typeof describeTool>,
+type FileCheckpoint = NonNullable<ComposerTelemetryDialogLogicInput["checkpoints"]>[number];
+type FileEdit = { item: ToolItem; labels: readonly string[] };
+
+function collectCheckpoints(
+  input: ComposerTelemetryDialogLogicInput,
+  items: TelemetryDialogTurnItem[],
+  turns: DialogTurn[],
+  incomplete: boolean,
 ) {
-  const paths = new Map<string, string>();
-  for (const path of call.labels) {
-    if (path) paths.set(fileKey(path), path);
+  const retained = telemetryScope(input.runs);
+  const loaded = new Set(turns.map((turn) => turn.runId));
+  for (const item of items) if (item.providerTurnId) loaded.add(item.runId);
+  const preferred = new Map<string, string>();
+  const checkpointRuns = new Map<string, string>();
+  for (const run of input.runs ?? []) {
+    if (run.checkpointId && run.status !== "rolled_back") {
+      preferred.set(run.id, run.checkpointId);
+      checkpointRuns.set(run.checkpointId, run.id);
+    }
   }
-  for (const [key, path] of paths) {
-    const prev = files.get(key);
-    // Multi-file items only report line counts for the entire patch.
-    files.delete(key);
-    files.set(key, {
-      path,
-      editCount: (prev?.editCount ?? 0) + 1,
-      additions: (prev?.additions ?? 0) + (paths.size === 1 ? call.additions : 0),
-      deletions: (prev?.deletions ?? 0) + (paths.size === 1 ? call.deletions : 0),
-      latestRunId: item.runId,
-      latestTurnItemId: item.id,
+  const byId = new Map(input.checkpoints?.map((cp) => [cp.id, cp]));
+  for (const item of items) {
+    if (item.type !== "checkpoint" || item.status !== "completed" || byId.has(item.checkpointId))
+      continue;
+    byId.set(item.checkpointId, {
+      id: item.checkpointId,
+      runId: item.runId,
+      status: "ready",
+      files: item.files,
+      ...(item.filesTotal ? { filesTotal: item.filesTotal } : {}),
     });
   }
+  const byRun = new Map<string, FileCheckpoint>();
+  for (const cp of byId.values()) {
+    const runId = cp.runId ?? checkpointRuns.get(cp.id);
+    if (!runId || cp.status !== "ready" || !retained(cp) || (incomplete && !loaded.has(runId)))
+      continue;
+    const wanted = preferred.get(runId);
+    if (wanted && wanted !== cp.id) continue;
+    if (cp.files.length || cp.filesTotal?.count) byRun.set(runId, cp);
+  }
+  return byRun;
+}
+
+function addLines(current: number | null | undefined, next: number | undefined) {
+  return next === undefined ? (current ?? null) : (current ?? 0) + next;
+}
+
+function isAbsoluteFileKey(key: string): boolean {
+  return /^(?:[a-z]:\/|\/)/i.test(key);
+}
+
+function matchesAbsoluteSuffix(absKey: string, relKey: string): boolean {
+  return !isAbsoluteFileKey(relKey) && absKey.toLowerCase().endsWith(`/${relKey.toLowerCase()}`);
+}
+
+function resolveCanonicalFileKey(
+  key: string,
+  stats: ReadonlyMap<string, FileCheckpoint["files"][number]>,
+  files: ReadonlyMap<string, TelemetryChangedFileRow>,
+): string {
+  if (!isAbsoluteFileKey(key)) return key;
+  for (const candidate of stats.keys()) {
+    if (matchesAbsoluteSuffix(key, candidate)) return candidate;
+  }
+  for (const candidate of files.keys()) {
+    if (matchesAbsoluteSuffix(key, candidate)) return candidate;
+  }
+  return key;
+}
+
+function changedFileStats(
+  edits: FileEdit[],
+  checkpoints: Map<string, FileCheckpoint>,
+  runs: ComposerTelemetryInput["runs"],
+) {
+  const files = new Map<string, TelemetryChangedFileRow>();
+  const byRun = new Map<string | null, FileEdit[]>();
+  for (const edit of edits) {
+    const key = edit.item.runId;
+    const group = byRun.get(key);
+    if (group) group.push(edit);
+    else byRun.set(key, [edit]);
+  }
+  let additions: number | null = null;
+  let deletions: number | null = null;
+  let partial = false;
+  const runIds = new Set([
+    ...(runs ?? []).map((run) => run.id),
+    ...byRun.keys(),
+    ...checkpoints.keys(),
+  ]);
+  for (const runId of runIds) {
+    const checkpoint = runId ? checkpoints.get(runId) : undefined;
+    const stats = new Map(checkpoint?.files.map((file) => [fileKey(file.path), file]));
+    if (checkpoint?.filesTotal) {
+      additions = addLines(additions, checkpoint.filesTotal.additions);
+      deletions = addLines(deletions, checkpoint.filesTotal.deletions);
+      if (checkpoint.filesTotal.count > stats.size) partial = true;
+    } else {
+      for (const file of stats.values()) {
+        additions = addLines(additions, file.additions);
+        deletions = addLines(deletions, file.deletions);
+      }
+    }
+    const covered = new Set<string>();
+    for (const { item, labels } of byRun.get(runId) ?? []) {
+      const paths = new Map(labels.filter(Boolean).map((path) => [fileKey(path), path]));
+      const fallback = !checkpoint && item.type === "file_change" ? item : undefined;
+      if (fallback && paths.size) {
+        additions = addLines(additions, fallback.additions);
+        deletions = addLines(deletions, fallback.deletions);
+      }
+      for (const [rawKey, rawPath] of paths) {
+        const key = resolveCanonicalFileKey(rawKey, stats, files);
+        const cpFile = checkpoint ? stats.get(key) : undefined;
+        const lines = cpFile ?? (paths.size === 1 ? fallback : undefined);
+        const path = cpFile?.path ?? (key !== rawKey ? (files.get(key)?.path ?? rawPath) : rawPath);
+        const prev = files.get(key);
+        if (lines?.additions === undefined || lines.deletions === undefined) partial = true;
+        const apply = !checkpoint || !covered.has(key);
+        covered.add(key);
+        files.delete(key);
+        files.set(key, {
+          path,
+          editCount: (prev?.editCount ?? 0) + 1,
+          additions: addLines(prev?.additions, apply ? lines?.additions : undefined),
+          deletions: addLines(prev?.deletions, apply ? lines?.deletions : undefined),
+          latestRunId: runId,
+          latestTurnItemId: item.id,
+        });
+      }
+    }
+    for (const [key, file] of stats) {
+      if (covered.has(key)) continue;
+      let prev = files.get(key);
+      if (!prev && !isAbsoluteFileKey(key)) {
+        for (const [existingKey, existingRow] of files) {
+          if (isAbsoluteFileKey(existingKey) && matchesAbsoluteSuffix(existingKey, key)) {
+            prev = existingRow;
+            files.delete(existingKey);
+            break;
+          }
+        }
+      }
+      files.delete(key);
+      files.set(key, {
+        path: file.path,
+        editCount: (prev?.editCount ?? 0) + 1,
+        additions: addLines(prev?.additions, file.additions),
+        deletions: addLines(prev?.deletions, file.deletions),
+        latestRunId: runId,
+        latestTurnItemId: prev?.latestTurnItemId ?? null,
+      });
+    }
+  }
+  const hasLineStats = additions !== null || deletions !== null;
+  return {
+    changedFilesSummary: {
+      totalFiles: files.size,
+      additions,
+      deletions,
+      hasLineStats,
+      isPartial: hasLineStats && partial,
+    },
+    changedFiles: {
+      totalFiles: files.size,
+      totalAdditions: additions ?? 0,
+      totalDeletions: deletions ?? 0,
+      files: Array.from(files.values()).reverse(),
+    },
+  };
 }
 
 function stableArgs(value: unknown): string {
@@ -966,19 +1363,23 @@ type LoadedCall = {
   row: TelemetryToolCallRow;
 };
 
-function rankCalls(calls: LoadedCall[]) {
+function rankCalls(calls: LoadedCall[], onLoop: (row: TelemetryToolCallRow, size: number) => void) {
   calls.sort((a, b) => a.row.stepOrdinal - b.row.stepOrdinal);
-  const steps: TelemetryTopStepRow[] = [];
+  const steps: Omit<TelemetryTopStepRow, "sharePercent">[] = [];
   for (let i = 0; i < calls.length;) {
     const first = calls[i]!;
     let end = i + 1;
     while (end < calls.length && calls[end]!.signature === first.signature) end++;
     const loopStreak = end - i >= 3 ? end - i : null;
-    if (loopStreak) first.bucket.suspectedLoopCount++;
+    if (loopStreak) {
+      first.bucket.suspectedLoopCount++;
+      onLoop(first.row, loopStreak);
+    }
     for (; i < end; i++) {
       const { bucket, row } = calls[i]!;
       bucket.calls.push(loopStreak ? { ...row, loopStreak } : row);
       steps.push({
+        bucketId: bucket.id,
         itemId: row.itemId,
         stepOrdinal: row.stepOrdinal,
         turnOrdinal: row.turnOrdinal,
@@ -991,12 +1392,77 @@ function rankCalls(calls: LoadedCall[]) {
       });
     }
   }
+  function rank(key: "durationMs" | "estimatedTokens") {
+    const ranked = steps
+      .filter((s) => s[key] !== null)
+      .sort((a, b) => b[key]! - a[key]!)
+      .slice(0, 5);
+    const max = ranked[0]?.[key] ?? 0;
+    return ranked.map((row) => ({ ...row, sharePercent: toPercent(row[key]!, max) }));
+  }
+  return { topSlowSteps: rank("durationMs"), topTokenSteps: rank("estimatedTokens") };
+}
+
+function subagentBucket(status: OrchestrationV2Subagent["status"]): TelemetrySubagentStatusBucket {
+  switch (status) {
+    case "running":
+    case "pending":
+    case "waiting":
+      return "running";
+    case "failed":
+      return "failed";
+    case "completed":
+    case "idle":
+      return "completed";
+    case "interrupted":
+    case "cancelled":
+      return "interrupted";
+    default:
+      return status satisfies never;
+  }
+}
+
+function summarizeSubagents(rows: TelemetrySubagentRow[], descendantThreadCount: number) {
+  const counts = { running: 0, failed: 0, completed: 0, interrupted: 0 };
+  let minStartMs = Infinity;
+  let maxEndMs = -Infinity;
+  let missing = 0;
+  let maxRowTokens = 0;
+  for (const { statusBucket, timelineRange, totalTokens } of rows) {
+    counts[statusBucket]++;
+    if (totalTokens === null) missing++;
+    else maxRowTokens = Math.max(maxRowTokens, totalTokens);
+    if (timelineRange) {
+      minStartMs = Math.min(minStartMs, timelineRange.startMs);
+      maxEndMs = Math.max(maxEndMs, timelineRange.endMs);
+    }
+  }
+  const spanMs = maxEndMs - minStartMs;
   return {
-    topSlowSteps: steps
-      .filter((s) => s.durationMs !== null)
-      .sort((a, b) => b.durationMs! - a.durationMs!)
-      .slice(0, 5),
-    topTokenSteps: steps.sort((a, b) => b.estimatedTokens - a.estimatedTokens).slice(0, 5),
+    subagentRows: sortSubagents(rows).map((row) => {
+      const range = row.timelineRange;
+      if (!range) return row;
+      return {
+        ...row,
+        timelineRange: {
+          ...range,
+          leftPercent: toPercent(range.startMs - minStartMs, spanMs),
+          widthPercent: toPercent(range.endMs - range.startMs, spanMs),
+        },
+      };
+    }),
+    subagentsSummary: {
+      totalCount: rows.length,
+      loadedCount: rows.length,
+      descendantThreadCount,
+      runningCount: counts.running,
+      completedCount: counts.completed,
+      failedCount: counts.failed,
+      interruptedCount: counts.interrupted,
+      hideTokenColumn: missing > rows.length / 2,
+      maxRowTokens,
+      timeline: spanMs >= 0 ? { minStartMs, maxEndMs, spanMs } : null,
+    },
   };
 }
 
@@ -1020,6 +1486,21 @@ function isActive(status: string) {
   return ["pending", "preparing", "starting", "running", "waiting"].includes(status);
 }
 
+function isSettled(owner: { readonly status: string; readonly completedAt?: unknown } | undefined) {
+  return (
+    owner &&
+    (owner.completedAt != null ||
+      owner.status === "completed" ||
+      terminalFailure(owner.status) !== null)
+  );
+}
+
+function isRunClosedForThinking(
+  run: { readonly status: string; readonly completedAt?: unknown } | undefined,
+) {
+  return Boolean(isSettled(run) || run?.status === "waiting");
+}
+
 function currentAction(
   input: ComposerTelemetryDialogLogicInput,
   turns: DialogTurn[],
@@ -1028,14 +1509,16 @@ function currentAction(
   now: number,
 ) {
   const runs = input.runs?.filter((run) => run.status !== "rolled_back") ?? [];
-  const activeTurn = turns.findLast((turn) => isActive(turn.status));
-  const activeRun = runs.findLast((run) => isActive(run.status));
-  const startedAt = activeRun && "startedAt" in activeRun ? activeRun.startedAt : null;
-  const runStart = DateTime.isDateTime(startedAt)
-    ? DateTime.toEpochMillis(startedAt)
-    : typeof startedAt === "string"
-      ? epoch(startedAt)
-      : null;
+  const runById = new Map(runs.map((run) => [run.id, run]));
+  const turnById = new Map(turns.map((turn) => [turn.id, turn]));
+  const activeTurn = turns.findLast((turn) => {
+    if ((turn.status !== "pending" && turn.status !== "running") || turn.completedAt) return false;
+    const run = turn.runId ? runById.get(turn.runId) : undefined;
+    if (isRunClosedForThinking(run)) return false;
+    if (run?.activeAttemptId && turn.runAttemptId && run.activeAttemptId !== turn.runAttemptId)
+      return false;
+    return true;
+  });
   type Action = { kind: TelemetryActiveActionKind; detail: string | null; start: number | null };
   let action: Action | undefined;
   let approval: Action | undefined;
@@ -1044,7 +1527,17 @@ function currentAction(
       action = candidate;
   };
   for (const item of items) {
-    if (!isActive(item.status) || item.type === "user_message") continue;
+    if (!isActive(item.status) || item.completedAt || item.type === "user_message") continue;
+    const owner = item.providerTurnId ? turnById.get(item.providerTurnId) : undefined;
+    const runId = item.runId ?? owner?.runId;
+    const ownerRun = runId ? runById.get(runId) : undefined;
+    const isIndependent =
+      item.type === "approval_request" || item.type === "subagent" || item.type === "compaction";
+    if (
+      isSettled(owner) ||
+      (isIndependent ? isSettled(ownerRun) : isRunClosedForThinking(ownerRun))
+    )
+      continue;
     const start = epoch(item.startedAt);
     switch (item.type) {
       case "approval_request":
@@ -1071,7 +1564,7 @@ function currentAction(
     }
   }
   for (const child of children.values()) {
-    if (isActive(child.status)) {
+    if (!child.completedAt && subagentBucket(child.status) === "running") {
       select({
         kind: "subagent",
         detail: child.title || child.prompt,
@@ -1084,14 +1577,18 @@ function currentAction(
     (input.awaitingApproval
       ? { kind: "approval" as const, detail: null, start: null }
       : (action ??
-        (activeTurn || activeRun
+        (activeTurn
           ? {
               kind: "thinking" as const,
               detail: null,
-              start: epoch(activeTurn?.startedAt) ?? runStart,
+              start: epoch(activeTurn.startedAt),
             }
           : null)));
-  const lastTurn = runs.findLast((run) => run.status !== "queued") ?? turns.at(-1);
+  const lastRun = runs.findLast((run) => run.status !== "queued");
+  const lastTurn =
+    lastRun?.status === "waiting"
+      ? turns.findLast((turn) => turn.runId === lastRun.id)
+      : (lastRun ?? turns.at(-1));
   const lastItem = items.at(-1);
   const failed = lastTurn
     ? lastTurn.status === "failed"
@@ -1130,6 +1627,7 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     Math.max(input.telemetry?.turnCount ?? 0, input.model.turnCount) > turns.length;
   const inScope = (item: TelemetryDialogTurnItem | undefined) =>
     !incomplete || !item?.providerTurnId || ordinals.has(item.providerTurnId);
+  const scopedItems = incomplete ? items.filter(inScope) : items;
   const turnOrdinal = (item: TelemetryDialogTurnItem | undefined) =>
     item?.providerTurnId ? (ordinals.get(item.providerTurnId) ?? null) : null;
   const steps = new Map<string, number>();
@@ -1174,8 +1672,16 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     code_edits_writes: bucket("code_edits_writes"),
     subagents_mcp: bucket("subagents_mcp"),
   };
-  const counts = { error: 0, retry: 0, tool_failure: 0, interrupted: 0, failed: 0 };
-  const files = new Map<string, TelemetryChangedFileRow>();
+  const counts = {
+    error: 0,
+    retry: 0,
+    tool_failure: 0,
+    interrupted: 0,
+    failed: 0,
+    suspected_loop: 0,
+    cache_drop: 0,
+  };
+  const edits: FileEdit[] = [];
   const calls: LoadedCall[] = [];
   function collectCall(
     item: ToolItem | undefined,
@@ -1187,7 +1693,8 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     const bucket = buckets[call.id];
     const estimatedTokens = addTool(bucket, call, span, status, key);
     if (!item) return;
-    if (call.id === "code_edits_writes" && !call.failed) recordEdits(files, item, call);
+    if (call.id === "code_edits_writes" && !call.failed && inScope(item))
+      edits.push({ item, labels: call.labels });
     calls.push({
       bucket,
       signature: toolSignature(item, call),
@@ -1268,8 +1775,6 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     observeTime(child.completedAt);
   }
   const subagentRows: TelemetrySubagentRow[] = [];
-  let runningCount = 0;
-  let failedCount = 0;
   for (const turn of turns) {
     const span = interval(turn, effectiveNow);
     if (span) turnSpans.push(span);
@@ -1346,12 +1851,16 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     const child = children.get(id);
     const row = child ?? item;
     if (!row) continue;
-    const span = interval(row, effectiveNow) ?? (item ? interval(item, effectiveNow) : null);
+    const span = interval(row, effectiveNow);
     if (span && inScope(item)) otherSpans.push(span);
     if (child && !input.isSubagentThread) {
       const threadId = child.remoteChild?.threadId ?? child.childThreadId;
       const fullTitle = child.title || child.prompt || child.id;
       const childRow: TelemetrySubagentRow = {
+        statusBucket: subagentBucket(child.status),
+        timelineRange: span
+          ? { startMs: span[0], endMs: span[1], leftPercent: 0, widthPercent: 0 }
+          : null,
         subagent: child,
         fullTitle,
         displayTitle: fullTitle,
@@ -1367,8 +1876,6 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
             : "completed",
       };
       subagentRows.push(childRow);
-      if (childRow.statusGroup === "active") runningCount++;
-      if (childRow.statusGroup === "failed") failedCount++;
     }
     const label = child?.title || item?.title || row.prompt || "";
     const target = item
@@ -1455,13 +1962,44 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
       turnOrdinal: earlier?.providerTurnId ? (ordinals.get(earlier.providerTurnId) ?? null) : null,
     });
   const allBuckets = Object.values(buckets);
+  const maxCount = Math.max(...allBuckets.map((b) => b.count));
   const total = allBuckets.reduce((sum, b) => sum + b.count, 0);
-  const skillRows = buildSkillRows(items, input.skills ?? []);
-  const enabledSkillNames = skillRows.map(({ skill }) => skill.displayName ?? skill.name);
+  const skills = input.skills ?? [];
+  const skillRows = buildSkillRows(
+    items,
+    skills,
+    itemTarget,
+    children,
+    childItems,
+    input.isSubagentThread,
+  );
+  const enabledSkillNames = skillRows
+    .filter((row) => row.enabled)
+    .map(({ skill }) => skill.displayName ?? skill.name);
   skillRows.sort((a, b) => b.count - a.count);
   const triggeredSkillNames = skillRows
     .filter((row) => row.count > 0)
     .map(({ skill }) => skill.displayName ?? skill.name);
+  const ranked = rankCalls(calls, (row, size) => {
+    anomaly("suspected_loop", row.toolName, "×" + size, row.jumpTarget, null, row.itemId);
+  });
+  const trends = buildTrends(turns, compacted, effectiveNow, targetForTurn);
+  for (const trend of trends) {
+    if (trend.warning)
+      anomaly(
+        "cache_drop",
+        "",
+        "↓ " + trend.cacheDropPoints?.toFixed(1) + " pp",
+        trend.jumpTarget,
+        null,
+        trend.turnId,
+      );
+  }
+  const byTurn = new Map<string, number>();
+  for (const { jumpTarget } of anomalies) {
+    const id = jumpTarget?.providerTurnId;
+    if (id) byTurn.set(id, (byTurn.get(id) ?? 0) + 1);
+  }
   anomalies.sort(
     (a, b) =>
       (b.atMs ?? 0) - (a.atMs ?? 0) ||
@@ -1477,7 +2015,7 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
     }
   }
   const header: TelemetryHeaderModel = {
-    ...currentAction(input, turns, items, children, effectiveNow),
+    ...currentAction(input, turns, scopedItems, children, effectiveNow),
     scopeKind: input.isForkThread
       ? incomplete
         ? "fork_loaded_window"
@@ -1490,37 +2028,52 @@ function buildActivity(input: ComposerTelemetryDialogLogicInput) {
   };
   return {
     header,
+    recentSpeedSeries: turns
+      .filter((turn) => turn.status === "completed")
+      .slice(-20)
+      .map((turn) => {
+        const usage = turn.turnTokenUsage ?? turn.tokenUsage;
+        return telemetryOutputRate(usage?.outputTokens ?? 0, usage?.outputDurationMs ?? 0);
+      }),
     totalDurationMs: turnSpans.length ? unionMs(turnSpans) : null,
-    ...rankCalls(calls),
-    changedFiles: {
-      totalFiles: files.size,
-      totalAdditions: buckets.code_edits_writes.additions,
-      totalDeletions: buckets.code_edits_writes.deletions,
-      files: Array.from(files.values()).reverse(),
-    },
+    ...ranked,
+    ...changedFileStats(
+      edits,
+      collectCheckpoints(input, scopedItems, turns, incomplete),
+      input.runs,
+    ),
     compaction: {
       totalCount: compactionCount,
       loadedCount: compactions.length,
       unloadedEarlierCount: compactionCount - compactions.length,
       latest,
     },
-    toolDistribution: allBuckets.map((b) => finishBucket(b, total)),
+    toolDistribution: allBuckets.map((b) => finishBucket(b, total, maxCount)),
     skillsAndCompaction: { enabledSkillNames, triggeredSkillNames, latestCompaction },
+    skillsSummary: {
+      totalCount: skills.length,
+      enabledCount: enabledSkillNames.length,
+      disabledCount: skills.length - enabledSkillNames.length,
+      triggeredCount: triggeredSkillNames.length,
+      mainTriggeredCount: skillRows.filter((row) => row.mainCount > 0).length,
+      subagentTriggeredCount: skillRows.filter((row) => row.subagentCount > 0).length,
+    },
     skillRows,
     compactionHistory,
-    subagentRows: sortSubagents(subagentRows),
-    subagentsSummary: {
-      totalCount: input.isSubagentThread
-        ? 0
-        : Math.max(input.model.subagentCount, subagentRows.length),
-      loadedCount: subagentRows.length,
-      runningCount,
-      failedCount,
-      completedCount: subagentRows.length - runningCount - failedCount,
-    },
-    turnTrends: buildTrends(turns, compacted, effectiveNow, targetForTurn),
+    ...summarizeSubagents(subagentRows, input.model.subagentCount),
+    turnTrends: trends.map((trend) => {
+      const anomalyCount = byTurn.get(trend.turnId) ?? 0;
+      return { ...trend, anomalyCount, hasAnomaly: anomalyCount > 0 };
+    }),
     timing: timing(output, incomplete, turnSpans, toolSpans, otherSpans),
     anomalies: {
+      hasAnySignal: anomalies.length > 0,
+      capsules: {
+        toolFailures: counts.tool_failure,
+        suspectedLoops: counts.suspected_loop,
+        cacheDrops: counts.cache_drop,
+        otherErrors: counts.error + counts.failed + counts.retry + counts.interrupted,
+      },
       counts,
       items: anomalies,
       totalCount: anomalies.length,
@@ -1541,10 +2094,12 @@ function deriveDialogBase(input: ComposerTelemetryDialogLogicInput) {
   const { model } = input;
   const isSubagent = input.isSubagentThread === true;
 
-  const cacheHitRateLabel =
+  const cacheHitRatePercent =
     model.totalInputTokens > 0
-      ? `${Math.min(100, Math.max(0, (Math.min(model.totalCachedInputTokens, model.totalInputTokens) / model.totalInputTokens) * 100)).toFixed(1)}%`
+      ? toPercent(model.totalCachedInputTokens, model.totalInputTokens)
       : null;
+  const cacheHitRateLabel =
+    cacheHitRatePercent === null ? null : cacheHitRatePercent.toFixed(1) + "%";
 
   const usedTokens = input.contextWindow?.usedTokens ?? null;
   const isCompactedPending = usedTokens === null && input.postCompactionPending != null;
@@ -1622,6 +2177,7 @@ function deriveDialogBase(input: ComposerTelemetryDialogLogicInput) {
 
   return {
     cacheHitRateLabel,
+    cacheHitRatePercent,
     context: {
       hasWindow: compactContextPill.hasRatio,
       hasUsedOnly:
@@ -1665,13 +2221,33 @@ function deriveDialogBase(input: ComposerTelemetryDialogLogicInput) {
 
 export function deriveComposerTelemetryDialogModel(
   input: ComposerTelemetryDialogLogicInput,
-): ComposerTelemetryDialogViewModel {
-  const base = deriveDialogBase(input);
-  const { totalDurationMs, ...activity } = buildActivity(input);
+): ComposerTelemetryDialogModel {
+  const { cacheHitRatePercent, ...base } = deriveDialogBase(input);
+  const { totalDurationMs, recentSpeedSeries, ...activity } = buildActivity(input);
+  const { outputMs, toolMs, otherMs } = activity.timing;
+  const segments = [
+    ["model", outputMs ?? 0],
+    ["tool", toolMs ?? 0],
+    ["approval", otherMs ?? 0],
+  ] as const;
+  const total = totalDurationMs ?? segments.reduce((sum, [, ms]) => sum + ms, 0);
+  const reported = input.contextWindow?.cost?.amount;
+  const estimate = input.telemetry?.estimatedCostUsd;
   return {
     ...base,
     ...activity,
+    costAndQuotaHasData:
+      base.usageLimits.cards.length > 0 ||
+      (reported != null && Number.isFinite(reported) && reported >= 0) ||
+      (estimate != null && Number.isFinite(estimate) && estimate > 0),
     metricStrip: {
+      recentSpeedSeries,
+      timingSegments: segments.map(([id, durationMs]) => ({
+        id,
+        durationMs,
+        percent: toPercent(durationMs, total),
+      })),
+      cacheHitRatePercent,
       turnCount: input.model.turnCount,
       stepCount: input.model.stepCount,
       contextPercent: base.context.hasWindow ? base.context.percent : null,
@@ -1688,4 +2264,53 @@ export function deriveComposerTelemetryDialogModel(
   };
 }
 
-export type ComposerTelemetryDialogModel = ComposerTelemetryDialogViewModel;
+type OptionalFields<T, K extends keyof T> = Omit<T, K> & Partial<Pick<T, K>>;
+type LegacyStep = OptionalFields<TelemetryTopStepRow, "bucketId" | "sharePercent">;
+type AnomalySummary = ComposerTelemetryDialogModel["anomalies"];
+
+// Existing consumers can still supply snapshots without chart data.
+export interface ComposerTelemetryDialogViewModel extends OptionalFields<
+  Omit<
+    ComposerTelemetryDialogModel,
+    | "metricStrip"
+    | "topSlowSteps"
+    | "topTokenSteps"
+    | "toolDistribution"
+    | "skillRows"
+    | "subagentRows"
+    | "subagentsSummary"
+    | "turnTrends"
+    | "anomalies"
+  >,
+  "changedFilesSummary" | "costAndQuotaHasData" | "skillsSummary"
+> {
+  readonly skillRows: readonly OptionalFields<
+    TelemetrySkillRow,
+    "key" | "enabled" | "firstTriggerTarget" | "mainCount" | "subagentCount"
+  >[];
+  readonly metricStrip: OptionalFields<
+    TelemetryMetricStripModel,
+    "cacheHitRatePercent" | "recentSpeedSeries" | "timingSegments"
+  >;
+  readonly topSlowSteps: readonly LegacyStep[];
+  readonly topTokenSteps: readonly LegacyStep[];
+  readonly toolDistribution: readonly OptionalFields<ToolDistributionBucket, "maxRatioPercent">[];
+  readonly subagentRows: readonly OptionalFields<
+    TelemetrySubagentRow,
+    "statusBucket" | "timelineRange"
+  >[];
+  readonly subagentsSummary: OptionalFields<
+    ComposerTelemetryDialogModel["subagentsSummary"],
+    "interruptedCount" | "descendantThreadCount" | "timeline" | "hideTokenColumn" | "maxRowTokens"
+  >;
+  readonly turnTrends: readonly OptionalFields<
+    TelemetryTurnTrend,
+    "cachedInputTokens" | "uncachedInputTokens" | "hasAnomaly" | "anomalyCount"
+  >[];
+  readonly anomalies: OptionalFields<
+    Omit<AnomalySummary, "counts">,
+    "capsules" | "hasAnySignal"
+  > & {
+    readonly counts: OptionalFields<AnomalySummary["counts"], "suspected_loop" | "cache_drop">;
+  };
+}

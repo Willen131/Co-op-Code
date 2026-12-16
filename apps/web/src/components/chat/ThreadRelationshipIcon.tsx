@@ -56,35 +56,56 @@ export function ThreadRelationshipIcon({
   driver,
   provider,
   providerEntries = [],
+  displayName,
+  accentColor,
+  acpRegistryAgentId,
+  acpRegistryIconUrl,
+  showBadge,
   anyInstanceBadge = hasInstanceBadge(providerEntries),
   status,
   fallbackIcon: FallbackIcon = BotIcon,
+  dotBorderClassName = "border-card",
+  indicatorBackground = "var(--card)",
+  className,
 }: {
   driver?: ProviderDriverKind | undefined;
   provider?: ServerProvider | undefined;
   providerEntries?: ReadonlyArray<ProviderInstanceEntry>;
+  displayName?: string | undefined;
+  accentColor?: string | undefined;
+  acpRegistryAgentId?: string | undefined;
+  acpRegistryIconUrl?: string | undefined;
+  showBadge?: boolean | undefined;
   /** For rows that can't take `providerEntries` but sit in the same list as rows that do. */
   anyInstanceBadge?: boolean;
   status: string | null;
   fallbackIcon?: LucideIcon;
+  dotBorderClassName?: string | undefined;
+  indicatorBackground?: string | undefined;
+  className?: string | undefined;
 }) {
   const iconClassName = "size-4 shrink-0 text-muted-foreground";
   const entry = driver
     ? providerEntries.find((candidate) => candidate.instanceId === provider?.instanceId)
     : undefined;
-  const showInstanceBadge = entry !== undefined && shouldShowInstanceBadge(entry, providerEntries);
+  const showInstanceBadge =
+    showBadge ?? (entry !== undefined && shouldShowInstanceBadge(entry, providerEntries));
   return (
-    <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+    <span
+      className={cn("relative inline-flex size-4 shrink-0 items-center justify-center", className)}
+      data-thread-relationship-icon={driver ?? "fallback"}
+    >
       {driver ? (
         <ProviderInstanceIcon
           driverKind={driver}
-          displayName={entry?.displayName ?? provider?.displayName ?? driver}
-          accentColor={entry?.accentColor}
-          acpRegistryAgentId={entry?.acpRegistryAgentId}
-          acpRegistryIconUrl={entry?.acpRegistryIconUrl ?? provider?.iconUrl}
+          displayName={displayName ?? entry?.displayName ?? provider?.displayName ?? driver}
+          accentColor={accentColor ?? entry?.accentColor}
+          acpRegistryAgentId={acpRegistryAgentId ?? entry?.acpRegistryAgentId}
+          acpRegistryIconUrl={acpRegistryIconUrl ?? entry?.acpRegistryIconUrl ?? provider?.iconUrl}
           showBadge={showInstanceBadge}
           size="compact"
           iconClassName={iconClassName}
+          indicatorBackground={indicatorBackground}
           className="z-auto"
         />
       ) : (
@@ -92,10 +113,14 @@ export function ThreadRelationshipIcon({
       )}
       <span
         className={cn(
-          "absolute -right-1 size-2 rounded-full border-2 border-card",
+          "absolute -right-1 size-2 rounded-full border-2",
+          dotBorderClassName,
           anyInstanceBadge ? "-top-1" : "-bottom-1",
           status === "running" ||
             status === "in_progress" ||
+            status === "preparing" ||
+            status === "starting" ||
+            status === "queued" ||
             status === "pending" ||
             status === "waiting"
             ? "bg-info"

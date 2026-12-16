@@ -1,8 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { SubagentVerifiedReceipt, ThreadId } from "@coop-code/contracts";
+import { isWithinRoot } from "@coop-code/shared/skillFiles";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -99,28 +100,38 @@ export function findOutOfScopeFiles(
   });
 }
 
-function summarizeExportedSymbols(
-  workspaceRoot: string,
-  changedFiles: ReadonlyArray<string>,
-): string | undefined {
-  const names: Array<string> = [];
-  for (const rel of changedFiles.slice(0, 4)) {
-    if (!/\.(?:ts|tsx|js|mjs)$/.test(rel)) continue;
-    try {
-      const abs = NodePath.resolve(workspaceRoot, rel);
-      if (!NodeFS.existsSync(abs) || !NodeFS.statSync(abs).isFile()) continue;
-      const sigs = extractExportedSignatures(NodeFS.readFileSync(abs, "utf8"));
-      for (const sig of sigs.slice(0, 2)) {
+const summarizeExportedSymbols = Effect.fn("SubagentReceiptGate.summarizeExportedSymbols")(
+  function* (workspaceRoot: string, changedFiles: ReadonlyArray<string>) {
+    const names: Array<string> = [];
+    const realRoot = yield* Effect.tryPromise({
+      try: async () => NodePath.toNamespacedPath(await NodeFSP.realpath(workspaceRoot)),
+      catch: () => undefined,
+    }).pipe(Effect.orElseSucceed(() => undefined));
+    if (!realRoot) return undefined;
+    for (const rel of changedFiles.slice(0, 4)) {
+      if (!/\.(?:ts|tsx|js|mjs)$/.test(rel)) continue;
+      const source = yield* Effect.tryPromise({
+        try: async () => {
+          const abs = NodePath.resolve(workspaceRoot, rel);
+          const lstat = await NodeFSP.lstat(abs);
+          if (lstat.isSymbolicLink() || !lstat.isFile() || lstat.size > 256 * 1024)
+            return undefined;
+          const realAbs = NodePath.toNamespacedPath(await NodeFSP.realpath(abs));
+          if (!isWithinRoot(NodePath, realAbs, realRoot)) return undefined;
+          return NodeFSP.readFile(abs, "utf8");
+        },
+        catch: () => undefined,
+      }).pipe(Effect.orElseSucceed(() => undefined));
+      if (!source) continue;
+      for (const sig of extractExportedSignatures(source).slice(0, 2)) {
         const m =
           /^export\s+(?:async\s+)?(?:function|class|interface|type|const|enum)\s+(\w+)/.exec(sig);
         if (m?.[1] && names.length < 4) names.push(m[1]);
       }
-    } catch {
-      continue;
     }
-  }
-  return names.length > 0 ? names.join(", ") : undefined;
-}
+    return names.length > 0 ? names.join(", ") : undefined;
+  },
+);
 
 function formatVerifiedReceiptText(receipt: Omit<SubagentVerifiedReceipt, "receiptText">): string {
   const parts: Array<string> = [
@@ -192,11 +203,11 @@ const make = Effect.gen(function* () {
       const baseline =
         input.baseline ??
         getWorkspaceBaseline(input.childThreadId) ??
-        (workspaceRoot ? captureWorkspaceBaselineSnapshot(workspaceRoot) : undefined);
+        (workspaceRoot ? yield* captureWorkspaceBaselineSnapshot(workspaceRoot) : undefined);
 
       const net =
         baseline && workspaceRoot
-          ? computeNetWorkspaceChanges(baseline, workspaceRoot)
+          ? yield* computeNetWorkspaceChanges(baseline, workspaceRoot)
           : { added: [], modified: [], deleted: [], allChanged: [], insertions: 0, deletions: 0 };
 
       const retries = retryCounts.get(input.childThreadId) ?? { scope: 0, verify: 0 };
@@ -262,7 +273,7 @@ const make = Effect.gen(function* () {
             ? "violation"
             : "clean";
       const exportedSymbolSummary = workspaceRoot
-        ? summarizeExportedSymbols(workspaceRoot, net.allChanged)
+        ? yield* summarizeExportedSymbols(workspaceRoot, net.allChanged)
         : undefined;
       const baseReceipt = {
         changedFileCount: net.allChanged.length,

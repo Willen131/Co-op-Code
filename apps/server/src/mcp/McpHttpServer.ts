@@ -36,6 +36,7 @@ import * as HtmlRender from "../htmlRender/HtmlRender.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { activeLocalReview } from "../orchestration-v2/DelegatedApprovalPolicy.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
@@ -341,7 +342,51 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       limited.thread === undefined
         ? undefined
         : yield* Cache.get(forgeOfThread, limited.thread.threadId);
-    return { ...limited, linkedEnvironments, origin, ...(forge === undefined ? {} : { forge }) };
+    const thread = limited.thread;
+    // Inspect child projections only when tools/list reaches the approval descriptor.
+    const checkChildApproval =
+      thread?.mountedProfile?.tier === "smart_tiered" &&
+      !thread.readOnly &&
+      !thread.subagent &&
+      limited.client === undefined &&
+      Option.isSome(projections)
+        ? Effect.gen(function* () {
+            const { subagents } = yield* projections.value.getThreadRecords(
+              thread.threadId,
+              ["subagents"],
+              { omitSettledSubagents: true },
+            );
+            for (const task of subagents) {
+              const childId = task.childThreadId;
+              if (!childId || !activeLocalReview(task)) continue;
+              const child = yield* projections.value
+                .getThreadRecords(childId, ["runtimeRequests"], {
+                  runtimeRequestStatuses: ["pending"],
+                })
+                .pipe(Effect.option);
+              if (
+                Option.isSome(child) &&
+                child.value.thread.lineage.parentThreadId === thread.threadId &&
+                child.value.thread.lineage.relationshipToParent === "subagent" &&
+                child.value.runtimeRequests.some(
+                  (r) =>
+                    r.status === "pending" &&
+                    r.parentReview?.status === "reviewing" &&
+                    r.parentReview.parentThreadId === thread.threadId,
+                )
+              )
+                return true;
+            }
+            return false;
+          }).pipe(Effect.orElseSucceed(() => false))
+        : undefined;
+    return {
+      ...limited,
+      linkedEnvironments,
+      origin,
+      ...(forge === undefined ? {} : { forge }),
+      ...(thread && checkChildApproval ? { thread: { ...thread, checkChildApproval } } : {}),
+    };
   });
   // Untraced: a span here would wrap the tool call; the HTTP server span already covers it.
   return Effect.fnUntraced(function* (httpEffect) {
@@ -1518,6 +1563,22 @@ export const layerTieredToolVisibility = McpServer.visibility(
       return method === "tools/call" || !McpTieredGateway.MCP_GATEWAY_TOOL_NAMES.has(target);
     }
     const scope = scopeOption.value;
+    if (target === "coop_child_approval") {
+      if (
+        !McpInvocationContext.hiddenFromSubagents() ||
+        !McpInvocationContext.hiddenFromOutsideClients() ||
+        scope.client !== undefined ||
+        McpTieredGateway.isReadOnlyLeafScope(scope)
+      )
+        return false;
+      if (method === "tools/list" && scope.thread?.checkChildApproval) {
+        const hasChildApproval = yield* scope.thread.checkChildApproval;
+        return McpTieredGateway.isToolVisibleForProfile({
+          toolName: target,
+          scope: { ...scope, thread: { ...scope.thread, hasChildApproval } },
+        });
+      }
+    }
     if (method === "tools/call") {
       return McpTieredGateway.isReadOnlyLeafScope(scope)
         ? McpTieredGateway.MCP_READONLY_LEAF_TOOL_NAMES.has(target)

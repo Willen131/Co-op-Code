@@ -594,6 +594,13 @@ const seedRollbackHistory = Effect.gen(function* () {
     status: "idle" as const,
     firstRunOrdinal: 1,
     lastRunOrdinal: 6,
+    contextUsage: {
+      usedTokens: 145_000,
+      maxTokens: 200_000,
+      compactsAutomatically: true,
+      autoCompactThreshold: 160_000,
+      autoCompactThresholdSource: "observed" as const,
+    },
     handoffIds: [],
     forkedFrom: null,
     createdAt: now,
@@ -780,7 +787,13 @@ const seedRollbackHistory = Effect.gen(function* () {
               rollbackThread: (input: ProviderAdapter.ProviderAdapterV2RollbackThreadInput) =>
                 Effect.gen(function* () {
                   rollbackCounts.push(yield* resolveCodexRollbackTurnCount(input));
-                  return { providerThread: input.providerThread };
+                  return {
+                    providerThread: {
+                      ...input.providerThread,
+                      contextUsage:
+                        input.target.type === "thread_start" ? null : { usedTokens: 5_000 },
+                    },
+                  };
                 }),
             } as never),
         }),
@@ -843,6 +856,16 @@ it.layer(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMe
 
         yield* history.rollback(2);
 
+        const { providerThreads } = yield* history.store.getThreadRecords(threadId, [
+          "providerThreads",
+        ]);
+        assert.deepEqual(providerThreads[0]?.contextUsage, {
+          usedTokens: 5_000,
+          maxTokens: 200_000,
+          compactsAutomatically: true,
+          autoCompactThreshold: 160_000,
+          autoCompactThresholdSource: "observed",
+        });
         assert.deepEqual(history.rollbackCounts, [4]);
         assert.deepEqual(history.restored, [checkpointId(2)]);
         assert.sameMembers(history.deletedRefs, [3, 4, 5, 6].map(checkpointId));
@@ -900,7 +923,9 @@ it.layer(ProjectionStore.layer.pipe(Layer.provideMerge(SqlitePersistence.layerMe
             "runs",
             "nodes",
             "checkpoints",
+            "providerThreads",
           ]);
+          assert.isNull(records.providerThreads[0]?.contextUsage);
           assert.isTrue(records.runs.every((run) => run.status === "rolled_back"));
           assert.isTrue(records.nodes.every((node) => node.status === "rolled_back"));
           assert.sameMembers(

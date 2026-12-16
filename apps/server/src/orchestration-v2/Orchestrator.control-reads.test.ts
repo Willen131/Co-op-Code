@@ -17,6 +17,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  THREAD_TAG_READ_ONLY,
   ThreadId,
   TurnItemId,
 } from "@coop-code/contracts";
@@ -78,8 +79,8 @@ const layerTest = Layer.mergeAll(
   ),
 );
 
-it.effect.each(
-  (["provider.switch", "thread.model-selection.set"] as const).flatMap((type) =>
+it.effect.each([
+  ...(["provider.switch", "thread.model-selection.set"] as const).flatMap((type) =>
     [
       { active: true, selectionChange: "instance" },
       { active: false, selectionChange: "instance" },
@@ -87,7 +88,19 @@ it.effect.each(
       { active: true, selectionChange: "restart" },
     ].map((scenario) => ({ type, ...scenario })),
   ),
-)("$type $selectionChange ($active)", ({ type, active, selectionChange }) =>
+  ...["dynamic", "restart", "read-only"].flatMap((selectionChange) =>
+    [true, false].map((active) => ({
+      type: "thread.runtime-mode.set" as const,
+      active,
+      selectionChange,
+    })),
+  ),
+  ...["preparing", "starting", "background"].map((selectionChange) => ({
+    type: "thread.runtime-mode.set" as const,
+    active: false,
+    selectionChange,
+  })),
+])("$type $selectionChange ($active)", ({ type, active, selectionChange }) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -106,7 +119,7 @@ it.effect.each(
       projectId: ProjectId.make("project:instance-switch"),
       title: "Instance switch",
       modelSelection,
-      runtimeMode: "full-access",
+      runtimeMode: selectionChange === "read-only" ? "approval-required" : "full-access",
       interactionMode: "default",
       branch: null,
       worktreePath: null,
@@ -125,7 +138,16 @@ it.effect.each(
         status: "ready",
         cwd: "/repo",
         model: modelSelection.model,
-        capabilities: CodexProviderCapabilitiesV2,
+        capabilities: {
+          ...CodexProviderCapabilitiesV2,
+          sessions: {
+            ...CodexProviderCapabilitiesV2.sessions,
+            supportsRuntimeModeSwitchInSession:
+              type !== "thread.runtime-mode.set" ||
+              selectionChange === "dynamic" ||
+              selectionChange === "read-only",
+          },
+        },
         createdAt: now,
         updatedAt: now,
         lastError: null,
@@ -150,6 +172,9 @@ it.effect.each(
         },
         nativeConversationHeadRef: null,
         status: "idle",
+        ...(selectionChange === "background"
+          ? { pendingBackgroundTasks: [{ kind: "command" as const, taskId: "still-running" }] }
+          : {}),
         firstRunOrdinal: 1,
         lastRunOrdinal: 1,
         handoffIds: [],
@@ -158,7 +183,7 @@ it.effect.each(
         updatedAt: now,
       },
     });
-    if (active) {
+    if (active || selectionChange === "preparing" || selectionChange === "starting") {
       yield* projections.apply({
         id: EventId.make("instance-switch:run"),
         type: "run.created",
@@ -174,7 +199,10 @@ it.effect.each(
           userMessageId: MessageId.make("message:instance-switch"),
           rootNodeId: nodeId,
           activeAttemptId: attemptId,
-          status: "running",
+          status:
+            selectionChange === "preparing" || selectionChange === "starting"
+              ? selectionChange
+              : "running",
           requestedAt: now,
           startedAt: now,
           completedAt: null,
@@ -182,6 +210,8 @@ it.effect.each(
           contextHandoffId: null,
         },
       });
+    }
+    if (active) {
       yield* projections.apply({
         id: EventId.make("instance-switch:turn"),
         type: "provider-turn.updated",
@@ -200,6 +230,45 @@ it.effect.each(
           completedAt: null,
         },
       });
+    }
+    if (type === "thread.runtime-mode.set") {
+      const readOnly = selectionChange === "read-only";
+      if (readOnly) {
+        yield* orchestrator.dispatch({
+          type: "thread.tag.set",
+          commandId: CommandId.make("read-only"),
+          threadId,
+          tag: THREAD_TAG_READ_ONLY,
+          tagged: true,
+        });
+      }
+      const commandId = CommandId.make("switch-runtime");
+      const outcome = yield* orchestrator
+        .dispatch({
+          type,
+          commandId,
+          threadId,
+          runtimeMode: readOnly ? "full-access" : "approval-required",
+        })
+        .pipe(Effect.result);
+      assert.equal(Result.isFailure(outcome), readOnly);
+      const after = yield* projections.getThreadProjection(threadId);
+      assert.equal(after.thread.runtimeMode, "approval-required");
+      assert.deepEqual(
+        (yield* outbox.listByCommandId(commandId)).map((entry) => entry.request.type),
+        readOnly
+          ? []
+          : selectionChange === "dynamic"
+            ? ["provider-session.apply-runtime-policy"]
+            : !active && selectionChange === "restart"
+              ? ["provider-session.detach"]
+              : [],
+      );
+      if (active) {
+        assert.equal(after.providerTurns[0]?.status, "running");
+        assert.equal(after.providerSessions[0]?.status, "ready");
+      }
+      return;
     }
     const before = yield* projections.getThreadProjection(threadId);
     const sequence = yield* orchestrator.getThreadEventSequence(threadId);
@@ -1461,54 +1530,386 @@ it.effect.each([false, true])(
     }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("wakes the parent once when its delegated task asks a question", () =>
+const delegateQuestionTask = Effect.fn("test.delegateQuestionTask")(function* (
+  approvalDelegation: "parent" | "user",
+  restricted = false,
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const parentThreadId = ThreadId.make("thread:question-parent");
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make("create-question-parent"),
+    threadId: parentThreadId,
+    projectId: ProjectId.make("project:question"),
+    title: "Parent",
+    modelSelection,
+    runtimeMode: restricted ? "approval-required" : "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make("start-question-parent"),
+    threadId: parentThreadId,
+    messageId: MessageId.make("message:question-parent"),
+    text: "Delegate the research",
+    attachments: [],
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  });
+  const parentRun = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
+  yield* orchestrator.dispatch({
+    type: "delegated_task.request",
+    commandId: CommandId.make("delegate-question-task"),
+    approvalDelegation,
+    parentThreadId,
+    parentRunId: parentRun.id,
+    parentNodeId: parentRun.rootNodeId!,
+    task: "Research the sources",
+    completionWake: "settled_only",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  const task = (yield* projections.getThreadProjection(parentThreadId)).subagents[0]!;
+  const childRun = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"])).runs[0]!;
+  return { orchestrator, projections, parentThreadId, parentRun, task, childRun };
+});
+
+it.effect("normalizes requested parent approval on a restricted parent", () =>
   Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
-    const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
-    const parentThreadId = ThreadId.make("thread:question-parent");
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("create-question-parent"),
-      threadId: parentThreadId,
-      projectId: ProjectId.make("project:question"),
-      title: "Parent",
-      modelSelection,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      createdBy: "user",
-      creationSource: "web",
-    });
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("start-question-parent"),
-      threadId: parentThreadId,
-      messageId: MessageId.make("message:question-parent"),
-      text: "Delegate the research",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    const parentRun = (yield* projections.getThreadProjection(parentThreadId)).runs[0]!;
+    const { task } = yield* delegateQuestionTask("parent", true);
+    assert.equal(task.approvalDelegation, "user");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("prevents a full-access subagent from delegating approval to itself", () =>
+  Effect.gen(function* () {
+    const { orchestrator, projections, childRun } = yield* delegateQuestionTask("parent");
     yield* orchestrator.dispatch({
       type: "delegated_task.request",
-      commandId: CommandId.make("delegate-question-task"),
-      parentThreadId,
-      parentRunId: parentRun.id,
-      parentNodeId: parentRun.rootNodeId!,
-      task: "Research the sources",
-      completionWake: "settled_only",
+      commandId: CommandId.make("delegate-grandchild"),
+      approvalDelegation: "parent",
+      parentThreadId: childRun.threadId,
+      parentRunId: childRun.id,
+      parentNodeId: childRun.rootNodeId!,
+      task: "Research a subtopic",
       modelSelection,
       runtimeMode: "full-access",
       interactionMode: "default",
       createdBy: "agent",
       creationSource: "mcp",
     });
-    const task = (yield* projections.getThreadProjection(parentThreadId)).subagents[0]!;
-    const childRun = (yield* projections.getThreadRecords(task.childThreadId!, ["runs"])).runs[0]!;
+    const { subagents } = yield* projections.getThreadRecords(childRun.threadId, ["subagents"]);
+    assert.equal(subagents[0]?.approvalDelegation, "user");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  "approve",
+  "redline",
+  "changed-worktree",
+  "missing-root",
+  "nested",
+  "delete-parent",
+  "orphan",
+  "decline",
+  "takeover",
+  "user",
+  "downgrade",
+  "quota",
+  "declines",
+  "override",
+  "app",
+  "wrong-parent",
+  "no-delegation",
+  "escalate",
+])("rechecks delegated approval under lock (%s)", (scenario) =>
+  Effect.gen(function* () {
+    const mode = scenario === "no-delegation" ? "user" : "parent";
+    const { orchestrator, projections, parentThreadId, task, childRun } =
+      yield* delegateQuestionTask(mode);
+    const threadId = task.childThreadId!;
+    const nodeId = childRun.rootNodeId!;
+    const requestId = RuntimeRequestId.make("review");
+    const now = yield* DateTime.now;
+    const providerSessionId = ProviderSessionId.make("approval");
+    if (scenario !== "missing-root") {
+      const sql = yield* SqlClient.SqlClient;
+      const timestamp = DateTime.formatIso(now);
+      yield* sql`INSERT INTO projection_projects
+        (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+        VALUES ('project:question', 'Parent', '/repo', '[]', ${timestamp}, ${timestamp})`;
+    }
+    yield* projections.apply({
+      id: EventId.make("attached"),
+      type: "provider-session.attached",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: providerSessionId,
+        driver: adapter.driver,
+        providerInstanceId: instanceId,
+        status: "ready",
+        cwd: "/repo",
+        model: modelSelection.model,
+        capabilities: CodexProviderCapabilitiesV2,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    });
+    const request = {
+      id: requestId,
+      nodeId,
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "command",
+      status: "pending",
+      createdAt: now,
+      resolvedAt: null,
+      responseCapability: { type: "live", providerSessionId },
+    } as const;
+    const count = scenario === "quota" ? 10 : scenario === "declines" ? 3 : 0;
+    for (let i = 0; i < count; i++) {
+      yield* projections.apply({
+        id: EventId.make(`old-${i}`),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...request,
+          id: RuntimeRequestId.make(`old-${i}`),
+          status: "resolved",
+          resolvedAt: now,
+          resolvedBy: "parent_agent",
+          decision: scenario === "quota" ? "accept" : "decline",
+        },
+      });
+    }
+    yield* projections.apply({
+      id: EventId.make("asked"),
+      type: "runtime-request.updated",
+      threadId,
+      occurredAt: now,
+      payload: request,
+    });
+    yield* projections.apply({
+      id: EventId.make("card"),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: TurnItemId.make("card"),
+        threadId,
+        runId: childRun.id,
+        nodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 3,
+        type: "approval_request",
+        status: "waiting",
+        title: null,
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        requestId,
+        requestKind: "command",
+        prompt:
+          scenario === "redline"
+            ? "git push"
+            : scenario === "changed-worktree"
+              ? "cat /repo/info"
+              : "git status",
+        ...(scenario === "override" ? { fullAccessOverride: "ask_rule" as const } : {}),
+        ...(scenario === "app" ? { appName: "Example" } : {}),
+      },
+    });
+    const target = { threadId, requestId, parentThreadId };
+    const review = {
+      ...target,
+      commandId: CommandId.make("review"),
+      type: "runtime-request.parent-review.set",
+      status: "reviewing",
+    } as const;
+    yield* orchestrator.dispatch(review);
+    assert.equal(task.approvalDelegation, mode);
+    assert.equal(
+      (yield* projections.getRuntimeRequest(threadId, requestId))?.parentReview?.status,
+      "reviewing",
+    );
+    if (scenario === "changed-worktree") {
+      const child = yield* projections.getThread(threadId);
+      yield* projections.apply({
+        id: EventId.make("relocate"),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...child, worktreePath: "/elsewhere" },
+      });
+    }
+    if (scenario === "delete-parent") {
+      yield* orchestrator.dispatch({
+        type: "thread.delete",
+        commandId: CommandId.make("delete-parent"),
+        threadId: parentThreadId,
+      });
+      assert.isNull((yield* projections.getThread(threadId)).lineage.parentThreadId);
+      const pending = yield* projections.getRuntimeRequest(threadId, requestId);
+      assert.equal(pending?.status, "pending");
+      assert.deepEqual(pending?.parentReview, {
+        status: "escalated",
+        parentThreadId,
+        escalatedReason: "Parent thread was deleted.",
+        updatedAt: now,
+      });
+      return;
+    }
+    if (scenario === "orphan" || scenario === "nested") {
+      const thread = yield* projections.getThread(
+        scenario === "orphan" ? threadId : parentThreadId,
+      );
+      const rootThreadId = ThreadId.make("ancestor");
+      yield* projections.apply({
+        id: EventId.make("lineage"),
+        type: "thread.metadata-updated",
+        threadId: thread.id,
+        occurredAt: now,
+        payload: {
+          ...thread,
+          lineage:
+            scenario === "orphan"
+              ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+              : { parentThreadId: rootThreadId, relationshipToParent: "subagent", rootThreadId },
+        },
+      });
+    }
+    if (scenario === "takeover" || scenario === "orphan") {
+      yield* orchestrator.dispatch({
+        type: "runtime-request.parent-review.takeover",
+        commandId: CommandId.make("takeover"),
+        threadId,
+        requestId,
+      });
+      if (scenario === "orphan") {
+        const pending = yield* projections.getRuntimeRequest(threadId, requestId);
+        assert.equal(pending?.parentReview?.status, "escalated");
+        assert.equal(pending?.parentReview?.parentThreadId, parentThreadId);
+        return;
+      }
+      yield* orchestrator.dispatch({ ...review, commandId: CommandId.make("late-review") });
+    }
+    if (scenario === "downgrade") {
+      yield* orchestrator.dispatch({
+        type: "thread.runtime-mode.set",
+        commandId: CommandId.make("downgrade"),
+        threadId: parentThreadId,
+        runtimeMode: "approval-required",
+      });
+    }
+    if (scenario === "user") {
+      yield* orchestrator.dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("user"),
+        threadId,
+        requestId,
+        decision: "decline",
+      });
+    }
+    const commandId = CommandId.make("parent-answer");
+    if (scenario === "decline" || scenario === "escalate") {
+      const invalid = yield* orchestrator
+        .dispatch({
+          ...target,
+          type: "runtime-request.parent-respond",
+          commandId: CommandId.make("blank"),
+          action: scenario,
+          reason: "  ",
+        })
+        .pipe(Effect.result);
+      assert.ok(Result.isFailure(invalid));
+    }
+    const outcome = yield* orchestrator
+      .dispatch({
+        ...target,
+        type: "runtime-request.parent-respond",
+        commandId,
+        parentThreadId: scenario === "wrong-parent" ? threadId : parentThreadId,
+        action: scenario === "decline" || scenario === "escalate" ? scenario : "approve",
+        reason: "Reviewed",
+      })
+      .pipe(Effect.result);
+    const result = yield* projections.getRuntimeRequest(threadId, requestId);
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const deliveries = yield* outbox.listByCommandId(commandId);
+    if (scenario === "approve" || scenario === "decline") {
+      assert.ok(Result.isSuccess(outcome));
+      assert.equal(result?.resolvedBy, "parent_agent");
+      assert.equal(result?.resolutionReason, "Reviewed");
+      assert.equal(result?.decision, scenario === "approve" ? "accept" : "decline");
+      const repeatId = CommandId.make("repeat-accept");
+      const repeated = yield* orchestrator
+        .dispatch({
+          type: "runtime-request.respond",
+          commandId: repeatId,
+          threadId,
+          requestId,
+          decision: "accept",
+        })
+        .pipe(Effect.result);
+      if (scenario === "approve") {
+        assert.ok(Result.isSuccess(repeated));
+        assert.deepEqual(repeated.success.storedEvents, []);
+      } else {
+        assert.ok(Result.isFailure(repeated));
+      }
+      assert.deepEqual(yield* outbox.listByCommandId(repeatId), []);
+      assert.deepEqual(yield* projections.getRuntimeRequest(threadId, requestId), result);
+      assert.deepEqual(
+        deliveries.map((entry) => entry.request),
+        [
+          {
+            type: "runtime-request.respond",
+            providerSessionId,
+            requestId,
+            decision: result?.decision,
+          },
+        ],
+      );
+      yield* orchestrator.dispatch({ ...review, commandId: CommandId.make("late-review") });
+      assert.equal((yield* projections.getRuntimeRequest(threadId, requestId))?.status, "resolved");
+      return;
+    }
+    assert.deepEqual(deliveries, []);
+    if (scenario === "user") {
+      assert.equal(result?.resolvedBy, "user");
+      assert.equal(result?.decision, "decline");
+      return;
+    }
+    assert.equal(result?.status, "pending");
+    if (["override", "app", "wrong-parent", "no-delegation", "nested"].includes(scenario)) {
+      assert.ok(Result.isFailure(outcome));
+    } else {
+      assert.equal(result?.parentReview?.status, "escalated");
+      assert.ok(result?.parentReview?.escalatedReason);
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("wakes the parent once when its delegated task asks a question", () =>
+  Effect.gen(function* () {
+    const { orchestrator, projections, parentThreadId, parentRun, task, childRun } =
+      yield* delegateQuestionTask("user");
+    const reactor = yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor;
     const now = yield* DateTime.now;
     const requestEvent = (
       eventId: string,

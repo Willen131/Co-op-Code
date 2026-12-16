@@ -21,9 +21,11 @@ import {
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  formatPresetThreadTag,
   ProviderThreadId,
   ProviderTurnId,
   RunId,
+  RuntimeRequestId,
   THREAD_TAG_RELAY_NEEDED,
   ThreadId,
   type OrchestrationV2ServerCommand,
@@ -82,6 +84,15 @@ import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore
 import type * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
 
 const decodeTarget = Schema.decodeUnknownEffect(OrchestratorMcpTarget);
+const readerPreset = {
+  id: "reader",
+  name: "Reader",
+  modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+  readOnly: true,
+  maxTurnsFallback: 15,
+  maxContextTokens: null,
+  instructions: "",
+};
 
 const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
   Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
@@ -89,6 +100,137 @@ const layerOrchestratorService = OrchestratorMcpService.layer.pipe(
 );
 
 describe("OrchestratorMcpService", () => {
+  it.effect("restricts decisions to the local parent and repeats safety checks", () =>
+    Effect.gen(function* () {
+      const parentId = ThreadId.make("owner"),
+        threadId = ThreadId.make("target");
+      const requestId = RuntimeRequestId.make("request");
+      const thread = {
+        tags: [] as string[],
+        lineage: { relationshipToParent: null as string | null },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        projectId: "p",
+        archivedAt: null,
+        deletedAt: null,
+        worktreePath: "/project",
+      };
+      const task = {
+        id: "task",
+        threadId: parentId,
+        childThreadId: threadId,
+        origin: "app_owned",
+        status: "running",
+        approvalDelegation: "parent",
+        result: null,
+      };
+      const parent = { thread: { ...thread, id: parentId }, subagents: [task] };
+      const item = {
+        type: "approval_request",
+        requestId,
+        nodeId: "node",
+        runId: "run",
+        requestKind: "command",
+        prompt: "git status",
+      };
+      const child = {
+        thread: {
+          ...thread,
+          id: threadId,
+          lineage: { parentThreadId: parentId, relationshipToParent: "subagent" },
+        },
+        runtimeRequests: [
+          {
+            id: requestId,
+            nodeId: "node",
+            kind: "command",
+            status: "pending",
+            responseCapability: { type: "live" },
+            parentReview: { status: "reviewing", parentThreadId: parentId },
+          },
+        ],
+        turnItems: [item],
+        nodes: [{ id: "node", runId: "run" }],
+        runs: [{ id: "run", delegatedTaskId: "task" }],
+      };
+      const commands: OrchestrationV2ServerCommand[] = [];
+      const deps = Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        ServerSettings.layerTest({ agentPresets: [readerPreset] }),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: (id) =>
+            Effect.succeed(
+              (id === parentId ? parent : child) as unknown as OrchestrationV2ThreadProjection,
+            ),
+          dispatch: (c) =>
+            Effect.sync(() => {
+              commands.push(c);
+              return { sequence: 1, storedEvents: [] };
+            }),
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({}),
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+        Layer.mock(ProjectService.ProjectService)({}),
+        Layer.mock(SecretRequests.SecretRequests)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+      );
+      const service = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+        Effect.provide(layerOrchestratorService.pipe(Layer.provide(deps))),
+      );
+      const scope: McpInvocationScope = {
+        environmentId: EnvironmentId.make("env"),
+        requestNamespace: "session",
+        issuedAt: 1,
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        thread: {
+          threadId: parentId,
+          providerSessionId: "session",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+      };
+      const input = { action: "approve", threadId, requestId } as const;
+      const review = service.reviewChildApproval;
+      for (const target of [parent, child]) {
+        target.thread.tags = [formatPresetThreadTag(readerPreset.id)];
+        yield* Effect.flip(review(scope, input));
+        target.thread.tags = [];
+      }
+      parent.thread.lineage.relationshipToParent = "subagent";
+      yield* Effect.flip(review(scope, input));
+      yield* Effect.flip(review(scope, { action: "list" }));
+      parent.thread.lineage.relationshipToParent = null;
+      yield* Effect.flip(review({ ...scope, thread: undefined }, input));
+      yield* Effect.flip(review(scope, { ...input, threadId: parentId }));
+      yield* Effect.flip(review(scope, { ...input, action: "decline", reason: " " }));
+      yield* Effect.flip(review(scope, { ...input, action: "escalate" }));
+      child.thread.lineage.parentThreadId = ThreadId.make("other");
+      yield* Effect.flip(review(scope, input));
+      child.thread.lineage.parentThreadId = parentId;
+      task.status = "completed";
+      yield* Effect.flip(review(scope, input));
+      task.status = "running";
+      child.runtimeRequests[0]!.parentReview.status = "escalated";
+      yield* Effect.flip(review(scope, input));
+      assert.deepEqual((yield* review(scope, { action: "list" })).pending, []);
+      child.runtimeRequests[0]!.parentReview.status = "reviewing";
+      assert.equal((yield* review(scope, { action: "list" })).pending?.[0]?.requestId, requestId);
+      assert.isEmpty(commands);
+      yield* review(scope, input);
+      yield* review(scope, { ...input, action: "decline", reason: "Not requested" });
+      parent.thread.runtimeMode = "auto";
+      yield* review(scope, input);
+      parent.thread.runtimeMode = "full-access";
+      item.prompt = "git push --force";
+      yield* review(scope, input);
+      assert.deepEqual(
+        commands.map((c) => c.type === "runtime-request.parent-respond" && c.action),
+        ["approve", "decline", "escalate", "escalate"],
+      );
+    }),
+  );
   it.effect("retries terminal acknowledgement with a fresh command id", () =>
     Effect.gen(function* () {
       const parentThreadId = ThreadId.make("thread:mcp-ack-parent");
@@ -1882,6 +2024,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             ? "runtime-request.updated"
             : "subagent.updated";
       const terminal = wake.endsWith("completion");
+      const policies: string[] = [];
       let ready = false;
       const task = () => ({
         id: taskId,
@@ -1895,6 +2038,7 @@ describe("OrchestratorMcpService provider resolution", () => {
         model: "gpt-5.4",
         status: ready && terminal ? "completed" : "running",
         result: ready && wake === "parent completion" ? "done" : null,
+        approvalDelegation: wake === "child approval" ? "parent" : "user",
       });
       const child = () =>
         ({
@@ -1946,11 +2090,15 @@ describe("OrchestratorMcpService provider resolution", () => {
                   Stream.concat(Stream.fromQueue(events)),
                 )
               : Stream.never,
-          dispatch: () =>
-            Effect.succeed({
-              sequence: 1,
-              storedEvents: [{ event: { type: "subagent.updated", payload: task() } }],
-            } as never),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              if (command.type === "delegated_task.wake-policy")
+                policies.push(command.completionWake);
+              return {
+                sequence: 1,
+                storedEvents: [{ event: { type: "subagent.updated", payload: task() } }],
+              } as never;
+            }),
         }),
         ServerSettings.layerTest(),
         providerRegistryLayer([
@@ -2018,6 +2166,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           assert.equal(result.status, "running");
           if (wake === "child question") assert.isTrue(result.hasPendingQuestion);
           else {
+            assert.include(result.next!, "coop_child_approval");
+            assert.deepEqual(policies, ["always"]);
             assert.deepEqual(result.pendingApproval, {
               requestId: "request:mcp-wait-answer",
               kind: "command",
@@ -2811,6 +2961,9 @@ describe("OrchestratorMcpService provider resolution", () => {
       const workspaceRoot = "/work/uni";
       const model = "uni/medium-local";
       const relaySourceId = ThreadId.make("completed-review");
+      let parentTags: string[] = [];
+      let relayTags: string[] = [];
+      let subagent = false;
       const machineModels = [
         { slug: "opencode/big-pickle", name: "Big Pickle", isCustom: false, capabilities: null },
       ];
@@ -2858,12 +3011,23 @@ describe("OrchestratorMcpService provider resolution", () => {
               lineage: { ...childProjection.thread.lineage, parentThreadId },
               worktreePath: "/work/review",
               branch: "review",
-              tags: ["coop:relay-needed", "coop:relay-index:1"],
+              tags: ["coop:relay-needed", "coop:relay-index:1", ...relayTags],
             } as never),
           getThreadRecords: (threadId) =>
             Effect.succeed(
               threadId === parentThreadId
-                ? parentProjection(commands.length > 0 ? [task] : [])
+                ? {
+                    ...parentProjection(commands.length > 0 ? [task] : []),
+                    thread: {
+                      ...parentProjection([]).thread,
+                      tags: parentTags,
+                      lineage: {
+                        parentThreadId: null,
+                        rootThreadId: parentThreadId,
+                        relationshipToParent: subagent ? ("subagent" as const) : null,
+                      },
+                    },
+                  }
                 : childProjection,
             ),
           dispatch: (command) =>
@@ -2891,7 +3055,10 @@ describe("OrchestratorMcpService provider resolution", () => {
               } as never;
             }),
         }),
-        ServerSettings.layerTest(),
+        ServerSettings.layerTest({
+          projectSettingsOverrides: { [projectId]: { approvalDelegation: "parent" } },
+          agentPresets: [readerPreset],
+        }),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.succeed([opencode]),
           refreshInstance: () => Effect.succeed([opencode]),
@@ -2921,6 +3088,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           clientRequestId: "folder-scoped-model",
         });
         assert.equal(result.model, model);
+        assert.include(commands[0], { approvalDelegation: "parent" });
         assert.deepEqual((commands[0] as { modelSelection: unknown }).modelSelection, {
           instanceId: opencodeInstanceId,
           model,
@@ -2931,10 +3099,14 @@ describe("OrchestratorMcpService provider resolution", () => {
           target: { providerInstanceId: opencodeInstanceId, model },
           mode: "async",
           clientRequestId: "folder-scoped-relay",
+          approvalDelegation: "user",
           continueFromThreadId: relaySourceId,
         });
         const relayCommands = commands.slice(offset);
-        assert.include(relayCommands[0], { type: "delegated_task.request" });
+        assert.include(relayCommands[0], {
+          type: "delegated_task.request",
+          approvalDelegation: "user",
+        });
         assert.deepInclude(relayCommands[0], {
           workspaceStrategy: {
             type: "existing_worktree",
@@ -2962,6 +3134,21 @@ describe("OrchestratorMcpService provider resolution", () => {
           type: "prepared-run.release",
           threadId: childThreadId,
         });
+        for (const source of ["parent", "relay", "subagent"]) {
+          parentTags = source === "parent" ? [formatPresetThreadTag(readerPreset.id)] : [];
+          relayTags = source === "relay" ? [formatPresetThreadTag(readerPreset.id)] : [];
+          subagent = source === "subagent";
+          const start = commands.length;
+          yield* service.delegateTask(scope, {
+            task: "Review",
+            mode: "async",
+            approvalDelegation: "parent",
+            clientRequestId: "review-" + source,
+            ...(source === "relay" ? { continueFromThreadId: relaySourceId } : {}),
+            target: { providerInstanceId: opencodeInstanceId, model },
+          });
+          assert.include(commands[start], { approvalDelegation: "user" });
+        }
         const acceptedCount = commands.length;
         for (const invalid of [-1, 1.5, 4]) {
           const error = yield* service

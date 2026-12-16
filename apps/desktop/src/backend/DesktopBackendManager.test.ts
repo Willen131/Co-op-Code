@@ -25,9 +25,11 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
+import * as References from "effect/References";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
@@ -36,6 +38,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { vi } from "vite-plus/test";
 
 import * as DesktopBackendManager from "./DesktopBackendManager.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
@@ -131,6 +134,8 @@ function decodeBootstrap(raw: string) {
 }
 
 interface MakeInstanceInput {
+  readonly wallClockNow?: () => number;
+  readonly terminateProcessTree?: (pid: number) => Effect.Effect<void>;
   readonly spawnerLayer: Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>;
   readonly httpClientLayer?: Layer.Layer<HttpClient.HttpClient>;
   readonly backendOutputLog?: Partial<DesktopObservability.DesktopBackendOutputLogShape>;
@@ -191,6 +196,8 @@ function makeTestInstance(input: MakeInstanceInput) {
     id: DesktopBackendManager.PRIMARY_INSTANCE_ID,
     label: Effect.succeed("Windows"),
     configResolve: input.configResolve ?? Effect.succeed(input.config ?? baseConfig),
+    ...(input.wallClockNow ? { wallClockNow: input.wallClockNow } : {}),
+    terminateProcessTree: input.terminateProcessTree ?? (() => Effect.void),
     ...(input.onReady ? { onReady: () => input.onReady! } : {}),
     ...(input.onShutdown ? { onShutdown: () => input.onShutdown! } : {}),
     ...(input.onStateDirOwned ? { onStateDirOwned: () => input.onStateDirOwned! } : {}),
@@ -201,7 +208,274 @@ function makeTestInstance(input: MakeInstanceInput) {
   return instance.pipe(Effect.provide(layerServices));
 }
 
+const startWatchedBackend = Effect.fn("test.startWatchedBackend")(function* (
+  respond: (attempt: number) => Effect.Effect<number>,
+  options?: Pick<MakeInstanceInput, "wallClockNow" | "onShutdown">,
+) {
+  const requests: Array<number> = [];
+  const events: Array<string> = [];
+  const snapshots: Array<string> = [];
+  const hangLogs: Array<Record<string, unknown>> = [];
+  const logger = Logger.make(({ fiber, logLevel, message }) => {
+    if (logLevel === "Error" && String(message).includes("hung")) {
+      hangLogs.push(fiber.getRef(References.CurrentLogAnnotations));
+    }
+  });
+  const ready = yield* Deferred.make<void>();
+  const instance = yield* makeTestInstance({
+    wallClockNow: () => 0,
+    ...options,
+    spawnerLayer: Layer.succeed(
+      ChildProcessSpawner.ChildProcessSpawner,
+      ChildProcessSpawner.make(() =>
+        Effect.gen(function* () {
+          const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+          events.push("spawn");
+          yield* Effect.addFinalizer(() => {
+            events.push("close");
+            return Deferred.succeed(exit, ChildProcessSpawner.ExitCode(0));
+          });
+          return makeProcess({ exitCode: Deferred.await(exit) });
+        }),
+      ),
+    ),
+    onReady: Deferred.succeed(ready, undefined).pipe(Effect.asVoid),
+    httpClientLayer: layerHttpClient((request) =>
+      Effect.gen(function* () {
+        assert.equal(new URL(request.url).pathname, "/.well-known/coop/environment");
+        const attempt = requests.length;
+        requests.push(yield* Clock.currentTimeMillis);
+        return responseForRequest(request, attempt === 0 ? 200 : yield* respond(attempt));
+      }),
+    ),
+    backendOutputLog: {
+      persistFailure: () =>
+        Effect.sync(() => {
+          events.push("persist failure");
+        }),
+      persistFailureSnapshot: ({ details }) =>
+        Effect.sync(() => {
+          snapshots.push(details);
+          events.push("snapshot");
+        }),
+    },
+    terminateProcessTree: (pid) =>
+      Effect.sync(() => {
+        events.push(`kill ${pid}`);
+      }),
+  });
+  yield* instance.start.pipe(Effect.provide(Logger.layer([logger])));
+  yield* Deferred.await(ready);
+  const restartScheduled = instance.bootstrapChanges!.pipe(
+    Stream.filterEffect(() =>
+      instance.snapshot.pipe(Effect.map((state) => state.restartScheduled)),
+    ),
+    Stream.runHead,
+  );
+  return { instance, requests, snapshots, events, hangLogs, restartScheduled };
+});
+
 describe("DesktopBackendManager", () => {
+  it.effect("checks a healthy backend every 15s and stops the idle watchdog", () =>
+    Effect.gen(function* () {
+      const { instance, requests, events } = yield* startWatchedBackend(() => Effect.succeed(200));
+      yield* TestClock.adjust("45 seconds");
+      yield* instance.stop();
+      yield* TestClock.adjust("1 minute");
+      assert.deepEqual(requests, [0, 15_000, 30_000, 45_000]);
+      assert.deepEqual(events, ["spawn", "close"]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("resets two failures on recovery and restores the healthy interval", () =>
+    Effect.gen(function* () {
+      const { requests, events } = yield* startWatchedBackend((attempt) =>
+        Effect.succeed(attempt % 3 === 0 ? 200 : 503),
+      );
+      yield* TestClock.adjust("50 seconds");
+      assert.deepEqual(requests, [0, 15_000, 20_000, 25_000, 40_000, 45_000, 50_000]);
+      assert.deepEqual(events, ["spawn"]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "snapshots three sequential timeouts and restarts once after teardown and backoff",
+    () =>
+      Effect.gen(function* () {
+        const { instance, requests, events, snapshots, hangLogs, restartScheduled } =
+          yield* startWatchedBackend((attempt) =>
+            attempt <= 3 ? Effect.never : Effect.succeed(200),
+          );
+        yield* TestClock.adjust(39_999);
+        assert.deepEqual(requests, [0, 15_000, 25_000, 35_000]);
+        assert.deepEqual(events, ["spawn"]);
+        yield* TestClock.adjust(1);
+        yield* restartScheduled;
+        assert.deepEqual(events, ["spawn", "snapshot", "kill 123", "close"]);
+        assert.lengthOf(snapshots, 1);
+        assert.match(snapshots[0]!, /hung.*pid=123.*consecutiveFailures=3/i);
+        assert.lengthOf(hangLogs, 1);
+        assert.include(hangLogs[0]!, { pid: 123, consecutiveFailures: 3 });
+        assert.isTrue((yield* instance.snapshot).restartScheduled);
+        yield* TestClock.adjust(499);
+        assert.lengthOf(events, 4);
+        yield* TestClock.adjust(1);
+        assert.isTrue((yield* instance.snapshot).ready);
+        yield* TestClock.adjust("30 seconds");
+        assert.deepEqual(events, ["spawn", "snapshot", "kill 123", "close", "spawn"]);
+        assert.deepEqual(requests.slice(4), [40_500, 55_500, 70_500]);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("cancels a pending watchdog restart when stopped during backoff", () =>
+    Effect.gen(function* () {
+      const { instance, events, requests, restartScheduled } = yield* startWatchedBackend(() =>
+        Effect.succeed(503),
+      );
+      yield* TestClock.adjust(25_000);
+      assert.deepEqual(requests, [0, 15_000, 20_000, 25_000]);
+      yield* restartScheduled;
+      yield* TestClock.adjust(499);
+      assert.isTrue((yield* instance.snapshot).restartScheduled);
+      yield* instance.stop();
+      yield* TestClock.adjust("1 minute");
+      assert.deepEqual(events, ["spawn", "snapshot", "kill 123", "close"]);
+      assert.isFalse((yield* instance.snapshot).restartScheduled);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.each(["win32", "linux"] as const)(
+    "falls back to the child PID when tree termination fails on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const ready = yield* Deferred.make<void>();
+        const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+        const taskkill = yield* Deferred.make<ChildProcess.StandardCommand>();
+        const killed = yield* Deferred.make<void>();
+        using kill = vi.spyOn(process, "kill").mockImplementation((pid) => {
+          if (pid < 0) throw new Error("No process group");
+          Deferred.doneUnsafe(killed, Effect.void);
+          return true;
+        });
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (command._tag === "StandardCommand" && command.command !== baseConfig.executablePath) {
+            return Deferred.succeed(taskkill, command).pipe(
+              Effect.as(makeProcess({ exitCode: Effect.never })),
+            );
+          }
+          return Effect.succeed(makeProcess({ exitCode: Deferred.await(exit) }));
+        });
+        const run = yield* DesktopBackendManager.runBackendProcess({
+          ...baseConfig,
+          desktopTelemetryStream: Stream.empty,
+          wallClockNow: () => 0,
+          onReady: () => Deferred.succeed(ready, undefined).pipe(Effect.asVoid),
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(HostProcess.Environment, { SystemRoot: "D:\\Windows" }),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provide(
+            layerHttpClient((request) =>
+              Deferred.isDone(ready).pipe(
+                Effect.map((done) => responseForRequest(request, done ? 503 : 200)),
+              ),
+            ),
+          ),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(ready);
+        yield* TestClock.adjust("25 seconds");
+        if (platform === "win32") {
+          const command = yield* Deferred.await(taskkill);
+          assert.equal(command.command, "D:\\Windows\\System32\\taskkill.exe");
+          assert.deepEqual(command.args, ["/pid", "123", "/T", "/F"]);
+          yield* TestClock.adjust(4_999);
+          assert.isEmpty(kill.mock.calls);
+          yield* TestClock.adjust(1);
+        }
+        yield* Deferred.await(killed);
+        assert.deepEqual(
+          kill.mock.calls,
+          platform === "win32"
+            ? [[123, "SIGKILL"]]
+            : [
+                [-123, "SIGKILL"],
+                [123, "SIGKILL"],
+              ],
+        );
+        yield* Deferred.succeed(exit, ChildProcessSpawner.ExitCode(1));
+        yield* Fiber.join(run);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.each(["probe", "retry interval"] as const)(
+    "discards the failure streak when the host resumes during the third %s",
+    (phase) =>
+      Effect.gen(function* () {
+        let wall = 0;
+        const { requests, events } = yield* startWatchedBackend(
+          (attempt) => {
+            if (phase === "probe" && attempt === 3) {
+              wall += 20_001;
+            }
+            return Effect.succeed(attempt <= (phase === "probe" ? 5 : 4) ? 503 : 200);
+          },
+          { wallClockNow: () => wall },
+        );
+        yield* TestClock.adjust("21 seconds");
+        if (phase === "retry interval") wall += 20_001;
+        yield* TestClock.adjust("29 seconds");
+        assert.deepEqual(requests, [
+          0,
+          15_000,
+          20_000,
+          25_000,
+          ...(phase === "probe" ? [25_000] : []),
+          30_000,
+          35_000,
+          50_000,
+        ]);
+        assert.deepEqual(events, ["spawn"]);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect.each(["retry", "in flight", "failure"] as const)(
+    "stops without a hang report or restart during the third heartbeat %s",
+    (phase) =>
+      Effect.gen(function* () {
+        const shutdown = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        const interrupted = yield* Deferred.make<void>();
+        const { instance, requests, events, hangLogs } = yield* startWatchedBackend(
+          (attempt) =>
+            attempt < 3
+              ? Effect.succeed(503)
+              : Deferred.await(shutdown).pipe(
+                  Effect.andThen(phase === "failure" ? Effect.succeed(503) : Effect.never),
+                  Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)),
+                ),
+          {
+            onShutdown: Deferred.succeed(shutdown, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+            ),
+          },
+        );
+        yield* TestClock.adjust(phase === "retry" ? 21_000 : 25_000);
+        const stop = yield* instance.stop().pipe(Effect.forkChild);
+        yield* Deferred.await(shutdown);
+        if (phase === "failure") yield* TestClock.adjust("1 second");
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(stop);
+        assert.lengthOf(requests, phase === "retry" ? 3 : 4);
+        if (phase === "in flight") assert.isTrue(yield* Deferred.isDone(interrupted));
+        yield* TestClock.adjust("1 minute");
+        assert.deepEqual(events, ["spawn", "close"]);
+        assert.isEmpty(hangLogs);
+        assert.isFalse((yield* instance.snapshot).desiredRunning);
+        assert.isFalse((yield* instance.snapshot).restartScheduled);
+      }).pipe(Effect.provide(TestClock.layer())),
+  );
+
   it.effect("notifies readiness waiters on HTTP readiness and stop without clock advancement", () =>
     Effect.gen(function* () {
       const probe = yield* Deferred.make<void>();
@@ -240,12 +514,13 @@ describe("DesktopBackendManager", () => {
       assert.isTrue(yield* Fiber.join(waiter));
       yield* instance.stop();
       assert.isFalse(yield* instance.waitForReady(Duration.seconds(15)));
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("notices a WSL backend soon after it listens despite slow refused connects", () =>
     Effect.gen(function* () {
       const ready = yield* Deferred.make<void>();
+      const refused = yield* Deferred.make<void>();
       const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
       const instance = yield* makeTestInstance({
         config: { ...baseConfig, httpBaseUrl: new URL("http://172.20.84.98:3773") },
@@ -259,14 +534,12 @@ describe("DesktopBackendManager", () => {
             ),
           ),
         ),
-        // Before the server listens at 300 ms, each refused connect takes a second to fail.
+        // Earlier connects are still pending when the server starts listening at 300 ms.
         httpClientLayer: layerHttpClient((request) =>
           Clock.currentTimeMillis.pipe(
             Effect.flatMap((now) =>
               now < 300
-                ? Effect.sleep(Duration.seconds(1)).pipe(
-                    Effect.as(responseForRequest(request, 503)),
-                  )
+                ? Deferred.await(refused).pipe(Effect.as(responseForRequest(request, 503)))
                 : Effect.succeed(responseForRequest(request, 200)),
             ),
           ),
@@ -277,7 +550,7 @@ describe("DesktopBackendManager", () => {
 
       assert.isTrue(yield* Deferred.isDone(ready));
       yield* instance.stop();
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("spawns the backend with fd3 bootstrap and fd4 telemetry", () =>
@@ -358,11 +631,12 @@ describe("DesktopBackendManager", () => {
         telemetryJson,
         '{"version":1,"type":"desktopTelemetryHello","electronPid":123}\n',
       );
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("reports a SIGKILL exit without an exit code", () =>
     Effect.gen(function* () {
+      const exited = yield* Deferred.make<never, PlatformError.PlatformError>();
       const exitCause = PlatformError.systemError({
         _tag: "Unknown",
         module: "ChildProcess",
@@ -372,17 +646,18 @@ describe("DesktopBackendManager", () => {
       const layerSpawner = Layer.succeed(
         ChildProcessSpawner.ChildProcessSpawner,
         ChildProcessSpawner.make(() =>
-          Effect.succeed(makeProcess({ exitCode: Effect.fail(exitCause) })),
+          Effect.succeed(makeProcess({ exitCode: Deferred.await(exited) })),
         ),
       );
 
+      yield* Deferred.fail(exited, exitCause);
       const exit = yield* DesktopBackendManager.runBackendProcess({
         ...baseConfig,
         desktopTelemetryStream: Stream.empty,
       }).pipe(Effect.scoped, Effect.provide(Layer.merge(layerSpawner, layerHealthyHttpClient)));
 
       assert.deepEqual(exit, { code: Option.none(), reason: "killed by SIGKILL" });
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("reports child exit before waiting for trailing output to drain", () =>
@@ -416,13 +691,14 @@ describe("DesktopBackendManager", () => {
 
       yield* Deferred.succeed(finishOutputDrain, void 0);
       assert.equal((yield* Fiber.join(runFiber)).code.pipe(Option.getOrUndefined), 1);
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("becomes ready from the server ready line while HTTP probes stall", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const probeStarted = yield* Deferred.make<void>();
+        const heartbeatStarted = yield* Deferred.make<void>();
         const exit = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
         const readyLine = encodeDesktopTelemetryControl({ version: 1, type: "serverReady" });
         const instance = yield* makeTestInstance({
@@ -445,14 +721,21 @@ describe("DesktopBackendManager", () => {
             ),
           ),
           httpClientLayer: layerHttpClient(() =>
-            Deferred.succeed(probeStarted, undefined).pipe(Effect.andThen(Effect.never)),
+            Deferred.succeed(probeStarted, undefined).pipe(
+              Effect.flatMap((first) =>
+                first ? Effect.void : Deferred.succeed(heartbeatStarted, undefined),
+              ),
+              Effect.andThen(Effect.never),
+            ),
           ),
         });
 
         yield* instance.start;
         assert.isTrue(yield* instance.waitForReady(Duration.seconds(15)));
+        yield* TestClock.adjust("15 seconds");
+        assert.isTrue(yield* Deferred.isDone(heartbeatStarted));
       }),
-    ),
+    ).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("continues routing desktop telemetry control messages after an invalid line", () =>
@@ -489,7 +772,7 @@ describe("DesktopBackendManager", () => {
 
       yield* instance.start;
       assert.isTrue(yield* Deferred.await(handled));
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("stops the scoped process with output still pending", () =>
@@ -595,7 +878,7 @@ describe("DesktopBackendManager", () => {
       assert.equal(stoppedSnapshot.desiredRunning, false);
       assert.equal(stoppedSnapshot.ready, false);
       assert.equal(Option.isNone(stoppedSnapshot.activePid), true);
-    }),
+    }).pipe(Effect.provide(TestClock.layer())),
   );
 
   it.effect("restarts when start is requested during stop teardown", () =>
@@ -815,6 +1098,7 @@ describe("DesktopBackendManager", () => {
     Effect.gen(function* () {
       const spawned = yield* Deferred.make<void>();
       const teardownStarted = yield* Deferred.make<void>();
+      const releaseTeardown = yield* Deferred.make<void>();
       const teardownFinished = yield* Deferred.make<void>();
       const instance = yield* makeTestInstance({
         spawnerLayer: Layer.succeed(
@@ -826,7 +1110,7 @@ describe("DesktopBackendManager", () => {
               yield* Scope.addFinalizer(
                 scope,
                 Deferred.succeed(teardownStarted, undefined).pipe(
-                  Effect.andThen(Effect.sleep(Duration.seconds(10))),
+                  Effect.andThen(Deferred.await(releaseTeardown)),
                   Effect.andThen(Deferred.succeed(teardownFinished, undefined)),
                   Effect.asVoid,
                 ),
@@ -855,7 +1139,7 @@ describe("DesktopBackendManager", () => {
       yield* TestClock.adjust(Duration.seconds(9));
       assert.isFalse(yield* Deferred.isDone(quitDone));
 
-      yield* TestClock.adjust(Duration.seconds(1));
+      yield* Deferred.succeed(releaseTeardown, undefined);
       yield* Fiber.join(quitFiber);
       assert.isTrue(yield* Deferred.isDone(teardownFinished));
     }).pipe(Effect.provide(TestClock.layer())),
@@ -907,6 +1191,7 @@ describe("DesktopBackendManager", () => {
         PATH: "/tmp/.mount_coop/usr/bin:/usr/local/bin:/usr/bin",
         LD_LIBRARY_PATH: "/tmp/.mount_coop/usr/lib:/usr/lib",
       }),
+      Effect.provide(TestClock.layer()),
     ),
   );
 
@@ -949,7 +1234,7 @@ describe("DesktopBackendManager", () => {
             assert.equal(url.pathname, DESKTOP_READINESS_PROOF_PATH);
             assert.equal(url.searchParams.get(DESKTOP_READINESS_CHALLENGE_PARAM), challenge);
             proofAttempts += 1;
-            const body = proofAttempts === 1 ? "wrong-proof" : validProof;
+            const body = proofAttempts === 1 || proofAttempts === 3 ? "wrong-proof" : validProof;
             return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(body)));
           }),
         ),
@@ -959,6 +1244,10 @@ describe("DesktopBackendManager", () => {
       yield* TestClock.adjust(Duration.millis(200));
       assert.isTrue(yield* Fiber.join(readyFiber));
       assert.equal(proofAttempts, 2);
+      yield* TestClock.adjust("15 seconds");
+      assert.equal(proofAttempts, 3);
+      yield* TestClock.adjust("5 seconds");
+      assert.equal(proofAttempts, 4);
       yield* instance1.stop();
 
       // When server returns 404 for the proof route, falls back to /.well-known/coop/environment.
@@ -997,7 +1286,9 @@ describe("DesktopBackendManager", () => {
       });
       yield* instance2.start;
       assert.isTrue(yield* instance2.waitForReady(Duration.seconds(5)));
-      assert.deepEqual(seenPaths, [DESKTOP_READINESS_PROOF_PATH, "/.well-known/coop/environment"]);
+      yield* TestClock.adjust("15 seconds");
+      const expectedPaths = [DESKTOP_READINESS_PROOF_PATH, "/.well-known/coop/environment"];
+      assert.deepEqual(seenPaths, [...expectedPaths, ...expectedPaths]);
       yield* instance2.stop();
     }).pipe(Effect.provide(TestClock.layer())),
   );

@@ -84,6 +84,7 @@ import { layerRealGit } from "./ProviderTurnStartService.testkit.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ContextWindowCalibration from "../provider/ContextWindowCalibration.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import { withInlineContext } from "./ContextHandoffDelivery.ts";
 import * as EventSink from "./EventSink.ts";
@@ -1191,7 +1192,9 @@ function makeLocalCommandHarness(input: {
       ),
     ensureThread: fallbackEnsureThread,
   };
-  const startTurn = vi.fn((_turn: ProviderAdapter.ProviderAdapterV2TurnInput) => Effect.void);
+  const startTurn = vi.fn<ProviderAdapter.ProviderAdapterV2SessionRuntime["startTurn"]>(
+    () => Effect.void,
+  );
   const sideChatThread = {
     ...providerThread,
     nativeThreadRef: {
@@ -2316,6 +2319,41 @@ effectIt.effect("sends new steering text when restarting a manual continuation",
     yield* harness.start;
     expect(harness.startTurn.mock.calls[0]?.[0].message.text).toBe("New steering instruction");
     expect(harness.startRootRun.mock.calls[0]?.[0].resume).toBe(false);
+  }),
+);
+
+effectIt.effect("restores unsent inline history when compaction is refused before prompting", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "/compact keep summary",
+      sideChat: { contextRun: "current", nativeForkFrom: "busy", sourceBoundary: "native" },
+      canForkWhileSourceRunning: false,
+    });
+    harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+    const delivery = () =>
+      harness.projection().contextHandoffs.find((item) => item.id === "side-chat-fork-context")
+        ?.delivery?.status;
+    let deliveryAtStart: string | undefined;
+    harness.startTurn.mockImplementation(({ appThread, providerThread }) => {
+      deliveryAtStart = delivery();
+      const driver = providerThread.driver;
+      const providerThreadId = providerThread.id;
+      return Effect.fail(
+        new ProviderAdapter.ProviderAdapterTurnStartError({
+          threadId: appThread.id,
+          runId: harness.projection().runs.at(-1)!.id,
+          driver,
+          providerThreadId,
+          cause: new ProviderAdapter.ProviderCompactionUnsupportedError({
+            driver,
+            providerThreadId,
+          }),
+        }),
+      );
+    });
+    yield* harness.start;
+    expect(deliveryAtStart).toBe("pending");
+    expect(delivery()).toBeUndefined();
   }),
 );
 
@@ -3537,6 +3575,9 @@ effectIt.effect(
 );
 
 function makeHardeningTurnStartHarness(input: {
+  readonly maxContextTokens?: number;
+  readonly calibration?: ContextWindowCalibration.ContextWindowCalibrationStore["Service"];
+  readonly calibratedUsage?: OrchestrationV2ThreadProjection["providerThreads"][number]["contextUsage"];
   readonly text: string;
   readonly modelSelection?: ModelSelection;
   readonly attachments?: ReadonlyArray<ChatAttachment>;
@@ -3601,6 +3642,7 @@ function makeHardeningTurnStartHarness(input: {
     status: "not_loaded",
     firstRunOrdinal: 1,
     lastRunOrdinal: run.ordinal,
+    ...(input.calibratedUsage ? { contextUsage: input.calibratedUsage } : {}),
     handoffIds: [],
     forkedFrom: null,
     createdAt: now,
@@ -3738,7 +3780,9 @@ function makeHardeningTurnStartHarness(input: {
                 strength: "strong" as const,
               },
             }
-          : providerThread,
+          : input.calibratedUsage
+            ? { ...providerThread, contextUsage: { usedTokens: 123 } }
+            : providerThread,
       ),
     resumeThread: () => Effect.succeed(providerThread),
     startTurn: (turnInput: ProviderAdapter.ProviderAdapterV2TurnInput) =>
@@ -3749,6 +3793,9 @@ function makeHardeningTurnStartHarness(input: {
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
+        input.calibration
+          ? Layer.succeed(ContextWindowCalibration.ContextWindowCalibrationStore, input.calibration)
+          : Layer.empty,
         Layer.mock(ContextHandoffService.ContextHandoffServiceV2)({
           prepareProviderHandoff: (handoffInput) =>
             Effect.succeed({
@@ -3797,6 +3844,15 @@ function makeHardeningTurnStartHarness(input: {
         Layer.mock(ServerSettings.ServerSettingsService)({
           getSettings: Effect.succeed({
             agentPresets: [...(input.agentPresets ?? [])],
+            providerInstances: {
+              [modelSelection.instanceId]: {
+                config: {
+                  customModels: [
+                    { slug: modelSelection.model, maxContextTokens: input.maxContextTokens },
+                  ],
+                },
+              },
+            },
             ...(input.globalMemoryEnabled === undefined
               ? {}
               : { globalMemoryEnabled: input.globalMemoryEnabled }),
@@ -3890,6 +3946,122 @@ function makeHardeningTurnStartHarness(input: {
     }).pipe(Effect.provide(layer)),
   };
 }
+
+effectIt.effect(
+  "looks up the current window on start without reattaching the previous window's threshold",
+  () =>
+    Effect.gen(function* () {
+      const seed = makeHardeningTurnStartHarness({ text: "first" }).projection().runs[0]!;
+      const calibration = yield* ContextWindowCalibration.makeMemory;
+      yield* calibration.recordAutoCompaction({
+        driver: ProviderDriverKind.make("codex"),
+        instanceId: seed.modelSelection.instanceId,
+        modelId: seed.modelSelection.model,
+        beforeTokenCount: 150_000,
+        maxTokens: 200_000,
+      });
+      for (const changedWindow of [false, true]) {
+        const harness = makeHardeningTurnStartHarness({
+          text: "next",
+          runOrdinal: 2,
+          calibration,
+          calibratedUsage: { usedTokens: 12, maxTokens: 200_000 },
+          priorRuns: [
+            {
+              ...seed,
+              id: RunId.make("previous"),
+              status: "completed",
+              startedAt: seed.requestedAt,
+            },
+          ],
+          modelSelection: {
+            ...seed.modelSelection,
+            options: changedWindow ? [{ id: "contextWindow", value: "1m" }] : [],
+          },
+        });
+        yield* harness.start;
+        expect(
+          harness.startRootRunCalls[0]?.providerThread.contextUsage?.autoCompactThreshold,
+        ).toBe(changedWindow ? undefined : 150_000);
+      }
+    }),
+);
+
+effectIt.effect("drops stale thresholds after reset, override removal or window shrink", () =>
+  Effect.gen(function* () {
+    const calibration = yield* ContextWindowCalibration.makeMemory;
+    const { modelSelection } = makeHardeningTurnStartHarness({ text: "first" }).projection()
+      .runs[0]!;
+    const key = { instanceId: modelSelection.instanceId, modelId: modelSelection.model };
+    yield* calibration.recordAutoCompaction({
+      ...key,
+      driver: ProviderDriverKind.make("codex"),
+      beforeTokenCount: 150_000,
+      maxTokens: 200_000,
+    });
+    yield* calibration.reset(key);
+    for (const [source, maxContextTokens] of [
+      ["observed", undefined],
+      ["override", undefined],
+      ["protocol", 150_000],
+    ] as const) {
+      const harness = makeHardeningTurnStartHarness({
+        text: "next",
+        calibration,
+        ...(maxContextTokens === undefined ? {} : { maxContextTokens }),
+        calibratedUsage: {
+          usedTokens: 12,
+          maxTokens: 200_000,
+          autoCompactThreshold: 150_000,
+          autoCompactThresholdSource: source,
+        },
+      });
+      yield* harness.start;
+      expect(harness.startRootRunCalls[0]?.providerThread.contextUsage).toEqual({
+        usedTokens: 123,
+        maxTokens: maxContextTokens ?? 200_000,
+      });
+    }
+  }),
+);
+
+effectIt.effect("preserves calibrated context only across runtime option changes", () =>
+  Effect.gen(function* () {
+    const seed = makeHardeningTurnStartHarness({ text: "first" }).projection().runs[0]!;
+    const calibratedUsage = {
+      usedTokens: 12,
+      maxTokens: 200_000,
+      compactsAutomatically: true,
+      autoCompactThreshold: 160_000,
+      autoCompactThresholdSource: "observed" as const,
+    };
+    for (const [model, option, keep] of [
+      ["GPT-5.4", "reasoningEffort", true],
+      ["gpt-5.4[1m]", "effort", false],
+      ["gpt-5.4", "contextWindow", false],
+      ["gpt-5.5", "fastMode", false],
+    ] as const) {
+      const harness = makeHardeningTurnStartHarness({
+        text: "next",
+        runOrdinal: 2,
+        calibratedUsage,
+        priorRuns: [
+          { ...seed, id: RunId.make("previous"), status: "completed", startedAt: seed.requestedAt },
+        ],
+        modelSelection: {
+          ...seed.modelSelection,
+          model,
+          options: [{ id: option, value: option === "contextWindow" ? "1m" : "high" }],
+        },
+      });
+      yield* harness.start;
+      const usage = harness.startRootRunCalls[0]?.providerThread.contextUsage;
+      expect(usage).toEqual(
+        keep ? { ...calibratedUsage, usedTokens: 123 } : { usedTokens: 123, maxTokens: 200_000 },
+      );
+    }
+  }),
+);
 
 effectIt.effect(
   "enforces 4-quadrant vision offload on main turns and persists offload tag across retries",

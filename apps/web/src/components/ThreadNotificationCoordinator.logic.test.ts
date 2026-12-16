@@ -153,6 +153,52 @@ describe("createThreadNotificationGate", () => {
     }
   });
 
+  const held = { ...working, held: true, latestRunId: "parent" };
+  const released = { ...completed(10), latestRunId: "parent" };
+
+  it("waits once for the held run, without restarting the grace on updates", () => {
+    using _timers = fakeTimers();
+    const { observe, notify, gate } = harness();
+    observe(held);
+    expect(gate.hasPendingRelease("thread")).toBe(false);
+    observe(released);
+    expect(gate.hasPendingRelease("thread")).toBe(true);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS - 1);
+    observe({ ...released });
+    expect(notify).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(gate.hasPendingRelease("thread")).toBe(false);
+    observe(released);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(notify.mock.calls).toEqual([["thread", "completion"]]);
+  });
+
+  it.each([
+    { ...released, settled: false, latestRunId: "wake" },
+    { ...released, settled: false },
+    { ...released, held: true },
+  ])("cancels a held release when work resumes ($latestRunId, $held)", (next) => {
+    using _timers = fakeTimers();
+    const { observe, notify, gate } = harness();
+    observe(held);
+    observe(released);
+    observe(next);
+    expect(gate.hasPendingRelease("thread")).toBe(false);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("immediately announces a different finished run (grace: %s)", (grace) => {
+    using _timers = fakeTimers();
+    const { observe, notify, gate } = harness();
+    observe(held);
+    if (grace) observe(released);
+    expect(notify).not.toHaveBeenCalled();
+    observe({ ...released, latestRunId: "new" });
+    expect(notify.mock.calls).toEqual([["thread", "completion"]]);
+    expect(gate.hasPendingRelease("thread")).toBe(false);
+  });
+
   it("waits out the grace before notifying a wake's completion, and a final wake replaces it", () => {
     using _timers = fakeTimers();
     const { notify, observe } = harness();

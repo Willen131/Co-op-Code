@@ -1,9 +1,17 @@
+import { thrownErrorMessage } from "@coop-code/client-runtime/errors";
+import {
+  type AtomCommandResult,
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@coop-code/client-runtime/state/runtime";
 import type { EnvironmentThreadShell } from "@coop-code/client-runtime/state/shell";
 import type { UnifiedSettings } from "@coop-code/contracts";
-import { useMessages } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import type { Dispatch } from "react";
 import type { ComposerThreadTarget, DraftSessionState } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
+import { threadEnvironment } from "../../state/threads";
+import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
 import {
   type EnvironmentId,
@@ -14,10 +22,10 @@ import {
   RuntimeMode,
 } from "@coop-code/contracts";
 import type { deriveThreadStructureRuntime } from "@coop-code/client-runtime/state/thread-execution";
-import { scopeThreadRef } from "@coop-code/client-runtime/environment";
-import { type SetStateAction } from "react";
+import { scopeThreadRef, scopedThreadKey } from "@coop-code/client-runtime/environment";
+import { type SetStateAction, useRef } from "react";
 import { useNavigate } from "@tanstack/react-router";
-import { toastManager } from "../ui/toast";
+import { stackedThreadToast, toastManager } from "../ui/toast";
 import { resolveAppModelSelectionForInstance } from "../../modelSelection";
 import {
   draftModelSelectionApplies,
@@ -49,7 +57,16 @@ interface ComposerSelectionInput {
   readonly supportsProviderSwitchingViaHandoff: boolean;
   readonly multipleModelSelections: ReadonlyArray<ModelSelection> | null;
   readonly runtimeMode: RuntimeMode;
+  readonly isServerThread?: boolean;
   readonly isLocalDraftThread: boolean;
+  readonly setThreadRuntimeMode?: (input: {
+    readonly environmentId: EnvironmentId;
+    readonly input: {
+      readonly threadId: ThreadId;
+      readonly runtimeMode: RuntimeMode;
+      readonly createdAt: string;
+    };
+  }) => Promise<AtomCommandResult<unknown, unknown>>;
   readonly canOverrideServerThreadEnvMode: boolean;
   readonly setPendingServerThreadEnvModeEntry: Dispatch<
     SetStateAction<{ readonly threadId: ThreadId; readonly mode: DraftThreadEnvMode } | null>
@@ -78,12 +95,15 @@ export function useComposerSelection(input: ComposerSelectionInput) {
     supportsProviderSwitchingViaHandoff,
     multipleModelSelections,
     runtimeMode,
+    isServerThread,
     isLocalDraftThread,
+    setThreadRuntimeMode,
     canOverrideServerThreadEnvMode,
     setPendingServerThreadEnvModeEntry,
     setPendingServerThreadStartFromOriginByThreadId,
     scheduleComposerFocus,
   } = input;
+  const gt = useGT();
   const messages = useMessages();
   const navigate = useNavigate();
   const setStickyComposerModelSelection = useComposerDraftStore(
@@ -93,14 +113,98 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   const setComposerDraftRuntimeMode = useComposerDraftStore((store) => store.setRuntimeMode);
   const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
   const applyThreadModelPick = useApplyThreadModelPick();
+  const fallbackSetThreadRuntimeMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode, {
+    reportFailure: false,
+  });
+  const persistThreadRuntimeMode = setThreadRuntimeMode ?? fallbackSetThreadRuntimeMode;
+  const isPersistedServerThread =
+    (isServerThread ?? activeThread !== undefined) && !isLocalDraftThread;
+  const runtimeModeSwitchRef = useRef(
+    new Map<
+      string,
+      {
+        seq: number;
+        pendingCount: number;
+        confirmedSeq: number;
+        confirmedDraftMode: RuntimeMode | null;
+      }
+    >(),
+  );
 
   const handleRuntimeModeChange = (mode: RuntimeMode) => {
     if (mode === runtimeMode) return;
-    setComposerDraftRuntimeMode(composerDraftTarget, mode);
+    const target = composerDraftTarget;
+    const previousDraftRuntimeMode =
+      useComposerDraftStore.getState().getComposerDraft(target)?.runtimeMode ?? null;
+    setComposerDraftRuntimeMode(target, mode);
     if (isLocalDraftThread) {
-      setDraftThreadContext(composerDraftTarget, { runtimeMode: mode });
+      setDraftThreadContext(target, { runtimeMode: mode });
+      scheduleComposerFocus();
+      return;
     }
     scheduleComposerFocus();
+    if (!isPersistedServerThread || !activeThread) return;
+    const targetKey = scopedThreadKey(scopeThreadRef(activeThread.environmentId, activeThread.id));
+    const existing = runtimeModeSwitchRef.current.get(targetKey);
+    const tracker =
+      existing === undefined || existing.pendingCount === 0
+        ? {
+            seq: (existing?.seq ?? 0) + 1,
+            pendingCount: 1,
+            confirmedSeq: 0,
+            confirmedDraftMode: previousDraftRuntimeMode,
+          }
+        : {
+            ...existing,
+            seq: existing.seq + 1,
+            pendingCount: existing.pendingCount + 1,
+          };
+    runtimeModeSwitchRef.current.set(targetKey, tracker);
+    const requestSeq = tracker.seq;
+    void persistThreadRuntimeMode({
+      environmentId: activeThread.environmentId,
+      input: {
+        threadId: activeThread.id,
+        runtimeMode: mode,
+        createdAt: new Date().toISOString(),
+      },
+    }).then((result) => {
+      const current = runtimeModeSwitchRef.current.get(targetKey);
+      if (current === undefined) return;
+      current.pendingCount = Math.max(0, current.pendingCount - 1);
+      if (result._tag === "Success") {
+        const priorConfirmed = current.confirmedDraftMode;
+        if (requestSeq >= current.confirmedSeq) {
+          current.confirmedSeq = requestSeq;
+          current.confirmedDraftMode = mode;
+          const currentDraftMode =
+            useComposerDraftStore.getState().getComposerDraft(target)?.runtimeMode ?? null;
+          if (requestSeq < current.seq && currentDraftMode === priorConfirmed) {
+            useComposerDraftStore.getState().setRuntimeMode(target, mode);
+          }
+        }
+        if (current.pendingCount === 0) runtimeModeSwitchRef.current.delete(targetKey);
+        return;
+      }
+      const currentDraftMode =
+        useComposerDraftStore.getState().getComposerDraft(target)?.runtimeMode ?? null;
+      if (requestSeq === current.seq && currentDraftMode === mode) {
+        useComposerDraftStore.getState().setRuntimeMode(target, current.confirmedDraftMode);
+      }
+      if (current.pendingCount === 0) runtimeModeSwitchRef.current.delete(targetKey);
+      if (!isAtomCommandInterrupted(result)) {
+        const failure = squashAtomCommandFailure(result);
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: gt("Could not change permissions"),
+            description:
+              thrownErrorMessage(failure, messages) ??
+              (failure instanceof Error ? failure.message : gt("Try again.")),
+          }),
+        );
+      }
+    });
   };
   const handleRuntimeModeChangeStable = useStableCallback(handleRuntimeModeChange);
 

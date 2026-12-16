@@ -20,7 +20,7 @@ function asTrimmedString(value: unknown): string | undefined {
   return trimmed.length > 0 ? trimmed : undefined;
 }
 
-export function claudeSkillInvocation(
+function claudeSkillInvocation(
   toolName: string | null | undefined,
   input: unknown,
 ): { readonly name: string; readonly args: string | undefined } | undefined {
@@ -91,7 +91,7 @@ export function describeDynamicToolTitle(
       ? { kind: "computer-use" }
       : { kind: "run-javascript" };
   }
-  const skill = claudeSkillInvocation(toolName, input);
+  const skill = detectSkillToolInvocation({ toolName, input, title: retainedTitle });
   return skill === undefined ? undefined : { kind: "skill", name: skill.name };
 }
 
@@ -186,8 +186,16 @@ function extractToolCommand(data: Record<string, unknown> | undefined, title: st
 
 const PATH_KEYS = [
   "path",
+  "Path",
+  "TargetFile",
+  "targetFile",
+  "AbsolutePath",
+  "absolutePath",
   "filePath",
   "file_path",
+  "file",
+  "skillPath",
+  "skill_path",
   "relativePath",
   "filename",
   "fileName",
@@ -223,6 +231,15 @@ function collectPaths(value: unknown, paths: string[], seen: Set<string>, depth:
       return;
     }
   }
+  if (Array.isArray(record.paths)) {
+    for (const value of record.paths) {
+      const path = asTrimmedString(value);
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      paths.push(path);
+      if (paths.length >= 8) return;
+    }
+  }
   for (const nestedKey of ["locations", "item", "input", "result", "rawInput", "data", "changes"]) {
     if (!(nestedKey in record)) {
       continue;
@@ -240,8 +257,128 @@ export function collectToolFilePaths(data: unknown): string[] {
   return paths;
 }
 
-function extractPrimaryPath(data: Record<string, unknown> | undefined): string | undefined {
-  return collectToolFilePaths(data)[0];
+const SKILL_LINE_SUFFIX = /(?:#l\d+(?:-l?\d+)?|:\d+(?:-\d+)?)$/iu;
+
+export function normalizeSkillFilePath(rawPath: string): string {
+  let path = rawPath
+    .trim()
+    .replace(SKILL_LINE_SUFFIX, "")
+    .replace(/^(["'\x60])([\s\S]*)\1$/u, "$2")
+    .trim()
+    .replaceAll("\\", "/");
+  if (/^file:\/\//iu.test(path)) {
+    path = path.slice(7).replace(/^localhost\//iu, "/");
+    try {
+      path = decodeURIComponent(path).replaceAll("\\", "/");
+    } catch {
+      // Providers sometimes send literal percent signs in file URIs.
+    }
+    if (!path.startsWith("/") && !/^[a-z]:\//iu.test(path)) path = "//" + path;
+  }
+  path = path
+    .toLowerCase()
+    .replace(/^\/([a-z]:\/)/u, "$1")
+    .replace(SKILL_LINE_SUFFIX, "")
+    .replace(/^(?:\$home|%userprofile%|\$env:userprofile)\//u, "~/");
+
+  const root = /^(?:\/\/(?=[^/])|\/|[a-z]:\/|~\/)/u.exec(path)?.[0] ?? "";
+  const segments: string[] = [];
+  const protectedSegments = root === "//" ? 2 : 0;
+  for (const segment of path.slice(root.length).split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      if (segments.length > protectedSegments && segments.at(-1) !== "..") segments.pop();
+      else if (!root) segments.push(segment);
+    } else {
+      segments.push(segment);
+    }
+  }
+  return root + segments.join("/");
+}
+
+export interface ParsedSkillFilePath {
+  readonly normalizedPath: string;
+  readonly skillDirName: string;
+  readonly inferredName: string;
+  readonly isKnownSkillsLayout: boolean;
+  readonly isDisabledFile: boolean;
+  readonly pluginName?: string;
+}
+
+export function parseSkillFilePath(
+  rawPath: string,
+  options?: { readonly allowDisabledSuffix?: boolean },
+): ParsedSkillFilePath | undefined {
+  const normalizedPath = normalizeSkillFilePath(rawPath);
+  const parts = normalizedPath.split("/");
+  const basename = parts.at(-1);
+  const isDisabledFile = basename === "skill.md.coop-disabled";
+  if (basename !== "skill.md" && !(isDisabledFile && options?.allowDisabledSuffix))
+    return undefined;
+  const skillDirName = parts.at(-2);
+  if (!skillDirName || /^(?:[a-z]:|~|\.{1,2}|skills)$/u.test(skillDirName)) return undefined;
+  const isKnownSkillsLayout = parts.at(-3) === "skills";
+  const pluginName = isKnownSkillsLayout && parts.at(-5) === "plugins" ? parts.at(-4) : undefined;
+  return {
+    normalizedPath,
+    skillDirName,
+    inferredName: skillDirName,
+    isKnownSkillsLayout,
+    isDisabledFile,
+    ...(pluginName ? { pluginName } : {}),
+  };
+}
+
+function explicitSkillInvocation(toolName: string | null | undefined, input: unknown) {
+  if (!toolName || !/(?:^|[._-])skill(?:$|[._-])/iu.test(toolName)) return undefined;
+  const direct = asRecord(input);
+  const claude = claudeSkillInvocation(toolName, input);
+  const keys = ["skill", "skillName", "skill_name", "name"] as const;
+  const directName = claude?.name ?? firstInputString(direct, keys);
+  const record = directName ? direct : toolInputRecord(direct);
+  const name = directName ?? firstInputString(record, keys);
+  if (!name) return undefined;
+  const args = claude?.args ?? asTrimmedString(record?.args);
+  return { kind: "tool" as const, name, ...(args ? { args } : {}) };
+}
+
+export function singleToolFilePath(paths: readonly string[]) {
+  const filePath = paths[0];
+  if (!filePath || paths.length === 1) return filePath;
+  const normalized = normalizeSkillFilePath(filePath);
+  for (let i = 1; i < paths.length; i++) {
+    if (normalizeSkillFilePath(paths[i]!) !== normalized) return undefined;
+  }
+  return filePath;
+}
+
+function skillFileRead(paths: readonly string[]) {
+  const filePath = singleToolFilePath(paths);
+  if (!filePath) return undefined;
+  const parsed = parseSkillFilePath(filePath, { allowDisabledSuffix: true });
+  if (!parsed?.isKnownSkillsLayout) return undefined;
+  return { kind: "file_read" as const, name: parsed.inferredName, filePath };
+}
+
+export function detectSkillToolInvocation(input: {
+  readonly toolName?: string | null | undefined;
+  readonly input?: unknown;
+  readonly changedFiles?: ReadonlyArray<string> | null;
+  readonly title?: string | null | undefined;
+}):
+  | {
+      readonly kind: "tool" | "file_read";
+      readonly name: string;
+      readonly filePath?: string;
+      readonly args?: string;
+    }
+  | undefined {
+  const toolName = input.toolName ?? input.title;
+  const explicit = explicitSkillInvocation(toolName, input.input);
+  if (explicit) return explicit;
+  if (!isFileReadTool(toolName)) return undefined;
+  const paths = collectToolFilePaths(input.input);
+  return skillFileRead(input.changedFiles?.length ? [...input.changedFiles, ...paths] : paths);
 }
 
 /**
@@ -304,6 +441,31 @@ function toolNameToken(value: string | undefined): string | undefined {
   return trimmed.replace(/[_\s-]/gu, "").toLowerCase();
 }
 
+const FILE_READ_TOOLS = new Set([
+  "read",
+  "readfile",
+  "readtextfile",
+  "readmultiplefiles",
+  "view",
+  "viewfile",
+  "clientviewfile",
+  "open",
+  "openfile",
+  "cat",
+  "getfile",
+  "loadfile",
+  "fetchfile",
+  "inspectfile",
+  "showfile",
+  "fsget",
+  "fsreadfile",
+  "fsreadtextfile",
+]);
+
+export function isFileReadTool(name: string | null | undefined): boolean {
+  return FILE_READ_TOOLS.has(toolNameToken(name ?? undefined) ?? "");
+}
+
 export function classifyToolActivity(input: {
   readonly itemType?: ToolLifecycleItemType | string | null | undefined;
   readonly requestKind?: string | null | undefined;
@@ -337,12 +499,21 @@ export function classifyToolActivity(input: {
     kind === "edit" ||
     kind === "move" ||
     kind === "delete" ||
-    kind === "write"
+    kind === "write" ||
+    /^(?:write|edit|delete|move|replace|multiedit|create)(?:file)?$/u.test(toolName ?? "") ||
+    toolName === "writetofile" ||
+    toolName === "replacefilecontent" ||
+    toolName === "multireplacefilecontent" ||
+    toolName === "applypatch"
   ) {
     return "file_change";
   }
   if (
     kind === "search" ||
+    toolName === "grepsearch" ||
+    toolName === "findbyname" ||
+    toolName === "search" ||
+    toolName === "searchfiles" ||
     toolName === "find" ||
     toolName === "grep" ||
     toolName === "glob" ||
@@ -357,7 +528,7 @@ export function classifyToolActivity(input: {
   if (toolName === "terminal" || toolName === "bash" || toolName === "shell") {
     return "command";
   }
-  if (toolName === "read" || toolName === "readfile") {
+  if (FILE_READ_TOOLS.has(toolName ?? "")) {
     return "read";
   }
   return "other";
@@ -397,7 +568,7 @@ function firstInputString(
   return undefined;
 }
 
-function searchInputRecord(
+function toolInputRecord(
   data: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
   return (
@@ -415,7 +586,7 @@ function searchTargetName(value: string | undefined): string | undefined {
 }
 
 export function searchToolLabelParts(data: Record<string, unknown> | undefined) {
-  const input = searchInputRecord(data);
+  const input = toolInputRecord(data);
   return {
     query: firstInputString(input, SEARCH_QUERY_KEYS),
     glob: firstInputString(input, SEARCH_GLOB_KEYS),
@@ -474,10 +645,9 @@ export function deriveToolActivityPresentation(
   const detail = stripTrailingExitCode(asTrimmedString(input.detail));
   const fallbackSummary = asTrimmedString(input.fallbackSummary) ?? "Tool";
   const data = asRecord(input.data);
-  const planToolName =
-    asTrimmedString(data?.toolName) ?? asTrimmedString(asRecord(data?.item)?.tool);
+  const toolName = asTrimmedString(data?.toolName) ?? asTrimmedString(asRecord(data?.item)?.tool);
   const planPayload = extractPlanPayload({
-    toolName: planToolName,
+    toolName,
     title,
     input: data,
     rawInput: data?.rawInput,
@@ -487,11 +657,12 @@ export function deriveToolActivityPresentation(
   if (planPayload) {
     return { summary: planPayload.toolSummary };
   }
-  if (isPlanManagementToolName(planToolName) || isPlanManagementToolName(title)) {
+  if (isPlanManagementToolName(toolName) || isPlanManagementToolName(title)) {
     return { summary: formatPlanToolSummary([]) };
   }
   const command = extractToolCommand(data, title);
-  const primaryPath = extractPrimaryPath(data);
+  const paths = collectToolFilePaths(data);
+  const primaryPath = paths[0];
   const action = classifyToolActivity({
     itemType: input.itemType,
     title,
@@ -503,6 +674,13 @@ export function deriveToolActivityPresentation(
       summary: "Ran command",
       ...(command ? { detail: command } : {}),
     };
+  }
+
+  if (action === "read" || action === "other") {
+    const skill =
+      explicitSkillInvocation(toolName ?? title, data) ??
+      (action === "read" || isFileReadTool(toolName ?? title) ? skillFileRead(paths) : undefined);
+    if (skill) return { summary: `Skill: ${skill.name}` };
   }
 
   if (action === "read") {

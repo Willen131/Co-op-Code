@@ -543,6 +543,10 @@
       "types": "./src/fileLinks.ts",
       "import": "./src/fileLinks.ts"
     },
+    "./skillFiles": {
+      "types": "./src/skillFiles.ts",
+      "import": "./src/skillFiles.ts"
+    },
     "./inlineSkills": {
       "types": "./src/inlineSkills.ts",
       "import": "./src/inlineSkills.ts"

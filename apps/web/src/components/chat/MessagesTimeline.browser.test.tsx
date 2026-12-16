@@ -25,6 +25,7 @@ import {
   StrictMode,
   useState,
   type ComponentProps,
+  type CSSProperties,
   type ReactElement,
 } from "react";
 import * as DateTime from "effect/DateTime";
@@ -2482,4 +2483,51 @@ it("keeps concurrent approvals actionable outside collapsed work and restores se
   await expect
     .element(screen.getByRole("button", { name: "Open the current tab", exact: true }))
     .toBeVisible();
+});
+
+it("detects pointerdown on the shifted scrollbar when timeline scrollbar inset is active", async () => {
+  const navigations: TimelineNavigation[] = [];
+  let stopSubscribing: (() => void) | undefined;
+  const entries = Array.from({ length: 12 }, (_, idx) =>
+    message(`Message line ${idx}\n`.repeat(4), {}, `shifted-msg-${idx}`),
+  );
+  await using screen = await render(
+    <div
+      data-chat-canvas=""
+      data-timeline-scrollbar-inset="true"
+      className="relative flex h-[400px] w-[1200px] flex-col"
+      style={
+        {
+          "--chat-timeline-scrollbar-inset-end": "304px",
+          "--chat-timeline-padding-start": "120px",
+          "--chat-timeline-padding-end": "120px",
+        } as CSSProperties
+      }
+    >
+      <MessagesTimeline
+        {...baseProps()}
+        timelineEntries={entries}
+        onViewportAttach={(viewport) => {
+          stopSubscribing = viewport.subscribe((nav) => navigations.push(nav));
+          return () => stopSubscribing?.();
+        }}
+      />
+    </div>,
+  );
+  const canvas = screen.container.querySelector<HTMLElement>("[data-chat-canvas]")!;
+  const scroller = canvas.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  await vi.waitFor(() => {
+    expect(
+      canvas.getBoundingClientRect().right - scroller.getBoundingClientRect().right,
+    ).toBeCloseTo(304, 0);
+  });
+  const rect = scroller.getBoundingClientRect();
+  scroller.dispatchEvent(
+    new PointerEvent("pointerdown", {
+      bubbles: true,
+      clientX: rect.right - 2,
+      clientY: rect.top + 60,
+    }),
+  );
+  expect(navigations.at(-1)).toEqual({ source: "pointer", onScrollbar: true });
 });

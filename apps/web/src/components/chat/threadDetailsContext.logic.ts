@@ -128,8 +128,7 @@ export function resolveThreadContextBudget(input: ThreadContextBudgetInput): Thr
     autoCompactThreshold != null &&
     Number.isFinite(autoCompactThreshold) &&
     autoCompactThreshold > 0 &&
-    effectiveMaxTokens > 0 &&
-    autoCompactThreshold < effectiveMaxTokens
+    (effectiveMaxTokens === 0 || autoCompactThreshold < effectiveMaxTokens)
       ? autoCompactThreshold
       : null;
   const resolvedSource = effectiveCompactAt !== null ? (autoCompactThresholdSource ?? null) : null;
@@ -438,6 +437,10 @@ function describeContextLimit(
     const compactAt = formatToken(budget.effectiveCompactAt);
     const source = budget.autoCompactThresholdSource;
     const kind = `auto_compact_${source ?? "generic"}` as const;
+    if (presetCap === null && modelWindow === null) {
+      const caption = resolve(msg("Limit {max}", { max: compactAt }));
+      return { kind, caption, tooltip: formatAutoCompactThresholdSourceLabel(source, resolve) };
+    }
     if (presetCap === null && modelWindow !== null) {
       return { kind, ...describeModelCompaction(source, compactAt, modelWindow, resolve) };
     }

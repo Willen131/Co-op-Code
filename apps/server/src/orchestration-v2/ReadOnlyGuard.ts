@@ -93,6 +93,7 @@ const WRITE_OR_SHELL_BLOCKLIST = new Set([
 
 const PURE_READ_TOOL_NAMES = new Set([
   "read",
+  "skill",
   "read_file",
   "view_file",
   "glob",

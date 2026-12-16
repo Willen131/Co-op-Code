@@ -1,131 +1,200 @@
 import { formatUsd } from "@coop-code/shared/usageFormat";
 import { useGT, useLocale } from "gt-react";
+import {
+  ArrowDownToLineIcon,
+  ArrowRightIcon,
+  ArrowUpFromLineIcon,
+  DatabaseIcon,
+  InfoIcon,
+} from "lucide-react";
 
 import { cn } from "~/lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
 import { formatCompactTokenCount, type ComposerTelemetryModel } from "../composerTelemetry.logic";
 import type { ComposerTelemetryDialogModel } from "../composerTelemetryDialog.logic";
-import { formatReportedCost, toneTextClass, UNAVAILABLE_DASH } from "./telemetryFormat";
+import { RingGauge } from "./TelemetryRingGauge";
+import { StackedBar, type TelemetryStackedSegment } from "./TelemetryStackedBar";
+import { formatReportedCost, UNAVAILABLE_DASH } from "./telemetryFormat";
+import {
+  getContextThresholdTone,
+  TELEMETRY_BG_CLASS,
+  TELEMETRY_OWNERSHIP_CATEGORY,
+  TELEMETRY_SURFACE_CLASS,
+  TELEMETRY_TEXT_CLASS,
+  type TelemetryStatusTone,
+} from "./telemetryTokens";
 
 interface TelemetryTokenTabProps {
   readonly viewModel: ComposerTelemetryDialogModel;
   readonly model: ComposerTelemetryModel;
 }
 
-function toneBarClass(tone: "normal" | "warning" | "critical"): string {
-  if (tone === "critical") return "bg-error";
-  if (tone === "warning") return "bg-warning";
-  return "bg-text-primary/75";
-}
-
-function ContextSourceCaption({
-  caption,
-  tooltip,
-}: {
-  readonly caption: string | null;
-  readonly tooltip: string | null;
-}) {
-  if (caption === null) return null;
-  if (tooltip !== null) {
-    return (
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <span
-              tabIndex={0}
-              className="inline-flex w-fit cursor-help text-2xs tabular-nums text-text-muted underline decoration-dotted underline-offset-3 focus-visible:outline-none"
-            />
-          }
-        >
-          {caption}
-        </TooltipTrigger>
-        <TooltipPopup side="top">
-          <div className="max-w-64 text-2xs leading-relaxed">{tooltip}</div>
-        </TooltipPopup>
-      </Tooltip>
-    );
-  }
-  return <p className="text-2xs tabular-nums text-text-muted">{caption}</p>;
+function mapUsageTone(tone: "normal" | "warning" | "critical"): TelemetryStatusTone {
+  if (tone === "critical") return "error";
+  if (tone === "warning") return "warning";
+  return "healthy";
 }
 
 function ContextWindowSection({
   context,
+  latestCompaction,
 }: {
   readonly context: ComposerTelemetryDialogModel["context"];
+  readonly latestCompaction: ComposerTelemetryDialogModel["compaction"]["latest"];
 }) {
   const gt = useGT();
-  const sourceCaption = context.description.caption ?? context.description.windowLabel;
+  const gaugeValue = context.hasWindow ? context.percent : null;
+  const gaugeTone = getContextThresholdTone(gaugeValue);
+  const infoCaption = context.isCompactedPending
+    ? context.description.pendingLimitCaption
+    : (context.description.caption ?? context.description.windowLabel);
+  const hasInfo = infoCaption !== null || context.description.tooltip !== null;
+
+  const centerSublabel =
+    context.hasWindow && context.usedTokens !== null
+      ? `${formatCompactTokenCount(context.usedTokens)} / ${formatCompactTokenCount(context.compactBudgetTokens)}`
+      : context.hasUsedOnly && context.usedTokens !== null
+        ? formatCompactTokenCount(context.usedTokens)
+        : context.isCompactedPending
+          ? context.compactBudgetTokens > 0
+            ? `${gt("Compacted")} / ${formatCompactTokenCount(context.compactBudgetTokens)}`
+            : gt("Compacted")
+          : undefined;
+
+  const hasCompactionDiff =
+    latestCompaction !== null &&
+    latestCompaction.beforeTokenCount !== null &&
+    latestCompaction.afterTokenCount !== null;
 
   return (
-    <section data-slot="telemetry-context-window" className="space-y-2 py-4 first:pt-1">
-      <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
-        <h3 className="font-medium text-text-primary">{gt("Context window")}</h3>
-        <span className="tabular-nums text-text-secondary">
-          {context.hasWindow && context.usedTokens !== null
-            ? `${formatCompactTokenCount(context.usedTokens)} / ${formatCompactTokenCount(context.compactBudgetTokens)}`
-            : context.hasUsedOnly && context.usedTokens !== null
-              ? formatCompactTokenCount(context.usedTokens)
-              : context.isCompactedPending
-                ? context.compactBudgetTokens > 0
-                  ? `${gt("Compacted")} / ${formatCompactTokenCount(context.compactBudgetTokens)}`
-                  : gt("Compacted")
-                : UNAVAILABLE_DASH}
-        </span>
+    <section data-slot="telemetry-context-window" className="space-y-3 py-4 first:pt-1">
+      <div className="flex items-center justify-between gap-2 text-xs">
+        <div className="flex items-center gap-1.5">
+          <h3 className="font-medium text-text-primary">{gt("Context window")}</h3>
+          {hasInfo ? (
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    aria-label={gt("Context budget info")}
+                    className="inline-flex size-5 items-center justify-center rounded-md text-text-muted transition-colors hover:bg-track hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
+                  />
+                }
+              >
+                <InfoIcon className="size-3.5" aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipPopup side="top">
+                <div className="max-w-72 space-y-1 text-2xs leading-relaxed">
+                  {infoCaption !== null ? <p className="font-medium">{infoCaption}</p> : null}
+                  {context.description.tooltip !== null ? (
+                    <p className="text-text-muted">{context.description.tooltip}</p>
+                  ) : null}
+                </div>
+              </TooltipPopup>
+            </Tooltip>
+          ) : null}
+        </div>
       </div>
-      {context.hasWindow ? (
-        <>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
-            {context.ratio > 0 ? (
-              <div
-                className={cn("h-full rounded-full", toneBarClass(context.tone))}
-                style={{ width: `${Math.min(100, Math.max(0, context.ratio * 100)).toFixed(1)}%` }}
-              />
-            ) : null}
-          </div>
-          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-2xs tabular-nums text-text-muted">
-            <span>{gt("{percent}% used", { percent: context.percent })}</span>
+
+      <div className="flex flex-col items-center gap-4 sm:flex-row sm:items-center">
+        <RingGauge
+          variant="semi"
+          size={156}
+          strokeWidth={11}
+          value={gaugeValue}
+          tone={gaugeTone}
+          ariaLabel={gt("Context window")}
+          centerLabel={
             <span
-              className={
-                context.effectiveCompactAt !== null || context.hasReachedCompactBudget
-                  ? toneTextClass(context.tone)
-                  : undefined
-              }
+              className={cn(
+                "text-xl font-semibold tabular-nums",
+                gaugeValue !== null ? TELEMETRY_TEXT_CLASS[gaugeTone] : "text-text-muted",
+              )}
             >
-              {gt("{label}: {count} ({percent}%)", {
-                label: context.description.availableLabel,
-                count: formatCompactTokenCount(context.availableTokens),
-                percent: context.availablePercent,
-              })}
+              {gaugeValue !== null ? `${context.percent}%` : UNAVAILABLE_DASH}
             </span>
-          </div>
-          {context.description.overshootNotice !== null ? (
-            <p className="text-2xs font-medium text-warning">
+          }
+          centerSublabel={
+            centerSublabel !== undefined ? (
+              <span className="text-2xs tabular-nums text-text-muted">{centerSublabel}</span>
+            ) : undefined
+          }
+        />
+
+        <div className="w-full min-w-0 flex-1 space-y-2">
+          {context.hasWindow ? (
+            <div className="flex flex-wrap items-baseline justify-between gap-2 rounded-lg bg-telemetry-tile px-3 py-2 text-xs tabular-nums">
+              <span className="text-text-muted">{gt("Remaining")}</span>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <span
+                      tabIndex={0}
+                      className={cn(
+                        "cursor-default rounded-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60",
+                        context.hasReachedCompactBudget
+                          ? TELEMETRY_TEXT_CLASS[gaugeTone]
+                          : "text-text-primary",
+                      )}
+                    />
+                  }
+                >
+                  {`${formatCompactTokenCount(context.availableTokens)} (${context.availablePercent}%)`}
+                </TooltipTrigger>
+                <TooltipPopup side="top">
+                  <span className="text-2xs tabular-nums">
+                    {context.availableTokens.toLocaleString()}
+                  </span>
+                </TooltipPopup>
+              </Tooltip>
+            </div>
+          ) : context.isCompactedPending ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-telemetry-tile px-3 py-2 text-2xs tabular-nums text-text-muted">
+              <span>{gt("Context usage updates after the next reply.")}</span>
+              {context.beforeTokenCount !== null ? (
+                <span className="font-medium text-text-primary">
+                  {gt("Before {before}", {
+                    before: formatCompactTokenCount(context.beforeTokenCount),
+                  })}
+                </span>
+              ) : null}
+            </div>
+          ) : (
+            <p className="text-xs text-text-muted">{gt("Context window size unavailable")}</p>
+          )}
+
+          {hasCompactionDiff ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-telemetry-tile px-3 py-2 text-xs tabular-nums">
+              <span className="text-text-muted">{gt("Latest compaction")}</span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 font-medium text-text-primary">
+                  <span>{formatCompactTokenCount(latestCompaction.beforeTokenCount!)}</span>
+                  <ArrowRightIcon aria-hidden="true" className="size-3 text-text-faint" />
+                  <span>{formatCompactTokenCount(latestCompaction.afterTokenCount!)}</span>
+                </span>
+                {latestCompaction.savedPercentLabel ? (
+                  <span
+                    className={cn(
+                      "inline-flex items-center rounded-full px-1.5 py-0.5 text-3xs font-semibold tabular-nums",
+                      TELEMETRY_SURFACE_CLASS.healthy,
+                      TELEMETRY_TEXT_CLASS.healthy,
+                    )}
+                  >
+                    {`-${latestCompaction.savedPercentLabel}`}
+                  </span>
+                ) : null}
+              </span>
+            </div>
+          ) : null}
+
+          {context.hasWindow && context.description.overshootNotice !== null ? (
+            <p className={cn("truncate text-2xs font-medium", TELEMETRY_TEXT_CLASS.warning)}>
               {context.description.overshootNotice}
             </p>
           ) : null}
-          <ContextSourceCaption caption={sourceCaption} tooltip={context.description.tooltip} />
-        </>
-      ) : context.isCompactedPending ? (
-        <div className="space-y-1.5">
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-track" />
-          <div className="flex flex-wrap items-center justify-between gap-2 text-2xs tabular-nums text-text-muted">
-            <span>{gt("Context usage updates after the next reply.")}</span>
-            {context.beforeTokenCount !== null ? (
-              <span>
-                {gt("Before {before}", {
-                  before: formatCompactTokenCount(context.beforeTokenCount),
-                })}
-              </span>
-            ) : null}
-          </div>
-          <ContextSourceCaption
-            caption={context.description.pendingLimitCaption}
-            tooltip={context.description.tooltip}
-          />
         </div>
-      ) : (
-        <p className="text-xs text-text-muted">{gt("Context window size unavailable")}</p>
-      )}
+      </div>
     </section>
   );
 }
@@ -133,7 +202,7 @@ function ContextWindowSection({
 export function TelemetryTokenTab({ viewModel, model }: TelemetryTokenTabProps) {
   const gt = useGT();
   const locale = useLocale();
-  const { context, tokenBreakdown, cost, usageLimits } = viewModel;
+  const { context, compaction, tokenBreakdown, cost, usageLimits } = viewModel;
 
   const hasReportedCost =
     cost.reported != null && Number.isFinite(cost.reported.amount) && cost.reported.amount >= 0;
@@ -152,59 +221,138 @@ export function TelemetryTokenTab({ viewModel, model }: TelemetryTokenTabProps) 
     cost.cacheSavingsUsd !== null && cost.cacheSavingsUsd > 0
       ? formatUsd(cost.cacheSavingsUsd, locale)
       : null;
-  const hasCostOrQuota = primaryCost !== null || usageLimits.cards.length > 0;
+
+  const ownershipSegments: readonly TelemetryStackedSegment[] = tokenBreakdown.ownershipRows.map(
+    (row) => {
+      const colorToken =
+        row.id === "subagents"
+          ? TELEMETRY_OWNERSHIP_CATEGORY.subagents
+          : TELEMETRY_OWNERSHIP_CATEGORY.main_thread;
+      const label = row.id === "subagents" ? gt("Subagents") : gt("Main thread");
+      const pct = Math.round(row.percent);
+      return {
+        id: row.id,
+        percent: row.percent,
+        colorToken,
+        inlineText: `${pct}%`,
+        ariaSegmentLabel: `${label} ${pct}%`,
+      };
+    },
+  );
+
+  const exactTotalTiles = [
+    {
+      id: "input",
+      label: gt("Input"),
+      tokens: model.totalInputTokens,
+      colorToken: "uncached",
+      Icon: ArrowDownToLineIcon,
+    },
+    {
+      id: "cached",
+      label: gt("Cached"),
+      tokens: model.totalCachedInputTokens,
+      colorToken: "cached",
+      Icon: DatabaseIcon,
+    },
+    {
+      id: "output",
+      label: gt("Output"),
+      tokens: model.totalOutputTokens,
+      colorToken: "output",
+      Icon: ArrowUpFromLineIcon,
+    },
+  ] as const;
 
   return (
     <div data-slot="telemetry-token-tab" className="divide-y divide-hairline">
-      <ContextWindowSection context={context} />
+      <ContextWindowSection context={context} latestCompaction={compaction.latest} />
 
-      {tokenBreakdown.showSubagentSplit && tokenBreakdown.ownershipRows.length > 0 ? (
-        <section data-slot="telemetry-ownership-split" className="space-y-2 py-4">
+      {tokenBreakdown.ownershipRows.length > 0 ? (
+        <section data-slot="telemetry-ownership-split" className="space-y-2.5 py-4">
           <h3 className="text-xs font-medium text-text-primary">
             {gt("Main thread vs subagents")}
           </h3>
-          <div className="flex h-1.5 w-full overflow-hidden rounded-full bg-track">
-            {tokenBreakdown.ownershipRows.map((row) =>
-              row.percent > 0 ? (
-                <div
-                  key={row.id}
-                  className={cn(
-                    "h-full",
-                    row.id === "main_thread" ? "bg-text-primary/75" : "bg-text-muted/45",
-                  )}
-                  style={{ width: `${row.percent.toFixed(1)}%` }}
-                />
-              ) : null,
-            )}
-          </div>
+          <StackedBar
+            segments={ownershipSegments}
+            variant="labeled"
+            ariaLabel={gt("Main thread vs subagents")}
+          />
           <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs tabular-nums text-text-muted">
-            {tokenBreakdown.ownershipRows.map((row) => (
-              <span key={row.id} className="inline-flex items-center gap-1.5">
-                <span
-                  aria-hidden="true"
-                  className={cn(
-                    "size-2 rounded-full",
-                    row.id === "main_thread" ? "bg-text-primary/75" : "bg-text-muted/45",
-                  )}
-                />
-                <span>{row.id === "main_thread" ? gt("Main thread") : gt("Subagents")}</span>
-                <span className="font-medium text-text-primary">
-                  {formatCompactTokenCount(row.tokens)}
-                </span>
-                <span>{`(${row.percentLabel})`}</span>
-              </span>
-            ))}
+            {tokenBreakdown.ownershipRows.map((row) => {
+              const colorToken =
+                row.id === "subagents"
+                  ? TELEMETRY_OWNERSHIP_CATEGORY.subagents
+                  : TELEMETRY_OWNERSHIP_CATEGORY.main_thread;
+              return (
+                <Tooltip key={row.id}>
+                  <TooltipTrigger
+                    render={
+                      <span
+                        tabIndex={0}
+                        className="inline-flex cursor-default items-center gap-1.5 rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
+                      />
+                    }
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={cn("size-2 shrink-0 rounded-full", TELEMETRY_BG_CLASS[colorToken])}
+                    />
+                    <span>{row.id === "subagents" ? gt("Subagents") : gt("Main thread")}</span>
+                    <span className="font-medium text-text-primary">
+                      {formatCompactTokenCount(row.tokens)}
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipPopup side="top">
+                    <span className="text-2xs tabular-nums">{row.tokens.toLocaleString()}</span>
+                  </TooltipPopup>
+                </Tooltip>
+              );
+            })}
           </div>
         </section>
       ) : null}
 
-      <section data-slot="telemetry-cost-quota" className="space-y-2.5 py-4">
-        <h3 className="text-xs font-medium text-text-primary">{gt("Cost & quota")}</h3>
-        {!hasCostOrQuota ? (
-          <p className="text-xs text-text-muted">
-            {gt("Provider did not report cost or quota data")}
-          </p>
-        ) : (
+      <section data-slot="telemetry-exact-totals" className="py-4">
+        <div className="grid grid-cols-3 gap-2">
+          {exactTotalTiles.map(({ id, label, tokens, colorToken, Icon }) => (
+            <Tooltip key={id}>
+              <TooltipTrigger
+                render={
+                  <div
+                    tabIndex={0}
+                    className="flex cursor-default items-stretch gap-2.5 rounded-lg bg-telemetry-tile p-3 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
+                  />
+                }
+              >
+                <span
+                  aria-hidden="true"
+                  className={cn("w-1 shrink-0 rounded-full", TELEMETRY_BG_CLASS[colorToken])}
+                />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex items-center gap-1.5 text-2xs text-text-muted">
+                    <Icon
+                      aria-hidden="true"
+                      className={cn("size-3 shrink-0", TELEMETRY_TEXT_CLASS[colorToken])}
+                    />
+                    <span className="truncate">{label}</span>
+                  </div>
+                  <div className="text-base font-semibold leading-none tabular-nums text-text-primary">
+                    {formatCompactTokenCount(tokens)}
+                  </div>
+                </div>
+              </TooltipTrigger>
+              <TooltipPopup side="top">
+                <span className="text-2xs tabular-nums">{tokens.toLocaleString()}</span>
+              </TooltipPopup>
+            </Tooltip>
+          ))}
+        </div>
+      </section>
+
+      {viewModel.costAndQuotaHasData ? (
+        <section data-slot="telemetry-cost-quota" className="space-y-2.5 py-4">
+          <h3 className="text-xs font-medium text-text-primary">{gt("Cost & quota")}</h3>
           <div className="space-y-3">
             {primaryCost !== null ? (
               <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs tabular-nums">
@@ -215,7 +363,7 @@ export function TelemetryTokenTab({ viewModel, model }: TelemetryTokenTabProps) 
                   ) : null}
                 </div>
                 {cacheSavingsLabel ? (
-                  <span className="text-2xs text-emerald-accent">
+                  <span className={cn("text-2xs", TELEMETRY_TEXT_CLASS.healthy)}>
                     {gt("Saved {amount} from cache", { amount: cacheSavingsLabel })}
                   </span>
                 ) : null}
@@ -224,61 +372,41 @@ export function TelemetryTokenTab({ viewModel, model }: TelemetryTokenTabProps) 
 
             {usageLimits.cards.length > 0 ? (
               <ul className="divide-y divide-hairline">
-                {usageLimits.cards.map((card) => (
-                  <li key={card.key} className="space-y-1 py-2 first:pt-0 last:pb-0">
-                    <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-                      <span className="truncate text-text-secondary">
-                        {card.showProviderLabel
-                          ? `${card.providerLabel} · ${card.windowLabel}`
-                          : card.windowLabel}
-                      </span>
-                      <span className="flex shrink-0 items-center gap-2">
-                        {card.resetsLabel ? (
-                          <span className="text-2xs text-text-muted">{card.resetsLabel}</span>
-                        ) : null}
-                        <span className={cn("font-medium", toneTextClass(card.tone))}>
-                          {gt("{percent}% left", { percent: Math.round(card.remainingPercent) })}
+                {usageLimits.cards.map((card) => {
+                  const statusTone = mapUsageTone(card.tone);
+                  return (
+                    <li key={card.key} className="space-y-1 py-2 first:pt-0 last:pb-0">
+                      <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
+                        <span className="truncate text-text-secondary">
+                          {card.showProviderLabel
+                            ? `${card.providerLabel} · ${card.windowLabel}`
+                            : card.windowLabel}
                         </span>
-                      </span>
-                    </div>
-                    <div className="h-1.5 w-full overflow-hidden rounded-full bg-track">
-                      <div
-                        className={cn("h-full rounded-full", toneBarClass(card.tone))}
-                        style={{
-                          width: `${Math.min(100, Math.max(0, card.remainingPercent)).toFixed(1)}%`,
-                        }}
-                      />
-                    </div>
-                  </li>
-                ))}
+                        <span className="flex shrink-0 items-center gap-2">
+                          {card.resetsLabel ? (
+                            <span className="text-2xs text-text-muted">{card.resetsLabel}</span>
+                          ) : null}
+                          <span className={cn("font-medium", TELEMETRY_TEXT_CLASS[statusTone])}>
+                            {gt("{percent}% left", { percent: Math.round(card.remainingPercent) })}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full overflow-hidden rounded-full bg-telemetry-track">
+                        <div
+                          className={cn("h-full rounded-full", TELEMETRY_BG_CLASS[statusTone])}
+                          style={{
+                            width: `${Math.min(100, Math.max(0, card.remainingPercent)).toFixed(1)}%`,
+                          }}
+                        />
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             ) : null}
           </div>
-        )}
-      </section>
-
-      <section data-slot="telemetry-exact-totals" className="py-4">
-        <dl className="grid grid-cols-3 gap-4 text-xs tabular-nums">
-          <div className="space-y-0.5">
-            <dt className="text-text-muted">{gt("Total input")}</dt>
-            <dd className="text-sm font-medium text-text-primary">
-              {model.totalInputTokens.toLocaleString()}
-            </dd>
-          </div>
-          <div className="space-y-0.5">
-            <dt className="text-text-muted">{gt("Cached input")}</dt>
-            <dd className="text-sm font-medium text-text-primary">
-              {model.totalCachedInputTokens.toLocaleString()}
-            </dd>
-          </div>
-          <div className="space-y-0.5">
-            <dt className="text-text-muted">{gt("Total output")}</dt>
-            <dd className="text-sm font-medium text-text-primary">
-              {model.totalOutputTokens.toLocaleString()}
-            </dd>
-          </div>
-        </dl>
-      </section>
+        </section>
+      ) : null}
     </div>
   );
 }

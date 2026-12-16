@@ -2,6 +2,7 @@ import { ArrowDownIcon, ArrowUpIcon, PencilIcon, PlusIcon, StarIcon, XIcon } fro
 import { msg, T, useGT, useMessages } from "gt-react";
 import { memo, useEffect, useRef, useState } from "react";
 import {
+  type EnvironmentId,
   ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProviderModel,
@@ -102,6 +103,7 @@ function nextHiddenModelsForBulkToggle(
 }
 
 interface ProviderModelsSectionProps {
+  readonly environmentId?: EnvironmentId | undefined;
   readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind | null;
   readonly models: ReadonlyArray<ServerProviderModel>;
@@ -123,6 +125,7 @@ interface ProviderModelsSectionProps {
 }
 
 export function ProviderModelsSection({
+  environmentId,
   instanceId,
   driverKind,
   models,
@@ -424,9 +427,11 @@ export function ProviderModelsSection({
               {editingEntry ? (
                 <CustomModelEditor
                   key={`${instanceId}:${model.slug}:editor`}
+                  environmentId={environmentId}
                   instanceId={instanceId}
                   driverKind={driverKind}
                   entry={editingEntry}
+                  serverModel={model}
                   builtInModels={builtInModels}
                   onSave={(next) => void handleSaveEdit(next)}
                   onDraftChange={() => {

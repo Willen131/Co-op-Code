@@ -460,6 +460,13 @@ describe("resolveThreadStatusPill", () => {
   });
 
   it("shows waiting for an idle thread with pending background tasks", () => {
+    const delegated = {
+      ...baseThread,
+      runtime: { ...baseThread.runtime, status: "idle" as const },
+      pendingDelegatedWake: true,
+      latestRun: makeLatestRun(),
+    };
+    expect(resolveThreadStatusPill({ thread: delegated })).toMatchObject({ label: "Waiting" });
     expect(
       resolveThreadStatusPill({
         thread: {
@@ -480,6 +487,21 @@ describe("resolveThreadStatusPill", () => {
       dotClass: "bg-sidebar-muted-foreground",
       pulse: false,
     });
+  });
+
+  it("keeps a parent review waiting until the user needs to act", () => {
+    const thread = {
+      ...baseThread,
+      runtime: null,
+      hasPendingApprovals: true,
+      pendingApprovalParentReviewStatus: "reviewing" as const,
+    };
+    expect(resolveSidebarThreadStatus(thread)).toBe("waiting");
+    expect(resolveThreadStatusPill({ thread })).toMatchObject({ label: "Waiting" });
+    expect(resolveSidebarThreadStatus({ ...thread, hasPendingUserInput: true })).toBe("input");
+    expect(
+      resolveSidebarThreadStatus({ ...thread, pendingApprovalParentReviewStatus: "escalated" }),
+    ).toBe("approval");
   });
 
   it("shows plan ready when a settled plan turn has a proposed plan ready for follow-up", () => {
@@ -564,6 +586,9 @@ describe("resolveThreadStatusPill", () => {
     };
     expect(isSidebarThreadWorking(watching)).toBe(false);
     expect(resolveThreadStatusPill({ thread: watching })).toMatchObject({ label: "Failed" });
+    expect(
+      resolveThreadStatusPill({ thread: { ...failed, pendingDelegatedWake: true } }),
+    ).toMatchObject({ label: "Failed" });
     // A run blocked on another thread is still waiting, as its sidebar row says.
     const blocked = {
       ...watching,

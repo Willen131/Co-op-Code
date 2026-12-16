@@ -3,6 +3,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 
 import { AuthMcpClientAccess } from "./auth.ts";
+import { ApprovalDelegationMode } from "./settings.ts";
 import { SubagentVerifiedReceipt } from "./subagentReceipt.ts";
 import {
   ContextTransferId,
@@ -192,6 +193,11 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   runtimeMode: Schema.optional(
     OrchestratorMcpRuntimeMode.annotate({
       description: "Optional narrower mode; above yours rejected.",
+    }),
+  ),
+  approvalDelegation: Schema.optional(
+    ApprovalDelegationMode.annotate({
+      description: "'user' (default) or 'parent' (full-access parent reviews approvals).",
     }),
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),

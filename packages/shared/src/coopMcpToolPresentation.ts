@@ -362,6 +362,10 @@ const COOP_MCP_TOOLS: Readonly<Record<string, CoopMcpToolDefinition>> = {
     "schedule-run",
   ),
   coop_queue: tool(["Manage", "Managing", "Managed", "queued messages"], "queue-edit"),
+  coop_child_approval: tool(
+    ["Review", "Reviewing", "Reviewed", "a child approval"],
+    "question-respond",
+  ),
   coop_pending_request: tool(
     ["Handle", "Handling", "Handled", "pending questions"],
     "question-respond",

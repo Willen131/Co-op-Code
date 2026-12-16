@@ -48,6 +48,7 @@ import {
   ExpertActivityTitle,
 } from "./apiDelegation.ts";
 import { AuthMcpClientAccess } from "./auth.ts";
+import { ApprovalDelegationMode } from "./settings.ts";
 import { ChatAttachment } from "./chatAttachment.ts";
 import { ThreadGuestShare } from "./guestShare.ts";
 import { StoredThreadTags, ThreadTag } from "./threadTags.ts";
@@ -250,6 +251,7 @@ export const OrchestrationV2ProviderTurnTokenUsage = Schema.Struct({
   promptCacheTtlMs: Schema.optional(PositiveInt),
   autoCompactThreshold: Schema.optional(PositiveInt),
   autoCompactThresholdSource: Schema.optional(AutoCompactThresholdSource),
+  compactsAutomatically: Schema.optional(Schema.Boolean),
   promptCacheExpiresAt: Schema.optional(Schema.String),
   updatedAt: Schema.String,
 });
@@ -998,6 +1000,7 @@ export const OrchestrationV2Subagent = Schema.Struct({
   model: Schema.NullOr(Schema.String),
   modelSelection: Schema.optional(ModelSelection),
   executedModel: Schema.optional(Schema.String),
+  approvalDelegation: Schema.optional(ApprovalDelegationMode),
   completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   completionDelivery: Schema.optional(OrchestrationV2DelegatedCompletionTaskDelivery),
   // The run whose unfinished task was cancelled, committed with its Stop.
@@ -1340,6 +1343,26 @@ export function isQueuedProviderThreadPlaceholder(
   );
 }
 
+export const OrchestrationV2RuntimeRequestParentReviewStatus = Schema.Literals([
+  "reviewing",
+  "escalated",
+]);
+export type OrchestrationV2RuntimeRequestParentReviewStatus =
+  typeof OrchestrationV2RuntimeRequestParentReviewStatus.Type;
+
+export const OrchestrationV2RuntimeRequestParentReview = Schema.Struct({
+  status: OrchestrationV2RuntimeRequestParentReviewStatus,
+  parentThreadId: ThreadId,
+  escalatedReason: Schema.optional(Schema.String),
+  updatedAt: Schema.DateTimeUtc,
+});
+export type OrchestrationV2RuntimeRequestParentReview =
+  typeof OrchestrationV2RuntimeRequestParentReview.Type;
+
+export const OrchestrationV2RuntimeRequestResolvedBy = Schema.Literals(["user", "parent_agent"]);
+export type OrchestrationV2RuntimeRequestResolvedBy =
+  typeof OrchestrationV2RuntimeRequestResolvedBy.Type;
+
 export const OrchestrationV2RuntimeRequest = Schema.Struct({
   id: RuntimeRequestId,
   nodeId: NodeId,
@@ -1362,6 +1385,9 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   ]),
   createdAt: Schema.DateTimeUtc,
   resolvedAt: Schema.NullOr(Schema.DateTimeUtc),
+  parentReview: Schema.optional(OrchestrationV2RuntimeRequestParentReview),
+  resolvedBy: Schema.optional(OrchestrationV2RuntimeRequestResolvedBy),
+  resolutionReason: Schema.optional(Schema.String),
   decision: Schema.optional(ProviderApprovalDecision),
   feedback: Schema.optional(Schema.String),
   answers: Schema.optional(ProviderUserInputAnswers),
@@ -2287,6 +2313,7 @@ export const OrchestrationV2PendingRuntimeRequestSummary = Schema.Struct({
   id: RuntimeRequestId,
   kind: OrchestrationV2RuntimeRequest.fields.kind,
   createdAt: Schema.DateTimeUtc,
+  parentReviewStatus: Schema.optional(OrchestrationV2RuntimeRequestParentReviewStatus),
   questionPreview: Schema.optionalKey(Schema.String),
   /** False for async questions the run keeps working past. Absent from older servers. */
   blocking: Schema.optional(Schema.Boolean),
@@ -2346,6 +2373,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   lastErrorCode: Schema.optional(Schema.NullOr(Schema.String)),
   usageLimitResetAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   pendingRuntimeRequest: Schema.NullOr(OrchestrationV2PendingRuntimeRequestSummary),
+  pendingDelegatedWake: Schema.optional(Schema.Boolean),
   /** Guest messages waiting for the owner to send or dismiss. Absent from older servers. */
   pendingGuestMessageCount: Schema.optional(NonNegativeInt),
   latestVisibleMessage: Schema.NullOr(OrchestrationV2LatestVisibleMessageSummary),
@@ -2408,13 +2436,18 @@ const LIVE_SHELL_STATUSES: ReadonlySet<OrchestrationV2ShellThreadStatus> = new S
 export function isLiveSubagentShell(
   thread: Pick<
     OrchestrationV2ThreadShell,
-    "activityRunStatus" | "status" | "pendingRuntimeRequest" | "pendingBackgroundTasks"
+    | "activityRunStatus"
+    | "status"
+    | "pendingRuntimeRequest"
+    | "pendingDelegatedWake"
+    | "pendingBackgroundTasks"
   >,
 ): boolean {
   return (
     (thread.activityRunStatus ?? null) !== null ||
     LIVE_SHELL_STATUSES.has(thread.status) ||
     thread.pendingRuntimeRequest !== null ||
+    thread.pendingDelegatedWake === true ||
     (thread.pendingBackgroundTasks?.length ?? 0) > 0
   );
 }
@@ -2667,11 +2700,20 @@ export const OrchestrationV2ProviderTurnJson = OrchestrationV2ProviderTurn.mapFi
 }));
 export type OrchestrationV2ProviderTurnJson = typeof OrchestrationV2ProviderTurnJson.Type;
 
+export const OrchestrationV2RuntimeRequestParentReviewJson =
+  OrchestrationV2RuntimeRequestParentReview.mapFields((fields) => ({
+    ...fields,
+    updatedAt: Schema.DateTimeUtcFromString,
+  }));
+export type OrchestrationV2RuntimeRequestParentReviewJson =
+  typeof OrchestrationV2RuntimeRequestParentReviewJson.Type;
+
 export const OrchestrationV2RuntimeRequestJson = OrchestrationV2RuntimeRequest.mapFields(
   (fields) => ({
     ...fields,
     createdAt: Schema.DateTimeUtcFromString,
     resolvedAt: Schema.NullOr(Schema.DateTimeUtcFromString),
+    parentReview: Schema.optional(OrchestrationV2RuntimeRequestParentReviewJson),
   }),
 );
 export type OrchestrationV2RuntimeRequestJson = typeof OrchestrationV2RuntimeRequestJson.Type;
@@ -3636,6 +3678,12 @@ export const OrchestrationV2Command = Schema.Union([
     attachments: Schema.optional(Schema.Array(ChatAttachment)),
   }),
   Schema.Struct({
+    type: Schema.Literal("runtime-request.parent-review.takeover"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+  }),
+  Schema.Struct({
     type: Schema.Literal("runtime-request.respond"),
     commandId: CommandId,
     threadId: ThreadId,
@@ -3692,6 +3740,7 @@ export const OrchestrationV2Command = Schema.Union([
     runtimeMode: RuntimeMode,
     interactionMode: ProviderInteractionMode,
     workspaceStrategy: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+    approvalDelegation: Schema.optional(ApprovalDelegationMode),
     // Defaults to settled_only; fire-and-forget wakes require always.
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
     createdAt: Schema.optional(Schema.DateTimeUtc),
@@ -3834,6 +3883,7 @@ const OrchestrationV2InternalCommand = Schema.Union([
     driver: ProviderDriverKind,
     modelSelection: ModelSelection,
     remoteChild: OrchestrationV2RemoteTaskChild,
+    approvalDelegation: Schema.optional(ApprovalDelegationMode),
     completionWake: Schema.optional(Schema.Literals(["always", "settled_only"])),
   }),
   /**
@@ -3877,6 +3927,24 @@ const OrchestrationV2InternalCommand = Schema.Union([
     threadId: ThreadId,
     requestId: CommandId,
     message: TrimmedNonEmptyString,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("runtime-request.parent-review.set"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    parentThreadId: ThreadId,
+    status: OrchestrationV2RuntimeRequestParentReviewStatus,
+    escalatedReason: Schema.optional(Schema.String),
+  }),
+  Schema.Struct({
+    type: Schema.Literal("runtime-request.parent-respond"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    requestId: RuntimeRequestId,
+    parentThreadId: ThreadId,
+    action: Schema.Literals(["approve", "decline", "escalate"]),
+    reason: Schema.optional(Schema.String),
   }),
   /** Delivering the answer to request `requestId` failed on its last attempt. */
   Schema.Struct({

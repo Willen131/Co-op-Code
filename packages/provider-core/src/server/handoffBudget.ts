@@ -54,6 +54,9 @@ export function latestNativeContextUsage(
     latest = {
       usage: {
         usedTokens: turn.tokenUsage.usedTokens,
+        ...(turn.tokenUsage.compactsAutomatically === undefined
+          ? {}
+          : { compactsAutomatically: turn.tokenUsage.compactsAutomatically }),
         ...(turn.tokenUsage.maxTokens != null && turn.tokenUsage.maxTokens > 0
           ? { maxTokens: turn.tokenUsage.maxTokens }
           : {}),
@@ -82,12 +85,12 @@ export function contextUsageForHandoff(input: {
   readonly knownModelWindow?: number | undefined;
 }): ThreadTokenUsageSnapshot | null {
   if (!input.sameNativeThread || input.previousUsage == null) return null;
-  if (input.sameSelection) return input.previousUsage;
+  if (input.sameSelection || input.reuseTelemetry) return input.previousUsage;
   const reportedMax =
     input.previousUsage.maxTokens != null && input.previousUsage.maxTokens > 0
       ? input.previousUsage.maxTokens
       : undefined;
-  const maxTokens = input.reuseTelemetry ? reportedMax : (input.knownModelWindow ?? reportedMax);
+  const maxTokens = input.knownModelWindow ?? reportedMax;
   return {
     usedTokens: input.previousUsage.usedTokens,
     ...(maxTokens === undefined ? {} : { maxTokens }),
@@ -120,17 +123,14 @@ export function handoffBudget(input: {
 }): number {
   const usage = input.providerThread.contextUsage;
   const effectiveMax = input.modelContextWindow ?? usage?.maxTokens;
-  const minValidObserved = Math.max(
-    32_000,
-    effectiveMax !== undefined && effectiveMax > 0 ? Math.floor(effectiveMax * 0.2) : 0,
-  );
   const safeThreshold =
+    usage?.compactsAutomatically !== false &&
     usage?.autoCompactThreshold != null &&
     (usage.autoCompactThresholdSource !== "observed" ||
-      (usage.autoCompactThreshold >= minValidObserved &&
+      (usage.autoCompactThreshold >= 32_000 &&
         (effectiveMax === undefined ||
           effectiveMax <= 0 ||
-          usage.autoCompactThreshold <= effectiveMax)))
+          usage.autoCompactThreshold < effectiveMax)))
       ? usage.autoCompactThreshold
       : undefined;
   const window = Math.min(

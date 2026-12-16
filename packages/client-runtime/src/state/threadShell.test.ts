@@ -16,9 +16,11 @@ import { PrimaryConnectionTarget } from "../connection/model.ts";
 import { v2Now, v2ShellSnapshot, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import { applyShellStreamEvent } from "./shellReducer.ts";
 import { isThreadWorking } from "./threadInbox.ts";
+import { createChildThreadApprovalsAtom, type PendingThreadRequests } from "./threadRequests.ts";
 import {
   childThreadInputsTitle,
   createEnvironmentThreadShellAtoms,
+  pendingSubagentRequestsByThread,
   resolveListedAncestorThreadRef,
 } from "./threadShell.ts";
 
@@ -782,6 +784,101 @@ describe("v2 thread shell lists", () => {
     } finally {
       disposeUnrelated();
       disposeA();
+      registry.dispose();
+    }
+  });
+
+  it("exposes reviewing child approvals to createChildThreadApprovalsAtom while suppressing sidebar flags", () => {
+    const { registry, threads, snapshotAtom } = makeHarness();
+    const root = v2ThreadShell;
+    const requestId = RuntimeRequestId.make("reviewing-approval");
+    const reviewingChild: OrchestrationV2ThreadShell = {
+      ...root,
+      id: ThreadId.make("reviewing-child"),
+      title: "Build worker",
+      creationSource: "mcp",
+      status: "running",
+      activityRunStatus: "running",
+      lineage: {
+        ...root.lineage,
+        parentThreadId: root.id,
+        relationshipToParent: "subagent",
+      },
+      pendingRuntimeRequest: {
+        id: requestId,
+        kind: "command",
+        parentReviewStatus: "reviewing",
+        createdAt: v2Now,
+      },
+    };
+    const rootRef = { environmentId, threadId: root.id };
+    const pendingRequestsByChild = Atom.make<PendingThreadRequests | null>({
+      approvals: [
+        {
+          requestId,
+          requestKind: "command",
+          detail: "npm test",
+          createdAt: DateTime.formatIso(v2Now),
+          responseCapability: "live",
+          parentReview: {
+            status: "reviewing",
+            parentThreadId: root.id,
+            updatedAt: v2Now,
+          },
+        },
+      ],
+      userInputs: [],
+    });
+    const childApprovalsAtom = createChildThreadApprovalsAtom({
+      childThreadInputsAtom: threads.childThreadApprovalShellsAtom,
+      pendingRequestsAtom: (ref) =>
+        ref.threadId === reviewingChild.id ? pendingRequestsByChild : Atom.make(null),
+    });
+
+    registry.set(snapshotAtom(environmentId), {
+      ...v2ShellSnapshot,
+      threads: [root, reviewingChild],
+    });
+    const disposeInputs = registry.mount(threads.childThreadInputsAtom(rootRef));
+    const disposeApprovals = registry.mount(childApprovalsAtom(rootRef));
+    try {
+      expect(pendingSubagentRequestsByThread([root, reviewingChild]).get(root.id)).toBeUndefined();
+      expect(registry.get(threads.threadShellAtom(rootRef))?.pendingSubagentRequest).toBeNull();
+      expect(registry.get(threads.childThreadInputsAtom(rootRef))).toEqual([]);
+      expect(registry.get(threads.childThreadApprovalShellsAtom(rootRef)).map((t) => t.id)).toEqual(
+        [reviewingChild.id],
+      );
+      expect(registry.get(childApprovalsAtom(rootRef))).toEqual([
+        expect.objectContaining({
+          thread: { environmentId, threadId: reviewingChild.id },
+          title: "Build worker",
+          approval: expect.objectContaining({
+            requestId,
+            parentReview: expect.objectContaining({ status: "reviewing" }),
+          }),
+        }),
+      ]);
+
+      const escalatedChild: OrchestrationV2ThreadShell = {
+        ...reviewingChild,
+        pendingRuntimeRequest: {
+          ...reviewingChild.pendingRuntimeRequest!,
+          parentReviewStatus: "escalated",
+        },
+      };
+      registry.set(snapshotAtom(environmentId), {
+        ...v2ShellSnapshot,
+        snapshotSequence: 2,
+        threads: [root, escalatedChild],
+      });
+      expect(pendingSubagentRequestsByThread([root, escalatedChild]).get(root.id)).toBe("approval");
+      expect(registry.get(threads.childThreadInputsAtom(rootRef)).map((t) => t.id)).toEqual([
+        reviewingChild.id,
+      ]);
+      expect(registry.get(childApprovalsAtom(rootRef))).toHaveLength(1);
+    } finally {
+      disposeApprovals();
+      disposeInputs();
       registry.dispose();
     }
   });

@@ -92,6 +92,8 @@ describe("ReadOnlyGuard", () => {
     assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "command", command: "git diff --stat" }));
     assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "read_file" }));
     assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "WebFetch" }));
+    assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "Skill" }));
+    assert.isTrue(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "Agent" }));
     assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "WebSearch" }));
     assert.isFalse(isBlockedReadOnlyToolRequest({ kind: "permission", toolName: "web_fetch" }));
     assert.isFalse(

@@ -1,8 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeChildProcess from "node:child_process";
-import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
 
 import { assert, describe, it } from "@effect/vitest";
 import { ThreadId } from "@coop-code/contracts";
@@ -18,14 +19,13 @@ import {
 } from "./SubagentReceiptGate.ts";
 import { captureWorkspaceBaselineSnapshot } from "./WorktreeDirtySync.ts";
 
-function git(cwd: string, args: ReadonlyArray<string>): void {
-  const res = NodeChildProcess.spawnSync("git", args, {
-    cwd,
-    encoding: "utf8",
-    windowsHide: true,
-  });
-  if (res.status !== 0) throw new Error(`git ${args.join(" ")} failed: ${res.stderr}`);
-}
+const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
+const makeRepo = Effect.fn("SubagentReceiptGateTest.makeRepo")((prefix: string) =>
+  Effect.acquireRelease(
+    Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), prefix))),
+    (dir) => Effect.promise(() => NodeFSP.rm(dir, { recursive: true, force: true, maxRetries: 3 })),
+  ),
+);
 
 describe("SubagentReceiptGate", () => {
   it("matches allowedPaths globs and flags out-of-scope files", () => {
@@ -36,31 +36,36 @@ describe("SubagentReceiptGate", () => {
     assert.deepEqual(out, ["apps/web/src/b.tsx"]);
   });
 
-  it.live(
+  it.effect(
     "steers once on scope violation, then finalizes with [SCOPE_VIOLATION] and OutputDiet savings",
     () =>
       Effect.gen(function* () {
-        const repoDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "coop-receipt-scope-"));
+        const repoDir = yield* makeRepo("coop-receipt-scope-");
         const childId = ThreadId.make("thread:receipt-scope");
         try {
-          git(repoDir, ["init", "-q"]);
-          git(repoDir, ["config", "user.email", "test@coop.local"]);
-          git(repoDir, ["config", "user.name", "Coop Test"]);
-          NodeFS.mkdirSync(NodePath.join(repoDir, "src"), { recursive: true });
-          NodeFS.writeFileSync(
-            NodePath.join(repoDir, "src", "allowed.ts"),
-            "export const a = 1;\n",
-          );
-          NodeFS.writeFileSync(NodePath.join(repoDir, "src", "other.ts"), "export const b = 1;\n");
-          git(repoDir, ["add", "."]);
-          git(repoDir, ["commit", "-q", "-m", "init"]);
+          const git = (...args: string[]) =>
+            execFile("git", args, { cwd: repoDir, windowsHide: true });
+          const allowed = NodePath.join(repoDir, "src", "allowed.ts");
+          const other = NodePath.join(repoDir, "src", "other.ts");
+          yield* Effect.promise(async () => {
+            await git("init", "-q");
+            await git("config", "user.email", "test@coop.local");
+            await git("config", "user.name", "Coop Test");
+            await NodeFSP.mkdir(NodePath.join(repoDir, "src"), { recursive: true });
+            await NodeFSP.writeFile(allowed, "export const a = 1;\n");
+            await NodeFSP.writeFile(other, "export const b = 1;\n");
+            await git("add", ".");
+            await git("commit", "-q", "-m", "init");
+          });
 
-          const baseline = captureWorkspaceBaselineSnapshot(repoDir);
-          NodeFS.writeFileSync(
-            NodePath.join(repoDir, "src", "allowed.ts"),
-            "export function updatedFn(): number { return 2; }\n",
-          );
-          NodeFS.writeFileSync(NodePath.join(repoDir, "src", "other.ts"), "export const b = 99;\n");
+          const baseline = yield* captureWorkspaceBaselineSnapshot(repoDir);
+          yield* Effect.promise(async () => {
+            await NodeFSP.writeFile(allowed, "export function updatedFn(): number { return 2; }\n");
+            await NodeFSP.writeFile(
+              other,
+              "export function tooLarge() { return 99; }\n".padEnd(256 * 1024 + 1),
+            );
+          });
 
           const testLayer = SubagentReceiptGateLayer.pipe(
             Layer.provideMerge(OutputDietService.layer),
@@ -103,22 +108,24 @@ describe("SubagentReceiptGate", () => {
               assert.include(second.receipt.receiptText, "[Verified Receipt]");
               assert.include(second.receipt.receiptText, "[SCOPE_VIOLATION]");
               assert.include(second.receipt.receiptText, "updatedFn");
+              assert.equal(second.receipt.exportedSymbolSummary, "updatedFn");
             }
           }).pipe(Effect.provide(testLayer));
         } finally {
           clearSubagentGateState(childId);
-          NodeFS.rmSync(repoDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
         }
       }),
   );
 
-  it.live("steers once on verifyCommand failure and finalizes pass once fixed", () =>
+  it.effect("steers once on verifyCommand failure and finalizes pass once fixed", () =>
     Effect.gen(function* () {
-      const repoDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "coop-receipt-verify-"));
+      const repoDir = yield* makeRepo("coop-receipt-verify-");
       const childId = ThreadId.make("thread:receipt-verify");
       try {
-        git(repoDir, ["init", "-q"]);
-        const baseline = captureWorkspaceBaselineSnapshot(repoDir);
+        yield* Effect.promise(() =>
+          execFile("git", ["init", "-q"], { cwd: repoDir, windowsHide: true }),
+        );
+        const baseline = yield* captureWorkspaceBaselineSnapshot(repoDir);
         const testLayer = SubagentReceiptGateLayer.pipe(
           Layer.provideMerge(OutputDietService.layer),
         );
@@ -148,7 +155,6 @@ describe("SubagentReceiptGate", () => {
         }).pipe(Effect.provide(testLayer));
       } finally {
         clearSubagentGateState(childId);
-        NodeFS.rmSync(repoDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       }
     }),
   );

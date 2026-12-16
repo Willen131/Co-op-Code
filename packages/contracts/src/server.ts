@@ -91,6 +91,9 @@ export const ServerProviderModel = Schema.Struct({
   capabilities: Schema.NullOr(ModelCapabilities),
   maxContextTokens: Schema.optional(PositiveInt),
   autoCompactThreshold: Schema.optional(PositiveInt),
+  observedAutoCompactThreshold: Schema.optional(PositiveInt),
+  observedAutoCompactSampleCount: Schema.optional(PositiveInt),
+  observedAutoCompactUpdatedAt: Schema.optional(IsoDateTime),
   // False when a non-default ACP model has not been probed for options yet; absent means probed.
   capabilitiesProbed: Schema.optionalKey(Schema.Boolean),
 });

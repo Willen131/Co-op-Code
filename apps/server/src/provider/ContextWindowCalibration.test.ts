@@ -98,12 +98,12 @@ describe("ContextWindowCalibrationStore", () => {
         beforeTokenCount: 25_000,
         trigger: "auto",
       });
-      // Above 32K but below 20% of 1,000,000 (200,000).
+      // The threshold must be strictly below the window.
       yield* store.recordAutoCompaction({
         driver: antigravityDriver,
         instanceId: antigravityInstance,
         modelId: "gemini-4-carbon",
-        beforeTokenCount: 150_000,
+        beforeTokenCount: 1_000_000,
         maxTokens: 1_000_000,
         trigger: "auto",
       });
@@ -141,23 +141,38 @@ describe("ContextWindowCalibrationStore", () => {
       for (let i = 0; i < 3; i++) {
         yield* store.observeUsageWithoutCompaction({
           ...key,
-          usedTokens: 550_000,
+          usedTokens: 550_000 + i,
           projectionScope: "run:thread",
         });
         assert.equal((yield* budget).autoCompactThreshold, 512_000);
       }
-      for (const usedTokens of [537_600, 560_000]) {
+      for (const usedTokens of [537_600, 560_000, 580_000]) {
         yield* store.observeUsageWithoutCompaction({ ...key, usedTokens });
         assert.equal((yield* budget).autoCompactThreshold, 512_000);
       }
       yield* record;
-      yield* store.observeUsageWithoutCompaction({ ...key, usedTokens: 570_000 });
+      yield* store.observeUsageWithoutCompaction({
+        ...key,
+        projectionScope: "first",
+        maxTokens: 1_048_576,
+        usedTokens: 570_000,
+      });
+      yield* store.observeUsageWithoutCompaction({
+        ...key,
+        projectionScope: "first",
+        usedTokens: 580_000,
+      });
       assert.equal((yield* budget).autoCompactThreshold, 512_000);
 
       const other = { ...key, modelId: "gemini-4-carbon" };
       yield* store.recordAutoCompaction({ ...other, beforeTokenCount: 512_000 });
       yield* store.observeUsageWithoutCompaction({ ...other, usedTokens: 580_000 });
-      yield* store.observeUsageWithoutCompaction({ ...key, usedTokens: 570_000 });
+      yield* store.observeUsageWithoutCompaction({
+        ...key,
+        projectionScope: "second",
+        maxTokens: 1_048_576,
+        usedTokens: 570_000,
+      });
       const healed = yield* budget;
       assert.isUndefined(healed.autoCompactThreshold);
       assert.isUndefined(healed.autoCompactThresholdSource);
@@ -166,6 +181,59 @@ describe("ContextWindowCalibrationStore", () => {
         512_000,
       );
     }).pipe(Effect.provide(ContextWindowCalibration.layerMemory)),
+  );
+
+  it.effect("normalizes model ids, isolates window sizes and resets every matching bucket", () =>
+    Effect.gen(function* () {
+      const store = yield* ContextWindowCalibration.makeMemory;
+      const key = { driver: claudeDriver, instanceId: claudeInstanceA, modelId: "opus" };
+      for (const [maxTokens, beforeTokenCount] of [
+        [200_000, 160_000],
+        [2_000_000, 200_000],
+      ] as const) {
+        yield* store.recordAutoCompaction({
+          ...key,
+          modelId: " OpUs ",
+          maxTokens,
+          beforeTokenCount,
+        });
+        const budget = yield* store.resolveEffectiveContextBudget({
+          ...key,
+          reportedMaxTokens: maxTokens,
+        });
+        assert.equal(budget.autoCompactThreshold, beforeTokenCount);
+      }
+      for (const projectionScope of ["one", "two"]) {
+        yield* store.observeUsageWithoutCompaction({
+          ...key,
+          projectionScope,
+          maxTokens: 1_000_000,
+          usedTokens: 230_000,
+        });
+      }
+      assert.sameMembers(
+        (yield* store.listObservedSummaries()).map((entry) => entry.maxTokens),
+        [200_000, 2_000_000],
+      );
+      assert.equal(yield* store.reset({ instanceId: claudeInstanceA, modelId: " OPUS " }), 2);
+      assert.isEmpty(yield* store.listObservedSummaries());
+    }),
+  );
+
+  it.effect("ignores placeholders and samples exactly at the window boundary", () =>
+    Effect.gen(function* () {
+      const store = yield* ContextWindowCalibration.makeMemory;
+      for (const modelId of ["", " Default ", "AUTO", "opus"]) {
+        yield* store.recordAutoCompaction({
+          driver: claudeDriver,
+          instanceId: claudeInstanceA,
+          modelId,
+          beforeTokenCount: 32_000,
+          maxTokens: modelId === "opus" ? 32_000 : 200_000,
+        });
+      }
+      assert.isEmpty(yield* store.listObservedSummaries());
+    }),
   );
 
   it.effect("isolates calibration keys across [1m] suffixes and provider instances", () =>
@@ -227,84 +295,95 @@ describe("ContextWindowCalibrationStore", () => {
     }).pipe(Effect.provide(ContextWindowCalibration.layerMemory)),
   );
 
-  it.effect(
-    "enforces 4-tier priority (override > protocol/config > observed > blank) without clobbering",
-    () =>
-      Effect.gen(function* () {
-        const store = yield* ContextWindowCalibration.ContextWindowCalibrationStore;
+  it.effect("uses only current overrides and protocol reports ahead of observations", () =>
+    Effect.gen(function* () {
+      const store = yield* ContextWindowCalibration.ContextWindowCalibrationStore;
 
-        // Tier 4: blank when neither protocol nor override provides values (never guesses 1M/200K).
-        assert.deepEqual(
-          yield* store.resolveEffectiveContextBudget({
-            driver: antigravityDriver,
-            instanceId: antigravityInstance,
-            modelId: "unknown-relay-model",
-          }),
-          {
-            maxTokens: null,
-            autoCompactThreshold: undefined,
-            autoCompactThresholdSource: undefined,
-          },
-        );
-
-        // Tier 3: observed kicks in when no protocol/config or override threshold exists.
-        yield* store.recordAutoCompaction({
+      // Tier 4: blank when neither protocol nor override provides values (never guesses 1M/200K).
+      assert.deepEqual(
+        yield* store.resolveEffectiveContextBudget({
           driver: antigravityDriver,
           instanceId: antigravityInstance,
           modelId: "unknown-relay-model",
-          beforeTokenCount: 512_000,
+        }),
+        {
+          maxTokens: null,
+          autoCompactThreshold: undefined,
+          autoCompactThresholdSource: undefined,
+        },
+      );
+
+      // Tier 3: observed kicks in when no protocol or override threshold exists.
+      yield* store.recordAutoCompaction({
+        driver: antigravityDriver,
+        instanceId: antigravityInstance,
+        modelId: "unknown-relay-model",
+        beforeTokenCount: 512_000,
+        maxTokens: 1_048_576,
+        trigger: "auto",
+      });
+      assert.deepEqual(
+        yield* store.resolveEffectiveContextBudget({
+          driver: antigravityDriver,
+          instanceId: antigravityInstance,
+          modelId: "unknown-relay-model",
+          reportedMaxTokens: 1_048_576,
+        }),
+        {
           maxTokens: 1_048_576,
-          trigger: "auto",
+          autoCompactThreshold: 512_000,
+          autoCompactThresholdSource: "observed",
+        },
+      );
+
+      for (const reportedSource of ["override", "config", "observed"] as const) {
+        const budget = yield* store.resolveEffectiveContextBudget({
+          driver: antigravityDriver,
+          instanceId: antigravityInstance,
+          modelId: "unknown-relay-model",
+          reportedMaxTokens: 1_048_576,
+          reportedThreshold: 600_000,
+          reportedSource,
         });
-        assert.deepEqual(
-          yield* store.resolveEffectiveContextBudget({
-            driver: antigravityDriver,
-            instanceId: antigravityInstance,
-            modelId: "unknown-relay-model",
-            reportedMaxTokens: 1_048_576,
-          }),
-          {
-            maxTokens: 1_048_576,
-            autoCompactThreshold: 512_000,
-            autoCompactThresholdSource: "observed",
-          },
-        );
+        assert.equal(budget.autoCompactThreshold, 512_000);
+        assert.equal(budget.autoCompactThresholdSource, "observed");
+      }
 
-        // Tier 2: protocol/config beats observed.
-        assert.deepEqual(
-          yield* store.resolveEffectiveContextBudget({
-            driver: antigravityDriver,
-            instanceId: antigravityInstance,
-            modelId: "unknown-relay-model",
-            reportedMaxTokens: 1_048_576,
-            reportedThreshold: 600_000,
-            reportedSource: "config",
-          }),
-          {
-            maxTokens: 1_048_576,
-            autoCompactThreshold: 600_000,
-            autoCompactThresholdSource: "config",
-          },
-        );
+      // Tier 2: protocol beats observed.
+      assert.deepEqual(
+        yield* store.resolveEffectiveContextBudget({
+          driver: antigravityDriver,
+          instanceId: antigravityInstance,
+          modelId: "unknown-relay-model",
+          reportedMaxTokens: 1_048_576,
+          reportedThreshold: 600_000,
+          reportedSource: "protocol",
+        }),
+        {
+          maxTokens: 1_048_576,
+          autoCompactThreshold: 600_000,
+          autoCompactThresholdSource: "protocol",
+        },
+      );
 
-        // Tier 1: user custom model override beats protocol/config and keeps independent fields separate.
-        assert.deepEqual(
-          yield* store.resolveEffectiveContextBudget({
-            driver: antigravityDriver,
-            instanceId: antigravityInstance,
-            modelId: "unknown-relay-model",
-            reportedMaxTokens: 1_048_576,
-            reportedThreshold: 600_000,
-            reportedSource: "config",
-            customModelOverride: { autoCompactThreshold: 450_000 },
-          }),
-          {
-            maxTokens: 1_048_576,
-            autoCompactThreshold: 450_000,
-            autoCompactThresholdSource: "override",
-          },
-        );
-      }).pipe(Effect.provide(ContextWindowCalibration.layerMemory)),
+      // Tier 1: user custom model override beats protocol.
+      assert.deepEqual(
+        yield* store.resolveEffectiveContextBudget({
+          driver: antigravityDriver,
+          instanceId: antigravityInstance,
+          modelId: "unknown-relay-model",
+          reportedMaxTokens: 1_048_576,
+          reportedThreshold: 600_000,
+          reportedSource: "protocol",
+          customModelOverride: { autoCompactThreshold: 450_000 },
+        }),
+        {
+          maxTokens: 1_048_576,
+          autoCompactThreshold: 450_000,
+          autoCompactThresholdSource: "override",
+        },
+      );
+    }).pipe(Effect.provide(ContextWindowCalibration.layerMemory)),
   );
 
   it.effect("persists atomically to caches/contextWindowCalibration.json and reloads", () =>
@@ -327,7 +406,26 @@ describe("ContextWindowCalibrationStore", () => {
       );
       assert.isTrue(yield* fs.exists(cacheFile));
 
+      const cached = JSON.parse(yield* fs.readFileString(cacheFile)) as { entries: unknown[] };
+      cached.entries.push(
+        { samples: "corrupt" },
+        {
+          driver: antigravityDriver,
+          instanceId: antigravityInstance,
+          modelId: "Gemini-4-Neon",
+          samples: [32_000],
+          updatedAt: "2026-01-01",
+        },
+      );
+      yield* fs.writeFileString(cacheFile, JSON.stringify(cached));
       const reloaded = yield* ContextWindowCalibration.make;
+      const legacy = yield* reloaded.resolveEffectiveContextBudget({
+        driver: antigravityDriver,
+        instanceId: antigravityInstance,
+        modelId: "gemini-4-neon",
+        reportedMaxTokens: 200_000,
+      });
+      assert.equal(legacy.autoCompactThreshold, 32_000);
       const budget = yield* reloaded.resolveEffectiveContextBudget({
         driver: antigravityDriver,
         instanceId: antigravityInstance,

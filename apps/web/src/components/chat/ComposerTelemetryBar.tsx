@@ -12,6 +12,7 @@ import { DatabaseIcon, GaugeIcon } from "lucide-react";
 import { memo, useState } from "react";
 
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
+import type { TurnItemDetailSource } from "~/state/queries";
 import {
   deriveComposerTelemetry,
   formatCompactTokenCount,
@@ -19,6 +20,7 @@ import {
 } from "./composerTelemetry.logic";
 import { ComposerTelemetryDialog } from "./ComposerTelemetryDialog";
 import type {
+  ComposerTelemetryDialogLogicInput,
   TelemetryChangedFileRow,
   TelemetryDialogContextWindow,
   TelemetryDialogTurnItem,
@@ -33,7 +35,10 @@ export interface ComposerTelemetryBarProps extends Omit<
   ComposerTelemetryInput,
   "contextWindow" | "turnItems"
 > {
+  readonly environmentId?: EnvironmentId | null | undefined;
+  readonly turnItemDetailSource?: TurnItemDetailSource | undefined;
   readonly turnItems?: ReadonlyArray<TelemetryDialogTurnItem> | undefined;
+  readonly checkpoints?: ComposerTelemetryDialogLogicInput["checkpoints"];
   readonly historyIncomplete?: boolean | undefined;
   readonly isForkThread?: boolean | undefined;
   readonly awaitingApproval?: boolean | undefined;
@@ -41,6 +46,7 @@ export interface ComposerTelemetryBarProps extends Omit<
   readonly contextWindow?: TelemetryDialogContextWindow | null | undefined;
   readonly subagents?: ReadonlyArray<OrchestrationV2Subagent> | undefined;
   readonly activeProviderInstanceId?: ProviderInstanceId | null | undefined;
+  readonly cwd?: string | null | undefined;
   readonly providers?: ReadonlyArray<ServerProvider> | undefined;
   readonly usageLimitSources?: UsageLimitSourceSnapshots | undefined;
   readonly activeModelLabel?: string | null | undefined;
@@ -52,6 +58,7 @@ export interface ComposerTelemetryBarProps extends Omit<
     | undefined;
   readonly onOpenChangedFile?: ((file: TelemetryChangedFileRow) => void) | undefined;
   readonly onJumpToTarget?: ((target: TelemetryJumpTarget) => void) | undefined;
+  readonly onOpenSkillManager?: ((skillKey?: string) => void) | undefined;
 }
 
 export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
@@ -316,7 +323,10 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
       )}
       {dialogOpenedAt !== null ? (
         <ComposerTelemetryDialog
+          environmentId={props.environmentId}
+          turnItemDetailSource={props.turnItemDetailSource}
           runs={props.runs}
+          checkpoints={props.checkpoints}
           historyIncomplete={props.historyIncomplete}
           isForkThread={props.isForkThread}
           awaitingApproval={props.awaitingApproval}
@@ -336,6 +346,8 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
           turnItems={props.turnItems}
           subagents={props.subagents}
           activeProviderInstanceId={props.activeProviderInstanceId}
+          providerInstanceId={props.activeProviderInstanceId}
+          cwd={props.cwd}
           providers={props.providers}
           usageLimitSources={props.usageLimitSources}
           activeModelLabel={props.activeModelLabel}
@@ -343,6 +355,7 @@ export const ComposerTelemetryBar = memo(function ComposerTelemetryBar(
           onSelectThread={props.onSelectThread}
           onOpenChangedFile={props.onOpenChangedFile}
           onJumpToTarget={props.onJumpToTarget}
+          onOpenSkillManager={props.onOpenSkillManager}
           now={dialogOpenedAt}
         />
       ) : null}

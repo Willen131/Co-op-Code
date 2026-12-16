@@ -1,5 +1,6 @@
 import {
   CommandId,
+  RuntimeRequestId,
   type RunId,
   isProviderAvailable,
   MessageId,
@@ -104,7 +105,7 @@ import {
   registerSubagentGateConfig,
 } from "../orchestration-v2/SubagentReceiptGate.ts";
 import {
-  captureWorkspaceBaselineSnapshot,
+  makeBaselineSnapshotCache,
   recordWorkspaceBaseline,
   registerPendingDirtySync,
 } from "../orchestration-v2/WorktreeDirtySync.ts";
@@ -128,6 +129,11 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
+import {
+  activeLocalReview,
+  approvalContext,
+  reviewBlocker,
+} from "../orchestration-v2/DelegatedApprovalPolicy.ts";
 import {
   type AuthorizedDelegationAttachment,
   resolveAuthorizedDelegationAttachments,
@@ -218,7 +224,32 @@ type TerminalTaskStatus = Extract<
   "completed" | "failed" | "cancelled" | "interrupted"
 >;
 
+export const ChildApprovalInput = Schema.Struct({
+  action: Schema.Literals(["list", "approve", "decline", "escalate"]),
+  threadId: Schema.optional(ThreadId),
+  requestId: Schema.optional(RuntimeRequestId),
+  reason: Schema.optional(Schema.String),
+});
+const ChildApprovalEntry = Schema.Struct({
+  threadId: ThreadId,
+  requestId: RuntimeRequestId,
+  kind: Schema.String,
+  untrustedChildData: Schema.Struct({
+    prompt: Schema.optional(Schema.String),
+    reason: Schema.optional(Schema.String),
+  }),
+});
+export const ChildApprovalResult = Schema.Struct({
+  pending: Schema.optional(Schema.Array(ChildApprovalEntry)),
+  action: Schema.optional(Schema.Literals(["approve", "decline", "escalate"])),
+  reason: Schema.optional(Schema.String),
+});
+
 export interface OrchestratorMcpServiceShape {
+  readonly reviewChildApproval: (
+    scope: McpInvocationScope,
+    input: typeof ChildApprovalInput.Type,
+  ) => Effect.Effect<typeof ChildApprovalResult.Type, OrchestratorMcpFailure>;
   readonly capabilities: (
     scope: McpInvocationScope,
     input?: OrchestratorMcpCapabilitiesInput,
@@ -1403,8 +1434,20 @@ const make = Effect.gen(function* () {
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const isReadOnly = Effect.fn("OrchestratorMcpService.isReadOnly")(function* (
+    thread: Pick<OrchestrationV2ThreadShell, "tags">,
+  ) {
+    if (hasReadOnlyThreadTag(thread.tags)) return true;
+    const id = parsePresetThreadTag(thread.tags);
+    if (id === undefined) return false;
+    const settings = yield* serverSettings.getSettings.pipe(
+      Effect.mapError(() => failure("orchestration_error", "Unable to read server settings.")),
+    );
+    return settings.agentPresets.find((preset) => preset.id === id)?.readOnly === true;
+  });
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
   const serverConfigOption = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const captureParentBaseline = makeBaselineSnapshotCache();
   const continuedFromByTaskId = new Map<NodeId, ThreadId>();
   const modelFallbackNoticeByTaskId = new Map<NodeId, string>();
   const relayOriginBaseCommitByTaskId = new Map<NodeId, string>();
@@ -2356,9 +2399,14 @@ const make = Effect.gen(function* () {
       ...(verifiedReceipt === undefined ? {} : { verifiedReceipt }),
     } satisfies OrchestratorMcpDelegateTaskResult;
     const response: OrchestratorMcpDelegateTaskResult =
-      endsTaskWait(result) || task.completionDelivery?.state === "disposed"
-        ? result
-        : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
+      result.pendingApproval && activeLocalReview(task)
+        ? {
+            ...result,
+            next: "Use coop_child_approval action list once. Review only listed requests. Leave other approvals to the user.",
+          }
+        : endsTaskWait(result) || task.completionDelivery?.state === "disposed"
+          ? result
+          : { ...result, next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT };
     if (
       acknowledgeTerminal &&
       isTerminalTaskStatus(status) &&
@@ -2726,6 +2774,139 @@ const make = Effect.gen(function* () {
   });
 
   return OrchestratorMcpService.of({
+    reviewChildApproval: Effect.fn("OrchestratorMcpService.reviewChildApproval")(
+      function* (caller, input) {
+        yield* requireCapability(caller);
+        const scope = yield* requireThreadScope(caller, "coop_child_approval");
+        const { threadId: parentId } = scope.thread;
+        if (
+          scope.client !== undefined ||
+          scope.thread.subagent ||
+          scope.thread.readOnly ||
+          scope.thread.mountedProfile?.tier === "readonly_leaf"
+        ) {
+          return yield* failure(
+            "capability_denied",
+            "Only a writable parent thread can review child approvals.",
+          );
+        }
+        const { threadId, requestId, action } = input;
+        const reason = input.reason?.trim();
+        if (
+          !["list", "approve", "decline", "escalate"].includes(action) ||
+          (action !== "list" && (!threadId || !requestId)) ||
+          ((action === "decline" || action === "escalate") && !reason)
+        ) {
+          return yield* failure(
+            "invalid_request",
+            "Supply threadId and requestId for a decision, plus a reason to decline or escalate.",
+          );
+        }
+        if (threadId === parentId)
+          return yield* failure("capability_denied", "Cannot review your own request.");
+        const parent = yield* loadThreadRecords(
+          parentId,
+          ["subagents"],
+          threadId ? { subagentChildThreadIds: [threadId] } : { omitSettledSubagents: true },
+        );
+        if (
+          parent.thread.lineage.relationshipToParent === "subagent" ||
+          (yield* isReadOnly(parent.thread))
+        ) {
+          return yield* failure(
+            "capability_denied",
+            "Only a writable parent thread can review child approvals.",
+          );
+        }
+        const tasks = parent.subagents.filter(
+          (t) =>
+            t.threadId === parentId &&
+            activeLocalReview(t) &&
+            t.childThreadId !== parentId &&
+            (!threadId || t.childThreadId === threadId),
+        );
+        const pending: Array<typeof ChildApprovalEntry.Type> = [];
+        for (const childId of new Set(tasks.map((t) => t.childThreadId))) {
+          if (childId === null) continue;
+          const child = yield* loadThreadRecords(
+            childId,
+            ["runs", "nodes", "runtimeRequests", "turnItems"],
+            {
+              turnItemTypes: ["approval_request"],
+              ...(requestId ? { turnItemRequestIds: [requestId] } : {}),
+            },
+          );
+          if (
+            child.thread.id !== childId ||
+            child.thread.lineage.parentThreadId !== parentId ||
+            child.thread.lineage.relationshipToParent !== "subagent" ||
+            child.thread.projectId !== parent.thread.projectId ||
+            (yield* isReadOnly(child.thread))
+          )
+            continue;
+          for (const request of child.runtimeRequests) {
+            if (
+              request.status !== "pending" ||
+              request.parentReview?.status !== "reviewing" ||
+              request.parentReview.parentThreadId !== parentId ||
+              (requestId && request.id !== requestId)
+            )
+              continue;
+            const context = approvalContext(child, request, tasks);
+            if (!context) continue;
+            if (action === "list") {
+              pending.push({
+                threadId: childId,
+                requestId: request.id,
+                kind: request.kind,
+                untrustedChildData: { prompt: context.item?.prompt, reason: context.item?.reason },
+              });
+              continue;
+            }
+            const root =
+              child.thread.worktreePath ??
+              (yield* requireProject(child.thread.projectId)).workspaceRoot;
+            const blocker = reviewBlocker(
+              context,
+              parent.thread,
+              root,
+              serverSettings.managedPolicy?.limits?.maxRuntimeMode,
+            );
+            const decision = blocker === null ? action : "escalate";
+            const explanation = blocker ?? reason;
+            const result = yield* threadManagement
+              .dispatch({
+                type: "runtime-request.parent-respond",
+                commandId: CommandId.make("mcp:child-approval:" + (yield* random.uuidV4())),
+                threadId: childId,
+                requestId: request.id,
+                parentThreadId: parentId,
+                action: decision,
+                ...(explanation ? { reason: explanation } : {}),
+              })
+              .pipe(Effect.mapError(threadManagementFailure));
+            for (const { event } of result.storedEvents) {
+              if (
+                event.type === "runtime-request.updated" &&
+                event.payload.id === request.id &&
+                event.payload.parentReview?.status === "escalated"
+              ) {
+                return {
+                  action: "escalate" as const,
+                  reason: event.payload.parentReview.escalatedReason,
+                };
+              }
+            }
+            return { action: decision, reason: explanation };
+          }
+        }
+        if (action === "list") return { pending };
+        return yield* failure(
+          "capability_denied",
+          "No matching active child review belongs to this parent.",
+        );
+      },
+    ),
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
       const projectId = yield* resolveProjectTarget(parent, input.projectId);
@@ -3178,6 +3359,7 @@ const make = Effect.gen(function* () {
         // The task's child runs as an ordinary thread there; this thread keeps the task.
         const { taskId } = yield* remoteDelegation.delegate(scope, {
           ...input,
+          approvalDelegation: "user",
           target: { ...input.target, environmentId },
         });
         return yield* input.mode === "wait"
@@ -3285,8 +3467,30 @@ const make = Effect.gen(function* () {
       }
       const readOnly =
         preset?.readOnly === true ||
-        hasReadOnlyThreadTag(parent.thread.tags) ||
-        hasReadOnlyThreadTag(relaySource?.tags);
+        (yield* isReadOnly(parent.thread)) ||
+        (relaySource != null && (yield* isReadOnly(relaySource)));
+      const ceiling = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
+      const mayReview =
+        scope.client === undefined &&
+        !readOnly &&
+        !scope.thread.readOnly &&
+        !scope.thread.subagent &&
+        parent.thread.lineage?.relationshipToParent !== "subagent" &&
+        scope.thread.mountedProfile?.tier !== "readonly_leaf" &&
+        parent.thread.runtimeMode === "full-access" &&
+        parent.thread.interactionMode === "default" &&
+        (ceiling === undefined || ceiling === "full-access");
+      const approvalDelegation = mayReview
+        ? (input.approvalDelegation ??
+          resolveProjectSettings(
+            yield* serverSettings.getSettings.pipe(
+              Effect.mapError(() =>
+                failure("orchestration_error", "Unable to read server settings."),
+              ),
+            ),
+            parent.thread.projectId,
+          ).settings.approvalDelegation)
+        : "user";
       const inheritedRelayRoot =
         relaySource == null
           ? undefined
@@ -3497,6 +3701,10 @@ const make = Effect.gen(function* () {
             ? { type: "root", ...branch }
             : { type: "existing_worktree", worktreePath: sharedCheckout.worktreePath, ...branch };
       }
+      const parentBaseline =
+        workspaceStrategy?.type !== "worktree" && parentCwd !== undefined
+          ? yield* captureParentBaseline(parentCwd).pipe(Effect.catchDefect(() => Effect.undefined))
+          : undefined;
       // The command commits the child's preparing run, which only this call
       // prepares, so a caller that goes away must not stop it in between.
       return yield* Effect.uninterruptibleMask((restore) =>
@@ -3507,6 +3715,7 @@ const make = Effect.gen(function* () {
           const result = yield* threadManagement
             .dispatch({
               type: "delegated_task.request",
+              approvalDelegation,
               createdBy: "agent",
               creationSource: "mcp",
               commandId,
@@ -3547,6 +3756,9 @@ const make = Effect.gen(function* () {
           }
           const taskId = taskEvent.event.payload.id;
           const childThreadId = taskEvent.event.payload.childThreadId;
+          if (childThreadId !== null && parentBaseline) {
+            recordWorkspaceBaseline(childThreadId, parentBaseline);
+          }
           if (input.continueFromThreadId !== undefined) {
             continuedFromByTaskId.set(taskId, input.continueFromThreadId);
           }
@@ -3690,19 +3902,6 @@ const make = Effect.gen(function* () {
               allowedPaths: input.allowedPaths,
               verifyCommand: input.verifyCommand,
               workspaceRoot: parentCwd,
-            });
-          }
-          if (
-            childThreadId !== null &&
-            workspaceStrategy?.type !== "worktree" &&
-            parentCwd !== undefined
-          ) {
-            yield* Effect.sync(() => {
-              try {
-                recordWorkspaceBaseline(childThreadId, captureWorkspaceBaselineSnapshot(parentCwd));
-              } catch {
-                // Non-git or unreadable workspace skips baseline capture.
-              }
             });
           }
           return yield* input.mode === "wait"

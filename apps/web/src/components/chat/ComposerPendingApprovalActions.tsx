@@ -4,6 +4,11 @@ import {
   type RuntimeRequestId,
   type ScopedThreadRef,
 } from "@coop-code/contracts";
+import { thrownErrorMessage } from "@coop-code/client-runtime/errors";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@coop-code/client-runtime/state/runtime";
 import { msg, useGT, useMessages } from "gt-react";
 import { AsyncResult } from "effect/reactivity";
 import { useQuietThreadShell, useQuietThreadProjection } from "../../state/entities";
@@ -13,11 +18,12 @@ import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { threadEnvironment } from "../../state/threads";
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { resolveCompatibleRuntimeMode, resolveRuntimeModeOptions } from "./runtimeModeConfig";
-import { memo } from "react";
+import { memo, useState } from "react";
 import { ChevronDownIcon, TriangleAlertIcon } from "lucide-react";
 import { Button } from "../ui/button";
 import { ButtonGroup } from "../ui/group";
 import { Menu, MenuItem, MenuPopup, MenuSeparator, MenuTrigger } from "../ui/menu";
+import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { composerFloatingLayerProps } from "./composerEventScope";
 
@@ -28,6 +34,7 @@ interface ComposerPendingApprovalActionsProps {
   canRespond: boolean;
   disabled?: boolean;
   options?: ReadonlyArray<ProviderApprovalOption> | undefined;
+  onModeSwitchError?: (message: string | null) => void;
   onRespondToApproval: (
     requestId: RuntimeRequestId,
     decision: ProviderApprovalDecision,
@@ -57,13 +64,15 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
   canRespond,
   disabled = false,
   options = DEFAULT_APPROVAL_OPTIONS,
+  onModeSwitchError,
   onRespondToApproval,
 }: ComposerPendingApprovalActionsProps) {
   const gt = useGT();
   const m = useMessages();
+  const [switchingMode, setSwitchingMode] = useState(false);
   // Provider options carry server-authored labels; only the built-in defaults are translated.
   const optionLabel = (label: string) => (options === DEFAULT_APPROVAL_OPTIONS ? m(label) : label);
-  const blocked = disabled || isResponding || !canRespond;
+  const blocked = disabled || isResponding || switchingMode || !canRespond;
   const shell = useQuietThreadShell(threadRef);
   const sessions = useQuietThreadProjection(threadRef)?.projection.providerSessions.filter(
     (session) => session.status !== "stopped" && session.status !== "error",
@@ -82,7 +91,9 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
       .get(threadRef.environmentId)
       ?.find((entry) => entry.instanceId === shell?.providerInstanceId);
   const policy = useManagedPolicy(threadRef?.environmentId);
-  const setMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode);
+  const setMode = useOrchestrationCommand(threadEnvironment.setRuntimeMode, {
+    reportFailure: false,
+  });
   const modeOptions =
     shell && provider && options.some((option) => option.decision === "accept")
       ? resolveRuntimeModeOptions(
@@ -174,23 +185,48 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
                   disabled={blocked || Boolean(option.disabledReason)}
                   onClick={async () => {
                     if (!threadRef || blocked || option.disabledReason) return;
+                    onModeSwitchError?.(null);
+                    if (canSwitchLive) {
+                      setSwitchingMode(true);
+                      const changed = await setMode({
+                        environmentId: threadRef.environmentId,
+                        input: {
+                          threadId: threadRef.threadId,
+                          runtimeMode: option.mode,
+                          createdAt: new Date().toISOString(),
+                        },
+                      });
+                      setSwitchingMode(false);
+                      if (changed._tag !== "Success") {
+                        if (!isAtomCommandInterrupted(changed)) {
+                          const failure = squashAtomCommandFailure(changed);
+                          const message =
+                            thrownErrorMessage(failure, m) ??
+                            (failure instanceof Error
+                              ? failure.message
+                              : gt("Failed to switch permissions mode."));
+                          if (onModeSwitchError) {
+                            onModeSwitchError(message);
+                          } else {
+                            toastManager.add(
+                              stackedThreadToast({
+                                type: "error",
+                                title: gt("Could not switch permissions"),
+                                description: message,
+                              }),
+                            );
+                          }
+                        }
+                        return;
+                      }
+                      useComposerDraftStore.getState().setRuntimeMode(threadRef, option.mode);
+                      await onRespondToApproval(requestId, "accept");
+                      return;
+                    }
                     const approval = await onRespondToApproval(requestId, "accept");
                     if (!AsyncResult.isAsyncResult(approval) || !AsyncResult.isSuccess(approval))
                       return;
-                    if (!canSwitchLive) {
-                      useComposerDraftStore.getState().setRuntimeMode(threadRef, option.mode);
-                      return;
-                    }
-                    const changed = await setMode({
-                      environmentId: threadRef.environmentId,
-                      input: {
-                        threadId: threadRef.threadId,
-                        runtimeMode: option.mode,
-                        createdAt: new Date().toISOString(),
-                      },
-                    });
-                    if (changed._tag === "Success")
-                      useComposerDraftStore.getState().setRuntimeMode(threadRef, option.mode);
+                    useComposerDraftStore.getState().setRuntimeMode(threadRef, option.mode);
                   }}
                 >
                   <option.icon aria-hidden className="size-4 shrink-0" />
@@ -200,7 +236,7 @@ export const ComposerPendingApprovalActions = memo(function ComposerPendingAppro
                       {option.disabledReason ?? option.description}{" "}
                       {!option.disabledReason &&
                         !canSwitchLive &&
-                        gt("Applies from the next turn.")}
+                        gt("Applies from the next turn without interrupting this turn.")}
                     </span>
                   </span>
                 </MenuItem>

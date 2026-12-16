@@ -4,12 +4,17 @@ import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import * as EffectAcpErrors from "effect-acp/errors";
 import type * as EffectAcpSchema from "effect-acp/compat";
+import { normalizeAntigravityPath } from "../Drivers/AntigravitySkills.ts";
 
 const CLIENT_FILE_MAX_BYTES = 8 * 1024 * 1024;
 
 function isInsideRoot(path: Path.Path, root: string, candidate: string): boolean {
-  const relative = path.relative(root, candidate);
-  return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+  const windows = path.sep === "\\";
+  const relative = path.relative(
+    normalizeAntigravityPath(root, windows),
+    normalizeAntigravityPath(candidate, windows),
+  );
+  return relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
 }
 
 /** Resolve all symlinks, including the final component, before checking workspace containment. */
@@ -18,6 +23,7 @@ const resolveClientFilePath = Effect.fn("AntigravityClientFiles.resolveClientFil
     readonly fileSystem: FileSystem.FileSystem;
     readonly path: Path.Path;
     readonly allowedRoots: ReadonlyArray<string>;
+    readonly skillRoots?: Effect.Effect<ReadonlyArray<string>>;
     readonly requestPath: string;
   }) {
     const { path } = input;
@@ -46,13 +52,17 @@ const resolveClientFilePath = Effect.fn("AntigravityClientFiles.resolveClientFil
       missingSuffix.unshift(path.basename(candidate));
       candidate = parent;
     }
-    const roots = yield* Effect.forEach(input.allowedRoots, (root) =>
-      input.fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root)),
-    );
-    if (!roots.some((root) => isInsideRoot(path, root, real))) {
-      return yield* outside;
+    for (const root of input.allowedRoots) {
+      const canonical = yield* input.fileSystem.realPath(root).pipe(Effect.option);
+      if (Option.isSome(canonical) && isInsideRoot(path, canonical.value, real)) return real;
     }
-    return real;
+    if (
+      input.skillRoots &&
+      (yield* input.skillRoots).some((root) => isInsideRoot(path, root, real))
+    ) {
+      return real;
+    }
+    return yield* outside;
   },
 );
 
@@ -61,6 +71,7 @@ export const readAntigravityClientTextFile = Effect.fn("AntigravityClientFiles.r
     readonly fileSystem: FileSystem.FileSystem;
     readonly path: Path.Path;
     readonly allowedRoots: ReadonlyArray<string>;
+    readonly skillRoots?: Effect.Effect<ReadonlyArray<string>>;
     readonly request: EffectAcpSchema.ReadTextFileRequest;
   }): Effect.fn.Return<EffectAcpSchema.ReadTextFileResponse, EffectAcpErrors.AcpError> {
     const filePath = yield* resolveClientFilePath({ ...input, requestPath: input.request.path });

@@ -1,13 +1,25 @@
 import * as Schema from "effect/Schema";
-import { TrimmedNonEmptyString } from "./baseSchemas.ts";
-import { ThreadId } from "./baseSchemas.ts";
+import { NonNegativeInt, ThreadId, TrimmedNonEmptyString } from "./baseSchemas.ts";
 import {
   getProviderAttachmentLimitError,
   PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
   ChatAttachment,
 } from "./chatAttachment.ts";
 import { ModelSelection } from "./modelSelection.ts";
+import { ProviderInstanceId } from "./providerInstance.ts";
 import { ProviderInteractionMode } from "./providerPolicy.ts";
+
+export const ProviderResetContextCalibrationInput = Schema.Struct({
+  instanceId: ProviderInstanceId,
+  modelId: Schema.optional(TrimmedNonEmptyString),
+});
+export type ProviderResetContextCalibrationInput = typeof ProviderResetContextCalibrationInput.Type;
+
+export const ProviderResetContextCalibrationResult = Schema.Struct({
+  clearedCount: NonNegativeInt,
+});
+export type ProviderResetContextCalibrationResult =
+  typeof ProviderResetContextCalibrationResult.Type;
 
 export const ProviderSendTurnInput = Schema.Struct({
   threadId: ThreadId,

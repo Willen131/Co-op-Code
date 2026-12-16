@@ -38,6 +38,7 @@ import {
 } from "@coop-code/shared/desktopReadinessProof";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import { waitForHttpReady as waitForHttpReadyShared } from "@coop-code/shared/httpReadiness";
+import { windowsSystem32Path } from "@coop-code/shared/windowsSystem";
 
 import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopTelemetryPublisher from "../telemetry/DesktopTelemetryPublisher.ts";
@@ -51,6 +52,11 @@ const MAX_PREFLIGHT_FAILURE_ATTEMPTS = 5;
 const DEFAULT_BACKEND_READINESS_TIMEOUT = Duration.minutes(3);
 const DEFAULT_BACKEND_READINESS_INTERVAL = Duration.millis(100);
 const DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT = Duration.seconds(1);
+const HEARTBEAT_INTERVAL_MS = 15_000;
+const HEARTBEAT_RETRY_MS = 5_000;
+const HEARTBEAT_TIMEOUT_MS = 5_000;
+const HEARTBEAT_WAKE_TOLERANCE_MS = 15_000;
+const HEARTBEAT_FAILURE_LIMIT = 3;
 // Match the service launcher's grace period so backends can stop provider sessions.
 const DEFAULT_BACKEND_TERMINATE_GRACE = Duration.seconds(5);
 // Allow SIGKILL and the spawner exit wait after the SIGTERM grace so quit cannot
@@ -216,6 +222,11 @@ export type BackendProcessError = typeof BackendProcessError.Type;
 type TrackBackendProcess = (pid: number) => Effect.Effect<Effect.Effect<void>>;
 
 interface RunBackendProcessOptions extends DesktopBackendStartConfig {
+  readonly wallClockNow?: () => number;
+  readonly onHung?: (
+    pid: number,
+    consecutiveFailures: number,
+  ) => Effect.Effect<void, never, ChildProcessSpawner.ChildProcessSpawner>;
   readonly desktopTelemetryStream: Stream.Stream<Uint8Array>;
   readonly desktopBrowserStream?: Stream.Stream<Uint8Array>;
   readonly onDesktopBrowserCommand?: (line: string) => Effect.Effect<void>;
@@ -272,6 +283,8 @@ export interface DesktopBackendInstance {
 }
 
 export interface BackendInstanceSpec {
+  readonly wallClockNow?: () => number;
+  readonly terminateProcessTree?: (pid: number) => Effect.Effect<void>;
   readonly id: BackendInstanceId;
   readonly label: Effect.Effect<string>;
   readonly configResolve: Effect.Effect<DesktopBackendStartConfig, PlatformError.PlatformError>;
@@ -294,6 +307,11 @@ interface ActiveBackendRun {
   readonly stopRequested: boolean;
 }
 
+interface ScheduledRestart {
+  readonly token: number;
+  readonly fiber: Fiber.Fiber<void, never>;
+}
+
 interface BackendManagerState {
   readonly desiredRunning: boolean;
   readonly ready: boolean;
@@ -301,7 +319,8 @@ interface BackendManagerState {
   readonly active: Option.Option<ActiveBackendRun>;
   readonly restartAttempt: number;
   readonly preflightFailureAttempt: number;
-  readonly restartFiber: Option.Option<Fiber.Fiber<void, never>>;
+  readonly restartFiber: Option.Option<ScheduledRestart>;
+  readonly nextRestartToken: number;
   readonly nextRunId: number;
 }
 
@@ -313,6 +332,7 @@ const initialState: BackendManagerState = {
   restartAttempt: 0,
   preflightFailureAttempt: 0,
   restartFiber: Option.none(),
+  nextRestartToken: 1,
   nextRunId: 1,
 };
 
@@ -426,6 +446,30 @@ const waitForHttpReady = (
   );
 };
 
+// Untraced: startup can poll this request every 100 ms across multiple WSL pollers.
+const requestReadiness = Effect.fnUntraced(function* (
+  client: HttpClient.HttpClient,
+  readinessUrl: URL,
+  probe: BackendReadinessProbe,
+  requestTimeout?: Duration.Duration,
+) {
+  const request = client.execute(HttpClientRequest.get(readinessUrl.toString()));
+  const response = yield* requestTimeout ? request.pipe(Effect.timeout(requestTimeout)) : request;
+  if (response.status === 404 && probe.fallbackPath !== undefined) {
+    yield* response.text.pipe(Effect.ignore);
+    return "fallback" as const;
+  }
+  if (response.status < 200 || response.status >= 300) {
+    yield* response.text.pipe(Effect.ignore);
+    return yield* Effect.fail(`unexpected-status:${response.status}`);
+  }
+  const body = yield* response.text;
+  if (probe.accept && !(yield* probe.accept(body))) {
+    return yield* Effect.fail("readiness-proof-rejected");
+  }
+  return "ready" as const;
+});
+
 // Untraced: called inside waitForHttpReady / probeReadiness which own the span.
 const pollHttpReadyWithProof = Effect.fnUntraced(function* (
   options: HttpReadinessOptions,
@@ -450,24 +494,12 @@ const pollHttpReadyWithProof = Effect.fnUntraced(function* (
       cause,
     });
 
-  const attempt = Effect.gen(function* () {
-    const response = yield* client
-      .execute(HttpClientRequest.get(readinessUrl.toString()))
-      .pipe(Effect.timeoutOption(DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT));
-    if (Option.isNone(response)) return yield* Effect.fail("probe-timeout");
-    if (response.value.status === 404 && probe.fallbackPath !== undefined) {
-      yield* response.value.text.pipe(Effect.ignore);
-      return "fallback" as const;
-    }
-    if (response.value.status < 200 || response.value.status >= 300) {
-      yield* response.value.text.pipe(Effect.ignore);
-      return yield* Effect.fail(`unexpected-status:${response.value.status}`);
-    }
-    const body = yield* response.value.text;
-    const accepted = yield* probe.accept(body);
-    if (!accepted) return yield* Effect.fail("readiness-proof-rejected");
-    return "ready" as const;
-  }).pipe(Effect.tapError((cause) => Ref.set(lastCause, cause)));
+  const attempt = requestReadiness(
+    client,
+    readinessUrl,
+    probe,
+    DEFAULT_BACKEND_READINESS_REQUEST_TIMEOUT,
+  ).pipe(Effect.tapError((cause) => Ref.set(lastCause, cause)));
 
   const outcome = yield* attempt.pipe(
     Effect.retry(retryPolicy),
@@ -526,6 +558,89 @@ const pollHttpReady = Effect.fnUntraced(function* (
         cause,
       }),
   });
+});
+
+function tryKill(pid: number) {
+  try {
+    return process.kill(pid, "SIGKILL");
+  } catch {
+    return false;
+  }
+}
+
+const terminateBackendTree = Effect.fn("desktop.backendProcess.terminateTree")(function* (
+  pid: number,
+) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return;
+  const platform = yield* HostProcess.Platform;
+  if (platform === "win32") {
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    const env = yield* HostProcess.Environment;
+    const command = ChildProcess.make(
+      windowsSystem32Path(env, "taskkill.exe"),
+      ["/pid", String(pid), "/T", "/F"],
+      { stdin: "ignore", stdout: "ignore", stderr: "ignore", windowsHide: true, detached: false },
+    );
+    const killed = yield* spawner.exitCode(command).pipe(
+      Effect.timeout("5 seconds"),
+      Effect.map((code) => code === 0),
+      Effect.orElseSucceed(() => false),
+    );
+    if (killed) return;
+  } else if (tryKill(-pid)) {
+    return;
+  }
+  tryKill(pid);
+});
+
+const heartbeat = Effect.fn("desktop.backendProcess.heartbeat")(function* (
+  options: RunBackendProcessOptions,
+) {
+  const client = yield* HttpClient.HttpClient;
+  const probe: BackendReadinessProbe = options.readinessProbe
+    ? yield* options.readinessProbe
+    : { path: BACKEND_READINESS_PATH };
+  const url = new URL(probe.path, options.httpBaseUrl);
+  const result = yield* requestReadiness(client, url, probe);
+  if (result === "fallback" && probe.fallbackPath !== undefined) {
+    const path = probe.fallbackPath;
+    yield* requestReadiness(client, new URL(path, options.httpBaseUrl), { path });
+  }
+});
+
+const watchBackend = Effect.fn("desktop.backendProcess.watchBackend")(function* (
+  options: RunBackendProcessOptions,
+  pid: number,
+) {
+  const now = options.wallClockNow ?? Date.now;
+  let consecutiveFailures = 0;
+  let waitMs = HEARTBEAT_INTERVAL_MS;
+  while (true) {
+    if (waitMs > 0) {
+      const beforeSleep = now();
+      yield* Effect.sleep(waitMs);
+      if (now() - beforeSleep > waitMs + HEARTBEAT_WAKE_TOLERANCE_MS) {
+        consecutiveFailures = 0;
+        yield* Effect.logInfo("backend heartbeat reset after host resumed between probes", { pid });
+      }
+    }
+    const beforeProbe = now();
+    const healthy = yield* heartbeat(options).pipe(
+      Effect.timeout(HEARTBEAT_TIMEOUT_MS),
+      Effect.isSuccess,
+    );
+    if (now() - beforeProbe > HEARTBEAT_TIMEOUT_MS + HEARTBEAT_WAKE_TOLERANCE_MS) {
+      consecutiveFailures = 0;
+      waitMs = 0;
+      yield* Effect.logInfo("backend heartbeat reset after host resumed during probe", { pid });
+      continue;
+    }
+    consecutiveFailures = healthy ? 0 : consecutiveFailures + 1;
+    if (consecutiveFailures >= HEARTBEAT_FAILURE_LIMIT) {
+      return yield* options.onHung?.(pid, consecutiveFailures) ?? terminateBackendTree(pid);
+    }
+    waitMs = healthy ? HEARTBEAT_INTERVAL_MS : HEARTBEAT_RETRY_MS;
+  }
 });
 
 function drainBackendOutput(
@@ -761,7 +876,11 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     ),
   );
 
-  yield* probeReadiness().pipe(Effect.repeat({ while: (ready) => !ready }), Effect.forkScoped);
+  const monitor = yield* probeReadiness().pipe(
+    Effect.repeat({ while: (ready) => !ready }),
+    Effect.andThen(watchBackend(options, handle.pid)),
+    Effect.forkScoped,
+  );
 
   const exit = yield* handle.exitCode.pipe(
     Effect.withSpan("desktop.backendProcess.awaitExit"),
@@ -794,6 +913,7 @@ export const runBackendProcess = Effect.fn("runBackendProcess")(function* (
     Effect.exit,
   );
   yield* options.onExitObserved?.() ?? Effect.void;
+  yield* Fiber.interrupt(monitor);
   // A cancelled run may leave a survivor. Only forget after observing a real exit.
   if (tracking && Exit.isSuccess(exit)) {
     const forgetProcess = yield* Fiber.join(tracking);
@@ -877,14 +997,29 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
 
     yield* Option.match(restartFiber, {
       onNone: () => Effect.void,
-      onSome: (fiber) => Fiber.interrupt(fiber).pipe(Effect.asVoid),
+      onSome: (scheduled) => Fiber.interrupt(scheduled.fiber).pipe(Effect.asVoid),
     });
   });
 
-  const start: Effect.Effect<void> = Effect.suspend(() =>
-    mutex.withPermits(1)(
+  const startRun = Effect.fn("desktop.backendInstance.start", {
+    attributes: { id: spec.id },
+  })(function* (restartToken?: number): Effect.fn.Return<void> {
+    yield* mutex.withPermits(1)(
       Effect.gen(function* () {
         const current = yield* SubscriptionRef.get(state);
+        if (restartToken !== undefined) {
+          if (
+            !current.desiredRunning ||
+            Option.isNone(current.restartFiber) ||
+            current.restartFiber.value.token !== restartToken
+          ) {
+            return;
+          }
+          yield* SubscriptionRef.update(state, (latest) => ({
+            ...latest,
+            restartFiber: Option.none(),
+          }));
+        }
         if (Option.isSome(current.active)) {
           if (!current.desiredRunning) {
             yield* SubscriptionRef.update(state, (latest) => ({
@@ -1007,6 +1142,8 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           },
         ]);
 
+        let hangClaimed = false;
+        let hangSnapshotPersisted = false;
         const finalizeRun = Effect.fn("desktop.backendInstance.finalizeRun")(function* (
           reason: string,
           exitCode?: number,
@@ -1067,7 +1204,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               if (isCurrentRun) {
                 yield* desktopTelemetryPublisher.removeControlSource(spec.id);
                 if (Option.isSome(pid)) {
-                  if (exitObserved && !stopRequested) {
+                  if (exitObserved && !stopRequested && !hangSnapshotPersisted) {
                     yield* backendOutputLog.persistFailure({
                       details: `pid=${pid.value} ${reason}`,
                     });
@@ -1095,8 +1232,49 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           );
         });
 
+        const stillRunning = SubscriptionRef.get(state).pipe(
+          Effect.map((latest) => {
+            const run = Option.getOrUndefined(latest.active);
+            return (
+              latest.desiredRunning && run?.id === runId && !run.stopRequested && !run.exitObserved
+            );
+          }),
+        );
         const program = runBackendProcess({
           ...config.value,
+          ...(spec.wallClockNow ? { wallClockNow: spec.wallClockNow } : {}),
+          onHung: Effect.fn("desktop.backendInstance.onHung")(function* (pid, consecutiveFailures) {
+            const claimed = yield* mutex.withPermits(1)(
+              stillRunning.pipe(
+                Effect.map((running) => {
+                  if (!running || hangClaimed) return false;
+                  hangClaimed = true;
+                  return true;
+                }),
+              ),
+            );
+            if (!claimed) return;
+            const reason = "backend hung after consecutive heartbeat failures";
+            yield* Effect.uninterruptible(
+              Effect.gen(function* () {
+                yield* logInstanceError(reason, { reason, pid, consecutiveFailures });
+                yield* backendOutputLog.persistFailureSnapshot({
+                  details: `${reason} pid=${pid} consecutiveFailures=${consecutiveFailures}`,
+                });
+                hangSnapshotPersisted = true;
+              }),
+            );
+            if (!(yield* mutex.withPermits(1)(stillRunning))) return;
+            // Fork uninterruptibly in parentScope so root-PID exit cannot abort taskkill /T /F.
+            yield* Effect.forkIn(
+              Effect.uninterruptible(
+                (spec.terminateProcessTree ?? terminateBackendTree)(pid).pipe(
+                  Effect.andThen(Scope.close(runScope, Exit.void)),
+                ),
+              ),
+              parentScope,
+            );
+          }),
           ...(spec.trackProcess === undefined ? {} : { trackProcess: spec.trackProcess }),
           desktopTelemetryStream: desktopTelemetryPublisher.encoded,
           desktopBrowserStream: desktopBrowserHost.events,
@@ -1122,7 +1300,12 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           onReady: Effect.fn("desktop.backendInstance.onReady")(function* (pid) {
             const isCurrentRun = yield* SubscriptionRef.modify(state, (latest) => {
               const activeRun = Option.getOrUndefined(latest.active);
-              if (activeRun?.id !== runId) {
+              if (
+                !latest.desiredRunning ||
+                activeRun?.id !== runId ||
+                activeRun.stopRequested ||
+                activeRun.exitObserved
+              ) {
                 return [false, latest] as const;
               }
 
@@ -1191,8 +1374,10 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           fiber: Option.some(fiber),
         }));
       }),
-    ),
-  ).pipe(Effect.withSpan("desktop.backendInstance.start", { attributes: { id: spec.id } }));
+    );
+  });
+
+  const start = startRun();
 
   const scheduleRestart = Effect.fn("desktop.backendInstance.scheduleRestart")(function* (
     reason: string,
@@ -1200,13 +1385,17 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
   ) {
     const scheduled = yield* SubscriptionRef.modify(state, (latest) => {
       if (!latest.desiredRunning || Option.isSome(latest.restartFiber)) {
-        return [Option.none<{ delay: Duration.Duration; attempt: number }>(), latest] as const;
+        return [
+          Option.none<{ delay: Duration.Duration; attempt: number; token: number }>(),
+          latest,
+        ] as const;
       }
 
       const attempt = latest.restartAttempt + 1;
+      const token = latest.nextRestartToken;
       return [
-        Option.some({ delay: calculateRestartDelay(latest.restartAttempt), attempt }),
-        { ...latest, restartAttempt: attempt },
+        Option.some({ delay: calculateRestartDelay(latest.restartAttempt), attempt, token }),
+        { ...latest, restartAttempt: attempt, nextRestartToken: token + 1 },
       ] as const;
     });
 
@@ -1215,6 +1404,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
       onSome: Effect.fn("desktop.backendInstance.scheduleRestartFiber")(function* ({
         delay,
         attempt,
+        token,
       }) {
         yield* logInstanceError("backend exited unexpectedly; restart scheduled", {
           reason,
@@ -1227,19 +1417,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
         }
         const restartFiber = yield* Effect.forkIn(
           Effect.sleep(delay).pipe(
-            Effect.andThen(
-              SubscriptionRef.modify(state, (latest) => {
-                const shouldRestart = latest.desiredRunning;
-                return [
-                  shouldRestart,
-                  {
-                    ...latest,
-                    restartFiber: Option.none(),
-                  },
-                ] as const;
-              }),
-            ),
-            Effect.flatMap((shouldRestart) => (shouldRestart ? start : Effect.void)),
+            Effect.andThen(startRun(token)),
             Effect.catchCause((cause) =>
               logInstanceError("desktop backend restart fiber failed", {
                 cause: Cause.pretty(cause),
@@ -1252,7 +1430,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
           Option.isNone(latest.restartFiber)
             ? {
                 ...latest,
-                restartFiber: Option.some(restartFiber),
+                restartFiber: Option.some({ token, fiber: restartFiber }),
               }
             : latest,
         );
@@ -1280,7 +1458,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               desiredRunning: false,
               ready: false,
               active,
-              restartFiber: Option.none<Fiber.Fiber<void, never>>(),
+              restartFiber: Option.none<ScheduledRestart>(),
             },
           ] as const;
         });
@@ -1293,7 +1471,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
     }
     yield* Option.match(restartFiber, {
       onNone: () => Effect.void,
-      onSome: (fiber) => Fiber.interrupt(fiber).pipe(Effect.asVoid),
+      onSome: (scheduled) => Fiber.interrupt(scheduled.fiber).pipe(Effect.asVoid),
     });
     yield* Option.match(active, {
       onNone: () => Effect.void,

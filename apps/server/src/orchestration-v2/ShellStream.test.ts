@@ -5,7 +5,13 @@ import type {
   OrchestrationV2ShellStreamItem,
   OrchestrationV2ThreadShell,
 } from "@coop-code/contracts";
-import { MessageId, ProjectId, ProviderInstanceId, ThreadId } from "@coop-code/contracts";
+import {
+  MessageId,
+  ProjectId,
+  ProviderInstanceId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@coop-code/contracts";
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -568,6 +574,30 @@ describe("skipUnchangedThreadShells", () => {
       Stream.runCollect,
       Effect.map((items) => Array.from(items, (item) => ("sequence" in item ? item.sequence : -1))),
     );
+
+  it.effect("sends delegated wake and review transitions within the deduplication window", () =>
+    Effect.gen(function* () {
+      const request = {
+        id: RuntimeRequestId.make("review"),
+        kind: "command" as const,
+        createdAt: at(0),
+      };
+      const sent = yield* run([
+        updated(1, shell("a", { pendingDelegatedWake: false })),
+        updated(2, shell("a", { pendingDelegatedWake: true })),
+        updated(3, shell("a", { pendingDelegatedWake: false })),
+        updated(
+          4,
+          shell("a", { pendingRuntimeRequest: { ...request, parentReviewStatus: "reviewing" } }),
+        ),
+        updated(
+          5,
+          shell("a", { pendingRuntimeRequest: { ...request, parentReviewStatus: "escalated" } }),
+        ),
+      ]);
+      expect(sent).toEqual([1, 2, 3, 4, 5]);
+    }),
+  );
 
   it.effect("sends the next update after a removal", () =>
     Effect.gen(function* () {

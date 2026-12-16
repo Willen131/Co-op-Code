@@ -369,6 +369,10 @@ export const layer: Layer.Layer<
               occurredAt: now,
               payload: {
                 ...snapshot.providerThread,
+                contextUsage:
+                  snapshot.providerThread.contextUsage == null
+                    ? null
+                    : { ...providerThread.contextUsage, ...snapshot.providerThread.contextUsage },
                 lastRunOrdinal: targetOrdinal === 0 ? null : targetOrdinal,
                 updatedAt: now,
               },

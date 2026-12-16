@@ -19,7 +19,7 @@ export function RightPanelResizeHandle({ handlers, className, label, ...separato
       aria-orientation="vertical"
       {...separatorProps}
       className={cn(
-        "group absolute inset-y-0 left-0 z-40 w-2 cursor-col-resize touch-none select-none bg-transparent any-pointer-coarse:-left-1 any-pointer-coarse:w-4",
+        "group absolute inset-y-0 left-0 z-40 w-2 cursor-col-resize touch-none select-none bg-transparent any-pointer-coarse:-left-[4px] any-pointer-coarse:w-4",
         className,
       )}
       {...handlers}

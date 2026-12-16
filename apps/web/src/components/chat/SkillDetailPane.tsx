@@ -1,4 +1,4 @@
-import type { SkillDetailPayload } from "@coop-code/contracts";
+import type { ProviderSkillDetail, SkillDetailPayload } from "@coop-code/contracts";
 import { useGT } from "gt-react";
 import {
   ArrowLeftIcon,
@@ -6,14 +6,19 @@ import {
   Code2Icon,
   CopyIcon,
   EyeIcon,
+  FileTextIcon,
   FolderOpenIcon,
   InfoIcon,
   MoreHorizontalIcon,
   Trash2Icon,
+  XIcon,
 } from "lucide-react";
-import { Fragment, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 
+import { namedClipboardTarget, useCopyToClipboard } from "~/hooks/useCopyToClipboard";
+import { Button } from "../ui/button";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Switch } from "../ui/switch";
 import {
   parseInlineTokens,
   parseSkillMarkdownBlocks,
@@ -22,6 +27,7 @@ import {
 
 export interface SkillRowItem {
   readonly name: string;
+  readonly displayName?: string | undefined;
   readonly path?: string | undefined;
   readonly description?: string | undefined;
   readonly shortDescription?: string | undefined;
@@ -29,18 +35,32 @@ export interface SkillRowItem {
   readonly scope?: string | undefined;
   readonly manageable?: boolean | undefined;
   readonly canToggle?: boolean | undefined;
-  readonly updatedAtMs?: number | undefined;
+  readonly updatedAtMs?: number | null | undefined;
+}
+
+export interface SkillBundledFileContent {
+  readonly relativePath: string;
+  readonly content: string;
+  readonly truncated: boolean;
+  readonly byteLength: number;
 }
 
 export interface SkillDetailPaneProps {
   readonly skill: SkillRowItem;
-  readonly detail: SkillDetailPayload | null;
+  readonly detail: SkillDetailPayload | ProviderSkillDetail | null;
   readonly loading: boolean;
-  readonly busy: boolean;
-  readonly onBack: () => void;
-  readonly onToggle: () => void;
+  readonly busy?: boolean | undefined;
+  readonly onBack?: (() => void) | undefined;
+  readonly backLabel?: string | undefined;
+  readonly hideBack?: boolean | undefined;
+  readonly hideHeader?: boolean | undefined;
+  readonly onToggle?: (() => void) | undefined;
   readonly onReveal?: (() => void) | undefined;
   readonly onDelete?: (() => void) | undefined;
+  readonly errorMessage?: string | null | undefined;
+  readonly onReadBundledFile?:
+    | ((relativePath: string) => Promise<SkillBundledFileContent | null>)
+    | undefined;
 }
 
 function createKeyMaker() {
@@ -60,8 +80,7 @@ function renderInline(text: string) {
         return (
           <code
             key={nextKey(`code:${token.text}`)}
-            className="rounded px-1.5 py-0.5 font-mono text-xs"
-            style={{ background: "#2b1f1f", color: "#ef9a92", fontSize: "12.5px" }}
+            className="rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-foreground"
           >
             {token.text}
           </code>
@@ -85,8 +104,7 @@ function renderInline(text: string) {
             href={token.href}
             target="_blank"
             rel="noopener noreferrer"
-            className="underline underline-offset-2 hover:opacity-90"
-            style={{ color: "#7ab3ff" }}
+            className="text-primary underline underline-offset-2 hover:opacity-90"
           >
             {token.label}
           </a>
@@ -122,10 +140,7 @@ function SkillMarkdownBlockView({ block }: { readonly block: SkillMarkdownBlock 
     }
     case "code":
       return (
-        <div
-          className="my-2.5 overflow-hidden rounded-lg border border-border/60"
-          style={{ background: "#121210" }}
-        >
+        <div className="my-2.5 overflow-hidden rounded-lg border border-border/60 bg-code">
           {block.language ? (
             <div className="border-b border-border/60 px-3 py-1 font-mono text-xs text-muted-foreground">
               {block.language}
@@ -193,136 +208,218 @@ function blockSeed(block: SkillMarkdownBlock): string {
   }
 }
 
+interface BundledPreviewState {
+  readonly skillKey: string;
+  readonly detail: SkillDetailPayload | ProviderSkillDetail | null;
+  readonly relativePath: string;
+  readonly loading: boolean;
+  readonly file: SkillBundledFileContent | null;
+  readonly error: string | null;
+}
+
 export function SkillDetailPane({
   skill,
   detail,
   loading,
-  busy,
+  busy = false,
   onBack,
+  backLabel,
+  hideBack = false,
+  hideHeader = false,
   onToggle,
   onReveal,
   onDelete,
+  errorMessage,
+  onReadBundledFile,
 }: SkillDetailPaneProps) {
   const gt = useGT();
   const [viewMode, setViewMode] = useState<"preview" | "source">("preview");
   const [infoOpen, setInfoOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [bundledPreview, setBundledPreview] = useState<BundledPreviewState | null>(null);
+  const bundledRequestId = useRef(0);
+  const bundledScopeRef = useRef<{
+    readonly skillKey: string;
+    readonly detail: SkillDetailPayload | ProviderSkillDetail | null;
+  }>({ skillKey: skill.path || skill.name, detail });
 
+  const { copyToClipboard, isCopied } = useCopyToClipboard({
+    timeout: 1800,
+    target: namedClipboardTarget(skill.name || "skill"),
+  });
+
+  const currentSkillKey = skill.path || skill.name;
   const enabled = detail?.enabled ?? skill.enabled;
   const description = detail?.description || skill.description || skill.shortDescription || "";
   const locationPath = detail?.skillDirPath || skill.path || "";
   const bundledFiles = detail?.bundledFiles ?? [];
   const blocks = detail ? parseSkillMarkdownBlocks(detail.bodyMarkdown) : [];
   const nextBlockKey = createKeyMaker();
+  const activeBundledPreview =
+    bundledPreview &&
+    bundledPreview.skillKey === currentSkillKey &&
+    bundledPreview.detail === detail
+      ? bundledPreview
+      : null;
+
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Invalidate in-flight bundled file reads when skill detail changes or unmounts.
+  useEffect(() => {
+    bundledScopeRef.current = { skillKey: currentSkillKey, detail };
+    return () => {
+      bundledRequestId.current += 1;
+    };
+  }, [currentSkillKey, detail]);
 
   function handleCopySource() {
-    if (!detail?.rawContent || !navigator.clipboard?.writeText) return;
-    void navigator.clipboard.writeText(detail.rawContent).then(() => {
-      setCopied(true);
-      if (copyTimer.current) clearTimeout(copyTimer.current);
-      copyTimer.current = setTimeout(() => setCopied(false), 1800);
+    if (!detail?.rawContent) return;
+    copyToClipboard(detail.rawContent, undefined);
+  }
+
+  function closeBundledPreview() {
+    bundledRequestId.current += 1;
+    setBundledPreview(null);
+  }
+
+  function handleSelectBundledFile(relativePath: string) {
+    if (!onReadBundledFile) return;
+    if (activeBundledPreview?.relativePath === relativePath) {
+      closeBundledPreview();
+      return;
+    }
+    const requestId = bundledRequestId.current + 1;
+    bundledRequestId.current = requestId;
+    const targetDetail = detail;
+    setBundledPreview({
+      skillKey: currentSkillKey,
+      detail: targetDetail,
+      relativePath,
+      loading: true,
+      file: null,
+      error: null,
     });
+    void onReadBundledFile(relativePath).then(
+      (file) => {
+        if (
+          bundledRequestId.current !== requestId ||
+          bundledScopeRef.current.skillKey !== currentSkillKey ||
+          bundledScopeRef.current.detail !== targetDetail
+        ) {
+          return;
+        }
+        setBundledPreview({
+          skillKey: currentSkillKey,
+          detail: targetDetail,
+          relativePath,
+          loading: false,
+          file,
+          error: file ? null : gt("Bundled file could not be loaded."),
+        });
+      },
+      (failure: unknown) => {
+        if (
+          bundledRequestId.current !== requestId ||
+          bundledScopeRef.current.skillKey !== currentSkillKey ||
+          bundledScopeRef.current.detail !== targetDetail
+        ) {
+          return;
+        }
+        setBundledPreview({
+          skillKey: currentSkillKey,
+          detail: targetDetail,
+          relativePath,
+          loading: false,
+          file: null,
+          error:
+            failure instanceof Error && failure.message
+              ? failure.message
+              : gt("Bundled file could not be loaded."),
+        });
+      },
+    );
   }
 
   return (
-    <div className="flex flex-col gap-3 px-6 py-5">
-      <div className="flex items-center">
-        <button
-          type="button"
-          onClick={onBack}
-          className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-        >
-          <ArrowLeftIcon className="size-3.5" />
-          <span>{gt("Your skills")}</span>
-        </button>
-      </div>
-
-      <div className="relative flex items-start justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-2">
-          <h2 className="truncate text-lg font-semibold tracking-tight text-foreground">
-            {skill.name}
-          </h2>
+    <div className={hideHeader ? "flex flex-col gap-2.5" : "flex flex-col gap-3 px-6 py-5"}>
+      {!hideBack && onBack ? (
+        <div className="flex items-center">
           <button
             type="button"
-            aria-label={gt("Skill information")}
-            aria-expanded={infoOpen}
-            onClick={() => setInfoOpen((prev) => !prev)}
-            className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+            onClick={onBack}
+            className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            <InfoIcon className="size-4" />
+            <ArrowLeftIcon className="size-3.5" />
+            <span>{backLabel ?? gt("Your skills")}</span>
           </button>
         </div>
+      ) : null}
 
-        <div className="flex shrink-0 items-center gap-2">
-          {skill.manageable ? (
+      {!hideHeader ? (
+        <div className="relative flex items-start justify-between gap-3">
+          <div className="flex min-w-0 items-center gap-2">
+            <h2 className="truncate text-lg font-semibold tracking-tight text-foreground">
+              {skill.displayName || skill.name}
+            </h2>
             <button
               type="button"
-              role="switch"
-              aria-label={skill.name}
-              aria-checked={enabled}
-              disabled={busy || !skill.canToggle}
-              onClick={onToggle}
-              className="rounded-full p-0.5 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              style={{
-                width: 34,
-                height: 20,
-                background: enabled ? "#4f8ff7" : "#4a4946",
-              }}
+              aria-label={gt("Skill information")}
+              aria-expanded={infoOpen}
+              onClick={() => setInfoOpen((prev) => !prev)}
+              className="inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             >
-              <span
-                className="block rounded-full bg-white transition-transform motion-reduce:transition-none"
-                style={{
-                  width: 16,
-                  height: 16,
-                  transform: enabled ? "translateX(14px)" : undefined,
-                }}
-              />
+              <InfoIcon className="size-4" />
             </button>
-          ) : null}
+          </div>
 
-          {onReveal || (onDelete && skill.manageable) ? (
-            <Menu>
-              <MenuTrigger
-                render={
-                  <button
-                    type="button"
-                    aria-label={gt("More skill actions")}
-                    className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
-                  />
-                }
-              >
-                <MoreHorizontalIcon className="size-4" />
-              </MenuTrigger>
-              <MenuPopup align="end" width="content">
-                {onReveal ? (
-                  <MenuItem onClick={onReveal}>
-                    <FolderOpenIcon className="size-3.5" />
-                    <span>{gt("Show in folder")}</span>
-                  </MenuItem>
-                ) : null}
-                {onDelete && skill.manageable ? (
-                  <MenuItem
-                    variant="destructive"
-                    disabled={busy}
-                    onClick={() => setConfirmDelete(true)}
-                  >
-                    <Trash2Icon className="size-3.5" />
-                    <span>{gt("Delete skill")}</span>
-                  </MenuItem>
-                ) : null}
-              </MenuPopup>
-            </Menu>
-          ) : null}
+          <div className="flex shrink-0 items-center gap-2">
+            {onToggle && skill.manageable ? (
+              <Switch
+                size="sm"
+                aria-label={skill.name}
+                checked={enabled}
+                disabled={busy || !skill.canToggle}
+                onCheckedChange={() => onToggle()}
+              />
+            ) : null}
+
+            {onReveal || (onDelete && skill.manageable) ? (
+              <Menu>
+                <MenuTrigger
+                  render={
+                    <button
+                      type="button"
+                      aria-label={gt("More skill actions")}
+                      className="inline-flex size-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                    />
+                  }
+                >
+                  <MoreHorizontalIcon className="size-4" />
+                </MenuTrigger>
+                <MenuPopup align="end" width="content">
+                  {onReveal ? (
+                    <MenuItem onClick={onReveal}>
+                      <FolderOpenIcon className="size-3.5" />
+                      <span>{gt("Show in folder")}</span>
+                    </MenuItem>
+                  ) : null}
+                  {onDelete && skill.manageable ? (
+                    <MenuItem
+                      variant="destructive"
+                      disabled={busy}
+                      onClick={() => setConfirmDelete(true)}
+                    >
+                      <Trash2Icon className="size-3.5" />
+                      <span>{gt("Delete skill")}</span>
+                    </MenuItem>
+                  ) : null}
+                </MenuPopup>
+              </Menu>
+            ) : null}
+          </div>
         </div>
-      </div>
+      ) : null}
 
-      {infoOpen ? (
-        <div
-          className="rounded-xl border border-border/70 p-3 text-xs text-muted-foreground"
-          style={{ background: "#201f1d" }}
-        >
+      {!hideHeader && infoOpen ? (
+        <div className="rounded-xl border border-border/70 bg-subcard p-3 text-xs text-muted-foreground">
           <div className="space-y-2">
             <div>
               <div className="font-medium text-muted-foreground">{gt("Location")}</div>
@@ -330,69 +427,49 @@ export function SkillDetailPane({
                 {locationPath || gt("Unknown path")}
               </div>
             </div>
-            <div>
-              <div className="font-medium text-muted-foreground">{gt("Bundled files")}</div>
-              {bundledFiles.length > 0 ? (
-                <ul className="mt-1 max-h-28 space-y-0.5 overflow-y-auto font-mono text-xs text-foreground/85">
-                  {bundledFiles.map((file) => (
-                    <li key={file} className="truncate">
-                      {file}
-                    </li>
-                  ))}
-                </ul>
-              ) : (
-                <div className="mt-0.5 text-muted-foreground">{gt("No bundled files")}</div>
-              )}
-            </div>
           </div>
         </div>
       ) : null}
 
-      {confirmDelete && onDelete ? (
+      {!hideHeader && confirmDelete && onDelete ? (
         <div className="flex items-center justify-between gap-3 rounded-xl border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs">
           <span className="text-foreground">{gt("Move this skill to trash?")}</span>
           <div className="flex shrink-0 items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setConfirmDelete(false)}
-              className="rounded-md px-2 py-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-            >
+            <Button type="button" size="xs" variant="ghost" onClick={() => setConfirmDelete(false)}>
               {gt("Cancel")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
+              size="xs"
+              variant="destructive"
               disabled={busy}
               onClick={() => {
                 setConfirmDelete(false);
                 onDelete();
               }}
-              className="rounded-md bg-destructive/80 px-2.5 py-1 font-medium text-white hover:bg-destructive disabled:opacity-50"
             >
               {gt("Delete")}
-            </button>
+            </Button>
           </div>
         </div>
       ) : null}
 
-      {description ? (
+      {!hideHeader && description ? (
         <p className="text-sm leading-relaxed text-muted-foreground">{description}</p>
       ) : null}
 
-      <div
-        className="relative flex flex-col overflow-hidden rounded-xl border border-border/70"
-        style={{ background: "#191918" }}
-      >
+      <div className="relative flex flex-col overflow-hidden rounded-xl border border-border/70 bg-subcard">
         {detail ? (
           <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5">
             {viewMode === "source" ? (
               <button
                 type="button"
                 onClick={handleCopySource}
-                aria-label={copied ? gt("Copied") : gt("Copy source")}
-                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-popover px-2 text-xs text-muted-foreground transition-colors hover:text-foreground"
+                aria-label={isCopied ? gt("Copied") : gt("Copy source")}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-hairline bg-popover px-2 text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               >
-                {copied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
-                <span>{copied ? gt("Copied") : gt("Copy")}</span>
+                {isCopied ? <CheckIcon className="size-3.5" /> : <CopyIcon className="size-3.5" />}
+                <span>{isCopied ? gt("Copied") : gt("Copy")}</span>
               </button>
             ) : null}
             <div className="flex items-center rounded-lg border border-hairline bg-popover p-0.5">
@@ -426,10 +503,7 @@ export function SkillDetailPane({
           </div>
         ) : null}
 
-        <div
-          className="overflow-y-auto overscroll-contain p-4 pr-20"
-          style={{ maxHeight: "min(46vh, 460px)" }}
-        >
+        <div className="max-h-96 overflow-y-auto overscroll-contain p-4 pr-20">
           {loading ? (
             <p className="py-6 text-center text-xs text-muted-foreground">
               {gt("Loading skill details…")}
@@ -454,7 +528,7 @@ export function SkillDetailPane({
             )
           ) : (
             <div className="space-y-2 py-4 text-xs text-muted-foreground">
-              <p>{gt("Local SKILL.md preview is unavailable in this environment.")}</p>
+              <p>{errorMessage || gt("Skill file preview is unavailable.")}</p>
               {locationPath ? (
                 <p className="break-all font-mono text-xs text-foreground/75">{locationPath}</p>
               ) : null}
@@ -462,6 +536,78 @@ export function SkillDetailPane({
           )}
         </div>
       </div>
+
+      {bundledFiles.length > 0 ? (
+        <div className="flex flex-col gap-2 rounded-xl border border-border/70 bg-subcard p-3">
+          <div className="text-xs font-medium text-muted-foreground">{gt("Bundled files")}</div>
+          <div className="flex flex-wrap gap-1.5">
+            {bundledFiles.map((file) => {
+              const selected = activeBundledPreview?.relativePath === file;
+              return onReadBundledFile ? (
+                <button
+                  key={file}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => handleSelectBundledFile(file)}
+                  className={
+                    selected
+                      ? "inline-flex max-w-full items-center gap-1 rounded-md border border-primary/40 bg-accent px-2 py-1 font-mono text-xs text-foreground transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                      : "inline-flex max-w-full items-center gap-1 rounded-md border border-hairline bg-popover px-2 py-1 font-mono text-xs text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                  }
+                >
+                  <FileTextIcon aria-hidden="true" className="size-3 shrink-0" />
+                  <span className="truncate">{file}</span>
+                </button>
+              ) : (
+                <span
+                  key={file}
+                  className="inline-flex max-w-full items-center gap-1 rounded-md border border-hairline bg-popover px-2 py-1 font-mono text-xs text-muted-foreground"
+                >
+                  <FileTextIcon aria-hidden="true" className="size-3 shrink-0" />
+                  <span className="truncate">{file}</span>
+                </span>
+              );
+            })}
+          </div>
+          {activeBundledPreview ? (
+            <div className="overflow-hidden rounded-lg border border-border/60 bg-code">
+              <div className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-1.5">
+                <div className="flex min-w-0 items-center gap-2">
+                  <span className="truncate font-mono text-xs text-foreground">
+                    {activeBundledPreview.relativePath}
+                  </span>
+                  {activeBundledPreview.file?.truncated ? (
+                    <span className="shrink-0 text-xs text-muted-foreground">
+                      {gt("Truncated")}
+                    </span>
+                  ) : null}
+                </div>
+                <button
+                  type="button"
+                  aria-label={gt("Close bundled file preview")}
+                  onClick={closeBundledPreview}
+                  className="inline-flex size-5 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+                >
+                  <XIcon className="size-3.5" />
+                </button>
+              </div>
+              <div className="max-h-60 overflow-auto p-3">
+                {activeBundledPreview.loading ? (
+                  <p className="text-xs text-muted-foreground">{gt("Loading file…")}</p>
+                ) : activeBundledPreview.error ? (
+                  <p className="text-xs text-destructive-foreground">
+                    {activeBundledPreview.error}
+                  </p>
+                ) : activeBundledPreview.file ? (
+                  <pre className="whitespace-pre-wrap break-words font-mono text-xs leading-relaxed text-foreground/85">
+                    {activeBundledPreview.file.content}
+                  </pre>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

@@ -42,6 +42,7 @@ import {
   linkThreadPullRequest,
   linkThreadIssue,
   respondToThreadApproval,
+  takeoverThreadApprovalReview,
   respondToThreadUserInput,
   dismissThreadUserInput,
   revertThreadCheckpoint,
@@ -350,6 +351,12 @@ export function createThreadEnvironmentAtoms<R, E>(
     interruptTurn: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:interrupt-turn",
       execute: interruptTurn,
+      scheduler,
+      concurrency,
+    }),
+    takeoverApprovalReview: createEnvironmentCommand(runtime, {
+      label: "environment-data:commands:thread:takeover-approval-review",
+      execute: takeoverThreadApprovalReview,
       scheduler,
       concurrency,
     }),

@@ -431,6 +431,17 @@ export const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "approval-delegation",
+    title: msg("Delegated approval review"),
+    to: "/settings/threads",
+    scope: "project-defaults",
+    searchTerms: [
+      msg(
+        "subagent child parent agent approval delegation review takeover escalate full access 子任务 权限 代审 审批 人工",
+      ),
+    ],
+  },
+  {
     id: "color-scheme",
     title: msg("Color scheme"),
     to: "/settings/appearance",

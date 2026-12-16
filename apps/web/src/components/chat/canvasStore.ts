@@ -83,10 +83,13 @@ export const createChatCanvasStore = () =>
 
 export type ChatCanvasStore = ReturnType<typeof createChatCanvasStore>;
 
+const TIMELINE_DETAILS_HANDLE_CLEARANCE = 4;
+
 export function resolveChatCanvasModel({
   measurements,
   preview,
   detailsCardInlineOpen,
+  detailsCardEnabled = true,
 }: {
   measurements: ChatCanvasMeasurements;
   detailsCardMeasurement: DetailsCardMeasurement | null;
@@ -94,11 +97,13 @@ export function resolveChatCanvasModel({
   threadRef: ScopedThreadRef | null;
   preview: ChatCanvasPreview | null;
   detailsCardInlineOpen: boolean;
+  detailsCardEnabled?: boolean;
 }) {
   const container = { width: measurements.width, height: measurements.height };
   const { findBar } = measurements;
   const detailsCardTopInset = findBar?.bottom ?? 0;
   const lane = { padding: measurements.padding, minChatWidth: measurements.minChatWidth };
+  const effectiveDetailsCardInlineOpen = detailsCardEnabled && detailsCardInlineOpen;
   // The preview avoids where an open inline card would sit, whether or not a
   // preview overlap has pushed the card itself into popover mode.
   const preferredDetailsCard = resolveThreadDetailsCardLayout({
@@ -110,7 +115,7 @@ export function resolveChatCanvasModel({
     topInset: detailsCardTopInset,
   });
   const detailsCard =
-    detailsCardInlineOpen && preferredDetailsCard
+    effectiveDetailsCardInlineOpen && preferredDetailsCard
       ? {
           left: preferredDetailsCard.x,
           right: preferredDetailsCard.x + preferredDetailsCard.width,
@@ -137,6 +142,36 @@ export function resolveChatCanvasModel({
     topInset: detailsCardTopInset,
   });
   const detailsCardMode: ThreadPanelPresentation = detailsCardPlacement ? "inline" : "popover";
+  const inlineDetailsVisible = effectiveDetailsCardInlineOpen && detailsCardPlacement !== null;
+  const scrollbarInsetEnd =
+    inlineDetailsVisible && container.width > 0
+      ? detailsCardPlacement.width + TIMELINE_DETAILS_HANDLE_CLEARANCE
+      : 0;
+  const gutter = measurements.timelineGutter;
+  const timelinePaddingStart =
+    scrollbarInsetEnd > 0 ? Math.max(0, Math.floor(layout.chat.left - gutter)) : null;
+  const timelinePaddingEnd =
+    timelinePaddingStart !== null
+      ? Math.max(
+          0,
+          Math.floor(
+            container.width -
+              scrollbarInsetEnd -
+              2 * gutter -
+              timelinePaddingStart -
+              layout.chat.width,
+          ),
+        )
+      : null;
+  const timelineScrollbar: {
+    readonly insetEnd: number;
+    readonly paddingStart: number | null;
+    readonly paddingEnd: number | null;
+  } = {
+    insetEnd: scrollbarInsetEnd,
+    paddingStart: timelinePaddingStart,
+    paddingEnd: timelinePaddingEnd,
+  };
   return {
     container,
     lane,
@@ -145,5 +180,6 @@ export function resolveChatCanvasModel({
     preferredDetailsCard,
     detailsCardPlacement,
     detailsCardMode,
+    timelineScrollbar,
   };
 }

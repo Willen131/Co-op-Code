@@ -482,6 +482,7 @@ function publish(
 
 it("holds an unchanged parent through child runs and background work but forwards requests", async () => {
   await using app = setup();
+  using _timers = fakeTimers();
   app.start();
   publish("one", done, child);
   expect(state.badge).toHaveBeenLastCalledWith(0);
@@ -498,6 +499,8 @@ it("holds an unchanged parent through child runs and background work but forward
   app.openThread("two", parent.id);
   expect(TestNotification.sent).toHaveLength(1);
   publish("one", visitedWhileWaiting, { ...child, status: "completed" });
+  expect(TestNotification.sent).toHaveLength(1);
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
   expect(TestNotification.sent.map((n) => n.title)).toEqual([
     "Approval needed",
     "Thread completed",
@@ -509,6 +512,7 @@ it.each(["finish", "disconnect", "remove"])(
   "releases a linked parent on child %s",
   async (event) => {
     await using app = setup();
+    using _timers = fakeTimers();
     const delegated = {
       ...parent,
       id: child.id,
@@ -531,6 +535,8 @@ it.each(["finish", "disconnect", "remove"])(
     if (event === "finish") publish("two", { ...delegated, status: "completed" });
     else if (event === "remove") app.setEnvironmentIds(["one"]);
     else state.shells.set("two", { status: "cached" });
+    expect(TestNotification.sent).toHaveLength(0);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     expect(TestNotification.sent.map((n) => n.title)).toEqual(["Thread completed"]);
   },
 );
@@ -539,6 +545,7 @@ it.each([{ kind: "command", awaited: true }, { kind: "subagent" }])(
   "waits for $kind before announcing a plan",
   async (task) => {
     await using app = setup();
+    using _timers = fakeTimers();
     app.start();
     const plan = { ...done, interactionMode: "plan", hasActionableProposedPlan: true };
     const held = { ...plan, pendingBackgroundTasks: [task] };
@@ -546,9 +553,144 @@ it.each([{ kind: "command", awaited: true }, { kind: "subagent" }])(
     expect(TestNotification.sent).toHaveLength(0);
     expect(state.badge).toHaveBeenLastCalledWith(0);
     publish("one", plan);
+    expect(state.badge).toHaveBeenLastCalledWith(0);
+    vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
     expect(TestNotification.sent.map((n) => n.title)).toEqual(["Plan ready"]);
+    expect(state.badge).toHaveBeenLastCalledWith(1);
   },
 );
+
+it("delays only completion badges while waiting for delegated work to wake", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  app.start();
+  publish("one", { ...done, pendingDelegatedWake: true });
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toHaveLength(0);
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+  publish("one", done);
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS - 1);
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+  state.shells.set("two", shell({ hasPendingUserInput: true }));
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+  expect(TestNotification.sent.map((n) => n.title)).toEqual(["Input needed"]);
+  vi.advanceTimersByTime(1);
+  expect(state.badge).toHaveBeenLastCalledWith(2);
+  expect(TestNotification.sent.map((n) => n.title)).toEqual(["Input needed", "Thread completed"]);
+});
+
+it.each([
+  {
+    title: "Approval needed",
+    change: { pendingRuntimeRequest: { id: "approval", kind: "command", createdAt: SHELL_NOW } },
+  },
+  {
+    title: "Input needed",
+    change: { pendingRuntimeRequest: { id: "input", kind: "user_input", createdAt: SHELL_NOW } },
+  },
+  { title: "Guest request", change: { pendingGuestMessageCount: 1 } },
+  { title: "Thread failed", change: { status: "failed" } },
+  { title: "Usage limit reached", change: { status: "failed", lastErrorClass: "usage_limit" } },
+])("replaces a pending completion immediately with $title", async ({ title, change }) => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  app.start();
+  publish("one", { ...done, pendingDelegatedWake: true });
+  publish("one", done);
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+  publish("one", { ...done, ...change });
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+  expect(TestNotification.sent.map((n) => n.title)).toEqual([title]);
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toHaveLength(1);
+});
+
+it("cancels a parent's completion when its wake starts during the grace", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  state.mode = "notifications-and-sound";
+  state.inApp = true;
+  app.start();
+  publish("one", done, { ...child, status: "completed", pendingDelegatedWake: true });
+  publish("one", done);
+  publish("one", { ...parent, latestRunId: "wake" });
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toHaveLength(0);
+  expect(state.sound).not.toHaveBeenCalled();
+  expect(state.toast).not.toHaveBeenCalled();
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+});
+
+it.each(["parent", "child", "linked"])("announces %s approval on escalation", async (target) => {
+  await using app = setup();
+  state.mode = "notifications-and-sound";
+  if (target === "linked") {
+    const ref = { environmentId: EnvironmentId.make("two"), threadId: ThreadId.make(child.id) };
+    registry.set(delegatedAtom, new Set([threadKey(ref)]));
+  }
+  app.start();
+  const request = { id: "review", kind: "command", createdAt: SHELL_NOW };
+  const review = (parentReviewStatus: string) => {
+    const pendingRuntimeRequest = { ...request, parentReviewStatus };
+    if (target === "parent") publish("one", { ...parent, pendingRuntimeRequest });
+    else if (target === "child") publish("one", parent, { ...child, pendingRuntimeRequest });
+    else {
+      publish("two", {
+        ...parent,
+        id: child.id,
+        delegatedFrom: { environmentId: "one", threadId: parent.id },
+        pendingRuntimeRequest,
+      });
+    }
+  };
+  review("reviewing");
+  if (target !== "parent") registry.set(requestsAtom("one"), new Map([[parent.id, "approval"]]));
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+  expect(TestNotification.sent).toHaveLength(0);
+  expect(state.sound).not.toHaveBeenCalled();
+  review("escalated");
+  review("escalated");
+  expect(TestNotification.sent.map((n) => n.title)).toEqual(["Approval needed"]);
+  expect(state.sound).toHaveBeenCalledTimes(1);
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+});
+
+it("never includes a pending release in a batch with an immediate completion", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  const held = { ...done, id: "held", lastVisitedAt: DateTime.makeUnsafe("2026-09-13T06:59:00Z") };
+  publish("one", parent, { ...held, pendingDelegatedWake: true });
+  app.start();
+  publish("one", done, held);
+  expect(state.badge.mock.calls).toEqual([[0], [1]]);
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(state.badge.mock.calls).toEqual([[0], [1], [2]]);
+});
+
+it("keeps a sibling's user-only input and approval visible during review", async () => {
+  await using app = setup();
+  app.start();
+  const request = { id: "review", kind: "command", createdAt: SHELL_NOW };
+  const reviewing = {
+    ...child,
+    pendingRuntimeRequest: { ...request, parentReviewStatus: "reviewing" },
+  };
+  const sibling = { ...child, id: "sibling" };
+  publish("one", parent, reviewing);
+  registry.set(requestsAtom("one"), new Map([[parent.id, "approval"]]));
+  publish("one", parent, reviewing, {
+    ...sibling,
+    pendingRuntimeRequest: { ...request, id: "input", kind: "user_input", userOnly: true },
+  });
+  expect(state.badge).toHaveBeenLastCalledWith(1);
+  publish("one", parent, reviewing, {
+    ...sibling,
+    pendingRuntimeRequest: { ...request, id: "manual" },
+  });
+  expect(TestNotification.sent.map((n) => n.title)).toEqual(["Input needed", "Approval needed"]);
+  publish("one", parent, reviewing);
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+});
 
 it("tracks child history while disabled and only presents new completions and failures", async () => {
   await using app = setup();
@@ -712,4 +854,29 @@ it("avoids badge flicker on focused completion and deduplicates streaming update
   state.shells.set("one", shell({ hasPendingUserInput: true }));
   for (let i = 0; i < 4; i++) publish("two", { ...parent, itemCount: i });
   expect(state.badge.mock.calls).toEqual([[0], [1]]);
+});
+
+it("does not notify or badge when a thread is opened and left during its completion grace", async () => {
+  await using app = setup();
+  using _timers = fakeTimers();
+  state.mode = "notifications-and-sound";
+  state.inApp = true;
+  app.start();
+  publish("one", { ...done, pendingDelegatedWake: true });
+  publish("one", done);
+  expect(state.badge).toHaveBeenLastCalledWith(0);
+
+  vi.advanceTimersByTime(2_000);
+  focused = true;
+  app.openThread("one", parent.id);
+  vi.advanceTimersByTime(1_000);
+  app.openThread("two", parent.id);
+  focused = false;
+  window.dispatchEvent(new Event("blur"));
+
+  vi.advanceTimersByTime(RELEASED_COMPLETION_GRACE_MS);
+  expect(TestNotification.sent).toHaveLength(0);
+  expect(state.toast).not.toHaveBeenCalled();
+  expect(state.sound).not.toHaveBeenCalled();
+  expect(state.badge).toHaveBeenLastCalledWith(0);
 });

@@ -1,11 +1,12 @@
 // @effect-diagnostics nodeBuiltinImport:off
-import type { RuntimeMode } from "@coop-code/contracts";
+import type { ProviderInteractionMode, RuntimeMode } from "@coop-code/contracts";
 import type * as EffectAcpSchema from "effect-acp/compat";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 export interface AcpRuntimePolicy {
   readonly runtimeMode: RuntimeMode;
+  readonly interactionMode?: ProviderInteractionMode;
   readonly cwd: string | null;
   readonly approvalPolicy?: unknown;
   readonly sandboxPolicy?: unknown;
@@ -198,6 +199,7 @@ export function acpChangedPathsOfToolCall(toolCall: {
 interface AcpPolicyOperation {
   readonly kind: string | null | undefined;
   readonly changedPaths: AcpChangedPaths;
+  readonly requiresReview?: boolean;
 }
 
 function acpPolicyRequiresApproval(runtimePolicy: AcpRuntimePolicy): boolean {
@@ -272,17 +274,18 @@ function acpOperationDisposition(
   operation: AcpPolicyOperation,
 ): AcpPermissionDisposition {
   const toolKind = operation.kind ?? "other";
+  const sandboxPolicy = unknownRecord(runtimePolicy.sandboxPolicy);
+  if (sandboxPolicy?.type === "readOnly" && !isAcpReadKind(toolKind)) return "deny";
+  if (operation.requiresReview) return "ask";
   if (isAcpReadKind(toolKind)) {
     return acpReadDisposition(runtimePolicy);
   }
   if (acpPolicyRequiresApproval(runtimePolicy)) {
     return "ask";
   }
+  if (runtimePolicy.interactionMode === "plan") return "ask";
 
-  const sandboxPolicy = unknownRecord(runtimePolicy.sandboxPolicy);
   switch (sandboxPolicy?.type) {
-    case "readOnly":
-      return "deny";
     case "workspaceWrite":
       if (isAcpMutationKind(toolKind)) {
         return acpMutationStaysInWorkspace(
@@ -296,13 +299,10 @@ function acpOperationDisposition(
       return "deny";
     case "dangerFullAccess":
     case "externalSandbox":
-      return "allow";
     case undefined:
-      if (runtimePolicy.runtimeMode === "approval-required") return "deny";
-      if (
-        runtimePolicy.runtimeMode === "auto-accept-edits" &&
-        runtimePolicy.approvalPolicy === undefined
-      ) {
+      if (sandboxPolicy?.type === undefined && runtimePolicy.runtimeMode === "approval-required")
+        return "deny";
+      if (runtimePolicy.runtimeMode === "auto-accept-edits") {
         // Auto-accept covers file changes in the thread's own folders; the user decides the rest.
         return isAcpMutationKind(toolKind) &&
           acpMutationStaysInWorkspace(runtimePolicy, {}, operation.changedPaths)
@@ -319,30 +319,21 @@ function isAcpMutationKind(toolKind: string): boolean {
   return toolKind === "edit" || toolKind === "delete" || toolKind === "move";
 }
 
+export function acpFullAccessOverride(request: EffectAcpSchema.RequestPermissionRequest) {
+  const override =
+    unknownRecord(request)?.fullAccessOverride ?? unknownRecord(request._meta)?.fullAccessOverride;
+  return override === "ask_rule" || override === "provider_check" ? override : undefined;
+}
+
 export function acpPermissionDisposition(
   runtimePolicy: AcpRuntimePolicy,
   request: EffectAcpSchema.RequestPermissionRequest,
 ): AcpPermissionDisposition {
   return acpOperationDisposition(runtimePolicy, {
+    requiresReview: acpFullAccessOverride(request) !== undefined,
     kind: request.subject?.type === "command" ? "execute" : request.toolCall.kind,
     changedPaths: acpChangedPathsOfToolCall(request.toolCall),
   });
-}
-
-export function acpMcpToolApprovalElicitationDisposition(
-  runtimePolicy: AcpRuntimePolicy,
-  request: EffectAcpSchema.CreateElicitationRequest,
-  nativeRequestId?: string,
-): "ask" | "allow" | undefined {
-  if (
-    request.mode !== "form" ||
-    (unknownRecord(request._meta)?.codex_approval_kind !== "mcp_tool_call" &&
-      nativeRequestId?.startsWith("mcp_tool_call_approval_") !== true)
-  ) {
-    return undefined;
-  }
-  // Coop's authenticated MCP endpoint enforces scope; only explicit approval mode needs a user prompt.
-  return acpPolicyRequiresApproval(runtimePolicy) ? "ask" : "allow";
 }
 
 export function acpClientExecuteDisposition(
@@ -359,24 +350,38 @@ export interface AcpApprovalGrantInput {
 }
 
 export interface AcpClientPolicyGrants {
+  readonly clear: () => void;
   readonly recordApproval: (input: AcpApprovalGrantInput) => void;
-  readonly allowsExecute: (turnKey: string | null) => boolean;
+  readonly consumeExecute: (turnKey: string | null) => boolean;
 }
 
-/** ACP cannot link commands to terminals; approved execute requests grant execution for the turn or accepted session. */
+/** ACP cannot link a terminal to a command, so count single approvals within their turn. */
 export function makeAcpClientPolicyGrants(): AcpClientPolicyGrants {
   let sessionExecute = false;
-  let turnExecute: string | null = null;
+  let creditTurn: string | null = null;
+  let singleExecuteCredits = 0;
   return {
+    clear: () => {
+      sessionExecute = false;
+      creditTurn = null;
+      singleExecuteCredits = 0;
+    },
     recordApproval: (input) => {
       // Other kinds also show as command cards, but approving them must not open terminals.
       if (input.toolKind !== "execute") return;
       if (input.scope === "session") {
         sessionExecute = true;
       } else {
-        turnExecute = input.turnKey;
+        if (creditTurn !== input.turnKey) singleExecuteCredits = 0;
+        creditTurn = input.turnKey;
+        singleExecuteCredits += 1;
       }
     },
-    allowsExecute: (turnKey) => sessionExecute || (turnKey !== null && turnExecute === turnKey),
+    consumeExecute: (turnKey) => {
+      if (sessionExecute) return true;
+      if (creditTurn !== turnKey || singleExecuteCredits === 0) return false;
+      singleExecuteCredits -= 1;
+      return true;
+    },
   };
 }

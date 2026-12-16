@@ -945,16 +945,24 @@ function assertReinjectedInstructions(
 const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
   environment: Readonly<Record<string, string>>,
   nativeSupported?: boolean,
+  advertiseCompact = nativeSupported === undefined,
 ) {
   const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-  const path = yield* Path.Path;
   const selfInvocation = yield* resolveSelfInvocation();
-  const mockAgentPath = yield* path.fromFileUrl(
-    new URL("../../../scripts/acp-mock-agent.ts", import.meta.url),
-  );
+  const mockAgentPath = yield* bundledMockAgentPath;
   const protocolEvents = yield* Queue.unbounded<EffectAcpProtocol.AcpProtocolLogEvent>();
-  // Resolves after the adapter records what the agent advertised, so the refusal is deterministic.
-  const commandsPublished = yield* Deferred.make<void>();
+  let native!: AcpSessionRuntime.AcpSessionRuntime["Service"];
+  let runtimeInput!: AcpAdapterV2RuntimeInput;
+  const makeRuntime = makeMockRuntime({
+    childProcessSpawner,
+    mockAgentPath,
+    protocolEvents,
+    environment,
+    wrapRuntime: (runtime) => {
+      native = runtime;
+      return runtime;
+    },
+  });
   const instanceId = ProviderInstanceId.make("acp-test-advertised-compaction");
   const threadId = ThreadId.make("thread-acp-advertised-compaction");
   const adapter = yield* makeAcpAdapterV2({
@@ -962,16 +970,14 @@ const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
     flavor: {
       driver: ACP_TEST_DRIVER,
       capabilities: AcpProviderCapabilitiesV2,
+      compactViaAdvertisedCommand: advertiseCompact,
       ...(nativeSupported === undefined
-        ? { compactViaAdvertisedCommand: true }
+        ? {}
         : { compactSession: { supported: () => nativeSupported, compact: () => Effect.void } }),
-      onAvailableCommandsUpdate: () => Deferred.succeed(commandsPublished, undefined),
-      makeRuntime: makeMockRuntime({
-        childProcessSpawner,
-        mockAgentPath,
-        protocolEvents,
-        environment,
-      }),
+      makeRuntime: (input) => {
+        runtimeInput = input;
+        return makeRuntime(input);
+      },
     },
     selfInvocation,
   });
@@ -988,7 +994,6 @@ const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
     runtimePolicy,
   });
   const providerThread = yield* runtime.ensureThread({ threadId, modelSelection, runtimePolicy });
-  yield* Deferred.await(commandsPublished);
   const now = yield* DateTime.now;
   let ordinal = 0;
   const nextPromptTexts = () =>
@@ -1002,6 +1007,19 @@ const makeAdvertisedCompactionHarness = Effect.fnUntraced(function* (
     });
   return {
     runtime,
+    resume: () => runtime.resumeThread({ providerThread, modelSelection, runtimePolicy }),
+    advertise: (names: string[], sessionId = "mock-session-1") =>
+      native.request("_test/emit-update", {
+        sessionId,
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: names.map((name) => ({ name, description: name })),
+        },
+      }),
+    terminate: () =>
+      runtimeInput.onTermination!(
+        new EffectAcpErrors.AcpTransportError({ detail: "Agent exited", cause: "test" }),
+      ),
     compact: (otherSession = false, command?: string) =>
       Effect.gen(function* () {
         const compactThread = runtime.compactThread;
@@ -2775,6 +2793,93 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
+  const startWaitingCompact = Effect.fn("test.startWaitingCompact")(function* (
+    harness: Effect.Success<ReturnType<typeof makeAdvertisedCompactionHarness>>,
+    otherSession = false,
+    command?: string,
+  ) {
+    const clock = yield* TestClock.testClockWith(Effect.succeed);
+    const waiting = yield* Deferred.make<void>();
+    const observedClock: TestClock.TestClock = {
+      ...clock,
+      sleep: (duration) =>
+        Duration.toMillis(duration) === 3000
+          ? Deferred.succeed(waiting, undefined).pipe(Effect.andThen(clock.sleep(duration)))
+          : clock.sleep(duration),
+    };
+    const fiber = yield* harness
+      .compact(otherSession, command)
+      .pipe(Effect.provideService(Clock.Clock, observedClock), Effect.forkChild);
+    assert.isTrue(
+      yield* Effect.raceFirst(
+        Deferred.await(waiting).pipe(Effect.as(true)),
+        Fiber.await(fiber).pipe(Effect.as(false)),
+      ),
+      "compact finished before waiting for the target session's commands",
+    );
+    return fiber;
+  });
+
+  it.effect.each([
+    { other: false, command: undefined },
+    { other: false, command: "/compact keep summary" },
+    { other: true, command: undefined },
+    { other: true, command: "/compact keep summary" },
+  ])("waits for delayed commands after activation (other=$other, $command)", ({ other, command }) =>
+    Effect.gen(function* () {
+      const harness = yield* makeAdvertisedCompactionHarness({});
+      const sessionId = other ? "other-session" : "mock-session-1";
+      const pending = yield* startWaitingCompact(harness, other, command);
+      yield* harness.advertise(["plan"], "foreign");
+      yield* harness.advertise([], sessionId);
+      yield* TestClock.adjust("2 seconds");
+      yield* harness.advertise(["compact"], sessionId);
+      assert.isTrue(Exit.isSuccess(yield* Fiber.join(pending)));
+      assert.deepEqual(yield* harness.nextPromptTexts(), [
+        { type: "text", text: command ?? "/compact" },
+      ]);
+      yield* harness.runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+    }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect.each(["timeout", "unsupported", "interrupt", "terminate", "restart"] as const)(
+    "settles an advertised compact wait on %s",
+    (reason) =>
+      Effect.gen(function* () {
+        const harness = yield* makeAdvertisedCompactionHarness({});
+        if (reason === "restart") {
+          yield* harness.advertise(["compact"]);
+          yield* harness.terminate();
+          yield* harness.resume();
+        }
+        const pending = yield* startWaitingCompact(harness);
+        if (reason === "interrupt") {
+          yield* Fiber.interrupt(pending);
+          assert.isTrue(Exit.hasInterrupts(yield* Fiber.await(pending)));
+          yield* harness.advertise(["plan"]);
+        } else if (reason === "timeout") {
+          yield* TestClock.adjust("3 seconds");
+        } else if (reason === "terminate") {
+          yield* harness.terminate();
+        } else {
+          yield* harness.advertise(["plan"]);
+        }
+        const result =
+          reason === "interrupt" ? yield* harness.compact() : yield* Fiber.join(pending);
+        const error = Exit.isFailure(result) ? Cause.squash(result.cause) : undefined;
+        assert.instanceOf(error, ProviderAdapter.ProviderAdapterTurnStartError);
+        const cause = (error as ProviderAdapter.ProviderAdapterTurnStartError).cause;
+        if (reason === "terminate") {
+          assert.instanceOf(cause, ProviderAdapter.ProviderAdapterProtocolError);
+        } else {
+          assert.instanceOf(cause, ProviderAdapter.ProviderCompactionUnsupportedError);
+        }
+      }).pipe(Effect.provide(layerTest)),
+  );
+
   it.live.each([
     { structured: false, command: undefined },
     { structured: true, command: undefined },
@@ -2859,6 +2964,27 @@ describe("AcpAdapterV2", () => {
           );
         }
       }).pipe(Effect.provide(layerTest)),
+  );
+
+  it.effect("checks advertised commands only for compact instructions with native RPC", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeAdvertisedCompactionHarness({}, true, true);
+      assert.isTrue(Exit.isSuccess(yield* harness.compact()));
+      yield* harness.runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+      const pending = yield* startWaitingCompact(harness, false, "/compact keep summary");
+      yield* harness.advertise(["compact"]);
+      assert.isTrue(Exit.isSuccess(yield* Fiber.join(pending)));
+      assert.deepEqual(yield* harness.nextPromptTexts(), [
+        { type: "text", text: "/compact keep summary" },
+      ]);
+      yield* harness.runtime.events.pipe(
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runDrain,
+      );
+    }).pipe(Effect.provide(layerTest)),
   );
 
   it.live.each([true, false])(
@@ -6975,8 +7101,13 @@ describe("AcpAdapterV2", () => {
       }).pipe(Effect.provide(layerTest)),
   );
 
-  it.effect("does not turn an unknown permission approval into an execute grant", () =>
+  it.effect("keeps ACP terminal grants scoped across approval and policy changes", () =>
     Effect.gen(function* () {
+      const switching = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const stale = yield* Deferred.make<void>();
+      const finishStale = yield* Deferred.make<void>();
+      let attempts = 0;
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const selfInvocation = yield* resolveSelfInvocation();
       const mockAgentPath = yield* bundledMockAgentPath;
@@ -6990,6 +7121,21 @@ describe("AcpAdapterV2", () => {
         environment: { COOP_CODE_ACP_HANG_PROMPT_FOREVER: "1" },
         wrapRuntime: (runtime) => ({
           ...runtime,
+          setMode: Effect.fn("test.setMode")(function* (mode) {
+            if (mode === "full-access") {
+              attempts += 1;
+              if (attempts === 1) {
+                yield* Deferred.succeed(switching, undefined);
+                yield* Deferred.await(release);
+                return yield* EffectAcpErrors.AcpRequestError.internalError("mode denied");
+              }
+              if (attempts === 2) {
+                yield* Deferred.succeed(stale, undefined);
+                yield* Deferred.await(finishStale);
+              }
+            }
+            return {};
+          }),
           handleRequestPermission: (handler) =>
             Effect.sync(() => {
               requestPermission = handler;
@@ -7005,6 +7151,7 @@ describe("AcpAdapterV2", () => {
         instanceId,
         flavor: {
           driver: ACP_TEST_DRIVER,
+          sessionModeForPolicy: (policy) => policy.runtimeMode,
           capabilities: AcpProviderCapabilitiesV2,
           interruptPromptOnCancel: true,
           makeRuntime: (input) =>
@@ -7074,6 +7221,15 @@ describe("AcpAdapterV2", () => {
       ) {
         return yield* Effect.die("Expected an unknown ACP permission request");
       }
+      const full = { ...runtimePolicy, runtimeMode: "full-access" } as const;
+      const upgrade = runtime.applyRuntimePolicy!({ providerThread, runtimePolicy: full });
+      const failed = yield* upgrade.pipe(Effect.exit, Effect.forkScoped);
+      yield* Deferred.await(switching);
+      const probe = createTerminal(
+        { sessionId: "mock-session-1", command: process.execPath, args: ["-e", ""] },
+        { requestId: "mode-probe", method: "terminal/create" },
+      ).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(yield* probe));
       const responseFiber = yield* runtime
         .respondToRuntimeRequest({ requestId: pending.runtimeRequest.id, decision: "accept" })
         .pipe(Effect.forkScoped);
@@ -7083,6 +7239,104 @@ describe("AcpAdapterV2", () => {
       }
       yield* runtimeInput.onOutgoingResponse("unknown-permission-request");
       yield* Fiber.join(responseFiber);
+      yield* Deferred.succeed(release, undefined);
+      assert.isTrue(Exit.isFailure(yield* Fiber.join(failed)));
+      assert.isTrue(Exit.isFailure(yield* probe));
+      const superseded = yield* upgrade.pipe(Effect.forkScoped);
+      yield* Deferred.await(stale);
+      yield* runtime.applyRuntimePolicy!({ providerThread, runtimePolicy });
+      yield* Deferred.succeed(finishStale, undefined);
+      yield* Fiber.join(superseded);
+      assert.isTrue(Exit.isFailure(yield* probe));
+
+      const command = {
+        sessionId: "mock-session-1",
+        toolCall: { toolCallId: "live-command", kind: "execute" },
+        options: [
+          { optionId: "always", name: "Always", kind: "allow_always" },
+          { optionId: "once", name: "Once", kind: "allow_once" },
+        ],
+      } as const;
+      const commandFiber = yield* requestPermission(command, {
+        requestId: "live-command",
+        method: "session/request_permission",
+      }).pipe(Effect.forkScoped);
+      const request = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter((event) => event.type === "runtime_request.updated"),
+          Stream.runHead,
+        ),
+      );
+      assert.equal(request.runtimeRequest.status, "pending");
+      for (const restricted of [
+        { ...full, interactionMode: "plan" },
+        { ...full, approvalPolicy: "on-request" },
+        { ...full, sandboxPolicy: { type: "readOnly" } },
+        { ...full, runtimeMode: "auto-accept-edits" },
+      ] as const) {
+        yield* runtime.applyRuntimePolicy!({ providerThread, runtimePolicy: restricted });
+        assert.isUndefined(commandFiber.pollUnsafe());
+      }
+      yield* runtime.applyRuntimePolicy!({ providerThread, runtimePolicy: full });
+      assert.deepEqual((yield* Fiber.join(commandFiber)).outcome, {
+        outcome: "selected",
+        optionId: "once",
+      });
+      yield* runtimeInput.onOutgoingResponse("live-command");
+      const closed = yield* runtime.events.pipe(
+        Stream.filter(
+          (event) =>
+            (event.type === "runtime_request.updated" &&
+              event.runtimeRequest.decision === "accept") ||
+            (event.type === "node.updated" && event.node.status === "completed") ||
+            (event.type === "turn_item.updated" && event.turnItem.status === "completed"),
+        ),
+        Stream.take(3),
+        Stream.runCollect,
+      );
+      assert.deepEqual(
+        closed.map((event) => event.type),
+        ["runtime_request.updated", "node.updated", "turn_item.updated"],
+      );
+      const next = yield* requestPermission(command, {
+        requestId: "next-command",
+        method: "session/request_permission",
+      });
+      assert.deepEqual(next.outcome, { outcome: "selected", optionId: "once" });
+      yield* runtimeInput.onOutgoingResponse("next-command");
+      const locked = yield* requestPermission(
+        {
+          ...command,
+          toolCall: { ...command.toolCall, toolCallId: "locked" },
+          _meta: { fullAccessOverride: "ask_rule" },
+        },
+        { requestId: "locked", method: "session/request_permission" },
+      ).pipe(Effect.forkScoped);
+      const card = Option.getOrThrow(
+        yield* runtime.events.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "turn_item.updated" &&
+              event.turnItem.type === "approval_request" &&
+              event.turnItem.fullAccessOverride === "ask_rule",
+          ),
+          Stream.runHead,
+        ),
+      );
+      if (card.type !== "turn_item.updated" || card.turnItem.type !== "approval_request") {
+        return yield* Effect.die("Expected a locked approval");
+      }
+      yield* runtime.applyRuntimePolicy!({ providerThread, runtimePolicy: full });
+      const answer = yield* runtime
+        .respondToRuntimeRequest({
+          requestId: card.turnItem.requestId,
+          decision: "cancel",
+        })
+        .pipe(Effect.forkScoped);
+      assert.equal((yield* Fiber.join(locked)).outcome.outcome, "cancelled");
+      yield* runtimeInput.onOutgoingResponse("locked");
+      yield* Fiber.join(answer);
+      yield* runtime.applyRuntimePolicy!({ providerThread, runtimePolicy });
 
       const terminalExit = yield* createTerminal(
         {
@@ -7389,6 +7643,11 @@ describe("AcpAdapterV2", () => {
         },
         { prompt: "git status", requestKind: "command", terminalCreated: granted },
       );
+      const second = yield* createTerminal(
+        { sessionId: "mock-session-1", command: process.execPath, args: ["-e", ""] },
+        { requestId: "second-terminal", method: "terminal/create" },
+      ).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(second));
 
       yield* runtime.interruptTurn({ providerThread, providerTurnId });
       yield* Fiber.join(turnFiber);
@@ -9226,7 +9485,7 @@ describe("AcpAdapterV2", () => {
     }).pipe(Effect.provide(layerTest)),
   );
 
-  it.live("auto-approves tagged MCP elicitations under full-access policy", () =>
+  it.live("keeps tagged MCP elicitations pending under full-access policy", () =>
     Effect.gen(function* () {
       const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
       const selfInvocation = yield* resolveSelfInvocation();
@@ -9274,12 +9533,29 @@ describe("AcpAdapterV2", () => {
       );
       const events = Array.from(
         yield* runtime.events.pipe(
+          Stream.tap((event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
+              ? runtime.applyRuntimePolicy!({ providerThread, runtimePolicy }).pipe(
+                  Effect.andThen(
+                    runtime.respondToRuntimeRequest({
+                      requestId: event.runtimeRequest.id,
+                      answers: {},
+                    }),
+                  ),
+                )
+              : Effect.void,
+          ),
           Stream.takeUntil((event) => event.type === "turn.terminal"),
           Stream.runCollect,
         ),
       );
 
-      assert.isFalse(events.some((event) => event.type === "runtime_request.updated"));
+      assert.isTrue(
+        events.some(
+          (event) =>
+            event.type === "runtime_request.updated" && event.runtimeRequest.kind === "user_input",
+        ),
+      );
       assert.isTrue(events.some((event) => event.type === "turn.terminal"));
     }).pipe(Effect.provide(layerTest)),
   );

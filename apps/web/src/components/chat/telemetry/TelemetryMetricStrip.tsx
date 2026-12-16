@@ -1,45 +1,83 @@
-import { useGT, useMessages } from "gt-react";
+import { useGT } from "gt-react";
+import { ClockIcon, DatabaseIcon, GaugeIcon, RepeatIcon, ZapIcon } from "lucide-react";
+import type { ReactNode } from "react";
 
 import { cn } from "~/lib/utils";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
 import type { ComposerTelemetryModel } from "../composerTelemetry.logic";
-import type { ComposerTelemetryDialogModel } from "../composerTelemetryDialog.logic";
-import { formatCompactDuration, toneTextClass, UNAVAILABLE_DASH } from "./telemetryFormat";
+import type { ComposerTelemetryDialogViewModel } from "../composerTelemetryDialog.logic";
+import { RingGauge } from "./TelemetryRingGauge";
+import { Sparkline } from "./TelemetrySparkline";
+import { StackedBar } from "./TelemetryStackedBar";
+import { formatCompactDuration, formatScopeDescription, UNAVAILABLE_DASH } from "./telemetryFormat";
+import {
+  getCacheHitThresholdTone,
+  getContextThresholdTone,
+  TELEMETRY_BG_CLASS,
+  TELEMETRY_TEXT_CLASS,
+  TELEMETRY_TIMING_CATEGORY,
+} from "./telemetryTokens";
 
 interface TelemetryMetricStripProps {
-  readonly viewModel: ComposerTelemetryDialogModel;
+  readonly viewModel: ComposerTelemetryDialogViewModel;
   readonly model: ComposerTelemetryModel;
 }
 
-interface MetricCellProps {
-  readonly label?: string | undefined;
-  readonly value: string;
-  readonly valueClassName?: string | undefined;
-  readonly tooltip: string | null;
+function formatTooltipDuration(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return UNAVAILABLE_DASH;
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const totalSeconds = Math.round(ms / 1000);
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours}h${String(minutes).padStart(2, "0")}m${String(seconds).padStart(2, "0")}s`;
+  }
+  if (minutes > 0) {
+    return `${minutes}m${String(seconds).padStart(2, "0")}s`;
+  }
+  return `${seconds}s`;
 }
 
-function MetricCell({ label, value, valueClassName, tooltip }: MetricCellProps) {
-  const content = (
-    <span className="inline-flex items-baseline gap-1.5 text-xs tabular-nums">
-      {label ? <span className="text-text-muted">{label}</span> : null}
-      <span className={cn("text-sm font-medium text-text-primary", valueClassName)}>{value}</span>
-    </span>
+interface MetricTileProps {
+  readonly icon: ReactNode;
+  readonly label: string;
+  readonly tooltip: ReactNode | null;
+  readonly children: ReactNode;
+}
+
+function MetricTile({ icon, label, tooltip, children }: MetricTileProps) {
+  const inner = (
+    <>
+      <div className="flex items-center gap-1 text-2xs text-text-muted">
+        {icon}
+        <span className="truncate">{label}</span>
+      </div>
+      {children}
+    </>
   );
-  if (!tooltip) return content;
+  const tileClass =
+    "flex min-w-0 flex-col justify-between gap-1.5 rounded-lg bg-telemetry-tile px-2.5 py-2";
+  if (tooltip === null) {
+    return <div className={tileClass}>{inner}</div>;
+  }
   return (
     <Tooltip>
       <TooltipTrigger
         render={
-          <span
+          <div
             tabIndex={0}
-            className="inline-flex cursor-default rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
+            className={cn(
+              tileClass,
+              "cursor-default focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60",
+            )}
           />
         }
       >
-        {content}
+        {inner}
       </TooltipTrigger>
       <TooltipPopup side="bottom">
-        <span className="text-2xs tabular-nums">{tooltip}</span>
+        <div className="text-2xs tabular-nums">{tooltip}</div>
       </TooltipPopup>
     </Tooltip>
   );
@@ -47,31 +85,15 @@ function MetricCell({ label, value, valueClassName, tooltip }: MetricCellProps) 
 
 export function TelemetryMetricStrip({ viewModel, model }: TelemetryMetricStripProps) {
   const gt = useGT();
-  const messages = useMessages();
   const { metricStrip, context, header } = viewModel;
 
-  const turnStepValue =
-    metricStrip.turnCount > 0 || metricStrip.stepCount > 0
-      ? gt(
-          "{turnCount, plural, one {{turnCount} turn} other {{turnCount} turns}} · {stepCount, plural, one {{stepCount} step} other {{stepCount} steps}}",
-          {
-            turnCount: metricStrip.turnCount,
-            stepCount: metricStrip.stepCount,
-          },
-        )
-      : UNAVAILABLE_DASH;
-  const turnStepTooltip =
-    header.loadedTurnCount < header.totalTurnCount
-      ? gt("Loaded {loaded} of {total} turns", {
-          loaded: header.loadedTurnCount,
-          total: header.totalTurnCount,
-        })
-      : null;
+  const turnsTooltip = formatScopeDescription(header, gt);
 
-  const contextValue = metricStrip.isCompactedPending
-    ? gt("Compacted")
-    : metricStrip.contextPercent !== null && Number.isFinite(metricStrip.contextPercent)
-      ? `${Math.round(metricStrip.contextPercent)}%`
+  const contextPercent = metricStrip.isCompactedPending ? null : metricStrip.contextPercent;
+  const contextTone = getContextThresholdTone(contextPercent);
+  const contextValue =
+    contextPercent !== null && Number.isFinite(contextPercent)
+      ? `${Math.round(contextPercent)}%`
       : UNAVAILABLE_DASH;
   const contextTooltip =
     context.hasWindow && context.usedTokens !== null
@@ -82,6 +104,8 @@ export function TelemetryMetricStrip({ viewModel, model }: TelemetryMetricStripP
           : gt("Context usage updates after the next reply.")
         : null;
 
+  const cachePercent = metricStrip.cacheHitRatePercent ?? null;
+  const cacheTone = getCacheHitThresholdTone(cachePercent);
   const cacheValue = metricStrip.cacheHitRateLabel ?? UNAVAILABLE_DASH;
   const cacheTooltip =
     model.totalInputTokens > 0
@@ -91,10 +115,7 @@ export function TelemetryMetricStrip({ viewModel, model }: TelemetryMetricStripP
         })
       : null;
 
-  const speedValue =
-    metricStrip.tokensPerSecondLabel !== null
-      ? gt("{rate} tok/s", { rate: metricStrip.tokensPerSecondLabel })
-      : UNAVAILABLE_DASH;
+  const recentSpeedSeries = metricStrip.recentSpeedSeries ?? [];
   const speedTooltip =
     model.outputDurationSecondsLabel !== null
       ? gt("{tokens} output tokens over {duration}", {
@@ -103,27 +124,141 @@ export function TelemetryMetricStrip({ viewModel, model }: TelemetryMetricStripP
         })
       : null;
 
-  const durationValue = formatCompactDuration(metricStrip.totalDurationMs, messages);
+  const timingLabels = {
+    model: gt("Model"),
+    tool: gt("Tools"),
+    approval: gt("Approvals & subagents"),
+  } as const;
+  const timingSegments = metricStrip.timingSegments ?? [];
+  const durationSegments = timingSegments.map((segment) => ({
+    id: segment.id,
+    percent: segment.percent,
+    colorToken: TELEMETRY_TIMING_CATEGORY[segment.id],
+  }));
+  const hasTimingBreakdown = timingSegments.some((segment) => segment.durationMs > 0);
+  const durationTooltip = hasTimingBreakdown ? (
+    <div className="flex flex-col gap-0.5">
+      {timingSegments.map((segment) => (
+        <div key={segment.id} className="flex items-center justify-between gap-3">
+          <span className="inline-flex items-center gap-1.5">
+            <span
+              aria-hidden="true"
+              className={cn(
+                "size-1.5 shrink-0 rounded-full",
+                TELEMETRY_BG_CLASS[TELEMETRY_TIMING_CATEGORY[segment.id]],
+              )}
+            />
+            <span>{timingLabels[segment.id]}</span>
+          </span>
+          <span>{formatTooltipDuration(segment.durationMs)}</span>
+        </div>
+      ))}
+    </div>
+  ) : null;
 
   return (
-    <div
-      data-slot="telemetry-metric-strip"
-      className="grid grid-cols-2 gap-x-4 gap-y-2 border-y border-hairline px-6 py-2.5 sm:flex sm:flex-wrap sm:items-center sm:gap-x-3 sm:gap-y-1.5"
-    >
-      <MetricCell value={turnStepValue} tooltip={turnStepTooltip} />
-      <span aria-hidden="true" className="hidden h-3.5 w-px bg-hairline sm:block" />
-      <MetricCell
+    <div data-slot="telemetry-metric-strip" className="grid grid-cols-5 gap-2 px-6 py-2.5">
+      <MetricTile
+        icon={<RepeatIcon aria-hidden="true" className="size-3 shrink-0" />}
+        label={gt("Turns")}
+        tooltip={turnsTooltip}
+      >
+        <div className="flex flex-col gap-0.5 tabular-nums">
+          <span className="text-base font-semibold leading-none text-text-primary">
+            {metricStrip.turnCount}
+          </span>
+          <span className="truncate text-2xs leading-tight text-text-muted">
+            {gt("{count} steps", { count: metricStrip.stepCount })}
+          </span>
+        </div>
+      </MetricTile>
+
+      <MetricTile
+        icon={<GaugeIcon aria-hidden="true" className="size-3 shrink-0" />}
         label={gt("Context")}
-        value={contextValue}
-        valueClassName={context.hasWindow ? toneTextClass(context.tone) : undefined}
         tooltip={contextTooltip}
-      />
-      <span aria-hidden="true" className="hidden h-3.5 w-px bg-hairline sm:block" />
-      <MetricCell label={gt("Cache hit")} value={cacheValue} tooltip={cacheTooltip} />
-      <span aria-hidden="true" className="hidden h-3.5 w-px bg-hairline sm:block" />
-      <MetricCell value={speedValue} tooltip={speedTooltip} />
-      <span aria-hidden="true" className="hidden h-3.5 w-px bg-hairline sm:block" />
-      <MetricCell label={gt("Duration")} value={durationValue} tooltip={null} />
+      >
+        <div className="flex items-center gap-2">
+          <RingGauge
+            variant="full"
+            size={28}
+            strokeWidth={3}
+            value={contextPercent}
+            tone={contextTone}
+            ariaLabel={gt("Context")}
+          />
+          <span
+            className={cn(
+              "truncate text-base font-semibold leading-none tabular-nums",
+              TELEMETRY_TEXT_CLASS[contextTone],
+            )}
+          >
+            {contextValue}
+          </span>
+        </div>
+      </MetricTile>
+
+      <MetricTile
+        icon={<DatabaseIcon aria-hidden="true" className="size-3 shrink-0" />}
+        label={gt("Cache")}
+        tooltip={cacheTooltip}
+      >
+        <div className="flex items-center gap-2">
+          <RingGauge
+            variant="full"
+            size={28}
+            strokeWidth={3}
+            value={cachePercent}
+            tone={cacheTone}
+            ariaLabel={gt("Cache")}
+          />
+          <span
+            className={cn(
+              "truncate text-base font-semibold leading-none tabular-nums",
+              TELEMETRY_TEXT_CLASS[cacheTone],
+            )}
+          >
+            {cacheValue}
+          </span>
+        </div>
+      </MetricTile>
+
+      <MetricTile
+        icon={<ZapIcon aria-hidden="true" className="size-3 shrink-0" />}
+        label={gt("Speed")}
+        tooltip={speedTooltip}
+      >
+        <div className="flex flex-col gap-1">
+          <div className="flex items-baseline gap-1 tabular-nums">
+            <span className="truncate text-base font-semibold leading-none text-text-primary">
+              {metricStrip.tokensPerSecondLabel ?? UNAVAILABLE_DASH}
+            </span>
+            {metricStrip.tokensPerSecondLabel !== null ? (
+              <span className="shrink-0 text-2xs text-text-muted">t/s</span>
+            ) : null}
+          </div>
+          <Sparkline
+            points={recentSpeedSeries}
+            width={56}
+            height={16}
+            colorToken="blue"
+            ariaLabel={gt("Speed")}
+          />
+        </div>
+      </MetricTile>
+
+      <MetricTile
+        icon={<ClockIcon aria-hidden="true" className="size-3 shrink-0" />}
+        label={gt("Duration")}
+        tooltip={durationTooltip}
+      >
+        <div className="flex flex-col gap-1.5">
+          <span className="truncate text-base font-semibold leading-none tabular-nums text-text-primary">
+            {formatCompactDuration(metricStrip.totalDurationMs)}
+          </span>
+          <StackedBar variant="thin" segments={durationSegments} ariaLabel={gt("Duration")} />
+        </div>
+      </MetricTile>
     </div>
   );
 }

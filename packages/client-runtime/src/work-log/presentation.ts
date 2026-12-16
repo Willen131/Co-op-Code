@@ -22,7 +22,12 @@ import { resolveMediaSource } from "@coop-code/client-runtime/media-source";
 import { sourceControlClients } from "@coop-code/client-runtime/source-control-clients";
 import { isWorkspaceImagePreviewPath } from "@coop-code/shared/mediaPreview";
 import { formatTokens } from "@coop-code/shared/usageFormat";
-import { classifyToolActivity } from "@coop-code/shared/toolActivity";
+import {
+  classifyToolActivity,
+  collectToolFilePaths,
+  parseSkillFilePath,
+  singleToolFilePath,
+} from "@coop-code/shared/toolActivity";
 import {
   extractPlanPayload,
   formatPlanToolSummary,
@@ -463,24 +468,47 @@ export function toolGroupAction(entry: WorkLogPresentationEntry): ToolGroupActio
   return (checksFor(entry).action ??= computeToolGroupAction(entry));
 }
 
+export function workEntryReadRawPaths(entry: WorkLogPresentationEntry): readonly string[] {
+  if (entry.changedFiles?.length) return entry.changedFiles;
+  const input = workEntryToolInput(entry);
+  if (input != null) {
+    const paths = collectToolFilePaths(input);
+    if (paths.length) return paths;
+  }
+  return collectToolFilePaths(entry.toolData);
+}
+
+export function skillReadLabel(paths: readonly string[], resolve: MFunctionType = mFallback) {
+  const path = singleToolFilePath(paths);
+  if (!path) return null;
+  const skill = parseSkillFilePath(path, { allowDisabledSuffix: true });
+  return skill?.isKnownSkillsLayout
+    ? resolve(msg("Skill: {name}", { name: skill.inferredName }))
+    : null;
+}
+
 function computeToolGroupAction(entry: WorkLogPresentationEntry): ToolGroupAction {
   if (entry.itemType === "thread_created") return "thread-create";
   const presentation = resolveWorkEntryToolPresentation(entry);
   if (presentation?.action !== undefined) return presentation.action;
   if (presentation?.icon === "browser") return "browser";
   if (presentation?.icon === "device") return "device";
-  if (entry.requestKind === "file-read" || entry.viewedImagePath !== undefined) return "read";
-  if (entry.itemType === "approval_request" || entry.itemType === "user_input_request") {
+  if (entry.viewedImagePath !== undefined) return "read";
+  if (
+    entry.requestKind !== "file-read" &&
+    (entry.itemType === "approval_request" || entry.itemType === "user_input_request")
+  ) {
     return workLogEntryIsToolLike(entry) ? "other" : "update";
   }
   const data = asRecord(entry.toolData) ?? {};
   const toolName =
     entry.structuredPayload?.type === "dynamic_tool"
-      ? entry.structuredPayload.toolName
+      ? (entry.structuredPayload.toolName ?? entry.structuredPayload.title)
       : typeof data.toolName === "string"
         ? data.toolName
         : entry.toolTitle;
   const classified = classifyToolActivity({
+    requestKind: entry.requestKind,
     itemType:
       entry.itemType === "command_execution" ||
       entry.itemType === "file_change" ||
@@ -801,6 +829,11 @@ export function summarizeToolGroup(
     };
   }
   entries = toolEntries;
+  const single = entries.length === 1 ? entries[0] : undefined;
+  if (single && toolGroupAction(single) === "read") {
+    const summary = skillReadLabel(workEntryReadRawPaths(single), resolve);
+    if (summary) return { summary, hasFailure: workEntryDisplayIndicatesToolFailure(single) };
+  }
   const groups = new Map<
     ToolGroupAction | CoopMcpToolSummaryAction,
     {

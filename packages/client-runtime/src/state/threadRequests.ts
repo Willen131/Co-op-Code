@@ -4,6 +4,8 @@ import type {
   ThreadId,
   OrchestrationV2ThreadProjection,
   OrchestrationV2RuntimeRequest,
+  OrchestrationV2RuntimeRequestParentReview,
+  OrchestrationV2RuntimeRequestResolvedBy,
   OrchestrationV2UserInputQuestion,
   ProviderApprovalFullAccessOverride,
   ProviderApprovalOption,
@@ -55,6 +57,7 @@ export async function declinePendingApprovals(
 }
 
 export interface ThreadPendingApproval {
+  readonly parentReview?: OrchestrationV2RuntimeRequestParentReview;
   readonly requestId: RuntimeRequestId;
   readonly requestKind: ProviderRequestKind;
   readonly createdAt: string;
@@ -283,6 +286,7 @@ export function derivePendingThreadRequests(
       (candidate) => candidate.type === "approval_request" && candidate.requestId === request.id,
     );
     approvals.push({
+      ...(request.parentReview !== undefined && { parentReview: request.parentReview }),
       requestId: request.id,
       requestKind: request.kind,
       createdAt: DateTime.formatIso(request.createdAt),
@@ -306,6 +310,39 @@ export function derivePendingThreadRequests(
   }
 
   return { approvals, userInputs };
+}
+
+export interface ResolvedApprovalAudit {
+  readonly decision?: ProviderApprovalDecision;
+  readonly feedback?: string;
+  readonly resolvedBy?: OrchestrationV2RuntimeRequestResolvedBy;
+  readonly resolutionReason?: string;
+  readonly resolvedAt: string | null;
+}
+
+export function deriveResolvedApprovalAudits(
+  runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>,
+): ReadonlyMap<RuntimeRequestId, ResolvedApprovalAudit> {
+  const audits = new Map<RuntimeRequestId, ResolvedApprovalAudit>();
+  for (const request of runtimeRequests) {
+    if (
+      request.status !== "resolved" ||
+      request.kind === "user_input" ||
+      request.kind === "auth_refresh" ||
+      request.kind === "dynamic_tool_call"
+    ) {
+      continue;
+    }
+    const { decision, feedback, resolvedBy, resolutionReason, resolvedAt } = request;
+    audits.set(request.id, {
+      ...(decision !== undefined && { decision }),
+      ...(feedback !== undefined && { feedback }),
+      ...(resolvedBy !== undefined && { resolvedBy }),
+      ...(resolutionReason !== undefined && { resolutionReason }),
+      resolvedAt: resolvedAt === null ? null : DateTime.formatIso(resolvedAt),
+    });
+  }
+  return audits;
 }
 
 export function createQuestionHistoryProjector<

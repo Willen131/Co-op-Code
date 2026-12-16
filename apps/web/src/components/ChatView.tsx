@@ -346,6 +346,8 @@ import {
 } from "./chat/PanelLayoutControls";
 import type { ExpandedImagePreview } from "./chat/ExpandedImagePreview";
 import { ThreadDetailsPanel } from "./chat/ThreadDetailsPanel";
+import { ContextSkillManager } from "./chat/SkillManagerDialog";
+import type { ThreadDetailsUsageInput } from "./chat/ThreadDetailsUsage";
 import { resolveThreadPresetMaxContextTokens } from "./chat/threadDetailsContext.logic";
 import { NoActiveThreadState } from "./NoActiveThreadState";
 import {
@@ -1582,20 +1584,45 @@ export default function ChatView(props: ChatViewProps) {
     activeThreadLiveTokenUsage,
     activeProviderThread,
   );
+  const activeModelSelection = activeThread
+    ? ((composerModelSelectionApplies &&
+      composerSelectedModelSelection &&
+      (activeProviderInstanceId === null ||
+        composerSelectedModelSelection.instanceId === activeProviderInstanceId)
+        ? composerSelectedModelSelection
+        : null) ?? activeThread.modelSelection)
+    : undefined;
+  const activeModelSlug = activeModelSelection
+    ? ((activeProviderStatus
+        ? resolveSelectableModel(
+            activeProviderStatus.driver,
+            activeModelSelection.model,
+            activeProviderStatus.models,
+          )
+        : null) ?? activeModelSelection.model)
+    : undefined;
   const activeCustomModelOverride =
-    activeThread && activeProviderInstanceId && serverConfig?.settings
+    activeModelSlug && activeProviderInstanceId && serverConfig?.settings
       ? findCustomModelContextOverride(
           (
             serverConfig.settings.providerInstances?.[activeProviderInstanceId]?.config as
               | { readonly customModels?: unknown }
               | undefined
           )?.customModels,
-          activeThread.modelSelection.model,
+          activeModelSlug,
         )
       : undefined;
-  const activeServerModel = activeThread
-    ? activeProviderStatus?.models.find((model) => model.slug === activeThread.modelSelection.model)
+  const activeServerModel = activeModelSlug
+    ? activeProviderStatus?.models.find((model) => model.slug === activeModelSlug)
     : undefined;
+  const serverModelAutoCompactThreshold =
+    activeServerModel?.autoCompactThreshold ?? activeServerModel?.observedAutoCompactThreshold;
+  const serverModelAutoCompactThresholdSource =
+    activeServerModel?.autoCompactThreshold !== undefined
+      ? ("protocol" as const)
+      : activeServerModel?.observedAutoCompactThreshold !== undefined
+        ? ("observed" as const)
+        : undefined;
   const activeContextWindow =
     rawActiveContextWindow === null
       ? null
@@ -1610,7 +1637,7 @@ export default function ChatView(props: ChatViewProps) {
             ? null
             : (activeCustomModelOverride?.autoCompactThreshold ??
               rawActiveContextWindow.autoCompactThreshold ??
-              activeServerModel?.autoCompactThreshold ??
+              serverModelAutoCompactThreshold ??
               null);
           const nextSource = !allowAutoCompact
             ? null
@@ -1618,9 +1645,7 @@ export default function ChatView(props: ChatViewProps) {
               ? ("override" as const)
               : rawActiveContextWindow.autoCompactThreshold != null
                 ? (rawActiveContextWindow.autoCompactThresholdSource ?? null)
-                : activeServerModel?.autoCompactThreshold !== undefined
-                  ? ("protocol" as const)
-                  : null;
+                : (serverModelAutoCompactThresholdSource ?? null);
           if (
             nextMax === rawActiveContextWindow.maxTokens &&
             nextThreshold === rawActiveContextWindow.autoCompactThreshold &&
@@ -1655,14 +1680,11 @@ export default function ChatView(props: ChatViewProps) {
             modelMaxContextTokens:
               activeCustomModelOverride?.maxContextTokens ?? activeServerModel?.maxContextTokens,
             autoCompactThreshold:
-              activeCustomModelOverride?.autoCompactThreshold ??
-              activeServerModel?.autoCompactThreshold,
+              activeCustomModelOverride?.autoCompactThreshold ?? serverModelAutoCompactThreshold,
             autoCompactThresholdSource:
               activeCustomModelOverride?.autoCompactThreshold !== undefined
                 ? "override"
-                : activeServerModel?.autoCompactThreshold !== undefined
-                  ? "protocol"
-                  : null,
+                : (serverModelAutoCompactThresholdSource ?? null),
           },
         )
       : null;
@@ -1674,12 +1696,16 @@ export default function ChatView(props: ChatViewProps) {
           maxTokens:
             activeCustomModelOverride.maxContextTokens ?? rawPostCompactionPendingContext.maxTokens,
           autoCompactThreshold:
-            activeCustomModelOverride.autoCompactThreshold ??
-            rawPostCompactionPendingContext.autoCompactThreshold,
+            rawPostCompactionPendingContext.compactsAutomatically === false
+              ? null
+              : (activeCustomModelOverride.autoCompactThreshold ??
+                rawPostCompactionPendingContext.autoCompactThreshold),
           autoCompactThresholdSource:
-            activeCustomModelOverride.autoCompactThreshold !== undefined
-              ? ("override" as const)
-              : rawPostCompactionPendingContext.autoCompactThresholdSource,
+            rawPostCompactionPendingContext.compactsAutomatically === false
+              ? null
+              : activeCustomModelOverride.autoCompactThreshold !== undefined
+                ? ("override" as const)
+                : rawPostCompactionPendingContext.autoCompactThresholdSource,
         };
   const pendingBackgroundTasks = deriveThreadPendingBackgroundTasks(serverProjection);
   const activeWorkStartedAt =
@@ -2177,7 +2203,9 @@ export default function ChatView(props: ChatViewProps) {
       : null;
   const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
   const threadPanelInlineOpen = useRightPanelStore((state) =>
-    selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, activeThreadRef, "inline"),
+    embedded
+      ? false
+      : selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, activeThreadRef, "inline"),
   );
   // Selects only the mode, so canvas resizes rerender the chat view only when the
   // card switches presentation.
@@ -2190,6 +2218,7 @@ export default function ChatView(props: ChatViewProps) {
         threadRef: activeThreadRef,
         preview: canvasPreview,
         detailsCardInlineOpen: threadPanelInlineOpen,
+        detailsCardEnabled: !embedded,
       }).detailsCardMode,
   );
   const threadPanelOpen = useRightPanelStore((state) =>
@@ -2718,6 +2747,21 @@ export default function ChatView(props: ChatViewProps) {
   const [telemetryJumpRequest, setTelemetryJumpRequest] =
     useState<TelemetryTimelineJumpRequest | null>(null);
   const telemetryJumpSeqRef = useRef(0);
+  const [skillManagerRequest, setSkillManagerRequest] = useState<{
+    readonly seq: number;
+    readonly initialSkillKey: string | null;
+  } | null>(null);
+  const skillManagerSeqRef = useRef(0);
+  const onOpenSkillManagerStable = useStableCallback((skillKey?: string) => {
+    skillManagerSeqRef.current += 1;
+    setSkillManagerRequest({
+      seq: skillManagerSeqRef.current,
+      initialSkillKey: skillKey ?? null,
+    });
+  });
+  const onCloseSkillManagerStable = useStableCallback(() => {
+    setSkillManagerRequest(null);
+  });
   const onOpenTelemetryChangedFileStable = useStableCallback((file: TelemetryChangedFileRow) => {
     if (file.latestRunId !== null && !embedded) {
       onOpenTurnDiffStable(RunId.make(file.latestRunId), file.path);
@@ -3181,7 +3225,9 @@ export default function ChatView(props: ChatViewProps) {
     supportsProviderSwitchingViaHandoff,
     multipleModelSelections,
     runtimeMode,
+    isServerThread,
     isLocalDraftThread,
+    setThreadRuntimeMode,
     canOverrideServerThreadEnvMode,
     setPendingServerThreadEnvModeEntry,
     setPendingServerThreadStartFromOriginByThreadId,
@@ -3555,6 +3601,47 @@ export default function ChatView(props: ChatViewProps) {
     return embedded ? null : <NoActiveThreadState />;
   }
 
+  const threadDetailsUsage: ThreadDetailsUsageInput = {
+    providerInstanceId: activeProviderInstanceId,
+    providers: providerStatuses,
+    sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
+    contextWindow: activeContextWindow,
+    postCompactionPending: postCompactionPendingContext,
+    environmentId: activeThread.environmentId,
+    threadId: activeThread.id,
+    projection: serverProjection,
+    turnItems: serverVisibleTurnItems,
+    modelConfig: (() => {
+      const maxContextTokens =
+        activeCustomModelOverride?.maxContextTokens ?? activeServerModel?.maxContextTokens;
+      const autoCompactThreshold =
+        activeCustomModelOverride?.autoCompactThreshold ?? serverModelAutoCompactThreshold;
+      const autoCompactThresholdSource =
+        activeCustomModelOverride?.autoCompactThreshold !== undefined
+          ? ("override" as const)
+          : serverModelAutoCompactThresholdSource;
+      return maxContextTokens !== undefined || autoCompactThreshold !== undefined
+        ? {
+            ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
+            ...(autoCompactThreshold !== undefined ? { autoCompactThreshold } : {}),
+            ...(autoCompactThresholdSource !== undefined ? { autoCompactThresholdSource } : {}),
+          }
+        : null;
+    })(),
+    skills: timelineSkills,
+    threadTags: serverProjection?.thread.tags,
+    presetMaxContextTokens: resolveThreadPresetMaxContextTokens(
+      serverProjection?.thread.tags,
+      serverConfig?.settings.agentPresets,
+    ),
+    onCompactContext: onComposerCompactContextStable,
+    compactDisabled,
+    threadRef: activeThreadRef,
+    workspaceRoot: activeProject?.workspaceRoot ?? gitCwd ?? undefined,
+    gitCwd,
+    onOpenFile: openFileSurfaceStable,
+  };
+
   const rightPanelContent = activeThreadRef ? (
     <RightPanelSurfaceContent
       surface={renderedRightPanelSurface}
@@ -3728,6 +3815,7 @@ export default function ChatView(props: ChatViewProps) {
             store={chatCanvasStore}
             threadRef={activeThreadRef}
             preview={canvasPreview}
+            detailsCardEnabled={!embedded}
             detailsCardTopInset={isThreadFindActive ? THREAD_FIND_BAR_RESERVED_HEIGHT : 0}
             composerOverlayElement={isDraftHeroState ? null : composerOverlayElement}
             data-chat-workspace-drop-target="true"
@@ -3897,7 +3985,7 @@ export default function ChatView(props: ChatViewProps) {
               className={cn(
                 "pointer-events-none absolute z-20 scrollbar-gutter-both",
                 isDraftHeroState
-                  ? "draft-hero-overlay inset-0 flex flex-col overflow-y-auto"
+                  ? "draft-hero-overlay inset-y-0 start-0 flex flex-col overflow-y-auto"
                   : "inset-x-0 bottom-0 pt-1.5 sm:pt-2",
               )}
             >
@@ -4240,6 +4328,10 @@ export default function ChatView(props: ChatViewProps) {
                       </ComposerSurface.Shell>
                     </div>
                     <ComposerTelemetryBar
+                      environmentId={
+                        displayedThreadRef?.environmentId ?? activeThread.environmentId
+                      }
+                      checkpoints={serverProjection?.checkpoints}
                       runs={serverProjection?.runs}
                       historyIncomplete={
                         serverThreadHistory.hasMoreHistory || serverThreadHistory.error !== null
@@ -4265,6 +4357,7 @@ export default function ChatView(props: ChatViewProps) {
                       isSubagentThread={isSubagentThread}
                       subagents={serverProjection?.subagents}
                       activeProviderInstanceId={activeProviderInstanceId}
+                      cwd={gitCwd ?? activeProject?.workspaceRoot ?? null}
                       providers={providerStatuses}
                       usageLimitSources={
                         serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES
@@ -4279,9 +4372,7 @@ export default function ChatView(props: ChatViewProps) {
                       skills={timelineSkills}
                       modelMaxContextTokens={
                         activeCustomModelOverride?.maxContextTokens ??
-                        activeProviderStatus?.models.find(
-                          (model) => model.slug === activeThread.modelSelection.model,
-                        )?.maxContextTokens ??
+                        activeServerModel?.maxContextTokens ??
                         null
                       }
                       presetMaxContextTokens={resolveThreadPresetMaxContextTokens(
@@ -4291,6 +4382,7 @@ export default function ChatView(props: ChatViewProps) {
                       onSelectThread={onOpenRelatedThreadStable}
                       onOpenChangedFile={onOpenTelemetryChangedFileStable}
                       onJumpToTarget={onJumpToTelemetryTargetStable}
+                      onOpenSkillManager={onOpenSkillManagerStable}
                     />
                     <div
                       aria-hidden
@@ -4397,52 +4489,8 @@ export default function ChatView(props: ChatViewProps) {
                   onAddProjectScript={saveProjectScriptStable}
                   onUpdateProjectScript={updateProjectScriptStable}
                   onDeleteProjectScript={deleteProjectScriptStable}
-                  usage={{
-                    providerInstanceId: activeProviderInstanceId,
-                    providers: providerStatuses,
-                    sources: serverConfig?.usageLimitSources ?? EMPTY_USAGE_LIMIT_SOURCES,
-                    contextWindow: activeContextWindow,
-                    postCompactionPending: postCompactionPendingContext,
-                    environmentId: activeThread.environmentId,
-                    threadId: activeThread.id,
-                    projection: serverProjection,
-                    turnItems: serverVisibleTurnItems,
-                    modelConfig: (() => {
-                      const maxContextTokens =
-                        activeCustomModelOverride?.maxContextTokens ??
-                        activeServerModel?.maxContextTokens;
-                      const autoCompactThreshold =
-                        activeCustomModelOverride?.autoCompactThreshold ??
-                        activeServerModel?.autoCompactThreshold;
-                      const autoCompactThresholdSource =
-                        activeCustomModelOverride?.autoCompactThreshold !== undefined
-                          ? ("override" as const)
-                          : activeServerModel?.autoCompactThreshold !== undefined
-                            ? ("protocol" as const)
-                            : undefined;
-                      return maxContextTokens !== undefined || autoCompactThreshold !== undefined
-                        ? {
-                            ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
-                            ...(autoCompactThreshold !== undefined ? { autoCompactThreshold } : {}),
-                            ...(autoCompactThresholdSource !== undefined
-                              ? { autoCompactThresholdSource }
-                              : {}),
-                          }
-                        : null;
-                    })(),
-                    skills: timelineSkills,
-                    threadTags: serverProjection?.thread.tags,
-                    presetMaxContextTokens: resolveThreadPresetMaxContextTokens(
-                      serverProjection?.thread.tags,
-                      serverConfig?.settings.agentPresets,
-                    ),
-                    onCompactContext: onComposerCompactContextStable,
-                    compactDisabled,
-                    threadRef: activeThreadRef,
-                    workspaceRoot: activeProject?.workspaceRoot ?? gitCwd ?? undefined,
-                    gitCwd,
-                    onOpenFile: openFileSurfaceStable,
-                  }}
+                  onOpenSkillManager={onOpenSkillManagerStable}
+                  usage={threadDetailsUsage}
                 />
 
                 <PullRequestThreadDialogHost
@@ -4454,6 +4502,14 @@ export default function ChatView(props: ChatViewProps) {
                 />
               </>
             )}
+            {skillManagerRequest !== null ? (
+              <ContextSkillManager
+                key={`skills:${activeThread.environmentId}:${activeThread.id}:${activeProviderInstanceId ?? ""}:${gitCwd ?? ""}:${skillManagerRequest.seq}`}
+                details={threadDetailsUsage}
+                initialSkillKey={skillManagerRequest.initialSkillKey}
+                close={onCloseSkillManagerStable}
+              />
+            ) : null}
           </ThreadFindCanvas>
         </div>
 

@@ -1,5 +1,6 @@
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 import * as PresetBudgetGuardService from "./PresetBudgetGuardService.ts";
+import * as DelegatedTaskApprovalReactor from "./DelegatedTaskApprovalReactor.ts";
 import * as QuotaFallbackService from "./QuotaFallbackService.ts";
 import * as GitCommitSilentCheckMonitor from "../scheduledTasks/GitCommitSilentCheckMonitor.ts";
 import * as ProjectMemoryService from "../memory/ProjectMemoryService.ts";
@@ -17,7 +18,6 @@ import * as McpAppRequests from "../mcpApps/McpAppRequests.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
-import * as ContextWindowCalibration from "../provider/ContextWindowCalibration.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as AgentSessionImporter from "../project/AgentSessionImporter.ts";
 import * as AgentSessionScanner from "../project/AgentSessionScanner.ts";
@@ -124,7 +124,6 @@ const layerProviderEventIngestorProvided = ProviderEventIngestor.layer.pipe(
       ProjectionStore.layer,
       ThreadCommandExecutor.layer,
       GitVcsDriver.layer,
-      ContextWindowCalibration.layer,
     ),
   ),
 );
@@ -196,6 +195,7 @@ const layerProviderTurnStartServiceProvided = ProviderTurnStartService.layer.pip
 const layerProviderTurnControlServiceProvided = ProviderTurnControlService.layer.pipe(
   Layer.provide(
     Layer.mergeAll(
+      layerRuntimePolicyProvided,
       layerEventSink,
       McpAppModelContext.layer,
       ProjectionStore.layer,
@@ -431,6 +431,17 @@ export const layerProduction = Layer.mergeAll(
   ).pipe(
     Layer.provide(PresetBudgetGuardService.layer),
     Layer.provide(Layer.mergeAll(layerOrchestratorProvided, ProjectionStore.layer)),
+  ),
+  Layer.effectDiscard(
+    Effect.gen(function* () {
+      const reactor = yield* DelegatedTaskApprovalReactor.DelegatedTaskApprovalReactor;
+      yield* reactor.start();
+    }),
+  ).pipe(
+    Layer.provide(DelegatedTaskApprovalReactor.layer),
+    Layer.provide(
+      Layer.mergeAll(layerOrchestratorProvided, ProjectionStore.layer, layerProjectService),
+    ),
   ),
   Layer.effectDiscard(
     Effect.gen(function* () {

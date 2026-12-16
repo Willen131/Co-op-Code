@@ -7,6 +7,7 @@ import {
   type ServerProviderModel,
 } from "@coop-code/contracts";
 import { createModelCapabilities } from "@coop-code/shared/model";
+import { AsyncResult } from "effect/reactivity";
 import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -15,6 +16,32 @@ import { act, render } from "../../../test/render";
 import { deriveProviderInstanceEntries } from "../../providerInstances";
 import { PresetEditorDialog } from "./PresetEditorDialog";
 import { createEmptyPresetDraft } from "./PresetsSettingsPanel.logic";
+
+const calibrationMock = vi.hoisted(() => ({
+  canReset: true,
+  resetRpc: vi.fn(),
+}));
+
+vi.mock(import("../../state/server"), async (original) => {
+  const actual = await original();
+  const { Atom: EffectAtom } = await import("effect/reactivity");
+  return {
+    ...actual,
+    serverEnvironment: {
+      ...actual.serverEnvironment,
+      resetProviderContextCalibration: {
+        ...actual.serverEnvironment.resetProviderContextCalibration,
+        permissionAtom: () => EffectAtom.make(calibrationMock.canReset),
+      },
+    } as never,
+  };
+});
+
+vi.mock(import("../../state/use-atom-command"), async (original) => ({
+  ...(await original()),
+  useAtomCommand: (() => calibrationMock.resetRpc) as never,
+}));
+
 import { ProviderModelsSection } from "./ProviderModelsSection";
 
 function section(props: Partial<ComponentProps<typeof ProviderModelsSection>>) {
@@ -215,4 +242,114 @@ it("shows options-load-on-switch hint in PresetEditorDialog only for unprobed mo
   await screen.rerender(renderDialog("probed-no-reasoning"));
   await expect.element(page.getByText("Options load on switch")).not.toBeInTheDocument();
   await expect.element(page.getByText("No reasoning")).not.toBeInTheDocument();
+});
+
+it("shows read-only observed calibration, resets via RPC, and disables reset without permission", async () => {
+  const environmentId = EnvironmentId.make("env-settings-1");
+  const instanceId = ProviderInstanceId.make("codex-main");
+  const customEntry = {
+    slug: "gpt-5.4-custom",
+    name: "GPT-5.4 Custom",
+    capabilities: null,
+  };
+  const observedModel: ServerProviderModel = {
+    ...customEntry,
+    isCustom: true,
+    observedAutoCompactThreshold: 384_000,
+    observedAutoCompactSampleCount: 3,
+    observedAutoCompactUpdatedAt: "2026-06-01T10:30:00.000Z",
+  };
+
+  calibrationMock.canReset = true;
+  calibrationMock.resetRpc.mockReset().mockResolvedValue(AsyncResult.success({ clearedCount: 1 }));
+
+  await using screen = await render(
+    section({
+      environmentId,
+      instanceId,
+      driverKind: ProviderDriverKind.make("codex"),
+      models: [observedModel],
+      customModels: [customEntry],
+    }),
+  );
+
+  await userEvent.click(screen.getByRole("button", { name: "Edit gpt-5.4-custom", exact: true }));
+  await expect.element(screen.getByText(/Observed: 384,000 tokens/)).toBeVisible();
+  await expect.element(screen.getByText(/3 samples/)).toBeVisible();
+
+  const resetButton = screen.getByRole("button", { name: "Reset observed calibration" });
+  await expect.element(resetButton).toBeEnabled();
+  await userEvent.click(resetButton);
+
+  expect(calibrationMock.resetRpc).toHaveBeenCalledWith({
+    environmentId,
+    input: {
+      instanceId,
+      modelId: "gpt-5.4-custom",
+    },
+  });
+  await expect.element(screen.getByText(/Observed: 384,000 tokens/)).not.toBeInTheDocument();
+
+  const refreshedSameThresholdModel: ServerProviderModel = {
+    ...observedModel,
+    observedAutoCompactSampleCount: 1,
+    observedAutoCompactUpdatedAt: "2026-06-02T12:00:00.000Z",
+  };
+  await screen.rerender(
+    section({
+      environmentId,
+      instanceId,
+      driverKind: ProviderDriverKind.make("codex"),
+      models: [refreshedSameThresholdModel],
+      customModels: [customEntry],
+    }),
+  );
+  await expect.element(screen.getByText(/Observed: 384,000 tokens/)).toBeVisible();
+  await expect.element(screen.getByText(/1 sample/)).toBeVisible();
+
+  await userEvent.click(screen.getByRole("button", { name: "Reset observed calibration" }));
+  await expect.element(screen.getByText(/Observed: 384,000 tokens/)).not.toBeInTheDocument();
+
+  await screen.rerender(
+    section({
+      environmentId,
+      instanceId,
+      driverKind: ProviderDriverKind.make("codex"),
+      models: [{ ...customEntry, isCustom: true }],
+      customModels: [customEntry],
+    }),
+  );
+  await screen.rerender(
+    section({
+      environmentId,
+      instanceId,
+      driverKind: ProviderDriverKind.make("codex"),
+      models: [refreshedSameThresholdModel],
+      customModels: [customEntry],
+    }),
+  );
+  await expect.element(screen.getByText(/Observed: 384,000 tokens/)).toBeVisible();
+
+  calibrationMock.canReset = false;
+  calibrationMock.resetRpc.mockReset();
+
+  await using restrictedScreen = await render(
+    section({
+      environmentId,
+      instanceId,
+      driverKind: ProviderDriverKind.make("codex"),
+      models: [observedModel],
+      customModels: [customEntry],
+    }),
+  );
+
+  await userEvent.click(
+    restrictedScreen.getByRole("button", { name: "Edit gpt-5.4-custom", exact: true }),
+  );
+  await expect.element(restrictedScreen.getByText(/Observed: 384,000 tokens/)).toBeVisible();
+  const disabledReset = restrictedScreen.getByRole("button", {
+    name: "Reset observed calibration",
+  });
+  await expect.element(disabledReset).toBeDisabled();
+  expect(calibrationMock.resetRpc).not.toHaveBeenCalled();
 });

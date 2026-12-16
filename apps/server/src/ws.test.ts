@@ -32,6 +32,7 @@ import {
   WS_METHODS,
   WsRpcGroup,
   WsServerRefreshProvidersRpc,
+  AuthSettingsWriteScope,
   WsSubscribeServerConfigRpc,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
@@ -117,6 +118,8 @@ import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.t
 import * as ProviderLatestVersions from "@coop-code/provider-core/server/ProviderLatestVersions";
 import * as ProviderMaintenanceRunner from "./provider/providerMaintenanceRunner.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import * as ProviderSkillsService from "./provider/ProviderSkillsService.ts";
+import * as ContextWindowCalibration from "./provider/ContextWindowCalibration.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as PullRequestReviewGuideService from "./pullRequest/PullRequestReviewGuideService.ts";
 import * as IssueService from "./issue/IssueService.ts";
@@ -1003,6 +1006,8 @@ it.effect("shell snapshots omit idle children and older settled threads only on 
 
 // Build the production RPC layer; unrelated capabilities fail if this test calls them.
 const layerUnusedConfigRpcServices = Layer.mergeAll(
+  Layer.mock(ProviderSkillsService.ProviderSkillsService)({}),
+  ContextWindowCalibration.layerMemory,
   Layer.mock(DocumentText.DocumentText)({}),
   Layer.mock(ServerSecretStore.ServerSecretStore)({}),
   Layer.mock(SecretCheck.SecretCheck)({}),
@@ -1569,6 +1574,39 @@ it.effect("on-demand clients get provider config without workspace snapshots", (
           }),
       }),
     );
+    const scopes = [AuthOrchestrationReadScope, AuthSettingsWriteScope];
+    const client = yield* RpcTest.makeClient(WsRpcGroup).pipe(
+      Effect.provide(
+        layerWsRpc(
+          {
+            sessionId: AuthSessionId.make("skills-test"),
+            subject: "skills-test",
+            method: "browser-session-cookie",
+            scopes,
+          },
+          yield* ServerBrowser.ServerBrowser,
+          () => Effect.void,
+          { secretReferences: true },
+        ).pipe(
+          Layer.merge(RpcAuthorization.layer(scopes)),
+          Layer.provide(ProviderSkillsService.layer),
+          Layer.provide(configRpcServices),
+        ),
+      ),
+    );
+    const result = yield* client[WS_METHODS.providerSkillsList]({ instanceId });
+    assert.equal(result.skills[0]?.description, "Machine skill");
+    const unknown = { instanceId, skillPath: "/unregistered/SKILL.md" };
+    const detailError = yield* client[WS_METHODS.providerSkillsDetail](unknown).pipe(Effect.flip);
+    assert.equal(detailError._tag, "ProviderSkillsError");
+    const fileError = yield* client[WS_METHODS.providerSkillsReadBundledFile]({
+      ...unknown,
+      relativePath: "notes.txt",
+    }).pipe(Effect.flip);
+    assert.equal(fileError._tag, "ProviderSkillsError");
+    assert.deepEqual(yield* client[WS_METHODS.providerResetContextCalibration]({ instanceId }), {
+      clearedCount: 0,
+    });
     const server = yield* RpcServer.makeNoSerialization(
       RpcGroup.make(WsSubscribeServerConfigRpc, WsServerRefreshProvidersRpc),
       {
@@ -1901,10 +1939,12 @@ it.effect("a missing thread worktree gets its project's skills in the cwd snapsh
       layerUnusedConfigRpcServices,
       Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: Effect.succeed([provider]),
-        refreshWorkspaceSnapshot: (input) =>
-          Effect.map(scan(input.scanCwd ?? input.cwd), (snapshot) => [
-            { ...provider, workspaceSnapshots: [{ ...snapshot, cwd: input.cwd }] },
-          ]),
+        refreshWorkspaceSnapshot: ({ cwd, scanCwd }) =>
+          cwd === undefined
+            ? Effect.succeed([provider])
+            : Effect.map(scan(scanCwd ?? cwd), (snapshot) => [
+                { ...provider, workspaceSnapshots: [{ ...snapshot, cwd }] },
+              ]),
       }),
       Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
         listInstances: Effect.succeed([]),

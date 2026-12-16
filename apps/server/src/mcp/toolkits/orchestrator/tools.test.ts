@@ -27,3 +27,13 @@ it("refuses a coop_thread_update whose fields do not fit its action", () => {
     true,
   );
 });
+
+it("excludes persistent grants from child approval actions", () => {
+  const decode = Schema.decodeUnknownExit(
+    OrchestratorToolkit.tools.coop_child_approval.parametersSchema,
+  );
+  expect(Exit.isSuccess(decode({ action: "list" }))).toBe(true);
+  expect(
+    Exit.isFailure(decode({ action: "acceptForSession", threadId: "child", requestId: "request" })),
+  ).toBe(true);
+});

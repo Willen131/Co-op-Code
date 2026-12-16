@@ -3,7 +3,7 @@ import {
   turnItemNeedsDetailFetch,
   turnItemOutputText,
 } from "@coop-code/client-runtime/work-log/item-detail";
-import { collectToolFilePaths } from "@coop-code/shared/toolActivity";
+import { collectToolFilePaths, parseSkillFilePath } from "@coop-code/shared/toolActivity";
 import * as DateTime from "effect/DateTime";
 import { useGT } from "gt-react";
 import { use } from "react";
@@ -122,6 +122,11 @@ export function TimelineFileReadEntryRow(props: {
       : rawInput !== undefined
         ? collectToolFilePaths({ input: rawInput })
         : collectToolFilePaths(asObject(props.workEntry.toolData));
+  const parsedSkillRead =
+    readPaths.length === 1 && readPaths[0] ? parseSkillFilePath(readPaths[0]) : undefined;
+  const skillDisplayTitle = parsedSkillRead?.isKnownSkillsLayout
+    ? gt("Skill: {name}", { name: parsedSkillRead.inferredName })
+    : undefined;
   const { startLine, endLine } = extractReadRange(rawInput);
   const rawText = resolvedItem
     ? turnItemOutputText(resolvedItem)
@@ -137,6 +142,7 @@ export function TimelineFileReadEntryRow(props: {
     <ClaudeFileReadCard
       rawText={rawText}
       filePath={readPaths[0]}
+      displayTitle={skillDisplayTitle}
       workspaceRoot={props.workspaceRoot}
       startLine={startLine}
       endLine={endLine}

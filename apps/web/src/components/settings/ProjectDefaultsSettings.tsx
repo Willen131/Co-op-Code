@@ -1,5 +1,6 @@
 import { managedRuntimeModeDenial } from "@coop-code/client-runtime/contract-labels";
 import {
+  type ApprovalDelegationMode,
   DEFAULT_SERVER_SETTINGS,
   type ModelSelection,
   type WorktreeSubmodules,
@@ -7,7 +8,7 @@ import {
 import { createModelSelection, pickModelSelection } from "@coop-code/shared/model";
 import { resolveProjectSettings } from "@coop-code/shared/projectSettings";
 import { useNavigate } from "@tanstack/react-router";
-import { T, useGT, useMessages } from "gt-react";
+import { msg, T, useGT, useMessages } from "gt-react";
 
 import { useClientSettings } from "../../hooks/useSettings";
 import {
@@ -48,6 +49,26 @@ const WORKTREE_SUBMODULES_OPTIONS = ["recursive", "top-level", "none"] as const;
 function isWorktreeSubmodules(value: string | null): value is WorktreeSubmodules {
   return value !== null && (WORKTREE_SUBMODULES_OPTIONS as readonly string[]).includes(value);
 }
+
+const APPROVAL_DELEGATION_OPTIONS = ["user", "parent"] as const;
+function isApprovalDelegationMode(value: string | null): value is ApprovalDelegationMode {
+  return value === "user" || value === "parent";
+}
+const APPROVAL_DELEGATION_LABELS = {
+  user: {
+    label: msg("Manual review"),
+    description: msg("Always ask you directly before a subagent runs a restricted action."),
+  },
+  parent: {
+    label: msg("Parent agent review"),
+    description: msg(
+      "Allow a full-access parent thread to safely review low-risk subagent approvals and escalate risky ones.",
+    ),
+  },
+} satisfies Record<
+  ApprovalDelegationMode,
+  { readonly label: string; readonly description: string }
+>;
 
 export function ProjectDefaultsSettings({ category }: { category: ProjectSettingsCategory }) {
   const searchableSetting = useSearchableSetting();
@@ -106,6 +127,7 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
     fallbackSelection?.model,
   );
   const mixedPermissions = useScopedSettingsMixed(["defaultRuntimeMode"]);
+  const mixedApprovalDelegation = useScopedSettingsMixed(["approvalDelegation"]);
   const PermissionIcon = runtimeModeConfig[settings.defaultRuntimeMode].icon;
   const mixedWorkspace = useScopedSettingsMixed(["defaultThreadEnvMode"]);
   const mixedAutoPull = useScopedSettingsMixed(["defaultAutoPull"]);
@@ -428,6 +450,63 @@ export function ProjectDefaultsSettings({ category }: { category: ProjectSetting
                           </span>
                           <span className="text-xs leading-4 text-muted-foreground">
                             {managedReason ?? m(option.description)}
+                          </span>
+                        </div>
+                      </SelectItem>
+                    );
+                  })}
+                </SelectPopup>
+              </Select>
+            }
+          />
+          <SettingsRow
+            serverScoped
+            settingKeys={["approvalDelegation"]}
+            mixed={mixedApprovalDelegation}
+            {...searchableSetting("approval-delegation")}
+            description={
+              isProjectScope
+                ? gt("How delegated subagent permission requests are reviewed in this project.")
+                : gt(
+                    "How delegated subagent permission requests are reviewed. Projects can override it.",
+                  )
+            }
+            resetAction={
+              settings.approvalDelegation !== DEFAULT_SERVER_SETTINGS.approvalDelegation ? (
+                <SettingResetButton
+                  ariaLabel={gt("Reset delegated approval review to default")}
+                  onClick={() =>
+                    updateSettings({
+                      approvalDelegation: DEFAULT_SERVER_SETTINGS.approvalDelegation,
+                    })
+                  }
+                />
+              ) : null
+            }
+            control={
+              <Select
+                value={mixedApprovalDelegation ? null : settings.approvalDelegation}
+                onValueChange={(value) => {
+                  if (isApprovalDelegationMode(value))
+                    updateSettings({ approvalDelegation: value });
+                }}
+              >
+                <SelectTrigger size="sm" aria-label={gt("Delegated approval review")}>
+                  <SelectValue>
+                    {mixedApprovalDelegation
+                      ? gt("Mixed", { $context: "values differ across targets" })
+                      : m(APPROVAL_DELEGATION_LABELS[settings.approvalDelegation].label)}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectPopup align="end" alignItemWithTrigger={false}>
+                  {APPROVAL_DELEGATION_OPTIONS.map((mode) => {
+                    const option = APPROVAL_DELEGATION_LABELS[mode];
+                    return (
+                      <SelectItem key={mode} value={mode} className="min-w-64">
+                        <div className="grid gap-0.5">
+                          <span className="font-medium">{m(option.label)}</span>
+                          <span className="text-xs leading-4 text-muted-foreground">
+                            {m(option.description)}
                           </span>
                         </div>
                       </SelectItem>

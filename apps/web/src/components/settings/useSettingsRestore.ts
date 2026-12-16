@@ -78,6 +78,9 @@ export function useSettingsRestore(onRestored?: () => void) {
     DEFAULT_UNIFIED_SETTINGS.subagentCompletionNotificationsEnabled
       ? [gt("Notify when subagents finish")]
       : []),
+    ...(settings.approvalDelegation !== DEFAULT_UNIFIED_SETTINGS.approvalDelegation
+      ? [gt("Delegated approval review")]
+      : []),
     ...(settings.sidebarProjectGroupingMode !== DEFAULT_UNIFIED_SETTINGS.sidebarProjectGroupingMode
       ? [gt("Project Grouping")]
       : []),
@@ -257,6 +260,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       inAppNotificationsEnabled: DEFAULT_UNIFIED_SETTINGS.inAppNotificationsEnabled,
       subagentCompletionNotificationsEnabled:
         DEFAULT_UNIFIED_SETTINGS.subagentCompletionNotificationsEnabled,
+      approvalDelegation: DEFAULT_UNIFIED_SETTINGS.approvalDelegation,
       wordWrap: DEFAULT_UNIFIED_SETTINGS.wordWrap,
       persistComposerContextStrip: DEFAULT_UNIFIED_SETTINGS.persistComposerContextStrip,
       diffFilesCollapsed: DEFAULT_UNIFIED_SETTINGS.diffFilesCollapsed,

@@ -12,7 +12,7 @@ import {
 } from "@coop-code/client-runtime/work-log/presentation";
 import type { OrchestrationV2TurnItem } from "@coop-code/contracts";
 import { MCP_APP_OUTPUT_KEY } from "@coop-code/shared/mcpApp";
-import { claudeSkillInvocation } from "@coop-code/shared/toolActivity";
+import { detectSkillToolInvocation } from "@coop-code/shared/toolActivity";
 import { T, useGT, useLocale, useMessages } from "gt-react";
 import { use, type ReactNode } from "react";
 
@@ -86,12 +86,21 @@ function resolveToolRawInput(
   ) {
     return undefined;
   }
-  const skill = claudeSkillInvocation(toolName, candidate);
-  if (skill) return skill.args ? { args: skill.args } : undefined;
-  if (candidate !== undefined) return candidate;
   const dataRecord = asRecord(workEntry.toolData);
-  if (dataRecord && "input" in dataRecord) return dataRecord.input;
-  return workEntry.toolData;
+  const rawCandidate =
+    candidate !== undefined
+      ? candidate
+      : dataRecord && "input" in dataRecord
+        ? dataRecord.input
+        : workEntry.toolData;
+  const skill = detectSkillToolInvocation({
+    toolName,
+    input: rawCandidate,
+    changedFiles: workEntry.changedFiles ?? null,
+    title: resolvedItem?.title ?? workEntry.toolTitle,
+  });
+  if (skill?.kind === "tool") return skill.args ? { args: skill.args } : undefined;
+  return rawCandidate;
 }
 
 function resolveToolRawOutput(
@@ -210,6 +219,27 @@ export function TimelineClaudeToolEntryRow(props: {
     !(unwrapped.isUnwrappedCall && isGatewayPlaceholderTitle(props.displayLabel, rawToolName))
       ? props.displayLabel
       : undefined;
+  const skillInputCandidate =
+    resolvedItem?.type === "dynamic_tool"
+      ? resolvedItem.input
+      : props.workEntry.structuredPayload?.type === "dynamic_tool"
+        ? props.workEntry.structuredPayload.input
+        : (asRecord(props.workEntry.toolData)?.input ?? props.workEntry.toolData);
+  const detectedSkill =
+    detectSkillToolInvocation({
+      toolName: rawToolName,
+      input: skillInputCandidate,
+      changedFiles: props.workEntry.changedFiles ?? null,
+      title: resolvedItem?.title ?? props.workEntry.toolTitle,
+    }) ??
+    (unwrapped.isUnwrappedCall
+      ? detectSkillToolInvocation({
+          toolName,
+          input: rawInput,
+          changedFiles: props.workEntry.changedFiles ?? null,
+          title: resolvedItem?.title ?? props.workEntry.toolTitle,
+        })
+      : undefined);
   const rawHeading =
     props.labelTextOverride ??
     (toolName === "expert_context_preview"
@@ -217,7 +247,9 @@ export function TimelineClaudeToolEntryRow(props: {
       : toolName === "expert_api_activity"
         ? (resolvedItem?.title ?? gt("API delegation"))
         : (effectiveDisplayLabel ??
-          workEntryDisplayLabel(props.workEntry, props.workspaceRoot, m)));
+          (detectedSkill
+            ? gt("Skill: {name}", { name: detectedSkill.name })
+            : workEntryDisplayLabel(props.workEntry, props.workspaceRoot, m))));
   const localizedTitle = localizeBuiltinToolLabel(rawHeading, props.workspaceRoot, preferCjk);
 
   const showWarning =

@@ -1,4 +1,4 @@
-import { useGT, useMessages } from "gt-react";
+import { useGT } from "gt-react";
 import { InfoIcon } from "lucide-react";
 
 import { cn } from "~/lib/utils";
@@ -10,6 +10,13 @@ import type {
   TelemetryHeaderStatusKind,
 } from "../composerTelemetryDialog.logic";
 import { formatCompactDuration, formatScopeDescription, UNAVAILABLE_DASH } from "./telemetryFormat";
+import {
+  TELEMETRY_BG_CLASS,
+  TELEMETRY_BORDER_CLASS,
+  TELEMETRY_SURFACE_CLASS,
+  TELEMETRY_TEXT_CLASS,
+  type TelemetryStatusTone,
+} from "./telemetryTokens";
 
 interface TelemetryDialogHeaderProps {
   readonly header: TelemetryHeaderModel;
@@ -19,32 +26,16 @@ interface TelemetryDialogHeaderProps {
 function statusPillMeta(
   status: TelemetryHeaderStatusKind,
   gt: ReturnType<typeof useGT>,
-): { readonly label: string; readonly dotClass: string; readonly textClass: string } {
+): { readonly label: string; readonly tone: TelemetryStatusTone } {
   switch (status) {
     case "running":
-      return {
-        label: gt("Running"),
-        dotClass: "bg-emerald-accent",
-        textClass: "text-emerald-accent",
-      };
+      return { label: gt("Running"), tone: "healthy" };
     case "awaiting_approval":
-      return {
-        label: gt("Awaiting approval"),
-        dotClass: "bg-warning",
-        textClass: "text-warning",
-      };
+      return { label: gt("Awaiting approval"), tone: "warning" };
     case "error":
-      return {
-        label: gt("Error"),
-        dotClass: "bg-error",
-        textClass: "text-error",
-      };
+      return { label: gt("Error"), tone: "error" };
     case "idle":
-      return {
-        label: gt("Idle"),
-        dotClass: "bg-text-faint",
-        textClass: "text-text-muted",
-      };
+      return { label: gt("Idle"), tone: "muted" };
   }
 }
 
@@ -71,16 +62,16 @@ function activeActionLabel(
 
 export function TelemetryDialogHeader({ header, activeModelLabel }: TelemetryDialogHeaderProps) {
   const gt = useGT();
-  const messages = useMessages();
   const pill = statusPillMeta(header.status, gt);
   const showActiveDetail = header.status === "running" || header.status === "awaiting_approval";
   const actionText = showActiveDetail
     ? activeActionLabel(header.activeActionKind, header.activeActionDetail, gt)
     : null;
-  const elapsedText =
-    showActiveDetail && header.activeStepElapsedMs !== null && header.activeStepElapsedMs > 0
-      ? formatCompactDuration(header.activeStepElapsedMs, messages)
+  const rawElapsed =
+    showActiveDetail && header.activeActionKind !== null && header.activeStepElapsedMs !== null
+      ? formatCompactDuration(header.activeStepElapsedMs)
       : null;
+  const elapsedText = rawElapsed !== null && rawElapsed !== UNAVAILABLE_DASH ? rawElapsed : null;
   const scopeText = formatScopeDescription(header, gt);
 
   return (
@@ -89,16 +80,21 @@ export function TelemetryDialogHeader({ header, activeModelLabel }: TelemetryDia
         <DialogTitle>{gt("Session telemetry")}</DialogTitle>
         <span
           data-slot="telemetry-status-pill"
-          className="inline-flex items-center gap-1.5 rounded-full bg-subcard px-2.5 py-0.5 text-xs font-medium tabular-nums border border-hairline"
+          className={cn(
+            "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-xs font-medium tabular-nums",
+            TELEMETRY_SURFACE_CLASS[pill.tone],
+            TELEMETRY_BORDER_CLASS[pill.tone],
+            TELEMETRY_TEXT_CLASS[pill.tone],
+          )}
         >
           <span
             aria-hidden="true"
-            className={cn("size-1.5 shrink-0 rounded-full", pill.dotClass)}
+            className={cn("size-1.5 shrink-0 rounded-full", TELEMETRY_BG_CLASS[pill.tone])}
           />
-          <span className={pill.textClass}>{pill.label}</span>
+          <span>{pill.label}</span>
           {actionText !== null || elapsedText !== null ? (
-            <span className="text-text-muted font-normal">
-              {actionText !== null && elapsedText !== null && elapsedText !== UNAVAILABLE_DASH
+            <span className="font-normal text-text-muted">
+              {actionText !== null && elapsedText !== null
                 ? `${actionText} · ${elapsedText}`
                 : (actionText ?? elapsedText)}
             </span>

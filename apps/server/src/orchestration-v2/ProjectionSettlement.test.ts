@@ -165,6 +165,11 @@ it.effect.each([["sql", layerSql]] as const)(
         ...question,
         id: RuntimeRequestId.make("approval"),
         kind: "command",
+        parentReview: {
+          status: "escalated",
+          parentThreadId: ThreadId.make("parent"),
+          updatedAt: now,
+        },
         createdAt: old,
       };
       const newerApproval = {
@@ -187,6 +192,10 @@ it.effect.each([["sql", layerSql]] as const)(
           const projection = yield* store.getThreadProjection(threadId);
           for (const candidate of [shell, ProjectionStore.threadShellFromProjection(projection)]) {
             assert.equal(candidate.pendingRuntimeRequest?.id, expected);
+            assert.equal(
+              candidate.pendingRuntimeRequest?.parentReviewStatus,
+              expected === approval.id || expected === newerApproval.id ? "escalated" : undefined,
+            );
             assert.equal(isSnoozed(candidate, DateTime.toEpochMillis(now)), snoozed);
           }
         });
@@ -365,6 +374,62 @@ it.effect(
         "ProjectionStoreThreadNotFoundError",
       );
     }).pipe(Effect.provide(layerSql)),
+);
+
+it.effect("reserves a delegated wake until its message arrives, including on an older run", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* createThread("reserved-wake");
+    yield* createRun(threadId);
+    yield* createRun(threadId, "completed", 2);
+    const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
+    const messageId = MessageId.make("wake");
+    yield* store.apply({
+      id: EventId.make("reserve"),
+      type: "run.updated",
+      threadId,
+      occurredAt: old,
+      payload: {
+        ...run,
+        delegatedCompletion: {
+          disposition: "open",
+          nextGeneration: 2,
+          delivery: { generation: 1, messageId, taskIds: [] },
+        },
+      },
+    });
+    for (const pending of [true, false]) {
+      const projection = yield* store.getThreadProjection(threadId);
+      assert.equal(
+        ProjectionStore.threadShellFromProjection(projection).pendingDelegatedWake,
+        pending,
+      );
+      assert.equal((yield* store.getThreadShell(threadId))?.pendingDelegatedWake, pending);
+      assert.equal((yield* store.getSettlementCandidates(threadId)).length, pending ? 0 : 1);
+      if (!pending) break;
+      assert.isTrue((yield* store.listActiveShellIndex())[0]?.mayBeLive);
+      yield* store.apply({
+        id: EventId.make("deliver"),
+        type: "message.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: messageId,
+          threadId,
+          runId: null,
+          nodeId: null,
+          role: "user",
+          text: "Completion",
+          attachments: [],
+          streaming: false,
+          createdBy: "agent",
+          creationSource: "server",
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
+    }
+  }).pipe(Effect.provide(layerSql)),
 );
 
 it.effect("sql: the user-authored message time ignores agent notifications", () =>

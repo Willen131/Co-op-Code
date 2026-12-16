@@ -15,6 +15,7 @@ import type { AnyRouter } from "@tanstack/react-router";
 import { parseThreadKey, threadKey } from "@coop-code/client-runtime/state/entities";
 import {
   isListedThreadLineage,
+  isProviderNativeSubagentThread,
   type EnvironmentId,
   type OrchestrationV2ThreadShell,
   type ThreadId,
@@ -64,8 +65,7 @@ import {
 import { toastManager } from "./ui/toast";
 
 interface NotificationState extends ThreadNotificationObservation {
-  readonly hasLiveChildren: boolean;
-  readonly backgroundHeld: boolean;
+  readonly held: boolean;
   readonly raw: OrchestrationV2ThreadShell;
   readonly subagentRequest: PendingSubagentRequest | null;
   readonly thread: EnvironmentThreadShell;
@@ -96,6 +96,13 @@ function isChildRunLive(raw: OrchestrationV2ThreadShell) {
 
 function isSubagent(raw: OrchestrationV2ThreadShell) {
   return raw.lineage.relationshipToParent === "subagent" || raw.delegatedFrom != null;
+}
+
+function backgroundHeld(raw: OrchestrationV2ThreadShell) {
+  return (
+    raw.pendingDelegatedWake === true ||
+    backgroundWorkHoldsCompletion(raw.pendingBackgroundTasks ?? [])
+  );
 }
 
 function hasPlan(thread: EnvironmentThreadShell) {
@@ -149,8 +156,10 @@ export function startThreadNotifications(
     { visitedAt: string | undefined; backgroundRoute: boolean }
   >();
   const locallySeenAt = new Map<string, { atMs: number; visitedAt: string | undefined }>();
+  const seenPendingRelease = new Map<string, number>();
   let lastBadgeCount: number | null = null;
   const watched = new Map<EnvironmentId, WatchedEnvironment>();
+  const dirty = new Set<EnvironmentId>();
   // Toast ids by thread key, so hiding or opening a thread, or removing its environment, closes them.
   const openToasts = new Map<string, Array<ToastId>>();
   const forgetToast = (key: string, toastId: ToastId) => {
@@ -281,7 +290,10 @@ export function startThreadNotifications(
             ? { ...thread, lastVisitedAt }
             : thread;
         const holdFree =
-          !state.hasLiveChildren && !state.backgroundHeld && !monitorHoldsWakeCompletion(raw);
+          !state.held &&
+          thread.pendingApprovalParentReviewStatus !== "reviewing" &&
+          !monitorHoldsWakeCompletion(raw) &&
+          !entry.gate.hasPendingRelease(threadId);
         const planReady = hasPlan(thread) && isLatestRunSettled(thread.latestRun, thread.runtime);
         if (
           hasUnseenRunFailure(threadWithVisit) ||
@@ -296,6 +308,8 @@ export function startThreadNotifications(
     return count;
   };
   const syncBadge = () => {
+    // A synchronous completion can precede another thread's grace timer in the same snapshot.
+    if (dirty.size > 0) return;
     const count = computeBadgeCount();
     if (count === lastBadgeCount) return;
     lastBadgeCount = count;
@@ -307,8 +321,14 @@ export function startThreadNotifications(
       const ref = { environmentId, threadId };
       const key = threadKey(ref);
       dismiss((other) => other === key);
-      const state = watched.get(environmentId)?.previous.get(threadId);
-      if (state) markSeen(ref, state.thread);
+      const entry = watched.get(environmentId);
+      const state = entry?.previous.get(threadId);
+      if (entry && state) {
+        markSeen(ref, state.thread);
+        if (state.settled && entry.gate.hasPendingRelease(threadId)) {
+          seenPendingRelease.set(key, state.completedAt ?? runTime(state.thread));
+        }
+      }
     }
     syncBadge();
   };
@@ -436,6 +456,24 @@ export function startThreadNotifications(
     const ref = { environmentId, threadId: thread.id };
     const key = threadKey(ref);
     if (hiddenFilter()(key)) return;
+    if (kind === "completion") {
+      const seenAt = seenPendingRelease.get(key);
+      if (seenAt !== undefined) {
+        seenPendingRelease.delete(key);
+        const completedAt = state.completedAt ?? runTime(thread);
+        const seen = locallySeenAt.get(key);
+        const lastVisitedAt = effectiveVisitedAt(ref, thread);
+        const stillLocallySeen =
+          seen !== undefined &&
+          (!Number.isFinite(completedAt) || seen.atMs >= completedAt) &&
+          (seen.visitedAt === lastVisitedAt || Date.parse(lastVisitedAt ?? "") >= seen.atMs);
+        if (stillLocallySeen && (!Number.isFinite(completedAt) || seenAt >= completedAt)) {
+          if (seen.visitedAt !== lastVisitedAt) seen.visitedAt = lastVisitedAt;
+          syncBadge();
+          return;
+        }
+      }
+    }
     if (kind === "completion" || status === "failed") {
       if (key === focusedKey()) {
         markSeen(ref, thread);
@@ -462,10 +500,11 @@ export function startThreadNotifications(
                 ? m(msg("Guest request"))
                 : m(msg("Input needed"));
     present(environmentId, state, kind, title, thread.title);
-    if (state.backgroundWake && kind === "completion") syncBadge();
+    if (kind === "completion") syncBadge();
   };
 
   let liveAncestorKeys = new Set<string>();
+  let reviewedAncestors = new Map<string, "user_input" | null>();
   const observeThreads = (
     environmentId: EnvironmentId,
     entry: WatchedEnvironment,
@@ -489,15 +528,16 @@ export function startThreadNotifications(
       if (subagent && !isSubagent(rawThread)) continue;
       const target = subagent ? nextSubagents : next;
       const prior = (subagent ? entry.previousSubagents : entry.previous).get(rawThread.id);
-      const subagentRequest = subagent ? null : (subagentRequests.get(rawThread.id) ?? null);
       const key = threadKey(ref);
-      const hasLiveChildren = liveAncestorKeys.has(key);
-      const backgroundHeld = backgroundWorkHoldsCompletion(rawThread.pendingBackgroundTasks ?? []);
+      let subagentRequest = subagent ? null : (subagentRequests.get(rawThread.id) ?? null);
+      if (subagentRequest === "approval" && reviewedAncestors.has(key)) {
+        subagentRequest = reviewedAncestors.get(key) ?? null;
+      }
+      const held = liveAncestorKeys.has(key) || backgroundHeld(rawThread);
       if (
         !entry.reconnecting &&
         prior?.raw === rawThread &&
-        prior.hasLiveChildren === hasLiveChildren &&
-        prior.backgroundHeld === backgroundHeld &&
+        prior.held === held &&
         prior.subagentRequest === subagentRequest
       ) {
         target.set(rawThread.id, prior);
@@ -514,7 +554,9 @@ export function startThreadNotifications(
           status === "failed" ||
           status === "limited";
       const requestId =
-        !subagent && needsAttention ? resolveBackgroundThreadRequest(thread).requestId : null;
+        !subagent && needsAttention && thread.pendingApprovalParentReviewStatus !== "reviewing"
+          ? resolveBackgroundThreadRequest(thread).requestId
+          : null;
       // Queued messages become the latest run while a request stays pending, so a request
       // with an id is keyed by that id alone and announces once.
       const attention = !needsAttention
@@ -523,13 +565,12 @@ export function startThreadNotifications(
           ? `${status}:${requestId}`
           : `${thread.latestRun?.runId ?? ""}:${status}`;
       const completed = status === "ready" && thread.latestRun?.status === "completed";
-      const settled =
-        completed && !monitorHoldsWakeCompletion(rawThread) && !hasLiveChildren && !backgroundHeld;
+      const settled = completed && !monitorHoldsWakeCompletion(rawThread) && !held;
       const parsedCompletedAt = Date.parse(thread.latestRun?.completedAt ?? "");
       const completedAt = Number.isFinite(parsedCompletedAt) ? parsedCompletedAt : null;
       const state = {
-        hasLiveChildren,
-        backgroundHeld,
+        held,
+        latestRunId: rawThread.latestRunId,
         raw: rawThread,
         subagentRequest,
         thread,
@@ -541,10 +582,13 @@ export function startThreadNotifications(
         backgroundWake: rawThread.latestRunBackgroundWake === true,
       };
       if (!subagent) {
-        const newRun = prior?.thread.latestRun?.runId !== thread.latestRun?.runId;
+        const newRun = prior?.latestRunId !== state.latestRunId;
         if (thread.archivedAt !== null || isChildRunLive(rawThread) || newRun) {
           unopenedNotified.delete(key);
           locallySeenAt.delete(key);
+          seenPendingRelease.delete(key);
+        } else if (!settled || held) {
+          seenPendingRelease.delete(key);
         }
         if (
           active === key &&
@@ -563,6 +607,7 @@ export function startThreadNotifications(
       const key = threadKey({ environmentId, threadId });
       unopenedNotified.delete(key);
       locallySeenAt.delete(key);
+      seenPendingRelease.delete(key);
     }
     entry.reconnecting = false;
     entry.previous = next;
@@ -579,26 +624,56 @@ export function startThreadNotifications(
           (gate === entry.subagentGate && !subagentEnabled),
         snoozed: isSnoozedForNotification(state.thread, state.completedAt, now),
       });
+      if (
+        gate === entry.gate &&
+        active === threadKey({ environmentId, threadId: state.thread.id }) &&
+        state.settled &&
+        entry.gate.hasPendingRelease(state.thread.id)
+      ) {
+        seenPendingRelease.set(active, state.completedAt ?? runTime(state.thread));
+      }
     }
   };
 
-  const dirty = new Set<EnvironmentId>();
   let syncingEnvironments = false;
   const refresh = () => {
     if (syncingEnvironments) return;
     const live = new Set<string>();
+    const reviewing = new Map<string, "user_input" | null>();
+    const manual = new Map<string, PendingSubagentRequest>();
     for (const [environmentId, entry] of watched) {
       for (const child of entry.threads ?? []) {
-        if (child.archivedAt !== null || child.deletedAt !== null || !isSubagent(child)) continue;
-        if (
-          !isChildRunLive(child) &&
-          (child.status === "failed" ||
-            !backgroundWorkHoldsCompletion(child.pendingBackgroundTasks ?? []))
-        )
-          continue;
-        for (const { key } of ancestors(watched, environmentId, child)) live.add(key);
+        if (child.archivedAt !== null || child.deletedAt !== null) continue;
+        const sideChat = child.lineage.sideChat === true;
+        const subagent = isSubagent(child);
+        if (!sideChat && !subagent) continue;
+        const running = isChildRunLive(child);
+        const held = subagent && (running || (child.status !== "failed" && backgroundHeld(child)));
+        const request =
+          sideChat || (running && !isProviderNativeSubagentThread(child))
+            ? child.pendingRuntimeRequest
+            : null;
+        if (!held && !request) continue;
+        for (const { key } of ancestors(watched, environmentId, child)) {
+          if (held) live.add(key);
+          if (!request || request.kind === "auth_refresh") continue;
+          if (request.kind === "user_input") {
+            if ((sideChat || request.userOnly) && !manual.has(key)) manual.set(key, "user_input");
+          } else if (request.parentReviewStatus === "reviewing") reviewing.set(key, null);
+          else manual.set(key, "approval");
+        }
       }
     }
+    // The roll-up only says "approval". Preserve siblings that still need a person.
+    for (const key of reviewing.keys()) {
+      if (manual.get(key) === "approval") reviewing.delete(key);
+      else if (manual.has(key)) reviewing.set(key, "user_input");
+    }
+    for (const [key, request] of reviewedAncestors)
+      if (reviewing.get(key) !== request) dirty.add(parseThreadKey(key).environmentId);
+    for (const [key, request] of reviewing)
+      if (reviewedAncestors.get(key) !== request) dirty.add(parseThreadKey(key).environmentId);
+    reviewedAncestors = reviewing;
     for (const key of liveAncestorKeys)
       if (!live.has(key)) dirty.add(parseThreadKey(key).environmentId);
     for (const key of live)
@@ -687,6 +762,7 @@ export function startThreadNotifications(
     const removed = (key: string) => !activeIds.has(parseThreadKey(key).environmentId);
     dismiss(removed);
     for (const key of locallySeenAt.keys()) if (removed(key)) locallySeenAt.delete(key);
+    for (const key of seenPendingRelease.keys()) if (removed(key)) seenPendingRelease.delete(key);
     syncingEnvironments = false;
     refresh();
   };

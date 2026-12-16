@@ -43,7 +43,7 @@ export const environmentThreadShells = createEnvironmentThreadShellAtoms({
   hiddenThreadTagsAtom: serverEnvironment.hiddenThreadTagsAtom,
 });
 export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
-  childThreadInputsAtom: environmentThreadShells.childThreadInputsAtom,
+  childThreadInputsAtom: environmentThreadShells.childThreadApprovalShellsAtom,
   pendingRequestsAtom: environmentThreadDetails.pendingRequestsAtom,
 });
 

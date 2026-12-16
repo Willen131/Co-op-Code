@@ -8,6 +8,9 @@ import { ClaudeFileDiffCard } from "./ClaudeFileDiffCard";
 import { ClaudeFileReadCard } from "./ClaudeFileReadCard";
 import { ClaudeThinkingBlock } from "./ClaudeThinkingBlock";
 import { ClaudeToolCallCard } from "./ClaudeToolCallCard";
+import { TimelineFileReadEntryRow } from "./TimelineClaudeReadAndThinkRows";
+import { TimelineClaudeToolEntryRow } from "./TimelineClaudeToolEntryRow";
+import { TimelineRowCtx, type TimelineWorkEntry } from "./timelineRowContext";
 import {
   deriveCommandSummary,
   parseCleanStdout,
@@ -206,4 +209,79 @@ it("unwraps coop_tool_call to real tool card with screenshot media and renders c
   const helpBody = screen.container.querySelector("[data-coop-tool-help-body='true']");
   expect(helpBody?.textContent).toContain("preview_open(url: string)");
   expect(helpBody?.textContent).toContain("preview_snapshot(fullPage?: boolean)");
+});
+
+it("renders Skill: <name> for non-Claude SKILL.md reads and generic skill tools while keeping normal reads unchanged", async () => {
+  const rowCtx = {
+    activeThreadEnvironmentId: "env-local",
+    turnItemSource: undefined,
+    threadRef: null,
+    onImageExpand: vi.fn(),
+    onOpenThread: vi.fn(),
+  } as unknown as React.ContextType<typeof TimelineRowCtx>;
+  const antigravitySkillRead = {
+    id: "entry-skill-read",
+    label: "Read file",
+    itemType: "dynamic_tool",
+    toolTitle: "read_file",
+    toolData: {
+      input: { Path: "C:\\Users\\alice\\.codex\\skills\\code-skeleton\\SKILL.md" },
+    },
+    detail: "1: # Code Skeleton\n2: Extract compact file skeletons.",
+  } as unknown as TimelineWorkEntry;
+  const normalFileRead = {
+    id: "entry-normal-read",
+    label: "Read file",
+    itemType: "dynamic_tool",
+    toolTitle: "read_file",
+    toolData: {
+      input: { Path: "F:/Co-op_Code-release/src/index.ts" },
+    },
+    detail: "1: export const ok = true;",
+  } as unknown as TimelineWorkEntry;
+  const genericSkillTool = {
+    id: "entry-generic-skill",
+    label: "load_skill",
+    itemType: "dynamic_tool",
+    toolTitle: "load_skill",
+    toolData: {
+      input: { skillName: "systematic-debugging", args: "trace" },
+    },
+    detail: "Loaded skill instructions",
+  } as unknown as TimelineWorkEntry;
+
+  await using screen = await render(
+    <TimelineRowCtx value={rowCtx}>
+      <TimelineFileReadEntryRow
+        workEntry={antigravitySkillRead}
+        workspaceRoot="F:/Co-op_Code-release"
+        expanded
+        onToggle={vi.fn()}
+        onInitialOutputReady={vi.fn()}
+      />
+      <TimelineFileReadEntryRow
+        workEntry={normalFileRead}
+        workspaceRoot="F:/Co-op_Code-release"
+        expanded={false}
+        onToggle={vi.fn()}
+        onInitialOutputReady={vi.fn()}
+      />
+      <TimelineClaudeToolEntryRow
+        workEntry={genericSkillTool}
+        workspaceRoot="F:/Co-op_Code-release"
+        expanded
+        onToggle={vi.fn()}
+        onInitialOutputReady={vi.fn()}
+      />
+    </TimelineRowCtx>,
+  );
+
+  await expect.element(screen.getByRole("button", { name: "Skill: code-skeleton" })).toBeVisible();
+  expect(screen.container.textContent).toContain("Extract compact file skeletons.");
+  await expect.element(screen.getByRole("button", { name: /src\/index\.ts/ })).toBeVisible();
+  expect(screen.container.textContent).not.toContain("Skill: src");
+  await expect
+    .element(screen.getByRole("button", { name: "Skill: systematic-debugging" }))
+    .toBeVisible();
+  expect(screen.container.textContent).toContain("trace");
 });

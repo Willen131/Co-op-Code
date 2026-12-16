@@ -3926,7 +3926,14 @@ it.effect.each(["completed", "failed"] as const)(
           Ref.update(ingested, (all) => [...all, input.event]).pipe(
             Effect.as(
               input.event.type === "provider_thread.updated"
-                ? [{} as OrchestrationV2StoredEvent]
+                ? [
+                    {
+                      event: {
+                        type: "provider-thread.updated",
+                        payload: input.event.providerThread,
+                      },
+                    } as OrchestrationV2StoredEvent,
+                  ]
                 : [],
             ),
           ),
@@ -3937,6 +3944,53 @@ it.effect.each(["completed", "failed"] as const)(
           : [],
       );
       assert.deepEqual(rosters.at(-1), [], "an ended task must leave the persisted roster");
+    }),
+);
+
+it.effect.each(["snapshot", "compaction"] as const)(
+  "finalizes with the calibrated %s write",
+  (source) =>
+    Effect.gen(function* () {
+      const key = "calibrated-" + source;
+      const ids = backgroundScenarioIds(key);
+      const contextUsage = {
+        usedTokens: 20_000,
+        maxTokens: 200_000,
+        compactsAutomatically: true,
+        autoCompactThreshold: 170_000,
+        autoCompactThresholdSource: "observed" as const,
+      };
+      const providerThread = {
+        id: ids.providerThreadId,
+        driver,
+        appThreadId: ids.threadId,
+      } as OrchestrationV2ProviderThread;
+      const { finalEvents } = yield* captureRootRunTermination({
+        key,
+        shouldFinalizeRun: () => Effect.succeed(true),
+        events: () =>
+          Stream.fromIterable([
+            { type: "provider_thread.updated", driver, providerThread },
+            backgroundTurnItemEvent(ids, "compaction", "completed", 1),
+            rootTerminalEvent(ids, "completed"),
+          ] satisfies ProviderAdapter.ProviderAdapterV2Event[]),
+        ingestNormalized: ({ event }) =>
+          Effect.succeed(
+            event.type === (source === "snapshot" ? "provider_thread.updated" : "turn_item.updated")
+              ? [
+                  {
+                    event: {
+                      type: "provider-thread.updated",
+                      payload: { ...providerThread, contextUsage },
+                    },
+                  } as OrchestrationV2StoredEvent,
+                ]
+              : [],
+          ),
+      });
+      const update = finalEvents.find((event) => event.type === "provider-thread.updated");
+      assert.equal(update?.payload.status, "idle");
+      assert.deepEqual(update?.payload.contextUsage, contextUsage);
     }),
 );
 
@@ -4299,7 +4353,7 @@ function childBackgroundTurnItemEvent(
 
 function backgroundTurnItemEvent(
   ids: BackgroundScenarioIds,
-  type: "command_execution" | "dynamic_tool" | "subagent",
+  type: "command_execution" | "dynamic_tool" | "subagent" | "compaction",
   status: "running" | "completed" | "idle",
   ordinal: number,
   itemId?: TurnItemId,
@@ -4649,13 +4703,16 @@ function runBackgroundItemScenario(
                     `subagent:${event.subagent.status}`,
                   ]);
                 }
-                // Only the count of stored events matters to the run.
                 return event.type === "provider_thread.updated" &&
                   !(
                     options?.providerThreadOwnerLost === true &&
                     input.writeIfProviderThreadOwner !== undefined
                   )
-                  ? [{} as OrchestrationV2StoredEvent]
+                  ? [
+                      {
+                        event: { type: "provider-thread.updated", payload: event.providerThread },
+                      } as OrchestrationV2StoredEvent,
+                    ]
                   : [];
               });
               // A write outside a batch waits for queued snapshots, as the event sink's does.

@@ -293,6 +293,30 @@ export const preserveForkHistory = Effect.fn("ThreadDeletion.preserveForkHistory
         projection.thread.lineage.sideChat === true ||
         projection.thread.lineage.relationshipToParent === "subagent"
       ) {
+        for (const request of projection.runtimeRequests) {
+          if (
+            request.status !== "pending" ||
+            request.parentReview?.status !== "reviewing" ||
+            request.parentReview.parentThreadId !== deletion.threadId
+          )
+            continue;
+          copies.push({
+            id: EventId.make(historyKey([deletion.id, threadId, "escalate", request.id])),
+            type: "runtime-request.updated",
+            threadId,
+            nodeId: request.nodeId,
+            occurredAt: deletion.occurredAt,
+            payload: {
+              ...request,
+              parentReview: {
+                status: "escalated",
+                parentThreadId: deletion.threadId,
+                escalatedReason: "Parent thread was deleted.",
+                updatedAt: deletion.occurredAt,
+              },
+            },
+          });
+        }
         // The child already owns its transcript and any portable handoff.
         copies.push({
           threadId,

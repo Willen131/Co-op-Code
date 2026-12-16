@@ -22,11 +22,13 @@ import { commandIndicatesFailure } from "@coop-code/shared/toolOutput";
 import { scopeThreadRef } from "@coop-code/client-runtime/environment";
 import { formatSubagentDisplayTitle } from "@coop-code/client-runtime/state/subagent-display";
 import { derivePendingThreadRequests } from "@coop-code/client-runtime/state/thread-requests";
+import { useAtomValue } from "@effect/atom-react";
 import {
   hasToolBudgetWrapThreadTag,
   parseModelFallbackNoticeThreadTag,
   type EnvironmentId,
   type OrchestrationV2Subagent,
+  type ServerProvider,
   type ThreadId,
 } from "@coop-code/contracts";
 import * as Predicate from "effect/Predicate";
@@ -44,6 +46,13 @@ import { connectionRetryLabel } from "../../session-logic";
 import { useQuietThreadProjection, useQuietThreadShells } from "../../state/entities";
 import { useTurnItemDetail } from "../../state/queries";
 import { orchestrationEnvironment } from "../../state/orchestration";
+import { serverEnvironment } from "../../state/server";
+import {
+  brandProviderInstanceEntries,
+  deriveProviderInstanceEntries,
+  hasInstanceBadge,
+  shouldShowInstanceBadge,
+} from "../../providerInstances";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useEnvironmentQuery } from "../../state/query";
 import { InlineButton } from "../ui/button";
@@ -62,7 +71,7 @@ import {
   type TaskProgress,
   type TaskProgressStatus,
 } from "./taskProgress.logic";
-import { threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
+import { ThreadRelationshipIcon, threadRelationshipStatusLabel } from "./ThreadRelationshipIcon";
 import { useCommandOutputStreaming } from "./CommandOutputPanel";
 import {
   useTaskProgressWorkHistory,
@@ -204,6 +213,7 @@ function ProgressMark({ status }: { readonly status: TaskProgressStatus }) {
 }
 
 function DelegatedProgressRow({
+  leading,
   title,
   status,
   statusSuffix,
@@ -212,6 +222,7 @@ function DelegatedProgressRow({
   detail,
   waitingForApproval,
 }: {
+  readonly leading?: ReactNode;
   readonly title: ReactNode;
   readonly status: TaskProgressStatus;
   readonly statusSuffix?: ReactNode;
@@ -223,7 +234,7 @@ function DelegatedProgressRow({
   const gt = useGT();
   return (
     <li className="flex min-w-0 items-start gap-2">
-      <ProgressMark status={waitingForApproval ? "waiting" : status} />
+      {leading ?? <ProgressMark status={waitingForApproval ? "waiting" : status} />}
       <div className="min-w-0 flex-1">
         <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
           <div className="min-w-0 text-foreground [overflow-wrap:anywhere]">{title}</div>
@@ -252,6 +263,80 @@ function DelegatedProgressRow({
         )}
       </div>
     </li>
+  );
+}
+
+// Select strings; status pushes replace providers even when icon fields are unchanged.
+function DelegatedSubagentIcon({
+  environmentId,
+  providerInstanceId,
+  driver,
+  remote,
+  status,
+}: {
+  readonly environmentId: EnvironmentId;
+  readonly providerInstanceId: OrchestrationV2Subagent["providerInstanceId"];
+  readonly driver: OrchestrationV2Subagent["driver"];
+  readonly remote?: OrchestrationV2Subagent["remoteChild"];
+  readonly status: TaskProgressStatus;
+}) {
+  const providerEnvironmentId = remote?.environmentId ?? environmentId;
+  const providersAtom = serverEnvironment.providersValueAtom(providerEnvironmentId);
+  const settings = useAtomValue(serverEnvironment.settingsValueAtom(providerEnvironmentId));
+  const entries = (providers: ReadonlyArray<ServerProvider> | null | undefined) => {
+    const derived = deriveProviderInstanceEntries(providers ?? []);
+    return settings ? brandProviderInstanceEntries(derived, settings) : derived;
+  };
+  const providerDriver = useAtomValue(
+    providersAtom,
+    (providers) =>
+      providers?.find((provider) => provider.instanceId === providerInstanceId)?.driver,
+  );
+  const displayName = useAtomValue(
+    providersAtom,
+    (providers) =>
+      entries(providers).find((entry) => entry.instanceId === providerInstanceId)?.displayName,
+  );
+  const accentColor = useAtomValue(
+    providersAtom,
+    (providers) =>
+      entries(providers).find((entry) => entry.instanceId === providerInstanceId)?.accentColor,
+  );
+  const acpRegistryAgentId = useAtomValue(
+    providersAtom,
+    (providers) =>
+      entries(providers).find((entry) => entry.instanceId === providerInstanceId)
+        ?.acpRegistryAgentId,
+  );
+  const acpRegistryIconUrl = useAtomValue(providersAtom, (providers) => {
+    const entry = entries(providers).find(
+      (candidate) => candidate.instanceId === providerInstanceId,
+    );
+    const provider = providers?.find((candidate) => candidate.instanceId === providerInstanceId);
+    return entry?.acpRegistryIconUrl ?? provider?.iconUrl;
+  });
+  const showBadge = useAtomValue(providersAtom, (providers) => {
+    const all = entries(providers);
+    const entry = all.find((candidate) => candidate.instanceId === providerInstanceId);
+    return entry !== undefined && shouldShowInstanceBadge(entry, all);
+  });
+  const anyInstanceBadge = useAtomValue(providersAtom, (providers) =>
+    hasInstanceBadge(entries(providers)),
+  );
+  return (
+    <ThreadRelationshipIcon
+      driver={providerDriver ?? (remote === undefined ? driver : undefined)}
+      displayName={displayName}
+      accentColor={accentColor}
+      acpRegistryAgentId={acpRegistryAgentId}
+      acpRegistryIconUrl={acpRegistryIconUrl}
+      showBadge={showBadge}
+      anyInstanceBadge={anyInstanceBadge}
+      status={status}
+      dotBorderClassName="border-subcard"
+      indicatorBackground="var(--task-plan-bg)"
+      className="mt-0.5"
+    />
   );
 }
 
@@ -325,6 +410,15 @@ function ChildProgress({
   }
   return (
     <DelegatedProgressRow
+      leading={
+        <DelegatedSubagentIcon
+          environmentId={environmentId}
+          providerInstanceId={child.providerInstanceId}
+          driver={child.driver}
+          remote={child.remoteChild}
+          status={waitingForApproval ? "waiting" : status}
+        />
+      }
       title={
         childId === null ? (
           title
