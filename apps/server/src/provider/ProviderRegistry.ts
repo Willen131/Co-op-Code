@@ -199,8 +199,19 @@ const isActiveOrFailedInstall = (provider: ServerProvider): boolean =>
   provider.installState?.phase === "install_timeout" ||
   provider.installState?.phase === "install_failed";
 
+const hasSameAuthType = (previous: ServerProvider, next: ServerProvider): boolean =>
+  previous.auth.type === undefined ||
+  next.auth.type === undefined ||
+  previous.auth.type === next.auth.type;
+
+const clearsProviderInventory = (provider: ServerProvider): boolean =>
+  !provider.enabled ||
+  provider.auth.status === "unauthenticated" ||
+  (!provider.installed && provider.status === "error");
+
 const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean => {
   if (provider.driver === ProviderDriverKind.make("pi")) {
+    if (clearsProviderInventory(provider)) return false;
     // Pi auth becomes known only after inventory discovery: empty means unauthenticated; failed/interactive discovery preserves unknown auth and cached models.
     return !(
       provider.installed &&
@@ -211,6 +222,8 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
 
   if (provider.driver === ProviderDriverKind.make("acpRegistry")) {
     if (
+      clearsProviderInventory(provider) ||
+      provider.installState?.phase === "auth_failed" ||
       provider.installState?.phase === "install_timeout" ||
       provider.installState?.phase === "install_failed"
     ) {
@@ -246,10 +259,7 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
     return !(provider.installed && provider.status === "ready");
   }
 
-  if (
-    (isAntigravity || isCodex) &&
-    (!provider.enabled || provider.auth.status === "unauthenticated")
-  ) {
+  if (clearsProviderInventory(provider)) {
     return false;
   }
 
@@ -265,15 +275,28 @@ const shouldRetainMissingProviderModels = (provider: ServerProvider): boolean =>
   return isPendingAntigravityAuthentication || isPendingInitialProbe || isIncompleteInstalledProbe;
 };
 
-const shouldRetainMissingOpenCodeMetadata = (provider: ServerProvider): boolean =>
-  provider.driver === ProviderDriverKind.make("opencode") &&
-  shouldRetainMissingProviderModels(provider);
+const shouldRetainIncompleteProbeMetadata = (
+  previous: ServerProvider,
+  next: ServerProvider,
+): boolean =>
+  previous.driver === next.driver &&
+  (next.driver === ProviderDriverKind.make("opencode") ||
+    next.driver === ProviderDriverKind.make("antigravity")) &&
+  hasSameAuthType(previous, next) &&
+  shouldRetainMissingProviderModels(next);
 
 const mergeProviderModels = (
+  previous: ServerProvider,
   provider: ServerProvider,
-  previousModels: ReadonlyArray<ServerProvider["models"][number]>,
-  nextModels: ReadonlyArray<ServerProvider["models"][number]>,
 ): ReadonlyArray<ServerProvider["models"][number]> => {
+  const previousModels = previous.models;
+  const nextModels = provider.models;
+  if (
+    provider.driver === ProviderDriverKind.make("antigravity") &&
+    !hasSameAuthType(previous, provider)
+  ) {
+    return nextModels;
+  }
   const shouldRetainMissingModels = shouldRetainMissingProviderModels(provider);
   const updateRequiredSlugs = new Set(provider.updateRequiredModels?.map((model) => model.slug));
   const unavailableSubProviders = new Set(
@@ -376,7 +399,19 @@ export const mergeProviderSnapshot = (
   if (!previousProvider) {
     return nextProvider;
   }
+  // Restoring the account first would make an incomplete probe look like a ready session.
+  const retainIncompleteProbeMetadata = shouldRetainIncompleteProbeMetadata(
+    previousProvider,
+    nextProvider,
+  );
   const savedAccount = carrySavedAntigravityAccount(previousProvider, nextProvider);
+  const sameAuthType = hasSameAuthType(previousProvider, nextProvider);
+  const retainRuntimeModes =
+    (retainIncompleteProbeMetadata || savedAccount !== undefined) &&
+    sameAuthType &&
+    (previousProvider.supportedRuntimeModes?.length ?? 0) > 0 &&
+    (nextProvider.driver === ProviderDriverKind.make("antigravity") ||
+      !nextProvider.supportedRuntimeModes?.length);
   const {
     message: _uncheckedMessage,
     modelsRetained: _uncheckedModelsRetained,
@@ -386,7 +421,7 @@ export const mergeProviderSnapshot = (
     savedAccount?.status === "ready" || _uncheckedMessage === undefined
       ? nextWithoutMessage
       : { ...nextWithoutMessage, message: _uncheckedMessage };
-  const models = mergeProviderModels(nextProvider, previousProvider.models, nextProvider.models);
+  const models = mergeProviderModels(previousProvider, nextProvider);
   // Folder catalogs were compared with the old machine catalog, so every folder rescans.
   const previousWorkspaceSnapshots = Equal.equals(models, previousProvider.models)
     ? previousProvider.workspaceSnapshots
@@ -397,17 +432,16 @@ export const mergeProviderSnapshot = (
   const nextWorkspaceSnapshots = nextProvider.workspaceSnapshots;
   // A provider reports only folders its own sessions saw, so registry scans of other folders stay.
   const workspaceSnapshots =
-    nextWorkspaceSnapshots === undefined ||
-    !nextProvider.enabled ||
-    nextProvider.auth.status === "unauthenticated" ||
-    (!nextProvider.installed && nextProvider.status === "error")
-      ? (nextWorkspaceSnapshots ?? previousWorkspaceSnapshots)
-      : [
-          ...(previousWorkspaceSnapshots ?? []).filter(
-            ({ cwd }) => !nextWorkspaceSnapshots.some((snapshot) => snapshot.cwd === cwd),
-          ),
-          ...nextWorkspaceSnapshots,
-        ].slice(-MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER);
+    clearsProviderInventory(nextProvider) || !sameAuthType
+      ? nextWorkspaceSnapshots
+      : nextWorkspaceSnapshots === undefined
+        ? previousWorkspaceSnapshots
+        : [
+            ...(previousWorkspaceSnapshots ?? []).filter(
+              ({ cwd }) => !nextWorkspaceSnapshots.some((snapshot) => snapshot.cwd === cwd),
+            ),
+            ...nextWorkspaceSnapshots,
+          ].slice(-MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER);
   return {
     ...baseProvider,
     ...savedAccount,
@@ -425,7 +459,10 @@ export const mergeProviderSnapshot = (
     previousProvider.workspaceRescannedAt !== undefined
       ? { workspaceRescannedAt: previousProvider.workspaceRescannedAt }
       : {}),
-    ...(shouldRetainMissingOpenCodeMetadata(nextProvider)
+    ...(retainRuntimeModes
+      ? { supportedRuntimeModes: previousProvider.supportedRuntimeModes }
+      : {}),
+    ...(retainIncompleteProbeMetadata
       ? {
           slashCommands:
             nextProvider.slashCommands.length === 0
@@ -670,25 +707,29 @@ export const layer = Layer.effect(
       new Map(),
     );
     const syncSemaphore = yield* Semaphore.make(1);
+    const persistSemaphore = yield* Semaphore.make(1);
 
-    const persistProvider = Effect.fn("ProviderRegistry.persistProvider")(function* (
-      provider: ServerProvider,
+    const persistInstance = Effect.fn("ProviderRegistry.persistProvider")(function* (
+      key: ProviderInstanceId,
     ) {
-      const key = snapshotInstanceKey(provider);
-      const filePath = yield* resolveProviderStatusCachePath({
-        cacheDir: config.providerStatusCacheDir,
-        instanceId: key,
-      }).pipe(Effect.provideService(Path.Path, path));
-      const {
-        workspaceSnapshots: _workspaceSnapshots,
-        workspaceRescannedAt: _workspaceRescannedAt,
-        ...machineProvider
-      } = provider;
-      yield* writeProviderStatusCache({ filePath, provider: machineProvider }).pipe(
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-        Effect.provideService(Path.Path, path),
-        Effect.tapError(Effect.logError),
-        Effect.ignore,
+      yield* persistSemaphore.withPermits(1)(
+        Effect.gen(function* () {
+          const provider = (yield* Ref.get(providersRef)).find(
+            (candidate) => snapshotInstanceKey(candidate) === key,
+          );
+          if (!provider) return;
+          const filePath = yield* resolveProviderStatusCachePath({
+            cacheDir: config.providerStatusCacheDir,
+            instanceId: key,
+          }).pipe(Effect.provideService(Path.Path, path));
+          const { workspaceRescannedAt: _workspaceRescannedAt, ...cacheableProvider } = provider;
+          yield* writeProviderStatusCache({ filePath, provider: cacheableProvider }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.tapError(Effect.logError),
+            Effect.ignore,
+          );
+        }),
       );
     });
 
@@ -757,10 +798,14 @@ export const layer = Layer.effect(
 
       if (haveProvidersChanged(previousProviders, providers)) {
         if (options?.persist !== false) {
-          yield* Effect.forEach(providersToPersist, persistProvider, {
-            concurrency: "unbounded",
-            discard: true,
-          });
+          yield* Effect.forEach(
+            providersToPersist,
+            (provider) => persistInstance(snapshotInstanceKey(provider)),
+            {
+              concurrency: "unbounded",
+              discard: true,
+            },
+          );
         }
         if (options?.publish !== false) {
           // A newer upsert may have committed and published during the cache write; never republish an older array.
@@ -1118,6 +1163,10 @@ export const layer = Layer.effect(
           );
           if (haveProvidersChanged(previousProviders, providers)) {
             yield* PubSub.publish(changesPubSub, providers);
+            yield* Effect.forEach(rebuiltInstanceIds, persistInstance, {
+              concurrency: "unbounded",
+              discard: true,
+            });
           }
         }
 
@@ -1230,16 +1279,41 @@ export const layer = Layer.effect(
 
     const updateProviders = (
       update: (providers: ReadonlyArray<ServerProvider>) => ReadonlyArray<ServerProvider>,
+      options?: { readonly persist?: boolean },
     ) =>
       Ref.modify(providersRef, (currentProviders) => {
         const nextProviders = update(currentProviders);
         return [[currentProviders, nextProviders] as const, nextProviders];
       }).pipe(
-        Effect.tap(([previousProviders, nextProviders]) =>
-          haveProvidersChanged(previousProviders, nextProviders)
-            ? PubSub.publish(changesPubSub, nextProviders)
-            : Effect.void,
-        ),
+        Effect.tap(([previousProviders, nextProviders]) => {
+          if (!haveProvidersChanged(previousProviders, nextProviders)) {
+            return Effect.void;
+          }
+          const persist =
+            options?.persist === true
+              ? (() => {
+                  const previousByKey = new Map(
+                    previousProviders.map(
+                      (provider) => [snapshotInstanceKey(provider), provider] as const,
+                    ),
+                  );
+                  const changedKeys = nextProviders
+                    .filter(
+                      (provider) =>
+                        !Equal.equals(previousByKey.get(snapshotInstanceKey(provider)), provider),
+                    )
+                    .map(snapshotInstanceKey);
+                  return Effect.forEach(changedKeys, persistInstance, {
+                    concurrency: "unbounded",
+                    discard: true,
+                  });
+                })()
+              : Effect.void;
+          return persist.pipe(
+            Effect.andThen(Ref.get(providersRef)),
+            Effect.flatMap((latestProviders) => PubSub.publish(changesPubSub, latestProviders)),
+          );
+        }),
         Effect.map(([, nextProviders]) => nextProviders),
       );
 
@@ -1283,12 +1357,14 @@ export const layer = Layer.effect(
         : undefined;
       if (runningScan) yield* Deferred.await(runningScan);
       if (input.fresh) {
-        yield* updateProviders((providers) =>
-          providers.map((candidate) =>
-            candidate.instanceId === input.instanceId
-              ? candidate
-              : dropProviderWorkspaceSnapshot(candidate, input.cwd),
-          ),
+        yield* updateProviders(
+          (providers) =>
+            providers.map((candidate) =>
+              candidate.instanceId === input.instanceId
+                ? candidate
+                : dropProviderWorkspaceSnapshot(candidate, input.cwd),
+            ),
+          { persist: true },
         );
       }
       const providers = yield* Ref.get(providersRef);
@@ -1345,39 +1421,44 @@ export const layer = Layer.effect(
           instanceRegistry.getInstance(input.instanceId).pipe(
             Effect.flatMap((currentInstance) => {
               if (currentInstance !== instance) return Ref.get(providersRef);
-              return updateProviders((currentProviders) => {
-                // Read ownership inside the update so a newer claim cannot race publication.
-                if (Ref.getUnsafe(workspaceRefreshesRef).get(instance)?.get(input.cwd) !== token) {
-                  return currentProviders;
-                }
-                return currentProviders.map((candidate) => {
+              return updateProviders(
+                (currentProviders) => {
+                  // Read ownership inside the update so a newer claim cannot race publication.
                   if (
-                    candidate.instanceId !== input.instanceId ||
-                    !Equal.equals(workspaceSnapshotOf(candidate), scanBase)
+                    Ref.getUnsafe(workspaceRefreshesRef).get(instance)?.get(input.cwd) !== token
                   ) {
-                    return candidate;
+                    return currentProviders;
                   }
-                  const scanned = projectCalibration(
-                    upsertProviderWorkspaceSnapshot(candidate, input.cwd, {
-                      ...scopedSnapshot,
-                      checkedAt: scannedAt,
-                      // Without driver command discovery, retain previous commands after failed health checks and retry.
-                      slashCommandsPending:
-                        scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
-                    }),
-                  );
-                  // Clients keep fetched snapshots, so a changed rescan must tell them to fetch again.
-                  const rescanned = workspaceSnapshotOf(scanned);
-                  const held = heldBeforeWait ?? scanBase;
-                  return input.rescan &&
-                    !(
-                      Equal.equals(rescanned?.skills, held?.skills) &&
-                      Equal.equals(rescanned?.slashCommands, held?.slashCommands)
-                    )
-                    ? { ...scanned, workspaceRescannedAt: scannedAt }
-                    : scanned;
-                });
-              });
+                  return currentProviders.map((candidate) => {
+                    if (
+                      candidate.instanceId !== input.instanceId ||
+                      !Equal.equals(workspaceSnapshotOf(candidate), scanBase)
+                    ) {
+                      return candidate;
+                    }
+                    const scanned = projectCalibration(
+                      upsertProviderWorkspaceSnapshot(candidate, input.cwd, {
+                        ...scopedSnapshot,
+                        checkedAt: scannedAt,
+                        // Without driver command discovery, retain previous commands after failed health checks and retry.
+                        slashCommandsPending:
+                          scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
+                      }),
+                    );
+                    // Clients keep fetched snapshots, so a changed rescan must tell them to fetch again.
+                    const rescanned = workspaceSnapshotOf(scanned);
+                    const held = heldBeforeWait ?? scanBase;
+                    return input.rescan &&
+                      !(
+                        Equal.equals(rescanned?.skills, held?.skills) &&
+                        Equal.equals(rescanned?.slashCommands, held?.slashCommands)
+                      )
+                      ? { ...scanned, workspaceRescannedAt: scannedAt }
+                      : scanned;
+                  });
+                },
+                { persist: true },
+              );
             }),
           ),
         ),

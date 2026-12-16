@@ -161,6 +161,10 @@ interface AntigravityProviderState {
 }
 
 interface AntigravityProviderOptions {
+  readonly initialCachedCapabilities?: {
+    readonly slashCommands?: ServerProvider["slashCommands"];
+    readonly supportedRuntimeModes?: ServerProvider["supportedRuntimeModes"];
+  };
   readonly environment?: NodeJS.ProcessEnv;
   readonly stampIdentity: (snapshot: ServerProviderDraft) => Effect.Effect<ServerProvider>;
   readonly probe: Effect.Effect<
@@ -204,12 +208,15 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     ? `Antigravity is installed. Connect with ${options.auth.label} to load models.`
     : AUTH_UNCHECKED_MESSAGE;
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
+  const cached = settings.enabled ? options.initialCachedCapabilities : undefined;
   const initialDraft = {
     ...buildServerProvider({
       presentation: {
         displayName: "Antigravity",
         showInteractionModeToggle: false,
-        supportedRuntimeModes: RUNTIME_MODES_WITHOUT_AUTO,
+        supportedRuntimeModes: cached?.supportedRuntimeModes?.length
+          ? cached.supportedRuntimeModes
+          : RUNTIME_MODES_WITHOUT_AUTO,
       },
       enabled: settings.enabled,
       checkedAt,
@@ -227,6 +234,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     setup: { canAuthenticate: true, canInstall: true },
     supportsConversationRollback: true,
     supportsTextGeneration: false,
+    slashCommands: cached?.slashCommands?.length ? cached.slashCommands : [],
     workspaceSnapshots: [],
   } satisfies ServerProviderDraft;
   const metadata = yield* SubscriptionRef.make<AntigravityProviderState>({
@@ -305,6 +313,8 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     const version = initialized?.agentInfo?.version;
     const failure = Result.isFailure(result) ? result.failure : undefined;
     const missingInstallation = failure !== undefined && isMissingInstallation(failure);
+    const invalidConfiguration =
+      failure?._tag === "ProviderSetupError" && failure.operation === "configure";
     const errorMessage =
       initialized !== undefined
         ? undefined
@@ -321,7 +331,7 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     const applyCheck = (state: AntigravityProviderState) => {
       if (state.authRevision !== before.authRevision) return state;
       const { message: _previousMessage, ...draft } = state.draft;
-      const authenticated = draft.auth.status === "authenticated";
+      const authenticated = !invalidConfiguration && draft.auth.status === "authenticated";
       const message =
         errorMessage ??
         (authenticated
@@ -338,13 +348,22 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
           version: version === "unknown" ? draft.version : version || draft.version,
           status: errorMessage ? "error" : authenticated ? "ready" : "warning",
           checkedAt: updatedAt,
-          usageLimits: missingInstallation ? undefined : draft.usageLimits,
-          ...(missingInstallation
+          usageLimits: missingInstallation || invalidConfiguration ? undefined : draft.usageLimits,
+          ...(invalidConfiguration
+            ? {
+                auth: {
+                  status: "unauthenticated" as const,
+                  ...(usesCredentials ? options.auth : {}),
+                },
+              }
+            : {}),
+          ...(missingInstallation || invalidConfiguration
             ? {
                 models: [],
                 slashCommands: [],
                 skills: [],
                 workspaceSnapshots: [],
+                supportedRuntimeModes: RUNTIME_MODES_WITHOUT_AUTO,
                 supportsTextGeneration: false,
               }
             : {}),
@@ -464,7 +483,12 @@ export const makeAntigravityProvider = Effect.fn("makeAntigravityProvider")(func
     const slashCommands = nativeCommands(commands);
     const updatedAt = DateTime.formatIso(yield* DateTime.now);
     yield* SubscriptionRef.update(metadata, (state) => {
-      if (state.draft.auth.status === "unauthenticated") return state;
+      if (
+        state.draft.auth.status === "unauthenticated" ||
+        (!state.draft.installed && state.draft.status === "error")
+      ) {
+        return state;
+      }
       return {
         ...state,
         draft: {

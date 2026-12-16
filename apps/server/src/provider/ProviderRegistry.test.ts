@@ -279,6 +279,7 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
     instances,
     changes,
     registry,
+    services,
     scans,
     nextScan,
     refresh,
@@ -513,12 +514,16 @@ const makeUpdateState = (status: ServerProviderUpdateState["status"]) =>
 const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(function* (
   snapshot: Ref.Ref<ServerProvider>,
   invalidateCaches = Effect.void,
+  boot?: { config: ServerConfig.ServerConfig["Service"]; awaitingFirstCheck: boolean },
 ) {
-  const driver = ProviderDriverKind.make("codex");
+  const { driver, instanceId } = yield* Ref.get(snapshot);
   const instance = {
-    instanceId: ProviderInstanceId.make("codex"),
+    instanceId,
     driverKind: driver,
-    continuationIdentity: { driverKind: driver, continuationKey: "codex:instance:codex" },
+    continuationIdentity: {
+      driverKind: driver,
+      continuationKey: `${driver}:instance:${instanceId}`,
+    },
     displayName: undefined,
     enabled: true,
     invalidateCaches,
@@ -528,6 +533,7 @@ const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(functio
           makeManualOnlyProviderMaintenanceCapabilities({ provider: driver, packageName: null }),
         ),
       getSnapshot: Ref.get(snapshot),
+      isAwaitingFirstCheck: Effect.succeed(boot?.awaitingFirstCheck ?? false),
       refresh: Ref.get(snapshot),
       streamChanges: Stream.empty,
       applyUsageLimits: () => Effect.void,
@@ -551,7 +557,11 @@ const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(functio
       Layer.provideMerge(layerInstanceRegistry),
       Layer.provideMerge(ContextWindowCalibration.layerMemory),
       Layer.provideMerge(
-        ServerConfig.layerTest(process.cwd(), { prefix: "coop-provider-registry-update-state-" }),
+        boot
+          ? Layer.succeed(ServerConfig.ServerConfig, boot.config)
+          : ServerConfig.layerTest(process.cwd(), {
+              prefix: "coop-provider-registry-update-state-",
+            }),
       ),
       Layer.provideMerge(layerBackgroundPolicyAlwaysRun),
       Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -1431,6 +1441,18 @@ it.layer(
         message: "ACP discovery failed.",
       } satisfies ServerProvider;
 
+      for (const cleared of [
+        { ...failedProbeProvider, enabled: false },
+        { ...failedProbeProvider, auth: { status: "unauthenticated" } },
+        { ...failedProbeProvider, installed: false, status: "error" },
+        { ...failedProbeProvider, installState: { phase: "auth_failed" } },
+      ] satisfies ServerProvider[]) {
+        assert.deepStrictEqual(
+          ProviderRegistry.mergeProviderSnapshot(previousProvider, cleared).models,
+          cleared.models,
+        );
+      }
+
       assert.deepStrictEqual(
         ProviderRegistry.mergeProviderSnapshot(previousProvider, checkingProvider).models,
         [
@@ -1582,6 +1604,7 @@ it.layer(
 
     it("retains stale OpenCode models when a refresh fails or lists none", () => {
       const previousProvider = {
+        supportedRuntimeModes: ["auto"],
         instanceId: ProviderInstanceId.make("opencode"),
         driver: ProviderDriverKind.make("opencode"),
         status: "ready",
@@ -1633,6 +1656,7 @@ it.layer(
 
       const emptyCatalogProvider = {
         ...refreshedProvider,
+        supportedRuntimeModes: [],
         status: "warning",
         message: "OpenCode 2 is running, but it did not list any models yet.",
         slashCommands: [],
@@ -1645,6 +1669,23 @@ it.layer(
       assert.deepStrictEqual(mergedEmptyCatalog.models, [...previousProvider.models]);
       assert.deepStrictEqual(mergedEmptyCatalog.slashCommands, previousProvider.slashCommands);
       assert.deepStrictEqual(mergedEmptyCatalog.skills, previousProvider.skills);
+      assert.deepStrictEqual(mergedEmptyCatalog.supportedRuntimeModes, ["auto"]);
+      assert.deepStrictEqual(
+        ProviderRegistry.mergeProviderSnapshot(previousProvider, {
+          ...emptyCatalogProvider,
+          supportedRuntimeModes: ["approval-required"],
+        }).supportedRuntimeModes,
+        ["approval-required"],
+      );
+      for (const cleared of [
+        { ...emptyCatalogProvider, enabled: false },
+        { ...emptyCatalogProvider, auth: { status: "unauthenticated" } },
+      ] satisfies ServerProvider[]) {
+        assert.deepStrictEqual(
+          ProviderRegistry.mergeProviderSnapshot(previousProvider, cleared),
+          cleared,
+        );
+      }
     });
 
     describe("Pi model inventories", () => {
@@ -1711,6 +1752,16 @@ it.layer(
       } satisfies ServerProvider;
 
       it("retains Pi inventories during incomplete probes without restoring removed custom models", () => {
+        for (const cleared of [
+          { ...pendingProvider, enabled: false },
+          { ...pendingProvider, auth: { status: "unauthenticated" }, status: "error" },
+          { ...pendingProvider, installed: false, status: "error" },
+        ] satisfies ServerProvider[]) {
+          assert.deepStrictEqual(
+            ProviderRegistry.mergeProviderSnapshot(cachedProvider, cleared).models,
+            cleared.models,
+          );
+        }
         const incompleteProviders = [
           pendingProvider,
           { ...pendingProvider, installed: false },
@@ -2075,6 +2126,13 @@ it.layer(
       );
     });
 
+    const withoutAuto = ["approval-required", "auto-accept-edits", "full-access"] as const;
+    const sessionCapabilities = {
+      slashCommands: [{ name: "plan" }, { name: "compact" }, { name: "goal" }],
+      skills: [{ name: "review", path: "/review/SKILL.md", enabled: true }],
+      supportedRuntimeModes: [...withoutAuto, "auto"],
+    } as const;
+
     describe("Antigravity model inventories", () => {
       const previousProvider = {
         instanceId: ProviderInstanceId.make("antigravity-personal"),
@@ -2099,13 +2157,15 @@ it.layer(
             capabilities: null,
           },
         ],
-        slashCommands: [],
-        skills: [],
+        ...sessionCapabilities,
       } as const satisfies ServerProvider;
 
       it("clears models after sign-out, disable, uninstall, or an empty successful refresh", () => {
         const emptyProvider = {
           ...previousProvider,
+          slashCommands: [],
+          skills: [],
+          supportedRuntimeModes: withoutAuto,
           checkedAt: "2026-09-02T00:01:00.000Z",
           models: [],
         } satisfies ServerProvider;
@@ -2121,6 +2181,9 @@ it.layer(
         for (const provider of clearedProviders) {
           const afterRemoval = ProviderRegistry.mergeProviderSnapshot(previousProvider, provider);
           assert.deepStrictEqual(afterRemoval.models, []);
+          assert.deepStrictEqual(afterRemoval.slashCommands, []);
+          assert.deepStrictEqual(afterRemoval.skills, []);
+          assert.deepStrictEqual(afterRemoval.supportedRuntimeModes, withoutAuto);
 
           const afterFailure = ProviderRegistry.mergeProviderSnapshot(afterRemoval, {
             ...emptyProvider,
@@ -2128,6 +2191,9 @@ it.layer(
             auth: { status: "unknown" },
           });
           assert.deepStrictEqual(afterFailure.models, []);
+          assert.deepStrictEqual(afterFailure.slashCommands, []);
+          assert.deepStrictEqual(afterFailure.skills, []);
+          assert.deepStrictEqual(afterFailure.supportedRuntimeModes, withoutAuto);
         }
       });
     });
@@ -2150,8 +2216,7 @@ it.layer(
             capabilities: null,
           },
         ],
-        slashCommands: [{ name: "plan" }],
-        skills: [],
+        ...sessionCapabilities,
       } as const satisfies ServerProvider;
       const uncheckedMessage =
         "Antigravity is installed. Google account access is not checked yet.";
@@ -2162,7 +2227,73 @@ it.layer(
         checkedAt: "2026-09-05T00:01:00.000Z",
         message: uncheckedMessage,
         models: [],
+        slashCommands: [],
+        skills: [],
+        supportedRuntimeModes: withoutAuto,
+        workspaceSnapshots: [],
       } as const satisfies ServerProvider;
+
+      it.effect("hydrates and persists session capabilities across a restart probe", () =>
+        Effect.gen(function* () {
+          const config = yield* ServerConfig.ServerConfig;
+          const filePath = yield* resolveProviderStatusCachePath({
+            cacheDir: config.providerStatusCacheDir,
+            instanceId: signedIn.instanceId,
+          });
+          const workspaceSnapshots = [
+            {
+              cwd: "/project",
+              checkedAt: signedIn.checkedAt,
+              slashCommands: [{ name: "goal" }],
+              skills: [],
+            },
+          ];
+          const expected = { ...sessionCapabilities, workspaceSnapshots };
+          yield* writeProviderStatusCache({
+            filePath,
+            provider: { ...signedIn, workspaceSnapshots },
+          });
+          const snapshot = yield* Ref.make<ServerProvider>({ ...restartProbe, installed: false });
+          const services = yield* buildRegistryOverSnapshot(snapshot, Effect.void, {
+            config,
+            awaitingFirstCheck: true,
+          });
+          const registry = yield* ProviderRegistry.ProviderRegistry.pipe(Effect.provide(services));
+          expect((yield* registry.getProviders)[0]).toMatchObject(expected);
+          yield* Ref.set(snapshot, restartProbe);
+          expect((yield* registry.refreshInstance(signedIn.instanceId))[0]).toMatchObject(expected);
+          expect(yield* readProviderStatusCache(filePath)).toMatchObject({
+            ...expected,
+            checkedAt: restartProbe.checkedAt,
+          });
+        }).pipe(
+          Effect.provide(ServerConfig.layerTest(process.cwd(), { prefix: "coop-agy-restart-" })),
+          Effect.provideService(WindowsShellEnvironment, () => Effect.succeed({})),
+        ),
+      );
+
+      it.effect("persists workspace rescans to disk so fast restarts see removed skills", () =>
+        Effect.gen(function* () {
+          const h = yield* makeWorkspaceRescanHarness;
+          yield* h.seed("/project");
+          const freshScan = yield* h.refresh("/project", true).pipe(Effect.forkChild);
+          const completeFresh = yield* h.nextScan("/project");
+          yield* completeFresh("updated");
+          yield* Fiber.join(freshScan);
+          const config = yield* ServerConfig.ServerConfig.pipe(Effect.provide(h.services));
+          const filePath = yield* resolveProviderStatusCachePath({
+            cacheDir: config.providerStatusCacheDir,
+            instanceId: ProviderInstanceId.make("claude"),
+          });
+          const cached = yield* readProviderStatusCache(filePath);
+          assert.deepEqual(
+            cached?.workspaceSnapshots
+              ?.find((snapshot) => snapshot.cwd === "/project")
+              ?.skills?.map((skill) => skill.name),
+            ["updated"],
+          );
+        }),
+      );
 
       it("keeps the saved Google account through restart health checks", () => {
         const merged = ProviderRegistry.mergeProviderSnapshot(signedIn, restartProbe);
@@ -2172,6 +2303,7 @@ it.layer(
           status: "ready",
           auth: signedIn.auth,
           models: signedIn.models,
+          ...sessionCapabilities,
         });
         assert.equal("message" in merged, false);
         assert.deepStrictEqual(
@@ -2193,6 +2325,12 @@ it.layer(
           assert.deepStrictEqual(merged.auth, next.auth);
           assert.equal(merged.status, next.status);
           assert.equal(merged.message, next.message);
+          if (next.driver === signedIn.driver) {
+            assert.deepStrictEqual(merged.models, []);
+            assert.deepStrictEqual(merged.slashCommands, []);
+            assert.deepStrictEqual(merged.skills, []);
+            assert.deepStrictEqual(merged.supportedRuntimeModes, withoutAuto);
+          }
         }
         assert.deepStrictEqual(
           ProviderRegistry.mergeProviderSnapshot(
@@ -2254,10 +2392,15 @@ it.layer(
         );
         const cleared = [
           { ...healthCheck, auth: { status: "unauthenticated" } },
+          { ...healthCheck, auth: { status: "unknown", type: "gemini-api-key" } },
           { ...healthCheck, status: "disabled", enabled: false },
           { ...healthCheck, status: "error", installed: false },
         ] satisfies ReadonlyArray<ServerProvider>;
         for (const next of cleared) {
+          assert.strictEqual(
+            ProviderRegistry.mergeProviderSnapshot(scanned, next).workspaceSnapshots,
+            undefined,
+          );
           assert.deepStrictEqual(
             ProviderRegistry.mergeProviderSnapshot(scanned, { ...next, workspaceSnapshots: [] })
               .workspaceSnapshots,

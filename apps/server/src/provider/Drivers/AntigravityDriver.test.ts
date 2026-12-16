@@ -9,6 +9,7 @@ import {
   ProviderSessionId,
   ThreadId,
   type AntigravitySettings,
+  type ServerProvider,
 } from "@coop-code/contracts";
 import * as HostProcess from "@coop-code/shared/HostProcess";
 import * as Effect from "effect/Effect";
@@ -36,6 +37,10 @@ import * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapte
 import { knownProviderFailureMessage } from "@coop-code/provider-core/server/failure";
 import { resolveProviderCompatibility } from "../providerCompatibility.ts";
 import { AntigravityDriver } from "./AntigravityDriver.ts";
+import {
+  resolveProviderStatusCachePath,
+  writeProviderStatusCache,
+} from "../providerStatusCache.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 
@@ -312,6 +317,97 @@ const layerTest = ProviderHostLive.layer.pipe(
 );
 
 it.layer(layerTest)("AntigravityDriver", (it) => {
+  it.effect(
+    "offers native goals and Auto before opening a session only for a matching signed-in cache",
+    () =>
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const instanceId = ProviderInstanceId.make("antigravity-restart");
+        const filePath = yield* resolveProviderStatusCachePath({
+          cacheDir: config.providerStatusCacheDir,
+          instanceId,
+        });
+        const cached = {
+          instanceId,
+          driver: AntigravityDriver.driverKind,
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: null,
+          checkedAt: "2026-10-01T00:00:00.000Z",
+          auth: { status: "authenticated", type: "oauth-personal" },
+          models: [],
+          slashCommands: [{ name: "goal" }],
+          supportedRuntimeModes: ["approval-required", "auto"],
+          skills: [],
+          workspaceSnapshots: [
+            {
+              cwd: "/project",
+              checkedAt: "2026-10-01T00:00:00.000Z",
+              slashCommands: [{ name: "compact" }],
+              skills: [],
+            },
+          ],
+        } as const satisfies ServerProvider;
+        const defaultConfig = AntigravityDriver.defaultConfig();
+        const apiKeyConfig: typeof defaultConfig = {
+          ...defaultConfig,
+          authMethod: "gemini-api-key",
+          apiKey: "test-key",
+        };
+        const missingApiKeyConfig: typeof defaultConfig = {
+          ...defaultConfig,
+          authMethod: "gemini-api-key",
+          apiKey: "",
+        };
+        for (const [provider, enabled, driverConfig, expected] of [
+          [cached, true, defaultConfig, true],
+          [{ ...cached, auth: { status: "authenticated" } }, true, defaultConfig, true],
+          [{ ...cached, auth: { status: "authenticated" } }, true, apiKeyConfig, false],
+          [
+            { ...cached, auth: { status: "authenticated", type: "gemini-api-key" } },
+            true,
+            missingApiKeyConfig,
+            false,
+          ],
+          [{ ...cached, installed: false, status: "error" }, true, defaultConfig, false],
+          [cached, false, defaultConfig, false],
+          [{ ...cached, enabled: false }, true, defaultConfig, false],
+          [{ ...cached, auth: { status: "unauthenticated" } }, true, defaultConfig, false],
+          [
+            { ...cached, auth: { status: "authenticated", type: "gemini-api-key" } },
+            true,
+            defaultConfig,
+            false,
+          ],
+          [{ ...cached, instanceId: ProviderInstanceId.make("other") }, true, defaultConfig, false],
+          [{ ...cached, driver: ProviderDriverKind.make("codex") }, true, defaultConfig, false],
+        ] as const) {
+          yield* writeProviderStatusCache({ filePath, provider });
+          const instance = yield* AntigravityDriver.create({
+            instanceId,
+            displayName: undefined,
+            enabled,
+            environment: [],
+            config: driverConfig,
+          }).pipe(
+            Effect.provide(
+              Layer.mock(AntigravityInstallation.AntigravityInstallation)({
+                managedDirectory: config.stateDir,
+              }),
+            ),
+            Effect.provideService(HostProcess.HomeDirectory, config.stateDir),
+          );
+          const snapshot = yield* instance.snapshot.getSnapshot;
+          const capabilities = yield* instance.orchestrationAdapter.getCapabilities();
+          expect(capabilities.turns.supportsNativeGoals).toBe(expected);
+          expect(snapshot.supportedRuntimeModes?.includes("auto")).toBe(expected);
+          expect(snapshot.workspaceSnapshots).toEqual([]);
+          expect(snapshot.auth.status).toBe("unknown");
+        }
+      }),
+  );
+
   it.effect.skipIf(windowsHost)(
     "refreshes the selected executable and limits form capabilities to chat",
     () =>

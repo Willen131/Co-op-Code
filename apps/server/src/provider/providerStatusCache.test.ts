@@ -40,6 +40,71 @@ const makeProvider = (
 });
 
 it.layer(NodeServices.layer)("providerStatusCache", (it) => {
+  it.effect("hydrates session capabilities and accepts older cache files", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const filePath = path.join(yield* fs.makeTempDirectoryScoped(), "antigravity.json");
+      const driver = ProviderDriverKind.make("antigravity");
+      const fallbackProvider = makeProvider(driver, {
+        auth: { status: "unknown", type: "oauth-personal" },
+        supportedRuntimeModes: ["approval-required"],
+        workspaceSnapshots: [],
+      });
+      const provider = makeProvider(driver, {
+        auth: { status: "authenticated", type: "oauth-personal" },
+        slashCommands: [{ name: "compact" }],
+        supportedRuntimeModes: ["approval-required", "auto"],
+        workspaceSnapshots: [
+          {
+            cwd: "/project",
+            checkedAt: fallbackProvider.checkedAt,
+            slashCommands: [{ name: "goal" }],
+            skills: [],
+          },
+        ],
+      });
+      yield* writeProviderStatusCache({ filePath, provider });
+      const cachedProvider = yield* readProviderStatusCache(filePath);
+      assert.isDefined(cachedProvider);
+      assert.deepStrictEqual(hydrateCachedProvider({ cachedProvider, fallbackProvider }), provider);
+
+      const legacy = makeProvider(driver, { slashCommands: provider.slashCommands });
+      yield* fs.writeFileString(filePath, JSON.stringify(legacy));
+      const oldCache = yield* readProviderStatusCache(filePath);
+      assert.isDefined(oldCache);
+      const hydrated = hydrateCachedProvider({ cachedProvider: oldCache, fallbackProvider });
+      assert.deepStrictEqual(
+        hydrated.supportedRuntimeModes,
+        fallbackProvider.supportedRuntimeModes,
+      );
+      assert.deepStrictEqual(hydrated.workspaceSnapshots, fallbackProvider.workspaceSnapshots);
+      assert.deepStrictEqual(hydrated.slashCommands, legacy.slashCommands);
+      assert.strictEqual(hydrated.auth.type, fallbackProvider.auth.type);
+    }),
+  );
+
+  it("rejects cached capabilities from a different authentication method", () => {
+    const driver = ProviderDriverKind.make("antigravity");
+    const fallbackProvider = makeProvider(driver, {
+      auth: { status: "unknown", type: "gemini-api-key" },
+    });
+    for (const auth of [
+      { status: "authenticated", type: "oauth-personal" },
+      { status: "authenticated" },
+      { status: "unauthenticated" },
+    ] as const) {
+      const cachedProvider = makeProvider(driver, {
+        auth,
+        slashCommands: [{ name: "goal" }],
+      });
+      assert.strictEqual(
+        hydrateCachedProvider({ cachedProvider, fallbackProvider }),
+        fallbackProvider,
+      );
+    }
+  });
+
   it("hydrates cached provider status while preserving current settings-derived models", () => {
     const cachedCodex = makeProvider(CODEX_DRIVER, {
       checkedAt: "2026-04-10T12:00:00.000Z",
@@ -108,26 +173,33 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       isCustom: false,
       capabilities: emptyCapabilities,
     } as const;
+    const removedCustom = {
+      slug: "removed-custom",
+      name: "removed-custom",
+      isCustom: true,
+      capabilities: emptyCapabilities,
+    } as const;
     const cachedCodex = makeProvider(CODEX_DRIVER, {
-      models: [
-        builtIn,
+      models: [builtIn, removedCustom],
+      workspaceSnapshots: [
         {
-          slug: "removed-custom",
-          name: "removed-custom",
-          isCustom: true,
-          capabilities: emptyCapabilities,
+          cwd: "/project",
+          checkedAt: "2026-04-11T00:00:00.000Z",
+          slashCommands: [],
+          skills: [],
+          models: [builtIn, removedCustom],
         },
       ],
     });
     const fallbackCodex = makeProvider(CODEX_DRIVER, { models: [builtIn] });
 
-    assert.deepStrictEqual(
-      hydrateCachedProvider({
-        cachedProvider: cachedCodex,
-        fallbackProvider: fallbackCodex,
-      }).models,
-      [builtIn],
-    );
+    const hydrated = hydrateCachedProvider({
+      cachedProvider: cachedCodex,
+      fallbackProvider: fallbackCodex,
+    });
+    assert.deepStrictEqual(hydrated.models, [builtIn]);
+    assert.deepStrictEqual(hydrated.workspaceSnapshots?.[0]?.models, [builtIn]);
+    assert.strictEqual(hydrated.workspaceSnapshots?.[0]?.modelsPending, true);
   });
 
   it("ignores stale cached enabled state when the provider is now disabled", () => {
