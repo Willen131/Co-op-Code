@@ -67,6 +67,7 @@ import {
 import { makeAcpNativeLoggerFactory } from "@coop-code/provider-acp/server/nativeLogging";
 import { ProviderDriverError } from "../Errors.ts";
 import { makeAntigravityProvider } from "../AntigravityProvider.ts";
+import { readProviderStatusCache, resolveProviderStatusCachePath } from "../providerStatusCache.ts";
 import * as ProviderEventLoggers from "@coop-code/provider-core/server/ProviderEventLoggers";
 import * as ModelCatalog from "@coop-code/provider-core/server/ModelCatalog";
 import {
@@ -552,7 +553,28 @@ export const AntigravityDriver: ProviderDriver<
       };
     });
 
+    const cached =
+      settings.enabled && authConfigIssue === null
+        ? yield* resolveProviderStatusCachePath({
+            cacheDir: host.paths.providerStatusCacheDir,
+            instanceId,
+          }).pipe(Effect.flatMap(readProviderStatusCache))
+        : undefined;
     const provider = yield* makeAntigravityProvider(settings, {
+      ...(cached?.instanceId === instanceId &&
+      cached.driver === DRIVER &&
+      cached.enabled &&
+      (cached.installed || cached.status !== "error") &&
+      cached.auth.status === "authenticated" &&
+      (cached.auth.type === auth.authMethod ||
+        (cached.auth.type === undefined && auth.authMethod === "oauth-personal"))
+        ? {
+            initialCachedCapabilities: {
+              slashCommands: cached.slashCommands,
+              supportedRuntimeModes: cached.supportedRuntimeModes,
+            },
+          }
+        : {}),
       environment: processEnvironment,
       stampIdentity: classifyModels,
       probe,

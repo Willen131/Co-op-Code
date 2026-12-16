@@ -135,6 +135,9 @@ type ProbeError = EffectAcpErrors.AcpError | ProviderSetupError;
 const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
   options: {
     readonly auth?: { readonly type: string; readonly label: string };
+    readonly initialCachedCapabilities?: Parameters<
+      typeof makeAntigravityProvider
+    >[1]["initialCachedCapabilities"];
     readonly enabled?: boolean;
     readonly safe?: boolean;
     readonly probeUsage?: Effect.Effect<ServerProviderUsageLimits>;
@@ -152,6 +155,9 @@ const makeHarness = Effect.fn("makeAntigravityProviderHarness")(function* (
     {
       stampIdentity: (snapshot) => Effect.succeed({ ...snapshot, instanceId, driver }),
       ...(options.auth ? { auth: options.auth } : {}),
+      ...(options.initialCachedCapabilities
+        ? { initialCachedCapabilities: options.initialCachedCapabilities }
+        : {}),
       ...(options.probeUsage ? { probeUsage: options.probeUsage } : {}),
       probe: Ref.update(probeCalls, (count) => count + 1).pipe(
         Effect.andThen(Ref.get(probe)),
@@ -293,6 +299,62 @@ describe("Antigravity model catalog", () => {
 });
 
 it.layer(layerTest)("Antigravity provider snapshots", (it) => {
+  it.effect(
+    "warms capabilities without assuming installation or auth and clears them on removal",
+    () =>
+      Effect.gen(function* () {
+        const initialCachedCapabilities = {
+          slashCommands: [{ name: "goal" }],
+          supportedRuntimeModes: ["approval-required", "auto"],
+        } as const;
+        const cleared = {
+          slashCommands: [],
+          workspaceSnapshots: [],
+          supportedRuntimeModes: ["approval-required", "auto-accept-edits", "full-access"],
+        };
+        const disabled = yield* makeHarness({ enabled: false, initialCachedCapabilities });
+        expect(yield* disabled.provider.snapshot.getSnapshot).toMatchObject(cleared);
+        for (const action of ["logout", "uninstall", "configure"] as const) {
+          const harness = yield* makeHarness({ initialCachedCapabilities });
+          const { provider } = harness;
+          expect(yield* provider.snapshot.getSnapshot).toMatchObject({
+            ...initialCachedCapabilities,
+            workspaceSnapshots: [],
+            installed: false,
+            status: "warning",
+            auth: { status: "unknown" },
+            models: [],
+          });
+          yield* harness.initialize;
+          expect(yield* provider.snapshot.getSnapshot).toMatchObject(initialCachedCapabilities);
+          if (action === "logout") {
+            yield* provider.onSignedOut;
+          } else if (action === "configure") {
+            yield* Ref.set(
+              harness.probe,
+              Effect.fail(
+                new ProviderSetupError({
+                  instanceId,
+                  operation: "configure",
+                  detail: "Add a Gemini API key in Antigravity settings.",
+                }),
+              ),
+            );
+            yield* provider.snapshot.refresh;
+            expect((yield* provider.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+          } else {
+            yield* Ref.set(
+              harness.probe,
+              Effect.fail(new EffectAcpErrors.AcpSpawnError({ cause: { code: "ENOENT" } })),
+            );
+            yield* provider.snapshot.refresh;
+            yield* provider.onAvailableCommands([{ name: "goal", description: "Goal" }]);
+          }
+          expect(yield* provider.snapshot.getSnapshot).toMatchObject(cleared);
+        }
+      }),
+  );
+
   it.effect("does not probe or run helper safety checks while disabled", () =>
     Effect.gen(function* () {
       const harness = yield* makeHarness({ enabled: false });

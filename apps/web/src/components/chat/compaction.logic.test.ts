@@ -28,6 +28,26 @@ function claudeProvider(input: {
 describe("hasAvailableCompactionProvider", () => {
   const originalInstanceId = ProviderInstanceId.make("claude_original");
 
+  it("follows the compact command retained or cleared after an Antigravity restart", () => {
+    const instanceId = ProviderInstanceId.make("antigravity-personal");
+    const driverKind = ProviderDriverKind.make("antigravity");
+    const available = (slashCommands: ServerProvider["slashCommands"]) =>
+      hasAvailableCompactionProvider({
+        providers: deriveProviderInstanceEntries([
+          {
+            ...claudeProvider({ instanceId, continuationGroupKey: "antigravity:personal" }),
+            driver: driverKind,
+            slashCommands,
+          },
+        ]),
+        driverKind,
+        instanceId,
+        lockedInstanceId: instanceId,
+      });
+    expect(available([{ name: "plan" }, { name: "compact" }, { name: "goal" }])).toBe(true);
+    expect(available([])).toBe(false);
+  });
+
   it("rejects a fallback in a different locked continuation group", () => {
     const providers = deriveProviderInstanceEntries([
       claudeProvider({

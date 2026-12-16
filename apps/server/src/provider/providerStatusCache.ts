@@ -1,4 +1,5 @@
 import {
+  ProviderDriverKind,
   type ProviderInstanceId,
   type ServerProvider,
   ServerProvider as ServerProviderSchema,
@@ -95,6 +96,33 @@ export const isCachedProviderCorrelated = (input: {
   input.cachedProvider.instanceId === input.fallbackProvider.instanceId &&
   input.cachedProvider.driver === input.fallbackProvider.driver;
 
+const ANTIGRAVITY_DRIVER = ProviderDriverKind.make("antigravity");
+const DEFAULT_ANTIGRAVITY_AUTH_TYPE = "oauth-personal";
+
+const effectiveCachedAuthType = (provider: ServerProvider): string | undefined =>
+  provider.auth.type ??
+  (provider.driver === ANTIGRAVITY_DRIVER ? DEFAULT_ANTIGRAVITY_AUTH_TYPE : undefined);
+
+const hydrateWorkspaceSnapshots = (
+  fallbackModels: ReadonlyArray<ServerProvider["models"][number]>,
+  cachedSnapshots: NonNullable<ServerProvider["workspaceSnapshots"]>,
+): NonNullable<ServerProvider["workspaceSnapshots"]> => {
+  const fallbackCustomSlugs = new Set(
+    fallbackModels.filter((model) => model.isCustom).map((model) => model.slug),
+  );
+  return cachedSnapshots.map((snapshot) => {
+    if (!snapshot.models) {
+      return snapshot;
+    }
+    const filteredModels = snapshot.models.filter(
+      (model) => !model.isCustom || fallbackCustomSlugs.has(model.slug),
+    );
+    return filteredModels.length === snapshot.models.length
+      ? snapshot
+      : { ...snapshot, models: filteredModels, modelsPending: true };
+  });
+};
+
 export const hydrateCachedProvider = (input: {
   readonly cachedProvider: ServerProvider;
   readonly fallbackProvider: ServerProvider;
@@ -103,9 +131,14 @@ export const hydrateCachedProvider = (input: {
     return input.fallbackProvider;
   }
 
+  const { cachedProvider, fallbackProvider } = input;
+  const cachedAuthType = effectiveCachedAuthType(cachedProvider);
   if (
-    !input.fallbackProvider.enabled ||
-    input.cachedProvider.enabled !== input.fallbackProvider.enabled
+    !fallbackProvider.enabled ||
+    cachedProvider.enabled !== fallbackProvider.enabled ||
+    (fallbackProvider.auth.type !== undefined &&
+      cachedAuthType !== undefined &&
+      fallbackProvider.auth.type !== cachedAuthType)
   ) {
     return input.fallbackProvider;
   }
@@ -114,27 +147,42 @@ export const hydrateCachedProvider = (input: {
     message: _fallbackMessage,
     installState: _fallbackInstallState,
     ...fallbackWithoutMessage
-  } = input.fallbackProvider;
+  } = fallbackProvider;
   const persistedInstallState =
-    input.cachedProvider.installState !== undefined &&
-    input.cachedProvider.installState.phase !== "installing"
-      ? input.cachedProvider.installState
+    cachedProvider.installState !== undefined && cachedProvider.installState.phase !== "installing"
+      ? cachedProvider.installState
       : undefined;
   const hydratedProvider: ServerProvider = {
     ...fallbackWithoutMessage,
-    models: mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models),
-    installed: input.cachedProvider.installed,
-    version: input.cachedProvider.version,
-    status: input.cachedProvider.status,
-    auth: input.cachedProvider.auth,
-    checkedAt: input.cachedProvider.checkedAt,
-    slashCommands: input.cachedProvider.slashCommands,
-    skills: input.cachedProvider.skills,
+    models: mergeProviderModels(fallbackProvider.models, cachedProvider.models),
+    installed: cachedProvider.installed,
+    version: cachedProvider.version,
+    status: cachedProvider.status,
+    auth:
+      cachedProvider.auth.type === undefined &&
+      fallbackProvider.auth.type !== undefined &&
+      cachedAuthType === fallbackProvider.auth.type
+        ? { ...cachedProvider.auth, type: fallbackProvider.auth.type }
+        : cachedProvider.auth,
+    checkedAt: cachedProvider.checkedAt,
+    slashCommands: cachedProvider.slashCommands,
+    skills: cachedProvider.skills,
+    ...(cachedProvider.supportedRuntimeModes?.length
+      ? { supportedRuntimeModes: cachedProvider.supportedRuntimeModes }
+      : {}),
+    ...(cachedProvider.workspaceSnapshots !== undefined
+      ? {
+          workspaceSnapshots: hydrateWorkspaceSnapshots(
+            fallbackProvider.models,
+            cachedProvider.workspaceSnapshots,
+          ),
+        }
+      : {}),
     ...(persistedInstallState === undefined ? {} : { installState: persistedInstallState }),
   };
 
-  return input.cachedProvider.message
-    ? { ...hydratedProvider, message: input.cachedProvider.message }
+  return cachedProvider.message
+    ? { ...hydratedProvider, message: cachedProvider.message }
     : hydratedProvider;
 };
 
