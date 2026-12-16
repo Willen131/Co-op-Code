@@ -100,6 +100,19 @@ const DelegateTaskTool = Tool.make("delegate_task", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const ChildApprovalTool = Tool.make("coop_child_approval", {
+  description:
+    "List child approvals or decide once with threadId and requestId. Reason required to decline or escalate.",
+  parameters: OrchestratorMcpService.ChildApprovalInput,
+  success: OrchestratorMcpService.ChildApprovalResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Review a child approval")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 const TaskStatusTool = Tool.make("task_status", {
   description:
     "Read delegated task (don't poll; wait to wake). `workState`: working, waiting_for_children, result_available. Reading marks delivered.",
@@ -366,6 +379,7 @@ export const OrchestratorToolkit = Toolkit.make(
   OrchestratorCapabilitiesTool,
   DelegateTaskTool,
   TaskStatusTool,
+  ChildApprovalTool,
   TaskCancelTool,
   WorkflowStopTool,
   BackgroundWaitTool,

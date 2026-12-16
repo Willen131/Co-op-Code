@@ -1,4 +1,4 @@
-import * as NodeOS from "node:os";
+import * as HostProcess from "@coop-code/shared/HostProcess";
 import { msg } from "gt-i18n";
 import { m } from "../../i18n/messages.ts";
 import { createSkillManager } from "./localSkillFiles.ts";
@@ -23,7 +23,7 @@ export const manageSkills = DesktopIpc.makeIpcMethod({
     if (!hostEnvironmentId || request.environmentId !== hostEnvironmentId) return null;
     const environment = yield* DesktopEnvironment.DesktopEnvironment;
     localSkillManager ??= createSkillManager({
-      home: NodeOS.homedir(),
+      home: yield* HostProcess.HomeDirectory,
       stateDir: environment.stateDir,
       trash: (file) => shell.trashItem(file),
       reveal: (file) => {

@@ -77,6 +77,7 @@ import {
   OrchestrationV2RunAttemptJson as OrchestrationV2RunAttemptJsonSchema,
   OrchestrationV2RunJson as OrchestrationV2RunJsonSchema,
   OrchestrationV2RuntimeRequestJson as OrchestrationV2RuntimeRequestJsonSchema,
+  OrchestrationV2RuntimeRequestParentReviewStatus,
   OrchestrationV2SubagentJson as OrchestrationV2SubagentJsonSchema,
   OrchestrationV2TurnItemJson as OrchestrationV2TurnItemJsonSchema,
   orchestrationV2RunWorkStartedAt,
@@ -249,6 +250,7 @@ export type ProjectionSettlementCandidate = Pick<
   | "activityRunStartedAt"
   | "activityRunStatus"
   | "pendingRuntimeRequest"
+  | "pendingDelegatedWake"
   | "pendingBackgroundTasks"
   | "pendingGuestMessageCount"
 > &
@@ -380,6 +382,7 @@ const PROMPT_NARROWING_BLOCKING_FILTERS = [
 export interface ProjectionRecordFilter {
   readonly providerThreadIds?: ReadonlyArray<ProviderThreadId>;
   readonly providerTurnIds?: ReadonlyArray<ProviderTurnId>;
+  readonly runningProviderTurnsOnly?: true;
   readonly providerTurnAttemptIds?: ReadonlyArray<RunAttemptId>;
   readonly attemptIds?: ReadonlyArray<RunAttemptId>;
   readonly messageRoles?: ReadonlyArray<OrchestrationV2ConversationMessage["role"]>;
@@ -1122,6 +1125,13 @@ function upsertProviderTurn(
   }));
 }
 
+function preserveFirstResolution(
+  current: OrchestrationV2RuntimeRequest | undefined,
+  next: OrchestrationV2RuntimeRequest,
+) {
+  return current?.status === "resolved" && next.status === "resolved" ? current : next;
+}
+
 function preserveRunRecordedFields(
   current: OrchestrationV2Run | undefined,
   next: OrchestrationV2Run,
@@ -1311,7 +1321,11 @@ export function applyToProjection(
     case "runtime-request.updated":
       return {
         ...base,
-        runtimeRequests: upsertById(base.runtimeRequests, event.payload),
+        runtimeRequests: upsertByIdWith(
+          base.runtimeRequests,
+          event.payload,
+          preserveFirstResolution,
+        ),
       };
     case "message.updated":
       return {
@@ -1510,7 +1524,9 @@ export function applyEventsToProjection(
       case "runtime-request.updated":
         touchBase(event.occurredAt);
         runtimeRequests ??= new IndexedCollection(projection.runtimeRequests);
-        runtimeRequests.upsert(event.payload);
+        runtimeRequests.upsert(
+          preserveFirstResolution(runtimeRequests.get(event.payload.id), event.payload),
+        );
         break;
       case "message.updated":
         touchBase(event.occurredAt);
@@ -1613,6 +1629,7 @@ type ShellThreadRow = {
   readonly latest_run_completed_at: string | null;
   readonly latest_run_stop_requested: number;
   readonly latest_run_background_wake: number;
+  readonly pending_delegated_wake: number;
   readonly active_run_id: string | null;
   readonly active_run_status: string | null;
   readonly activity_run_status: string | null;
@@ -1825,7 +1842,11 @@ const decodeRuntimeRequestPayload = Schema.decodeUnknownEffect(
 const decodePendingRequestSummary = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
     Schema.Struct({
-      request: OrchestrationV2RuntimeRequestJsonSchema,
+      id: RuntimeRequestId,
+      kind: OrchestrationV2RuntimeRequestJsonSchema.fields.kind,
+      createdAt: Schema.DateTimeUtcFromString,
+      responseType: Schema.String,
+      parentReviewStatus: Schema.NullOr(OrchestrationV2RuntimeRequestParentReviewStatus),
       question: Schema.NullOr(Schema.String),
     }),
   ),
@@ -2172,8 +2193,15 @@ function buildVisibleTurnItems(input: {
   );
 }
 
+function pendingRequestPriority(request: OrchestrationV2RuntimeRequest) {
+  if (request.parentReview?.status === "reviewing") return 2;
+  return request.kind === "user_input" ? 1 : 0;
+}
+
 function pendingRuntimeRequestSummary(
-  request: OrchestrationV2ThreadProjection["runtimeRequests"][number] | null,
+  request: Pick<OrchestrationV2RuntimeRequest, "id" | "kind" | "createdAt"> | null,
+  responseType: string | undefined,
+  parentReviewStatus: OrchestrationV2RuntimeRequestParentReviewStatus | null | undefined,
   question?: string | null,
 ): OrchestrationV2PendingRuntimeRequestSummary | null {
   if (request === null) return null;
@@ -2181,7 +2209,8 @@ function pendingRuntimeRequestSummary(
     id: request.id,
     kind: request.kind,
     createdAt: request.createdAt,
-    blocking: request.responseCapability.type !== "message",
+    blocking: responseType !== "message",
+    ...(parentReviewStatus == null ? {} : { parentReviewStatus }),
     ...(request.kind === "user_input" && question && !containsActivityCredential(question)
       ? { questionPreview: /^.{0,140}/su.exec(question)![0] }
       : {}),
@@ -2254,8 +2283,9 @@ export function threadShellFromProjection(
       .filter((request) => request.status === "pending")
       .toSorted(
         (left, right) =>
-          Number(left.kind === "user_input") - Number(right.kind === "user_input") ||
-          DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt),
+          pendingRequestPriority(left) - pendingRequestPriority(right) ||
+          DateTime.toEpochMillis(right.createdAt) - DateTime.toEpochMillis(left.createdAt) ||
+          (left.id < right.id ? 1 : left.id > right.id ? -1 : 0),
       )[0] ?? null;
   const question =
     pendingRequest?.kind === "user_input"
@@ -2265,6 +2295,8 @@ export function threadShellFromProjection(
       : undefined;
   let pendingRuntimeRequest = pendingRuntimeRequestSummary(
     pendingRequest,
+    pendingRequest?.responseCapability.type,
+    pendingRequest?.parentReview?.status,
     question?.type === "user_input_request" ? question.questions[0]?.question : undefined,
   );
 
@@ -2352,6 +2384,14 @@ export function threadShellFromProjection(
       ),
     latestRunBackgroundWake:
       latestRun != null && isBackgroundWakeRunForShell(latestRun, projection),
+    pendingDelegatedWake: projection.runs.some(
+      ({ delegatedCompletion }) =>
+        delegatedCompletion?.disposition === "open" &&
+        delegatedCompletion.delivery !== null &&
+        !projection.messages.some(
+          (message) => message.id === delegatedCompletion.delivery?.messageId,
+        ),
+    ),
     activeRunId: activeRun?.id ?? null,
     blockedOnThreadWait: deriveBlockedOnThreadWait({ activeRun, turnItems: projection.turnItems }),
     activityRunStatus: activityRun?.status ?? null,
@@ -2490,6 +2530,7 @@ type ShellThreadState = {
   readonly latestRunCompletedAt: DateTime.Utc | null;
   readonly latestRunStopRequested: boolean;
   readonly latestRunBackgroundWake: boolean;
+  readonly pendingDelegatedWake: boolean;
   readonly activeRunId: RunId | null;
   readonly blockedOnThreadWait: boolean;
   readonly activityRunStatus: ShellActivityRunStatus | null;
@@ -2713,6 +2754,7 @@ function shellFromState(input: {
     latestRunCompletedAt: input.state.latestRunCompletedAt,
     latestRunStopRequested: input.state.latestRunStopRequested,
     latestRunBackgroundWake: input.state.latestRunBackgroundWake,
+    pendingDelegatedWake: input.state.pendingDelegatedWake,
     activeRunId: input.state.activeRunId,
     blockedOnThreadWait: input.state.blockedOnThreadWait,
     activityRunStatus: input.state.activityRunStatus,
@@ -3474,6 +3516,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 created_at = excluded.created_at,
                 resolved_at = excluded.resolved_at,
                 payload_json = excluded.payload_json
+              WHERE orchestration_v2_projection_runtime_requests.status <> 'resolved'
+                OR excluded.status <> 'resolved'
             `;
               break;
             }
@@ -4857,6 +4901,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             SELECT payload_json
             FROM orchestration_v2_projection_provider_turns
             WHERE ${threadColumn(filter?.providerTurnIds ?? filter?.providerTurnAttemptIds)} = ${threadId}
+              ${filter?.runningProviderTurnsOnly ? sql`AND status = 'running'` : sql``}
               ${filter?.providerTurnIds === undefined ? sql`` : sql`AND provider_turn_id IN (SELECT value FROM json_each(${encodeIdList(filter.providerTurnIds)}))`}
               ${
                 recentRunIds === null
@@ -9117,6 +9162,24 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       )`;
     };
 
+    const pendingDelegatedWake = sql`
+      CASE WHEN json_valid(r.payload_json)
+        THEN json_type(r.payload_json, '$.delegatedCompletion.delivery') = 'object'
+        ELSE 0 END
+      AND CASE WHEN json_valid(r.payload_json) THEN
+        json_extract(r.payload_json, '$.delegatedCompletion.disposition') = 'open'
+        AND json_type(r.payload_json, '$.delegatedCompletion.delivery.messageId') = 'text'
+        AND NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_messages delivered
+          WHERE delivered.thread_id = r.thread_id
+            AND delivered.message_id = json_extract(r.payload_json, '$.delegatedCompletion.delivery.messageId')
+        )
+        ELSE 0 END`;
+    const threadHasPendingDelegatedWake = sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runs r
+      WHERE r.thread_id = t.thread_id AND ${pendingDelegatedWake}
+    )`;
+
     const selectShellThreadRows = (
       threadId?: ThreadId,
       {
@@ -9157,6 +9220,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   AND stop_request.type = 'run_interrupt_request'
               ) AS latest_run_stop_requested,
               ${isBackgroundWakeShellRun("presented")} AS latest_run_background_wake,
+              ${threadHasPendingDelegatedWake} AS pending_delegated_wake,
               active.run_id AS active_run_id,
               active.status AS active_run_status,
               activity.status AS activity_run_status,
@@ -9209,7 +9273,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 LIMIT 1
               ) AS blocking_failure_payload_json,
               (
-                SELECT json_object('request', json(request.payload_json), 'question',
+                SELECT json_object(
+                  'id', request.runtime_request_id,
+                  'kind', request.kind,
+                  'createdAt', request.created_at,
+                  'responseType', json_extract(request.payload_json, '$.responseCapability.type'),
+                  'parentReviewStatus', json_extract(request.payload_json, '$.parentReview.status'),
+                  'question',
                   CASE WHEN request.kind = 'user_input' THEN (
                     SELECT json_extract(question_item.payload_json, '$.questions[0].question')
                     FROM orchestration_v2_projection_turn_items question_item
@@ -9221,7 +9291,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 FROM orchestration_v2_projection_runtime_requests request
                 WHERE request.thread_id = t.thread_id
                   AND request.status = 'pending'
-                ORDER BY (request.kind = 'user_input') ASC,
+                ORDER BY CASE
+                  WHEN json_extract(request.payload_json, '$.parentReview.status') = 'reviewing' THEN 2
+                  WHEN request.kind = 'user_input' THEN 1
+                  ELSE 0 END,
                   request.created_at DESC, request.runtime_request_id DESC
                 LIMIT 1
               ) AS pending_request_payload_json,
@@ -9628,7 +9701,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               r.run_id AS latest_run_id,
               r.status AS latest_run_status,
               r.requested_at AS latest_run_requested_at,
-              json_extract(r.payload_json, '$.startedAt') AS latest_run_started_at,
+              CASE WHEN json_valid(r.payload_json)
+                THEN json_extract(r.payload_json, '$.startedAt') END AS latest_run_started_at,
               r.completed_at AS latest_run_completed_at,
               (
                 SELECT message.updated_at
@@ -9651,7 +9725,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             LEFT JOIN orchestration_v2_projection_runs r ON r.run_id = (
               SELECT latest.run_id FROM orchestration_v2_projection_runs latest
               WHERE latest.thread_id = t.thread_id
-                AND NOT ${isSilentShellRun("latest")}
+                AND CASE WHEN json_valid(latest.payload_json)
+                  THEN NOT ${isSilentShellRun("latest")} ELSE 1 END
               ORDER BY latest.ordinal DESC, latest.run_id DESC
               LIMIT 1
             )
@@ -9686,6 +9761,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 SELECT 1 FROM orchestration_v2_projection_runtime_requests request
                 WHERE request.thread_id = t.thread_id AND request.status = 'pending'
               )
+              AND NOT ${threadHasPendingDelegatedWake}
               AND NOT EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_turn_items link
                   INDEXED BY orchestration_v2_projection_turn_items_waiting_link_idx
@@ -9749,6 +9825,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                   activityRunStatus: null,
                   activityRunStartedAt: null,
                   pendingRuntimeRequest: null,
+                  pendingDelegatedWake: false,
                   pendingGuestMessageCount: pendingGuestMessageCount(thread.guestShare),
                   pendingBackgroundTasks: derivePendingBackgroundWork({
                     latestRun:
@@ -9894,7 +9971,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ? null
             : yield* decodePendingRequestSummary(row.pending_request_payload_json);
         let pendingRuntimeRequest = pendingRuntimeRequestSummary(
-          pending?.request ?? null,
+          pending,
+          pending?.responseType,
+          pending?.parentReviewStatus,
           pending?.question,
         );
         if (
@@ -9991,6 +10070,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           latestRunCompletedAt,
           latestRunStopRequested,
           latestRunBackgroundWake,
+          pendingDelegatedWake: row.pending_delegated_wake === 1,
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
           blockedOnThreadWait: deriveBlockedOnThreadWait({
             activeRun:
@@ -10340,6 +10420,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             t.thread_id IN (
               SELECT r.thread_id FROM orchestration_v2_projection_runs r
               WHERE r.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+            )
+            OR t.thread_id IN (
+              SELECT r.thread_id FROM orchestration_v2_projection_runs r
+              WHERE ${pendingDelegatedWake}
             )
             OR t.thread_id IN (
               SELECT request.thread_id FROM orchestration_v2_projection_runtime_requests request

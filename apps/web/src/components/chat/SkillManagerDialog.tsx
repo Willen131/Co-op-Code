@@ -1,4 +1,6 @@
-import type { SkillDetailPayload } from "@coop-code/contracts";
+import type { ProviderSkillDetail, SkillDetailPayload } from "@coop-code/contracts";
+import * as Cause from "effect/Cause";
+import { AsyncResult } from "effect/reactivity";
 import { msg, useGT, useMessages } from "gt-react";
 import {
   EyeIcon,
@@ -9,12 +11,19 @@ import {
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
+import { useStableCallback } from "../../hooks/useStableCallback";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { Button } from "../ui/button";
 import { Dialog, DialogDescription, DialogHeader, DialogPopup, DialogTitle } from "../ui/dialog";
 import { Menu, MenuItem, MenuPopup, MenuTrigger } from "../ui/menu";
+import { Switch } from "../ui/switch";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
-import { SkillDetailPane, type SkillRowItem } from "./SkillDetailPane";
+import {
+  SkillDetailPane,
+  type SkillBundledFileContent,
+  type SkillRowItem,
+} from "./SkillDetailPane";
 import type { ThreadDetailsUsageInput } from "./ThreadDetailsUsage";
 
 type SkillStatusFilter = "all" | "enabled" | "disabled";
@@ -33,7 +42,12 @@ function isSkillDetailPayload(value: unknown): value is SkillDetailPayload {
   );
 }
 
-function formatSkillDate(updatedAtMs?: number): string {
+function formatErrorMessage(cause: unknown, fallback: string): string {
+  const err = Cause.isCause(cause) ? Cause.squash(cause) : cause;
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+function formatSkillDate(updatedAtMs?: number | null): string {
   if (!updatedAtMs) return "";
   try {
     return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(
@@ -54,22 +68,29 @@ function formatSubtitle(skill: SkillRowItem): string {
 export function ContextSkillManager({
   details,
   close,
+  initialSkillKey,
 }: {
   readonly details: ThreadDetailsUsageInput;
   readonly close: () => void;
+  readonly initialSkillKey?: string | null | undefined;
 }) {
   const gt = useGT();
   const messages = useMessages();
   const { skills, environmentId, providerInstanceId, gitCwd, workspaceRoot } = details;
   const cwd = gitCwd || workspaceRoot || "";
   const bridge = window.desktopBridge;
+  const hasDesktopBridge = Boolean(bridge?.manageSkills && environmentId && cwd);
+  const canUseServerRpc = Boolean(environmentId && providerInstanceId);
 
   const [managedRows, setRows] = useState<readonly SkillRowItem[] | null>();
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<SkillStatusFilter>("all");
-  const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [detail, setDetail] = useState<SkillDetailPayload | null>(null);
-  const [detailLoading, setDetailLoading] = useState(false);
+  const [selectedKey, setSelectedKey] = useState<string | null>(() => initialSkillKey ?? null);
+  const [detailState, setDetailState] = useState<{
+    readonly key: string;
+    readonly detail: SkillDetailPayload | ProviderSkillDetail | null;
+    readonly error: string | null;
+  } | null>(null);
   const [pendingDelete, setPendingDelete] = useState<SkillRowItem | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
@@ -78,15 +99,29 @@ export function ContextSkillManager({
   const task = useRef(false);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const savedScrollTop = useRef(0);
-  const activeDetailKey = useRef<string | null>(null);
 
   const refresh = useAtomCommand(serverEnvironment.refreshProviders, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const listSkillsRpc = useAtomCommand(serverEnvironment.listProviderSkills, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const listSkillsStable = useStableCallback(listSkillsRpc);
+  const readSkillDetailRpc = useAtomCommand(serverEnvironment.readProviderSkillDetail, {
+    reportFailure: false,
+    reportDefect: false,
+  });
+  const readSkillDetailStable = useStableCallback(readSkillDetailRpc);
+  const readSkillBundledFileRpc = useAtomCommand(serverEnvironment.readProviderSkillBundledFile, {
     reportFailure: false,
     reportDefect: false,
   });
 
   const readOnly: readonly SkillRowItem[] = (skills || []).map((skill) => ({
     name: skill.name,
+    displayName: skill.displayName,
     path: skill.path,
     description: skill.description,
     shortDescription: skill.shortDescription,
@@ -95,11 +130,11 @@ export function ContextSkillManager({
   }));
 
   const rows =
-    !bridge?.manageSkills || !environmentId || !cwd || managedRows === null
+    (!hasDesktopBridge && !canUseServerRpc) || managedRows === null
       ? readOnly
       : (managedRows ?? null);
 
-  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Read skill file state from the desktop host while its dialog is mounted.
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Read skill list from desktop bridge or server RPC while mounted.
   useEffect(() => {
     let current = true;
     if (bridge?.manageSkills && cwd && environmentId) {
@@ -122,11 +157,37 @@ export function ContextSkillManager({
             }
           },
         );
+    } else if (environmentId && providerInstanceId) {
+      void listSkillsStable({
+        environmentId,
+        input: { instanceId: providerInstanceId, ...(cwd ? { cwd } : {}) },
+      }).then((result) => {
+        if (!current) return;
+        if (AsyncResult.isSuccess(result)) {
+          setRows(
+            result.value.skills.map((item) => ({
+              name: item.name,
+              displayName: item.displayName,
+              path: item.path,
+              description: item.description,
+              shortDescription: item.shortDescription,
+              scope: item.scope,
+              enabled: item.enabled,
+              updatedAtMs: item.updatedAtMs,
+              manageable: false,
+              canToggle: false,
+            })),
+          );
+          return;
+        }
+        setRows(null);
+        setError(formatErrorMessage(result.cause, ""));
+      });
     }
     return () => {
       current = false;
     };
-  }, [bridge, environmentId, cwd, providerInstanceId, skills]);
+  }, [bridge, environmentId, cwd, providerInstanceId, skills, listSkillsStable]);
 
   // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Restore list scroll position after popping back from the detail pane.
   useEffect(() => {
@@ -136,49 +197,110 @@ export function ContextSkillManager({
   }, [selectedKey]);
 
   const selectedSkill = selectedKey
-    ? ((rows || []).find((row) => skillKey(row) === selectedKey) ?? null)
+    ? ((rows || []).find(
+        (row) =>
+          skillKey(row) === selectedKey || row.path === selectedKey || row.name === selectedKey,
+      ) ?? null)
     : null;
+  const selectedSkillKey = selectedSkill ? skillKey(selectedSkill) : null;
+  const canLoadDetail = Boolean(
+    selectedSkill && (hasDesktopBridge || (canUseServerRpc && selectedSkill.path)),
+  );
+  const activeDetail =
+    selectedSkillKey && detailState?.key === selectedSkillKey ? detailState : null;
+  const detailLoading = Boolean(canLoadDetail && !activeDetail);
+
+  // oxlint-disable-next-line coop/no-unreasoned-state-sync -- Fetch SKILL.md detail via desktop bridge or server RPC for the selected skill.
+  useEffect(() => {
+    if (!selectedSkill || !selectedSkillKey) return;
+    let current = true;
+    const loadFromRpc = () => {
+      if (!environmentId || !providerInstanceId || !selectedSkill.path) {
+        if (current) setDetailState({ key: selectedSkillKey, detail: null, error: null });
+        return;
+      }
+      void readSkillDetailStable({
+        environmentId,
+        input: {
+          instanceId: providerInstanceId,
+          ...(cwd ? { cwd } : {}),
+          skillPath: selectedSkill.path,
+        },
+      }).then((result) => {
+        if (!current) return;
+        if (AsyncResult.isSuccess(result)) {
+          setDetailState({ key: selectedSkillKey, detail: result.value, error: null });
+        } else {
+          setDetailState({
+            key: selectedSkillKey,
+            detail: null,
+            error: formatErrorMessage(result.cause, ""),
+          });
+        }
+      });
+    };
+    if (bridge?.manageSkills && environmentId && cwd) {
+      void bridge
+        .manageSkills({
+          environmentId,
+          cwd,
+          provider: providerInstanceId ?? null,
+          action: "detail",
+          skill: selectedSkill,
+        })
+        .then(
+          (result) => {
+            if (!current) return;
+            if (isSkillDetailPayload(result)) {
+              setDetailState({ key: selectedSkillKey, detail: result, error: null });
+              return;
+            }
+            loadFromRpc();
+          },
+          () => {
+            if (current) loadFromRpc();
+          },
+        );
+    } else {
+      loadFromRpc();
+    }
+    return () => {
+      current = false;
+    };
+  }, [
+    bridge,
+    cwd,
+    environmentId,
+    providerInstanceId,
+    readSkillDetailStable,
+    selectedSkill,
+    selectedSkillKey,
+  ]);
 
   function openDetail(skill: SkillRowItem) {
     savedScrollTop.current = listScrollRef.current?.scrollTop ?? 0;
-    const key = skillKey(skill);
-    activeDetailKey.current = key;
-    setSelectedKey(key);
-    setDetail(null);
+    setSelectedKey(skillKey(skill));
     setPendingDelete(null);
-    const manageSkills = bridge?.manageSkills;
-    if (!manageSkills || !environmentId || !cwd) {
-      setDetailLoading(false);
-      return;
-    }
-    setDetailLoading(true);
-    void manageSkills({
+  }
+
+  function readBundledFile(
+    skill: SkillRowItem,
+    relativePath: string,
+  ): Promise<SkillBundledFileContent | null> {
+    if (!environmentId || !providerInstanceId || !skill.path) return Promise.resolve(null);
+    return readSkillBundledFileRpc({
       environmentId,
-      cwd,
-      provider: providerInstanceId ?? null,
-      action: "detail",
-      skill,
-    })
-      .then(
-        (result) => {
-          if (activeDetailKey.current === key) {
-            setDetail(isSkillDetailPayload(result) ? result : null);
-          }
-        },
-        () => {
-          if (activeDetailKey.current === key) setDetail(null);
-        },
-      )
-      .finally(() => {
-        if (activeDetailKey.current === key) setDetailLoading(false);
-      });
+      input: {
+        instanceId: providerInstanceId,
+        ...(cwd ? { cwd } : {}),
+        skillPath: skill.path,
+        relativePath,
+      },
+    }).then((result) => (AsyncResult.isSuccess(result) ? result.value : null));
   }
 
   function closeDetail() {
-    activeDetailKey.current = null;
     setSelectedKey(null);
-    setDetail(null);
-    setDetailLoading(false);
   }
 
   function revealSkill(skill: SkillRowItem) {
@@ -209,11 +331,16 @@ export function ContextSkillManager({
       }
       const nextRows = await manageSkills({ ...requestBase, action: "list", skills: candidates });
       setRows(Array.isArray(nextRows) ? nextRows : candidates);
-      if (activeDetailKey.current === skillKey(skill)) {
+      const changedKey = skillKey(skill);
+      if (selectedSkillKey === changedKey) {
         if (action === "trash") {
           closeDetail();
         } else {
-          setDetail((prev) => (prev ? { ...prev, enabled: action === "enable" } : prev));
+          setDetailState((prev) =>
+            prev && prev.key === changedKey && prev.detail
+              ? { ...prev, detail: { ...prev.detail, enabled: action === "enable" } }
+              : prev,
+          );
         }
       }
       const result =
@@ -283,11 +410,10 @@ export function ContextSkillManager({
           ) : null}
 
           {skill.manageable ? (
-            <button
-              type="button"
-              role="switch"
+            <Switch
+              size="sm"
               aria-label={skill.name}
-              aria-checked={skill.enabled}
+              checked={skill.enabled}
               disabled={busy || !skill.canToggle}
               aria-description={
                 skill.canToggle
@@ -296,23 +422,8 @@ export function ContextSkillManager({
                     : gt("Disabled")
                   : gt("Controlled by the agent configuration")
               }
-              className={
-                skill.enabled
-                  ? "rounded-full bg-switch-on p-0.5 transition-colors duration-150 disabled:opacity-45 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  : "rounded-full bg-track-hover p-0.5 inset-ring inset-ring-hairline transition-colors duration-150 disabled:opacity-45 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-              }
-              style={{ width: 34, height: 20 }}
-              onClick={() => void change(skill, skill.enabled ? "disable" : "enable")}
-            >
-              <span
-                className="block rounded-full bg-white shadow-float-pill transition-transform motion-reduce:transition-none"
-                style={{
-                  width: 16,
-                  height: 16,
-                  transform: skill.enabled ? "translateX(14px)" : undefined,
-                }}
-              />
-            </button>
+              onCheckedChange={() => void change(skill, skill.enabled ? "disable" : "enable")}
+            />
           ) : (
             <span className="px-1.5 text-xs text-muted-foreground">{gt("Read only")}</span>
           )}
@@ -392,12 +503,19 @@ export function ContextSkillManager({
             <DialogTitle className="sr-only">{selectedSkill.name}</DialogTitle>
             <SkillDetailPane
               skill={selectedSkill}
-              detail={detail}
+              detail={activeDetail?.detail ?? null}
+              errorMessage={
+                activeDetail && !activeDetail.detail
+                  ? activeDetail.error || gt("Skill file preview is unavailable.")
+                  : null
+              }
               loading={detailLoading}
               busy={busy}
               onBack={closeDetail}
-              onToggle={() =>
-                void change(selectedSkill, selectedSkill.enabled ? "disable" : "enable")
+              onToggle={
+                selectedSkill.manageable
+                  ? () => void change(selectedSkill, selectedSkill.enabled ? "disable" : "enable")
+                  : undefined
               }
               onReveal={
                 bridge?.manageSkills && environmentId && cwd && selectedSkill.path
@@ -406,6 +524,11 @@ export function ContextSkillManager({
               }
               onDelete={
                 selectedSkill.manageable ? () => void change(selectedSkill, "trash") : undefined
+              }
+              onReadBundledFile={
+                canUseServerRpc && selectedSkill.path
+                  ? (relativePath) => readBundledFile(selectedSkill, relativePath)
+                  : undefined
               }
             />
           </>
@@ -447,25 +570,27 @@ export function ContextSkillManager({
                     {gt("Move {name} to trash?", { name: pendingDelete.name })}
                   </span>
                   <div className="flex shrink-0 items-center gap-2">
-                    <button
+                    <Button
                       type="button"
+                      size="xs"
+                      variant="ghost"
                       onClick={() => setPendingDelete(null)}
-                      className="rounded-full px-2.5 py-1 text-muted-foreground transition-colors duration-120 hover:bg-track-hover hover:text-foreground"
                     >
                       {gt("Cancel")}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="button"
+                      size="xs"
+                      variant="destructive"
                       disabled={busy}
                       onClick={() => {
                         const target = pendingDelete;
                         setPendingDelete(null);
                         void change(target, "trash");
                       }}
-                      className="rounded-full bg-destructive px-3 py-1 font-medium text-white transition-colors duration-120 hover:bg-destructive/90 disabled:opacity-45"
                     >
                       {gt("Delete")}
-                    </button>
+                    </Button>
                   </div>
                 </div>
               ) : null}

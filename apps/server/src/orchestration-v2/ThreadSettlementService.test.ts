@@ -136,6 +136,15 @@ function persistedLink(
 }
 
 describe("isAutoSettlementCandidate", () => {
+  it("keeps a reserved delegated wake active", () => {
+    expect(
+      ThreadSettlementService.isAutoSettlementCandidate(
+        shell({ pendingDelegatedWake: true }),
+        NOW_MS,
+      ),
+    ).toBe(false);
+  });
+
   it("settles a thread whose only background work is a command left running", () => {
     expect(
       ThreadSettlementService.isAutoSettlementCandidate(

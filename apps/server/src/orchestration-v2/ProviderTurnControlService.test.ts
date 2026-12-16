@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
 import {
+  formatPresetThreadTag,
   MessageId,
   type ModelSelection,
   NodeId,
@@ -14,6 +15,7 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  THREAD_TAG_READ_ONLY,
   ThreadId,
 } from "@coop-code/contracts";
 import * as DateTime from "effect/DateTime";
@@ -29,11 +31,13 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import type * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
+import * as RuntimePolicy from "./RuntimePolicy.ts";
 
 const driver = ProviderDriverKind.make("codex");
 const providerInstanceId = ProviderInstanceId.make("codex");
@@ -384,6 +388,100 @@ it.effect(
       assert.equal(interrupted?.id, providerThreadId);
       assert.equal(interrupted?.nativeThreadRef?.nativeId, "native-thread:restart-session");
     }),
+);
+
+it.effect.each(["writable", "tag", "preset"])("resolves policy for an idle session (%s)", (mode) =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const threadId = ThreadId.make("idle");
+    const providerSessionId = ProviderSessionId.make("idle");
+    const providerThreadId = ProviderThreadId.make("idle");
+    const providerThread = {
+      id: providerThreadId,
+      driver,
+      providerInstanceId,
+      providerSessionId,
+      appThreadId: threadId,
+    } as OrchestrationV2ProviderThread;
+    const projection = makeProjection({
+      now,
+      threadId,
+      providerThread,
+      providerTurnId: ProviderTurnId.make("old"),
+      attemptId: RunAttemptId.make("old"),
+    });
+    const policies: ProviderAdapter.ProviderAdapterV2RuntimePolicy[] = [];
+    const runtime = {
+      applyRuntimePolicy: ({
+        runtimePolicy,
+      }: {
+        runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy;
+      }) => Effect.sync(() => void policies.push(runtimePolicy)),
+    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
+    const layer = ProviderTurnControlService.layer.pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getThreadRecords: () =>
+              Effect.succeed({
+                ...projection,
+                providerTurns: [],
+                providerSessions: [
+                  {
+                    id: providerSessionId,
+                    driver,
+                    providerInstanceId,
+                    status: "ready" as const,
+                    cwd: "/workspace",
+                    model: modelSelection.model,
+                    capabilities: CodexProviderCapabilitiesV2,
+                    createdAt: now,
+                    updatedAt: now,
+                    lastError: null,
+                  },
+                ],
+                thread: {
+                  ...projection.thread,
+                  tags: mode === "tag" ? [THREAD_TAG_READ_ONLY] : [formatPresetThreadTag(mode)],
+                },
+              }),
+          }),
+          layerSessions(providerSessionId, runtime),
+          Layer.mock(EventSink.EventSinkV2)({}),
+          McpAppModelContext.layerEmpty,
+          ServerSettings.layerTest({
+            agentPresets: [
+              {
+                id: "preset",
+                name: "Reviewer",
+                modelSelection,
+                readOnly: true,
+                maxTurnsFallback: 15,
+                maxContextTokens: null,
+                instructions: "",
+              },
+            ],
+          }),
+          RuntimePolicy.layer,
+        ),
+      ),
+    );
+    yield* ProviderTurnControlService.ProviderTurnControlServiceV2.use((control) =>
+      control.applyRuntimePolicy({ threadId, providerSessionId, providerThreadId }),
+    ).pipe(Effect.provide(layer));
+    assert.deepEqual(
+      policies,
+      mode !== "writable"
+        ? []
+        : [
+            {
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              cwd: "/workspace",
+            },
+          ],
+    );
+  }),
 );
 
 it.effect("steers a running turn with its sender and the thread's MCP app model context", () =>

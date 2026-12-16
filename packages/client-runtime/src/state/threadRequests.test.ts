@@ -25,6 +25,7 @@ import {
   createChildThreadApprovalsAtom,
   type PendingThreadRequests,
   derivePendingThreadRequests,
+  deriveResolvedApprovalAudits,
   declinePendingApprovals,
   sendApprovalFeedback,
   makeThreadRequestsResolvedAnnouncer,
@@ -323,6 +324,57 @@ const projection: OrchestrationV2ThreadProjection = {
     },
   ],
 };
+
+it("projects a parent review and audits only resolved approvals", () => {
+  const approval = {
+    ...projection.runtimeRequests[0]!,
+    id: RuntimeRequestId.make("approval"),
+    kind: "command" as const,
+    parentReview: {
+      parentThreadId: ThreadId.make("parent"),
+      status: "reviewing" as const,
+      updatedAt: v2Now,
+    },
+  };
+  const pending = { ...projection, runtimeRequests: [approval] };
+  expect(derivePendingThreadRequests(pending).approvals[0]?.parentReview).toEqual(
+    approval.parentReview,
+  );
+  const resolved = applyOrchestrationV2ProjectionEvent(pending, {
+    id: EventId.make("resolved"),
+    threadId: projection.thread.id,
+    occurredAt: v2Now,
+    type: "runtime-request.updated",
+    payload: {
+      ...approval,
+      status: "resolved",
+      decision: "decline",
+      feedback: "Try again",
+      resolvedBy: "parent_agent",
+      resolutionReason: "Outside scope",
+      resolvedAt: v2Now,
+    },
+  })!;
+  expect(resolved.runtimeRequests[0]?.parentReview).toEqual(approval.parentReview);
+  const audits = deriveResolvedApprovalAudits([
+    ...resolved.runtimeRequests,
+    { ...approval, id: RuntimeRequestId.make("pending") },
+    { ...projection.runtimeRequests[0]!, status: "resolved" },
+    { ...approval, id: RuntimeRequestId.make("expired"), status: "expired" },
+  ]);
+  expect([...audits]).toEqual([
+    [
+      approval.id,
+      {
+        decision: "decline",
+        feedback: "Try again",
+        resolvedBy: "parent_agent",
+        resolutionReason: "Outside scope",
+        resolvedAt: "2026-06-20T00:00:00.000Z",
+      },
+    ],
+  ]);
+});
 
 describe("pending v2 questions", () => {
   it("keeps message responses available after the originating runtime exits", () => {
@@ -667,7 +719,20 @@ it("loads only child approvals and retains their destination across environments
     [local, remote].map((environmentId) => ({ environmentId, threadId: childId })),
   );
   expect(pending.map((entry) => entry.title)).toEqual(["local", "remote"]);
-  registry.set(details(threadKey({ environmentId: remote, threadId: childId })), {
+  const remoteDetails = details(threadKey({ environmentId: remote, threadId: childId }));
+  for (const status of ["reviewing", "escalated"] as const) {
+    registry.set(remoteDetails, {
+      approvals: [
+        {
+          ...pending[1]!.approval,
+          parentReview: { parentThreadId: parent.threadId, status, updatedAt: v2Now },
+        },
+      ],
+      userInputs: [],
+    });
+    expect(registry.get(approvalsAtom(parent))[1]?.approval.parentReview?.status).toBe(status);
+  }
+  registry.set(remoteDetails, {
     approvals: [],
     userInputs: [],
   });

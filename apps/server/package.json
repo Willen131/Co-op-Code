@@ -1,6 +1,6 @@
 {
   "name": "@coop-code/server",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "license": "MIT",
   "bin": {
     "coop-code": "./dist/bin.mjs"

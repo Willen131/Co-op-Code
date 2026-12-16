@@ -16,6 +16,8 @@ export interface ThreadNotificationObservation {
   readonly completedAt: number | null;
   /** The latest run answers a background-work progress wake, like a Monitor line. */
   readonly backgroundWake: boolean;
+  readonly held?: boolean;
+  readonly latestRunId?: string | null;
 }
 
 /** Matches the push relay's completion confirmation: a final wake can start right after a progress wake. */
@@ -41,7 +43,7 @@ export function createThreadNotificationGate<Key>(
 ) {
   // The newest completion already notified, or deliberately skipped.
   const handled = new Map<Key, number>();
-  // Wake completions waiting out the grace, by completion time; no timer while paused.
+  // Completions waiting out the grace, by completion time; no timer while paused.
   const releases = new Map<
     Key,
     { readonly at: number; readonly timer: ReturnType<typeof setTimeout> | undefined }
@@ -80,16 +82,19 @@ export function createThreadNotificationGate<Key>(
     return true;
   };
   return {
+    hasPendingRelease(key: Key): boolean {
+      return releases.has(key);
+    },
     observe(
       key: Key,
       prior: ThreadNotificationObservation | undefined,
       next: ThreadNotificationObservation,
       options: { readonly archived: boolean; readonly quiet: boolean; readonly snoozed: boolean },
     ): void {
-      // The grace survives updates that keep the wake's completion; anything else cancels it.
       const pending = releases.get(key);
       const silenced = options.archived || options.quiet || options.snoozed;
-      if (pending?.at === next.completedAt && !silenced) {
+      const sameRun = prior?.latestRunId === next.latestRunId;
+      if (pending?.at === next.completedAt && sameRun && next.settled && !next.held && !silenced) {
         if (pending.timer === undefined) release(key, pending.at);
         return;
       }
@@ -103,8 +108,10 @@ export function createThreadNotificationGate<Key>(
         return;
       }
       const at = next.completedAt;
-      if (!next.settled || at === null || at <= (handled.get(key) ?? -Infinity)) return;
-      if (next.backgroundWake) {
+      if (next.held || !next.settled || at === null || at <= (handled.get(key) ?? -Infinity)) {
+        return;
+      }
+      if (next.backgroundWake || (prior.held && prior.latestRunId != null && sameRun)) {
         release(key, at);
         return;
       }

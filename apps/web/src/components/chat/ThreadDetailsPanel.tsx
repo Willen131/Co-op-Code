@@ -102,6 +102,7 @@ interface ThreadDetailsPanelProps extends Pick<
     input: NewProjectScriptInput,
   ) => Promise<ProjectScriptActionResult>;
   onDeleteProjectScript: (scriptId: string) => Promise<ProjectScriptActionResult>;
+  onOpenSkillManager?: ((skillKey?: string) => void) | undefined;
   usage: ThreadDetailsUsageInput;
 }
 
@@ -201,7 +202,9 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
 
   return (
     <>
-      <ContextSkillLaunch.Provider value={() => setManagerOpen(true)}>
+      <ContextSkillLaunch.Provider
+        value={() => (props.onOpenSkillManager ? props.onOpenSkillManager() : setManagerOpen(true))}
+      >
         <ThreadDetailsCard
           threadRef={{ environmentId: props.environmentId, threadId: props.threadId }}
           anchor={props.anchor}

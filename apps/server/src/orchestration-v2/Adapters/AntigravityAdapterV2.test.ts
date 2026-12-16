@@ -469,7 +469,12 @@ describe("AntigravityAdapterV2 client file system", () => {
       const requestLog = path.join(logs, "requests.ndjson");
       const crypto = yield* SecureRandom.SecureRandom;
       const instanceId = ProviderInstanceId.make("antigravity-containment-test");
+      const userHome = path.join(logs, "home");
+      const profileDirectory = path.join(logs, "profile");
+      const extra = path.join(logs, "extra");
       const adapter = yield* makeAntigravityAdapterV2({
+        userHome,
+        profileDirectory,
         instanceId,
         selfInvocation: yield* resolveSelfInvocation(),
         makeRuntime: (input) =>
@@ -511,11 +516,12 @@ describe("AntigravityAdapterV2 client file system", () => {
       yield* fileSystem.writeFileString(attachment, "pasted");
 
       const threadId = ThreadId.make("thread-antigravity-containment");
-      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+      const runtimePolicy = {
+        workspace: { extraRoots: [extra] },
         runtimeMode: "full-access",
         interactionMode: "default",
         cwd: workspace,
-      });
+      } as const;
       const modelSelection = { instanceId, model: "gemini-test-low" } as const;
       const session = yield* adapter.openSession({
         threadId,
@@ -596,6 +602,68 @@ describe("AntigravityAdapterV2 client file system", () => {
           ),
         );
       const linkPath = path.join(workspace, "linked-outside");
+      const gemini = path.join(userHome, ".gemini");
+      const globalSkills = path.join(gemini, "config", "skills");
+      const plugin = path.join(gemini, "config", "plugins", "active");
+      const profilePlugin = path.join(profileDirectory, "config", "plugins", "private");
+      for (const root of [
+        extra,
+        globalSkills,
+        path.join(gemini, "antigravity-cli", "skills"),
+        path.join(userHome, ".agents", "skills"),
+        path.join(gemini, "antigravity", "builtin", "skills"),
+        path.join(profileDirectory, "antigravity", "builtin", "skills"),
+        path.join(profileDirectory, "antigravity-acp", "builtin", "skills"),
+        path.join(profileDirectory, "config", "skills"),
+        path.join(profileDirectory, "antigravity-cli", "skills"),
+        path.join(plugin, "skills"),
+        path.join(profilePlugin, "skills"),
+      ]) {
+        const file = path.join(root, "..review", "SKILL.md");
+        yield* fileSystem.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fileSystem.writeFileString(file, "skill");
+        const result = yield* readTextFile(
+          { sessionId: "mock-session-1", path: file },
+          context("fs/read_text_file"),
+        );
+        assert.equal(result.content, "skill", file);
+      }
+      const config = path.join(gemini, "config", "config.json");
+      const privateConfig = path.join(profileDirectory, "config", "config.json");
+      yield* fileSystem.writeFileString(config, '{"plugins":{"off":{"enabled":false}}}');
+      yield* fileSystem.writeFileString(privateConfig, '{"plugins":{"blocked":{"enabled":false}}}');
+      const escape = path.join(globalSkills, "escape");
+      yield* linkDirectory(path.dirname(config), escape);
+      const redirected = path.join(gemini, "config", "plugins", "redirected");
+      yield* fileSystem.makeDirectory(redirected);
+      yield* linkDirectory(path.dirname(config), path.join(redirected, "skills"));
+      const dangling = path.join(globalSkills, "dangling");
+      yield* linkDirectory(path.join(outside, "missing"), dangling);
+      const sensitive = [
+        path.join(gemini, "oauth_creds.json"),
+        path.join(profileDirectory, "antigravity-acp", "settings.json"),
+        path.join(plugin, "mcp.json"),
+        path.join(profilePlugin, "hooks", "hook.json"),
+        path.join(profileDirectory, "config", "plugins", "off", "skills", "SKILL.md"),
+        path.join(gemini, "config", "plugins", "blocked", "skills", "SKILL.md"),
+      ];
+      for (const file of sensitive) {
+        yield* fileSystem.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fileSystem.writeFileString(file, "private");
+      }
+      for (const file of [
+        ...sensitive,
+        config,
+        privateConfig,
+        path.join(escape, "config.json"),
+        path.join(dangling, "secret"),
+      ]) {
+        const error = yield* readTextFile(
+          { sessionId: "mock-session-1", path: file },
+          context("fs/read_text_file"),
+        ).pipe(Effect.flip);
+        assert.propertyVal(error, "code", -32602, file);
+      }
       yield* linkDirectory(outside, linkPath);
       const linkedRead = yield* readTextFile(
         { sessionId: "mock-session-1", path: path.join(linkPath, path.basename(outsideFile)) },
@@ -2104,6 +2172,13 @@ describe("AntigravityAdapterV2 runtime mode ceiling", () => {
         Stream.filter((event) => event.type === "turn.terminal"),
         Stream.runHead,
       );
+      assert.equal((yield* runtime!.getModeState)?.currentModeId, "default");
+      yield* session.applyRuntimePolicy!({
+        providerThread,
+        runtimePolicy: { ...supervisedPolicy, runtimeMode: "auto-accept-edits" },
+      });
+      assert.equal((yield* runtime!.getModeState)?.currentModeId, "auto_edit");
+      yield* session.applyRuntimePolicy!({ providerThread, runtimePolicy: supervisedPolicy });
       assert.equal((yield* runtime!.getModeState)?.currentModeId, "default");
     }).pipe(Effect.provide(layerSession), Effect.scoped),
   );

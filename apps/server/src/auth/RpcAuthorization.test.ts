@@ -900,6 +900,80 @@ it.effect("separates host file URLs from readable attachment URLs", () =>
   }),
 );
 
+it.effect(
+  "allows paired phones to preview skills but requires settings access to reset calibration",
+  () =>
+    Effect.gen(function* () {
+      const methods = [
+        WS_METHODS.providerSkillsList,
+        WS_METHODS.providerSkillsDetail,
+        WS_METHODS.providerSkillsReadBundledFile,
+        WS_METHODS.providerResetContextCalibration,
+      ] as const;
+      const selected = new Set<string>(methods);
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof methods)[number]> =>
+            !selected.has(tag),
+        ),
+      );
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(WS_METHODS.providerSkillsList, () =>
+              Effect.succeed({ skills: [] }),
+            ),
+            group.toLayerHandler(WS_METHODS.providerSkillsDetail, () =>
+              Effect.succeed({
+                name: "demo",
+                agentId: "codex",
+                description: "",
+                enabled: true,
+                rawContent: "",
+                bodyMarkdown: "",
+                skillPath: "/a/SKILL.md",
+                skillDirPath: "/a",
+                updatedAtMs: null,
+                bundledFiles: [],
+                scopeLabel: "user",
+                manageable: false,
+              }),
+            ),
+            group.toLayerHandler(WS_METHODS.providerSkillsReadBundledFile, () =>
+              Effect.succeed({
+                relativePath: "file",
+                content: "",
+                truncated: false,
+                byteLength: 0,
+              }),
+            ),
+            group.toLayerHandler(WS_METHODS.providerResetContextCalibration, () =>
+              Effect.die("unexpected reset"),
+            ),
+            RpcAuthorization.layer(
+              [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+              MOBILE_ACCESS_SUBJECT,
+            ),
+          ),
+        ),
+      );
+      const instanceId = ProviderInstanceId.make("codex");
+      const skillPath = "/a/SKILL.md";
+      yield* client[WS_METHODS.providerSkillsList]({ instanceId });
+      yield* client[WS_METHODS.providerSkillsDetail]({ instanceId, skillPath });
+      yield* client[WS_METHODS.providerSkillsReadBundledFile]({
+        instanceId,
+        skillPath,
+        relativePath: "file",
+      });
+      expect(
+        yield* client[WS_METHODS.providerResetContextCalibration]({ instanceId }).pipe(Effect.flip),
+      ).toMatchObject({
+        requiredPermission: AuthSettingsWriteScope,
+      });
+    }),
+);
+
 it.effect("denies manual cleanup before the handler without settings permission", () =>
   Effect.gen(function* () {
     const group = WsRpcGroup.omit(

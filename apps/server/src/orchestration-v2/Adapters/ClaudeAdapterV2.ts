@@ -38,6 +38,7 @@ import {
 } from "../../provider/ClaudeTurnTokenUsage.ts";
 import { toMcpElicitationResponse } from "../../provider/CodexMcpElicitation.ts";
 import {
+  BUILTIN_TOOL_NAMES,
   type CanUseTool,
   type ElicitationRequest,
   type ElicitationResult,
@@ -719,11 +720,16 @@ export type ClaudeAgentSdkQueryTools = ClaudeAgentSdkQueryToolList | ClaudeAgent
 
 export const CLAUDE_READ_ONLY_ALLOWED_TOOLS = [
   "Read",
+  "Skill",
   "Glob",
   "Grep",
   "WebSearch",
   "WebFetch",
 ] as const;
+
+const CLAUDE_READ_ONLY_DISALLOWED_TOOLS = [
+  ...new Set([...BUILTIN_TOOL_NAMES, "MultiEdit", "Task", "Agent", "TodoWrite", "ExitPlanMode"]),
+].filter((tool) => !CLAUDE_READ_ONLY_ALLOWED_TOOLS.some((allowed) => allowed === tool));
 
 function claudeAgentSdkQueryToolsForSdk(
   tools: ClaudeAgentSdkQueryTools,
@@ -12654,6 +12660,19 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
 
+          const readOnly =
+            sandboxPolicyKindForClaudeRuntimePolicy(context.input.runtimePolicy) === "readOnly";
+          if (
+            readOnly &&
+            !CLAUDE_READ_ONLY_ALLOWED_TOOLS.some((name) => name === toolName) &&
+            !CLAUDE_READ_ONLY_COOP_MCP_ALLOWED_TOOLS.includes(toolName)
+          ) {
+            return {
+              behavior: "deny",
+              message: "This tool is unavailable in a read-only session.",
+              toolUseID: callbackOptions.toolUseID,
+            } satisfies PermissionResult;
+          }
           const nativeRequestId = callbackOptions.toolUseID;
           const nativeToolInput = claudeNativeToolInputFromRecord(toolInput);
           const heldForEcho = context.heldRootFrames.length > 0;
@@ -12787,7 +12806,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             } satisfies PermissionResult;
           }
 
-          if (sandboxPolicyKindForClaudeRuntimePolicy(context.input.runtimePolicy) === "readOnly") {
+          if (readOnly) {
             const candidatePaths = extractCandidatePathsFromToolInput(toolInput);
             if (candidatePaths.length > 0) {
               const allowedAttachmentPaths = resolveClaudeReadOnlyAllowedAttachmentPaths({
@@ -12879,18 +12898,26 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const requestKind = providerRequestKindFromClaudeTool(toolName);
           // The user approves the command itself; Claude's title and description only summarize it.
           const command = inputRecordValue(nativeToolInput, "command");
-          const prompt =
+          const detail =
             (typeof command === "string" && command.trim() !== "" ? command : undefined) ??
             callbackOptions.title ??
             callbackOptions.description ??
-            callbackOptions.decisionReason ??
-            summarizeClaudeToolRequest(toolName, nativeToolInput);
+            callbackOptions.decisionReason;
+          const prompt =
+            detail === undefined
+              ? summarizeClaudeToolRequest(toolName, nativeToolInput)
+              : toolName === "Bash"
+                ? detail
+                : `${toolName}: ${detail}`;
           const artifacts = yield* buildApprovalRequestArtifacts({
             context,
             nativeItemId: nativeRequestId,
             nativeRequestId,
             requestKind,
             prompt,
+            ...(toolName.startsWith("mcp__")
+              ? { appName: toolName.split("__", 2)[1]?.trim() || "mcp" }
+              : {}),
             presentation: claudeApprovalPresentation({
               permissionMode: activePermissionMode,
               prompt,
@@ -13418,6 +13445,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               shouldResume,
             ),
             tools: queryPolicy.tools ?? CLAUDE_CODE_PRESET_TOOLS,
+            ...(readOnlySandbox ? { disallowedTools: CLAUDE_READ_ONLY_DISALLOWED_TOOLS } : {}),
             ...(mcpOverrides.allowedTools === undefined
               ? {}
               : { allowedTools: mcpOverrides.allowedTools }),

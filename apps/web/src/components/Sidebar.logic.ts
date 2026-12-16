@@ -654,6 +654,8 @@ type ThreadStatusInput = Pick<
   SidebarThreadSummary,
   | "hasActionableProposedPlan"
   | "hasPendingApprovals"
+  | "pendingApprovalParentReviewStatus"
+  | "pendingDelegatedWake"
   | "hasPendingUserInput"
   | "pendingSubagentRequest"
   | "pendingGuestMessageCount"
@@ -917,6 +919,8 @@ export function shouldRecedeSidebarThread(input: {
 type SidebarThreadStatusInput = Pick<
   SidebarThreadSummary,
   | "hasPendingApprovals"
+  | "pendingApprovalParentReviewStatus"
+  | "pendingDelegatedWake"
   | "hasPendingUserInput"
   | "pendingSubagentRequest"
   | "pendingGuestMessageCount"
@@ -924,8 +928,20 @@ type SidebarThreadStatusInput = Pick<
   | "blockedOnThreadWait"
 >;
 
+function needsUserApproval(
+  thread: Pick<
+    SidebarThreadStatusInput,
+    "hasPendingApprovals" | "pendingApprovalParentReviewStatus" | "pendingSubagentRequest"
+  >,
+) {
+  return (
+    (thread.hasPendingApprovals && thread.pendingApprovalParentReviewStatus !== "reviewing") ||
+    thread.pendingSubagentRequest === "approval"
+  );
+}
+
 export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): SidebarThreadStatus {
-  if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
+  if (needsUserApproval(thread)) {
     return "approval";
   }
   if (thread.hasPendingUserInput || thread.pendingSubagentRequest === "user_input") {
@@ -952,6 +968,9 @@ export function resolveSidebarThreadStatus(thread: SidebarThreadStatusInput): Si
   }
   if (thread.runtime?.status === "failed") {
     return thread.runtime.lastErrorClass === "usage_limit" ? "limited" : "failed";
+  }
+  if (thread.pendingDelegatedWake || thread.pendingApprovalParentReviewStatus === "reviewing") {
+    return "waiting";
   }
   return "ready";
 }
@@ -1228,7 +1247,7 @@ export function resolveThreadStatusPill(input: {
 }): ThreadStatusPill | null {
   const { thread } = input;
 
-  if (thread.hasPendingApprovals || thread.pendingSubagentRequest === "approval") {
+  if (needsUserApproval(thread)) {
     return {
       label: msg("Pending Approval"),
       colorClass: "text-amber-600 dark:text-amber-300/90",
@@ -1298,7 +1317,13 @@ export function resolveThreadStatusPill(input: {
     };
   }
 
-  if (backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])) return waiting;
+  if (
+    thread.pendingDelegatedWake ||
+    thread.pendingApprovalParentReviewStatus === "reviewing" ||
+    backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])
+  ) {
+    return waiting;
+  }
 
   const hasPlanReadyPrompt =
     !thread.hasPendingUserInput &&

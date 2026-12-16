@@ -73,6 +73,7 @@ const EXTENSION_GROUP_TOOL_SETS: Readonly<Record<McpExtensionToolGroup, Readonly
 const BROWSER_CAPABILITY_TOOLS = EXTENSION_GROUP_TOOL_SETS.browser;
 const DEVICE_CAPABILITY_TOOLS = EXTENSION_GROUP_TOOL_SETS.devices;
 const SUBAGENT_HIDDEN_TOOLS: ReadonlySet<string> = new Set([
+  "coop_child_approval",
   "api_delegate",
   "watch_pull_request",
   "unwatch_pull_request",
@@ -137,6 +138,7 @@ const resolveVisibilityState = (input: ToolVisibilityInput) => {
 export const isToolPermittedForScope = (input: ToolVisibilityInput): boolean => {
   const state = resolveVisibilityState(input);
   const { toolName } = input;
+  if (toolName === "coop_child_approval" && !state.hasThreadCaller) return false;
   if (state.readOnly || state.mountedProfile?.tier === "readonly_leaf") {
     return MCP_READONLY_LEAF_TOOL_NAMES.has(toolName);
   }
@@ -174,6 +176,13 @@ export const isToolPermittedForScope = (input: ToolVisibilityInput): boolean => 
 export const isToolVisibleForProfile = (input: ToolVisibilityInput): boolean => {
   const state = resolveVisibilityState(input);
   const { toolName } = input;
+  if (toolName === "coop_child_approval") {
+    return (
+      isToolPermittedForScope(input) &&
+      (state.mountedProfile?.tier !== "smart_tiered" ||
+        input.scope?.thread?.hasChildApproval === true)
+    );
+  }
   if (state.mountedProfile === undefined) {
     return !MCP_GATEWAY_TOOL_NAMES.has(toolName);
   }

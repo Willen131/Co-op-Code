@@ -1751,6 +1751,22 @@ export const layer: Layer.Layer<
                   }
               : {}),
           });
+          for (const { event: stored } of storedEvents) {
+            if (
+              stored.type === "provider-thread.updated" &&
+              stored.payload.id === input.providerThread.id
+            ) {
+              yield* Ref.set(latestProviderThread, stored.payload);
+            }
+            if (
+              stored.type === "provider-turn.updated" &&
+              stored.payload.providerThreadId === input.providerThread.id &&
+              stored.payload.nodeId === input.rootNode.id &&
+              stored.payload.runAttemptId === input.attempt.id
+            ) {
+              yield* Ref.set(latestRootProviderTurn, stored.payload);
+            }
+          }
           if (isRootProviderThreadUpdate && rootTerminalAlreadySeen && storedEvents.length === 0) {
             yield* Ref.set(providerThreadOwnerLost, true);
           }
@@ -1822,9 +1838,18 @@ export const layer: Layer.Layer<
           if (
             event.type === "provider_turn.updated" &&
             event.providerTurn.runAttemptId === input.attempt.id &&
-            event.providerTurn.providerThreadId === input.providerThread.id
+            event.providerTurn.providerThreadId === input.providerThread.id &&
+            event.providerTurn.nodeId === input.rootNode.id
           ) {
-            yield* Ref.set(latestRootProviderTurn, event.providerTurn);
+            // Keep the terminal status for repair if publishing fails before returning stored events.
+            yield* Ref.update(latestRootProviderTurn, (previous) =>
+              previous?.id === event.providerTurn.id && previous.tokenUsage !== undefined
+                ? {
+                    ...event.providerTurn,
+                    tokenUsage: { ...previous.tokenUsage, ...event.providerTurn.tokenUsage },
+                  }
+                : event.providerTurn,
+            );
           }
           let storedEventCount = 0;
           const deliveredEvent = assistantStreaming.filter(
@@ -1888,7 +1913,6 @@ export const layer: Layer.Layer<
           }
           if (event.type === "provider_thread.updated") {
             if (event.providerThread.id === input.providerThread.id && storedEventCount > 0) {
-              yield* Ref.set(latestProviderThread, event.providerThread);
               rootSnapshotPendingWork =
                 event.pendingBackgroundWork === true ||
                 (event.providerThread.pendingBackgroundTasks?.length ?? 0) > 0;

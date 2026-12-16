@@ -37,6 +37,7 @@ type TelemetryProviderTurn = Pick<
   "id" | "status" | "ordinal" | "tokenUsage" | "turnTokenUsage"
 > & {
   readonly runId?: string | null | undefined;
+  readonly runAttemptId?: string | null | undefined;
   readonly startedAt?: TelemetryTimestamp;
   readonly completedAt?: TelemetryTimestamp;
 };
@@ -53,7 +54,16 @@ interface TokenUsageDelta {
 }
 
 export interface ComposerTelemetryInput {
-  readonly runs?: ReadonlyArray<{ readonly id: string; readonly status: string }> | undefined;
+  readonly runs?:
+    | ReadonlyArray<{
+        readonly id: string;
+        readonly status: string;
+        readonly startedAt?: TelemetryTimestamp;
+        readonly completedAt?: TelemetryTimestamp;
+        readonly activeAttemptId?: string | null;
+        readonly checkpointId?: string | null;
+      }>
+    | undefined;
   readonly telemetry?: OrchestrationV2ThreadTelemetry | undefined;
   readonly providerTurns?: ReadonlyArray<TelemetryProviderTurn> | undefined;
   readonly turnItems?: ReadonlyArray<TelemetryTurnItem> | undefined;
@@ -136,6 +146,16 @@ export function telemetryScope(runs: ComposerTelemetryInput["runs"]) {
   );
   return (row: { readonly runId?: string | null | undefined; readonly status?: string }) =>
     row.status !== "rolled_back" && (row.runId == null || !rolledBack.has(row.runId));
+}
+
+export function telemetryOutputRate(tokens: number, durationMs: number) {
+  if (
+    durationMs < TOKENS_PER_SECOND_MIN_DURATION_MS ||
+    tokens < TOKENS_PER_SECOND_MIN_OUTPUT_TOKENS
+  )
+    return null;
+  const rate = tokens / (durationMs / 1000);
+  return rate > 0 && rate < TOKENS_PER_SECOND_MAX_RATE ? rate : null;
 }
 
 export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
@@ -311,19 +331,8 @@ export function deriveComposerTelemetry(input: ComposerTelemetryInput) {
   );
 
   const showTurnSteps = turnCount > 0 || stepCount > 0;
-  let tokensPerSecondLabel: string | null = null;
-  if (
-    totalOutputDurationMs >= TOKENS_PER_SECOND_MIN_DURATION_MS &&
-    timedOutputTokens >= TOKENS_PER_SECOND_MIN_OUTPUT_TOKENS
-  ) {
-    const rate = timedOutputTokens / (totalOutputDurationMs / 1_000);
-    if (Number.isFinite(rate) && rate > 0 && rate < TOKENS_PER_SECOND_MAX_RATE) {
-      const formatted = rate.toFixed(1);
-      if (formatted !== "0.0") {
-        tokensPerSecondLabel = formatted;
-      }
-    }
-  }
+  const formatted = telemetryOutputRate(timedOutputTokens, totalOutputDurationMs)?.toFixed(1);
+  const tokensPerSecondLabel = formatted && formatted !== "0.0" ? formatted : null;
 
   const totalTokensLabel = totalTokens > 0 ? formatCompactTokenCount(totalTokens) : null;
   const cacheHitRateLabel =

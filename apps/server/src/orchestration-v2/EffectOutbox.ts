@@ -45,6 +45,12 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     revokeMcpCredential: Schema.optional(Schema.Boolean),
   }),
   Schema.Struct({
+    type: Schema.Literal("provider-session.apply-runtime-policy"),
+    threadId: ThreadId,
+    providerSessionId: ProviderSessionId,
+    providerThreadId: ProviderThreadId,
+  }),
+  Schema.Struct({
     type: Schema.Literal("provider-session.apply-model-selection"),
     providerSessionId: ProviderSessionId,
     providerThreadId: ProviderThreadId,
@@ -155,6 +161,7 @@ export const REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS = [
 
 export const PROCESS_BOUND_EFFECT_TYPES = [
   "provider-session.apply-model-selection",
+  "provider-session.apply-runtime-policy",
   "provider-session.apply-thread-title",
   "provider-turn.start",
   "provider-turn.interrupt",

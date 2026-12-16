@@ -464,37 +464,86 @@ export const layer: Layer.Layer<
           readonly fallbackMaxTokens?: number | null | undefined;
         },
       ) {
+        const event = input.event;
+        const incomingTurn =
+          event.type === "provider_turn.updated" ? event.providerTurn : undefined;
+        const item = event.type === "turn_item.updated" ? event.turnItem : undefined;
+        const threadIds = options.providerThreadId == null ? [] : [options.providerThreadId];
         const records = yield* projections
           .getThreadRecords(
             options.threadId,
-            options.runAttemptId != null
-              ? ["runs", "attempts", "providerThreads"]
-              : ["runs", "providerThreads"],
-            options.runId != null ? { runIds: [options.runId] } : undefined,
+            ["runs", "attempts", "providerThreads", "providerTurns"],
+            {
+              ...(options.runId != null
+                ? { runIds: [options.runId] }
+                : options.runAttemptId == null
+                  ? {
+                      runStatuses: ["running", "starting", "waiting"],
+                      ...("sessionScoped" in event && event.sessionScoped
+                        ? { includeLatestRun: true }
+                        : {}),
+                    }
+                  : {}),
+              attemptIds:
+                options.runAttemptId != null && options.runId == null ? [options.runAttemptId] : [],
+              providerThreadIds: threadIds,
+              providerTurnThreadIds: threadIds,
+              latestProviderTurnUsageOnly: true,
+            },
           )
           .pipe(Effect.catchCause(() => Effect.undefined));
+        const providerThread = records?.providerThreads[0];
+        const latest = records?.providerTurns[0];
+        const targeted =
+          item?.providerTurnId != null && latest?.id !== item.providerTurnId
+            ? yield* projections
+                .getThreadRecords(options.threadId, ["providerTurns"], {
+                  providerTurnIds: [item.providerTurnId],
+                  providerTurnThreadIds: threadIds,
+                })
+                .pipe(
+                  Effect.map((rows) => rows.providerTurns[0]),
+                  Effect.catchCause(() => Effect.undefined),
+                )
+            : undefined;
+        const providerTurn = incomingTurn ?? targeted ?? latest;
+        const runId = options.runId ?? records?.attempts[0]?.runId;
         const matchedRun =
-          options.runId != null
-            ? records?.runs.find((run) => run.id === options.runId)
-            : options.runAttemptId != null
-              ? (() => {
-                  const attempt = records?.attempts.find(
-                    (candidate) => candidate.id === options.runAttemptId,
-                  );
-                  return attempt === undefined
-                    ? undefined
-                    : records?.runs.find((run) => run.id === attempt.runId);
-                })()
-              : undefined;
-        const thread =
-          matchedRun !== undefined
-            ? null
-            : yield* projections
-                .findThread(options.threadId)
-                .pipe(Effect.catchCause(() => Effect.succeed(null)));
-        const modelSelection = matchedRun?.modelSelection ?? thread?.modelSelection;
-        const instanceId = modelSelection?.instanceId ?? input.providerInstanceId;
-        const modelId = modelSelection?.model?.trim() ?? "";
+          runId != null
+            ? records?.runs.find((run) => run.id === runId)
+            : records?.runs.findLast((run) => run.providerThreadId === options.providerThreadId);
+        const modelSelection = matchedRun?.modelSelection ?? records?.thread.modelSelection;
+        const instanceId =
+          providerThread?.providerInstanceId ??
+          modelSelection?.instanceId ??
+          input.providerInstanceId;
+        const rootNodeId = matchedRun?.rootNodeId ?? input.nodeId;
+        const nodeId = incomingTurn?.nodeId ?? item?.nodeId;
+        const owner =
+          event.type === "provider_thread.updated"
+            ? event.providerThread.ownerNodeId
+            : providerThread?.ownerNodeId;
+        const child =
+          owner != null || (nodeId != null && rootNodeId != null && nodeId !== rootNodeId);
+        const configured = modelSelection?.model.trim() ?? "";
+        const reported = (
+          providerTurn?.model ?? (latest?.id === providerTurn?.id ? latest?.model : undefined)
+        )?.trim();
+        const ownTurn = child
+          ? providerTurn?.nodeId === (nodeId ?? owner)
+          : rootNodeId == null || providerTurn?.nodeId === rootNodeId;
+        const actual =
+          ownTurn && reported && !/^(default|auto)$/i.test(reported) ? reported : undefined;
+        const modelId = child
+          ? actual?.toLowerCase() === configured.toLowerCase()
+            ? ""
+            : (actual ?? "")
+          : actual && !/\[1m\]$/i.test(configured)
+            ? actual
+            : configured;
+        const scopeId = runId ?? matchedRun?.id ?? providerTurn?.id;
+        const projectionScope =
+          scopeId == null ? undefined : String(scopeId) + ":" + options.providerThreadId;
         const runtimeSettingsOpt = Option.isSome(layerServerSettingsOpt)
           ? layerServerSettingsOpt
           : yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
@@ -511,22 +560,41 @@ export const layer: Layer.Layer<
           instanceConfig?.customModels,
           modelId,
         );
-        const providerThreadUsage =
-          options.providerThreadId == null
-            ? undefined
-            : records?.providerThreads.find(
-                (candidate) => candidate.id === options.providerThreadId,
-              )?.contextUsage;
+        const usageTurn = targeted?.tokenUsage ? targeted : latest;
+        const refreshTurn =
+          usageTurn &&
+          (nodeId == null || usageTurn.nodeId === nodeId) &&
+          (child || rootNodeId == null || usageTurn.nodeId === rootNodeId)
+            ? usageTurn
+            : undefined;
+        const sharedChild = child && owner == null;
         const knownMaxTokens =
           customModelOverride?.maxContextTokens ??
-          options.fallbackMaxTokens ??
-          providerThreadUsage?.maxTokens ??
-          undefined;
+          (options.fallbackMaxTokens || undefined) ??
+          (sharedChild ? undefined : providerThread?.contextUsage?.maxTokens) ??
+          (refreshTurn?.tokenUsage?.maxTokens || undefined) ??
+          (modelId
+            ? (yield* Effect.flatMap(
+                instances.getInstance(instanceId),
+                (instance) => instance?.snapshot.getSnapshot ?? Effect.undefined,
+              ))?.models.find((model) => model.slug.toLowerCase() === modelId.toLowerCase())
+                ?.maxContextTokens
+            : undefined);
         const driver =
           input.event.type === "turn_item.updated" && input.event.turnItem.type === "compaction"
             ? (input.event.turnItem.driver ?? input.event.driver)
             : input.event.driver;
-        return { driver, instanceId, modelId, customModelOverride, knownMaxTokens };
+        return {
+          driver,
+          instanceId,
+          modelId,
+          customModelOverride,
+          knownMaxTokens,
+          projectionScope,
+          child,
+          providerThread,
+          refreshTurn,
+        };
       });
 
     const calibrateProviderThread =
@@ -548,9 +616,17 @@ export const layer: Layer.Layer<
             fallbackMaxTokens: rawUsage.maxTokens,
           }));
         if (ctx.modelId.length === 0) return providerThread;
-        if (compactionContext === undefined && rawUsage.compactsAutomatically !== false) {
+        const compactsAutomatically =
+          rawUsage.compactsAutomatically ?? ctx.providerThread?.contextUsage?.compactsAutomatically;
+        if (
+          !ctx.child &&
+          compactionContext === undefined &&
+          compactsAutomatically !== false &&
+          ctx.projectionScope !== undefined
+        ) {
           yield* calibrationStore.observeUsageWithoutCompaction({
-            projectionScope: `${input.runId}:${providerThread.id}`,
+            projectionScope: ctx.projectionScope,
+            maxTokens: ctx.knownMaxTokens,
             driver: ctx.driver,
             instanceId: ctx.instanceId,
             modelId: ctx.modelId,
@@ -561,7 +637,7 @@ export const layer: Layer.Layer<
           driver: ctx.driver,
           instanceId: ctx.instanceId,
           modelId: ctx.modelId,
-          reportedMaxTokens: rawUsage.maxTokens,
+          reportedMaxTokens: ctx.knownMaxTokens,
           reportedThreshold: rawUsage.autoCompactThreshold,
           reportedSource: rawUsage.autoCompactThresholdSource,
           customModelOverride: ctx.customModelOverride,
@@ -573,11 +649,12 @@ export const layer: Layer.Layer<
           ...restUsage
         } = rawUsage;
         const includeThreshold =
-          rawUsage.compactsAutomatically !== false && budget.autoCompactThreshold !== undefined;
+          compactsAutomatically !== false && budget.autoCompactThreshold !== undefined;
         return {
           ...providerThread,
           contextUsage: {
             ...restUsage,
+            ...(compactsAutomatically === undefined ? {} : { compactsAutomatically }),
             ...(budget.maxTokens !== null ? { maxTokens: budget.maxTokens } : {}),
             ...(includeThreshold
               ? {
@@ -597,29 +674,43 @@ export const layer: Layer.Layer<
         input: ProviderEventIngestInput,
         providerTurn: OrchestrationV2ProviderTurn,
         eventThreadId: ThreadId | undefined,
+        compactionContext?: Effect.Success<ReturnType<typeof resolveCalibrationContext>>,
       ): Effect.fn.Return<OrchestrationV2ProviderTurn> {
         const rawUsage = providerTurn.tokenUsage;
         if (rawUsage === undefined) return providerTurn;
-        const ctx = yield* resolveCalibrationContext(input, {
-          threadId: eventThreadId ?? input.threadId,
-          runId: input.runId,
-          runAttemptId: providerTurn.runAttemptId,
-          providerThreadId: providerTurn.providerThreadId,
-          fallbackMaxTokens: rawUsage.maxTokens,
-        });
+        const ctx =
+          compactionContext ??
+          (yield* resolveCalibrationContext(input, {
+            threadId: eventThreadId ?? input.threadId,
+            runId: input.runId,
+            runAttemptId: providerTurn.runAttemptId,
+            providerThreadId: providerTurn.providerThreadId,
+            fallbackMaxTokens: rawUsage.maxTokens,
+          }));
         if (ctx.modelId.length === 0) return providerTurn;
-        yield* calibrationStore.observeUsageWithoutCompaction({
-          projectionScope: `${input.runId}:${providerTurn.providerThreadId}`,
-          driver: ctx.driver,
-          instanceId: ctx.instanceId,
-          modelId: ctx.modelId,
-          usedTokens: rawUsage.usedTokens,
-        });
+        const enabled =
+          rawUsage.compactsAutomatically !== false &&
+          ctx.providerThread?.contextUsage?.compactsAutomatically !== false;
+        if (
+          !ctx.child &&
+          enabled &&
+          compactionContext === undefined &&
+          ctx.projectionScope !== undefined
+        ) {
+          yield* calibrationStore.observeUsageWithoutCompaction({
+            projectionScope: ctx.projectionScope,
+            maxTokens: ctx.knownMaxTokens,
+            driver: ctx.driver,
+            instanceId: ctx.instanceId,
+            modelId: ctx.modelId,
+            usedTokens: rawUsage.usedTokens,
+          });
+        }
         const budget = yield* calibrationStore.resolveEffectiveContextBudget({
           driver: ctx.driver,
           instanceId: ctx.instanceId,
           modelId: ctx.modelId,
-          reportedMaxTokens: rawUsage.maxTokens,
+          reportedMaxTokens: ctx.knownMaxTokens,
           reportedThreshold: rawUsage.autoCompactThreshold,
           reportedSource: rawUsage.autoCompactThresholdSource,
           customModelOverride: ctx.customModelOverride,
@@ -638,7 +729,7 @@ export const layer: Layer.Layer<
               : rawUsage.maxTokens !== undefined
                 ? { maxTokens: rawUsage.maxTokens }
                 : {}),
-            ...(budget.autoCompactThreshold !== undefined
+            ...(enabled && budget.autoCompactThreshold !== undefined
               ? {
                   autoCompactThreshold: budget.autoCompactThreshold,
                   ...(budget.autoCompactThresholdSource !== undefined
@@ -1199,7 +1290,7 @@ export const layer: Layer.Layer<
                   runId: turnItem.runId ?? input.runId,
                   providerThreadId: turnItem.providerThreadId,
                 });
-                if (ctx.modelId.length > 0) {
+                if (!ctx.child && ctx.modelId.length > 0) {
                   yield* calibrationStore.recordAutoCompaction({
                     driver: ctx.driver,
                     instanceId: ctx.instanceId,
@@ -1209,37 +1300,56 @@ export const layer: Layer.Layer<
                     trigger: turnItem.trigger,
                     compactionItemId: turnItem.id,
                   });
-                  if (turnItem.providerThreadId === null) return [itemEvent];
-                  const thread = yield* projections
-                    .getThreadRecords(turnItem.threadId, ["providerThreads"], {
-                      providerThreadIds: [turnItem.providerThreadId],
-                    })
-                    .pipe(
-                      Effect.map((records) => records.providerThreads[0]),
-                      Effect.catchCause(() => Effect.undefined),
+                  const events = [itemEvent];
+                  const { providerThread, refreshTurn } = ctx;
+                  if (providerThread?.contextUsage) {
+                    const calibrated = yield* calibrateProviderThread(
+                      input,
+                      turnItem.threadId,
+                      providerThread,
+                      ctx,
                     );
-                  if (thread?.contextUsage == null) return [itemEvent];
-                  const calibrated = yield* calibrateProviderThread(
-                    input,
-                    turnItem.threadId,
-                    thread,
-                    ctx,
-                  );
-                  if (
-                    calibrated.contextUsage?.autoCompactThreshold !==
-                      thread.contextUsage.autoCompactThreshold ||
-                    calibrated.contextUsage?.autoCompactThresholdSource !==
-                      thread.contextUsage.autoCompactThresholdSource
-                  ) {
-                    return [
-                      itemEvent,
-                      yield* makeDomainEvent(input, {
-                        type: "provider-thread.updated",
-                        threadId: turnItem.threadId,
-                        payload: calibrated,
-                      }),
-                    ];
+                    if (
+                      calibrated.contextUsage?.autoCompactThreshold !==
+                        providerThread.contextUsage.autoCompactThreshold ||
+                      calibrated.contextUsage?.autoCompactThresholdSource !==
+                        providerThread.contextUsage.autoCompactThresholdSource ||
+                      calibrated.contextUsage?.maxTokens !== providerThread.contextUsage.maxTokens
+                    ) {
+                      events.push(
+                        yield* makeDomainEvent(input, {
+                          type: "provider-thread.updated",
+                          threadId: turnItem.threadId,
+                          payload: calibrated,
+                        }),
+                      );
+                    }
                   }
+                  if (refreshTurn?.tokenUsage) {
+                    const calibrated = yield* calibrateProviderTurn(
+                      input,
+                      refreshTurn,
+                      turnItem.threadId,
+                      ctx,
+                    );
+                    if (
+                      calibrated.tokenUsage?.autoCompactThreshold !==
+                        refreshTurn.tokenUsage.autoCompactThreshold ||
+                      calibrated.tokenUsage?.autoCompactThresholdSource !==
+                        refreshTurn.tokenUsage.autoCompactThresholdSource ||
+                      calibrated.tokenUsage?.maxTokens !== refreshTurn.tokenUsage.maxTokens
+                    ) {
+                      events.push(
+                        yield* makeDomainEvent(input, {
+                          type: "provider-turn.updated",
+                          threadId: turnItem.threadId,
+                          nodeId: refreshTurn.nodeId,
+                          payload: calibrated,
+                        }),
+                      );
+                    }
+                  }
+                  return events;
                 }
                 return [itemEvent];
               }
@@ -1331,6 +1441,12 @@ export const layer: Layer.Layer<
                   }
                 }
               }
+              if (
+                payload.status === "resolved" &&
+                (yield* projections.getRuntimeRequest(targetThreadId, request.id))?.status ===
+                  "resolved"
+              )
+                return [];
               return [
                 yield* makeDomainEvent(input, {
                   type: "runtime-request.updated",
@@ -1649,10 +1765,20 @@ export const layer: Layer.Layer<
                       ),
                     ),
               ),
-              (effect) =>
-                input.event.type === "app_thread.created"
-                  ? threadCommands.withLock(input.event.appThread.id, effect)
-                  : effect,
+              (effect) => {
+                const event = input.event;
+                if (event.type === "app_thread.created") {
+                  return threadCommands.withLock(event.appThread.id, effect);
+                }
+                // Serialize the winner check and event append with manual responses.
+                if (
+                  event.type === "runtime_request.updated" &&
+                  event.runtimeRequest.status === "resolved"
+                ) {
+                  return threadCommands.withLock(event.threadId ?? input.threadId, effect);
+                }
+                return effect;
+              },
             ),
         ),
     });

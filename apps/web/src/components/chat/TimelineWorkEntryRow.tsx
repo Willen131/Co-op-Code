@@ -1,6 +1,7 @@
 import { scopeThreadRef } from "@coop-code/client-runtime/environment";
 import { coopToolResultIndicatesFailure } from "@coop-code/client-runtime/coopToolSummary";
 import { notificationChildThreadId } from "@coop-code/client-runtime/state/thread-execution";
+import { deriveResolvedApprovalAudits } from "@coop-code/client-runtime/state/thread-requests";
 import {
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
@@ -17,6 +18,7 @@ import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   ThreadId,
   type EnvironmentId,
+  type OrchestrationV2TurnItem,
   type UserInputAttachmentAnswerPayload,
 } from "@coop-code/contracts";
 import { Link } from "@tanstack/react-router";
@@ -29,7 +31,7 @@ import { cn } from "~/lib/utils";
 
 import { useAssetUrls } from "../../assets/assetUrls";
 import { localizeProviderErrorMessage } from "../../session-logic";
-import { useThreadShell } from "../../state/entities";
+import { useQuietThreadProjection, useThreadShell } from "../../state/entities";
 import { formatChatTimestampTooltip, formatUpcomingTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
 import { ActivityInnerWell, ActivityNestedCard, ActivityRowTrigger } from "./ActivityPrimitives";
@@ -267,6 +269,21 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
       ? ctx.pendingApprovals.get(failureItem.requestId)
       : undefined;
   if (pendingApproval) return <TimelinePendingApprovalRow approval={pendingApproval} />;
+  if (failureItem?.type === "approval_request") {
+    return (
+      <ResolvedApprovalEntryRow
+        item={failureItem}
+        workEntry={workEntry}
+        pollCount={props.pollCount}
+        workspaceRoot={workspaceRoot}
+        displayLabel={displayLabel}
+        tooltip={tooltip}
+        expanded={expanded}
+        onToggle={toggleExpanded}
+        onInitialOutputReady={onInitialOutputReady}
+      />
+    );
+  }
 
   if (failureItem?.type === "error" && failureItem.status === "failed") {
     const warning = failureItem.failure.class === "usage_limit";
@@ -508,5 +525,101 @@ function QuestionAnswerHistory({ answer }: { answer: UserInputAttachmentAnswerPa
         </div>
       ))}
     </div>
+  );
+}
+
+function ResolvedApprovalEntryRow(props: {
+  readonly item: Extract<OrchestrationV2TurnItem, { type: "approval_request" }>;
+  readonly workEntry: TimelineWorkEntry;
+  readonly pollCount?: number | undefined;
+  readonly workspaceRoot: string | undefined;
+  readonly displayLabel?: string | undefined;
+  readonly tooltip?: string | undefined;
+  readonly expanded: boolean;
+  readonly onToggle: () => void;
+  readonly onInitialOutputReady: () => void;
+}) {
+  const { item, workEntry, expanded, onToggle, tooltip } = props;
+  const ctx = use(TimelineRowCtx);
+  const gt = useGT();
+  const approvalThreadRef = workEntry.projectedItem
+    ? scopeThreadRef(ctx.activeThreadEnvironmentId, workEntry.projectedItem.sourceThreadId)
+    : ctx.threadRef;
+  const projection = useQuietThreadProjection(approvalThreadRef);
+  const audit = projection
+    ? deriveResolvedApprovalAudits(projection.projection.runtimeRequests).get(item.requestId)
+    : undefined;
+
+  if (audit?.resolvedBy !== "parent_agent") {
+    return (
+      <TimelineClaudeToolEntryRow
+        workEntry={workEntry}
+        pollCount={props.pollCount}
+        workspaceRoot={props.workspaceRoot}
+        displayLabel={props.displayLabel}
+        tooltip={tooltip}
+        expanded={expanded}
+        onToggle={onToggle}
+        onInitialOutputReady={props.onInitialOutputReady}
+      />
+    );
+  }
+
+  const isDeclined = audit.decision === "decline" || audit.decision === "cancel";
+  const heading = props.displayLabel ?? item.title ?? workEntry.label;
+  const reason = audit.resolutionReason?.trim() || null;
+  const prompt = item.prompt?.trim() || null;
+  const canExpand = Boolean(prompt || reason);
+  const statusText = isDeclined ? gt("Declined by parent agent") : gt("Approved by parent agent");
+  const accessibleLabel = [heading, statusText, reason].filter(Boolean).join(": ");
+
+  return (
+    <ActivityRowTrigger
+      label={
+        <span className="inline-flex min-w-0 items-baseline gap-1.5">
+          <span className="min-w-0 truncate">{heading}</span>
+          <span
+            className={cn("shrink-0", isDeclined ? "text-destructive" : "text-muted-foreground")}
+          >
+            {isDeclined ? <T>Declined by parent agent</T> : <T>Approved by parent agent</T>}
+          </span>
+        </span>
+      }
+      accessibleLabel={accessibleLabel}
+      tooltip={tooltip}
+      expanded={expanded}
+      canExpand={canExpand}
+      failed={isDeclined}
+      onToggle={canExpand ? onToggle : undefined}
+      workEntryId={workEntry.id}
+      v2ItemType="approval_request"
+      v2ItemVisibility={workEntry.projectedItem?.visibility}
+    >
+      {!expanded && reason ? (
+        <p className="mt-0.5 text-xs text-muted-foreground">{reason}</p>
+      ) : null}
+      {expanded ? (
+        <ActivityNestedCard
+          headerLeft={<span className="truncate">{heading}</span>}
+          failed={isDeclined}
+        >
+          <ActivityInnerWell>
+            <div className="space-y-2 text-xs" onClick={stopRowToggle}>
+              <p className={cn("font-medium", isDeclined ? "text-destructive" : "text-foreground")}>
+                {isDeclined ? <T>Declined by parent agent</T> : <T>Approved by parent agent</T>}
+              </p>
+              {reason ? (
+                <p className="whitespace-pre-wrap text-muted-foreground">{reason}</p>
+              ) : null}
+              {prompt ? (
+                <pre className="whitespace-pre-wrap font-mono text-xs text-foreground wrap-anywhere">
+                  {prompt}
+                </pre>
+              ) : null}
+            </div>
+          </ActivityInnerWell>
+        </ActivityNestedCard>
+      ) : null}
+    </ActivityRowTrigger>
   );
 }

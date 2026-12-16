@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off - Windows directory links use junctions.
+import * as NodeFSP from "node:fs/promises";
 import * as Sink from "effect/Sink";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -12,6 +14,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -719,6 +722,118 @@ it.layer(NodeServices.layer)("Antigravity profile preparation", (it) => {
         expect(yield* fs.exists(path.join(profileDirectory, "AGENTS.md"))).toBe(false);
         expect(yield* fs.readFileString(path.join(profileDirectory, "GEMINI.md"))).toBe(
           "profile's own rule",
+        );
+      }),
+  );
+
+  it.effect(
+    "mirrors only enabled plugin skills and removes stale links without copying configuration",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(root, "user");
+        const profileDirectory = path.join(root, "profile");
+        const config = path.join(userHome, ".gemini", "config");
+        const plugins = path.join(config, "plugins");
+        const agents = path.join(userHome, ".agents", "skills");
+        const mirror = path.join(profileDirectory, "config", "plugins");
+        const prepare = prepareAntigravityProfile({ userHome, profileDirectory });
+        yield* fs.makeDirectory(agents, { recursive: true });
+        for (const name of ["enabled", "disabled", "removed"]) {
+          yield* fs.makeDirectory(path.join(plugins, name, "skills"), { recursive: true });
+          for (const entry of ["mcp.json", "hooks", "agents"]) {
+            yield* fs.writeFileString(path.join(plugins, name, entry), "private");
+          }
+        }
+        const redirected = path.join(plugins, "redirected");
+        yield* fs.makeDirectory(redirected);
+        yield* Effect.promise(() =>
+          NodeFSP.symlink(config, path.join(redirected, "skills"), "junction"),
+        );
+        const preferences = path.join(config, "config.json");
+        yield* fs.writeFileString(preferences, '{"plugins":{"disabled":{"enabled":false}}}');
+        yield* prepare;
+        expect(yield* fs.readDirectory(path.dirname(mirror))).toEqual(["plugins"]);
+        expect((yield* fs.readDirectory(mirror)).sort()).toEqual([
+          "coop-user-agents-skills",
+          "enabled",
+          "removed",
+        ]);
+        expect(yield* fs.readDirectory(path.join(mirror, "enabled"))).toEqual(["skills"]);
+        const slot = path.join(mirror, "coop-user-agents-skills", "skills");
+        expect(yield* fs.realPath(slot)).toBe(yield* fs.realPath(agents));
+        expect(yield* fs.realPath(path.join(mirror, "enabled", "skills"))).toBe(
+          yield* fs.realPath(path.join(plugins, "enabled", "skills")),
+        );
+        expect(yield* fs.exists(path.join(config, "skills"))).toBe(false);
+        yield* fs.remove(agents, { recursive: true });
+        yield* fs.remove(path.join(plugins, "removed"), { recursive: true });
+        yield* fs.writeFileString(preferences, '{"plugins":{"enabled":{"enabled":false}}}');
+        yield* fs.writeFileString(
+          path.join(profileDirectory, "config", "config.json"),
+          '{"plugins":{"disabled":{"enabled":false}}}',
+        );
+        yield* prepare;
+        for (const name of ["enabled", "removed", "disabled", "coop-user-agents-skills"]) {
+          expect(yield* fs.readLink(path.join(mirror, name, "skills")).pipe(Effect.isFailure)).toBe(
+            true,
+          );
+        }
+        expect(yield* fs.exists(path.join(plugins, "enabled", "skills"))).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "keeps equivalent Windows junctions and reports the real non-empty directory conflict",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped();
+        const userHome = path.join(root, "user");
+        const profileDirectory = path.join(root, "profile");
+        const config = path.join(userHome, ".gemini", "config", "skills");
+        const link = path.join(profileDirectory, "config", "skills");
+        const conflict = path.join(profileDirectory, "antigravity-cli", "skills");
+        const prepare = prepareAntigravityProfile({
+          userHome,
+          profileDirectory,
+          platform: "win32",
+        });
+        yield* fs.makeDirectory(config, { recursive: true });
+        yield* prepare;
+        yield* fs.makeDirectory(path.join(userHome, ".gemini", "antigravity-cli", "skills"), {
+          recursive: true,
+        });
+        yield* fs.makeDirectory(conflict, { recursive: true });
+        yield* fs.writeFileString(path.join(conflict, "owned"), "keep");
+        const removed: string[] = [];
+        const warnings: unknown[] = [];
+        const logger = Logger.make<unknown, void>(({ message }) => warnings.push(message));
+        yield* prepare.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readLink: (file) =>
+              file === link
+                ? Effect.succeed("\\\\?\\" + config.toUpperCase().replaceAll("\\", "/") + "/")
+                : fs.readLink(file),
+            remove: (file, options) => {
+              removed.push(file);
+              return fs.remove(file, options);
+            },
+          }),
+          Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+        );
+        expect(removed).not.toContain(link);
+        expect(yield* fs.readFileString(path.join(conflict, "owned"))).toBe("keep");
+        expect(warnings.flat()).toContainEqual(
+          expect.objectContaining({
+            error: expect.objectContaining({
+              cause: expect.objectContaining({ code: "ENOTEMPTY" }),
+            }),
+          }),
         );
       }),
   );

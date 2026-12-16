@@ -119,7 +119,10 @@ export function resolveListedAncestorThreadRef(
 
 /** Provider-native
     subagents ask on their parent, so they are skipped. */
-function subagentRequest(thread: OrchestrationV2ThreadShell): PendingSubagentRequest | null {
+function subagentRequest(
+  thread: OrchestrationV2ThreadShell,
+  options?: { readonly includeReviewing?: boolean },
+): PendingSubagentRequest | null {
   const kind = thread.pendingRuntimeRequest?.kind;
   if (
     kind === undefined ||
@@ -127,6 +130,13 @@ function subagentRequest(thread: OrchestrationV2ThreadShell): PendingSubagentReq
     (thread.lineage.relationshipToParent !== "subagent" && thread.delegatedFrom === undefined) ||
     isProviderNativeSubagentThread(thread) ||
     !isChildRunLive(thread)
+  ) {
+    return null;
+  }
+  if (
+    options?.includeReviewing !== true &&
+    kind !== "user_input" &&
+    thread.pendingRuntimeRequest?.parentReviewStatus === "reviewing"
   ) {
     return null;
   }
@@ -145,9 +155,19 @@ const rolledUpRequest = (
     : request;
 
 /** A side chat asks its user directly, so questions roll up to the parent as well as approvals. */
-function sideChatRequest(thread: OrchestrationV2ThreadShell): PendingSubagentRequest | null {
+function sideChatRequest(
+  thread: OrchestrationV2ThreadShell,
+  options?: { readonly includeReviewing?: boolean },
+): PendingSubagentRequest | null {
   const kind = thread.pendingRuntimeRequest?.kind;
   if (kind === undefined || kind === "auth_refresh" || thread.lineage.sideChat !== true) {
+    return null;
+  }
+  if (
+    options?.includeReviewing !== true &&
+    kind !== "user_input" &&
+    thread.pendingRuntimeRequest?.parentReviewStatus === "reviewing"
+  ) {
     return null;
   }
   return kind === "user_input" ? "user_input" : "approval";
@@ -543,48 +563,71 @@ export function createEnvironmentThreadShellAtoms(input: {
   // Child approvals and questions are hidden with their sidebar rows. Read their
   // shell summaries, without subscribing to every child transcript. A task
   // delegated to a linked environment is a child too, with its own subagents.
-  const childThreadInputsAtomFamily = Atom.family((key: string) => {
-    let previous: ReadonlyArray<EnvironmentThreadShell> = EMPTY_THREAD_SHELLS;
-    return Atom.make((get) => {
-      const children = get(childThreadsByParentAtom);
-      if (!children.has(key)) {
-        previous = EMPTY_THREAD_SHELLS;
-        return previous;
-      }
-      const seen = new Set<string>([key]);
-      const pending = [key];
-      const next: EnvironmentThreadShell[] = [];
-      for (const parent of pending) {
-        for (const { environmentId, thread } of children.get(parent) ?? []) {
-          const childKey = threadKey({ environmentId, threadId: thread.id });
-          if (seen.has(childKey)) continue;
-          seen.add(childKey);
-          pending.push(childKey);
-          if (subagentRequest(thread) !== null || sideChatRequest(thread) !== null) {
-            next.push(
-              scopedThread(environmentId, thread, get(pendingSubagentRequestsAtom(environmentId))),
-            );
+  const createChildThreadRequestsAtomFamily = (
+    label: string,
+    options: { readonly includeReviewing: boolean; readonly approvalsOnly: boolean },
+  ) =>
+    Atom.family((key: string) => {
+      let previous: ReadonlyArray<EnvironmentThreadShell> = EMPTY_THREAD_SHELLS;
+      return Atom.make((get) => {
+        const children = get(childThreadsByParentAtom);
+        if (!children.has(key)) {
+          previous = EMPTY_THREAD_SHELLS;
+          return previous;
+        }
+        const seen = new Set<string>([key]);
+        const pending = [key];
+        const next: EnvironmentThreadShell[] = [];
+        const requestOptions = options.includeReviewing ? { includeReviewing: true } : undefined;
+        for (const parent of pending) {
+          for (const { environmentId, thread } of children.get(parent) ?? []) {
+            const childKey = threadKey({ environmentId, threadId: thread.id });
+            if (seen.has(childKey)) continue;
+            seen.add(childKey);
+            pending.push(childKey);
+            const request =
+              subagentRequest(thread, requestOptions) ?? sideChatRequest(thread, requestOptions);
+            if (options.approvalsOnly ? request === "approval" : request !== null) {
+              next.push(
+                scopedThread(
+                  environmentId,
+                  thread,
+                  get(pendingSubagentRequestsAtom(environmentId)),
+                ),
+              );
+            }
           }
         }
-      }
-      // Indicators read only ids, titles and the request kind, so other shell
-      // updates keep the old array.
-      if (
-        previous.length === next.length &&
-        previous.every(
-          (thread, index) =>
-            thread.environmentId === next[index]?.environmentId &&
-            thread.id === next[index]?.id &&
-            thread.title === next[index]?.title &&
-            thread.hasPendingApprovals === next[index]?.hasPendingApprovals,
-        )
-      ) {
-        return previous;
-      }
-      previous = next;
-      return next;
-    }).pipe(Atom.withLabel(`environment-child-thread-inputs:${key}`));
-  });
+        // Indicators read only ids, titles and the request kind, so other shell
+        // updates keep the old array.
+        if (
+          previous.length === next.length &&
+          previous.every(
+            (thread, index) =>
+              thread.environmentId === next[index]?.environmentId &&
+              thread.id === next[index]?.id &&
+              thread.title === next[index]?.title &&
+              thread.hasPendingApprovals === next[index]?.hasPendingApprovals &&
+              (!options.includeReviewing ||
+                thread.pendingApprovalParentReviewStatus ===
+                  next[index]?.pendingApprovalParentReviewStatus),
+          )
+        ) {
+          return previous;
+        }
+        previous = next;
+        return next;
+      }).pipe(Atom.withLabel(`${label}:${key}`));
+    });
+
+  const childThreadInputsAtomFamily = createChildThreadRequestsAtomFamily(
+    "environment-child-thread-inputs",
+    { includeReviewing: false, approvalsOnly: false },
+  );
+  const childThreadApprovalShellsAtomFamily = createChildThreadRequestsAtomFamily(
+    "environment-child-thread-approval-shells",
+    { includeReviewing: true, approvalsOnly: true },
+  );
 
   // A parent's side chats. Rows read only ids, titles and whether one needs the user, so
   // streaming updates keep the old array.
@@ -821,6 +864,8 @@ export function createEnvironmentThreadShellAtoms(input: {
     threadShellAtom: (ref: ScopedThreadRef) => threadShellAtomFamily(threadKey(ref)),
     quietThreadShellAtom: (ref: ScopedThreadRef) => quietThreadShellAtomFamily(threadKey(ref)),
     childThreadInputsAtom: (ref: ScopedThreadRef) => childThreadInputsAtomFamily(threadKey(ref)),
+    childThreadApprovalShellsAtom: (ref: ScopedThreadRef) =>
+      childThreadApprovalShellsAtomFamily(threadKey(ref)),
     sideChatsAtom: (ref: ScopedThreadRef) => sideChatsAtomFamily(threadKey(ref)),
   };
 }

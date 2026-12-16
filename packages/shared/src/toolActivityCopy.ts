@@ -1,7 +1,11 @@
 import { mFallback, msg } from "gt-i18n";
 import type { MFunctionType } from "gt-i18n/types";
 
-import { describeDynamicToolTitle, searchToolLabelParts } from "./toolActivity.ts";
+import {
+  describeDynamicToolTitle,
+  parseSkillFilePath,
+  searchToolLabelParts,
+} from "./toolActivity.ts";
 
 /** @public */
 export function dynamicToolTitle(
@@ -46,6 +50,11 @@ export function formatReadToolLabel(
   resolve: MFunctionType = mFallback,
 ): string {
   const trimmed = path.trim();
+  const skill =
+    extraCount === 0 ? parseSkillFilePath(trimmed, { allowDisabledSuffix: true }) : undefined;
+  if (skill?.isKnownSkillsLayout) {
+    return resolve(msg("Skill: {name}", { name: skill.inferredName }));
+  }
   if (!trimmed) {
     return extraCount > 0
       ? resolve(msg("Read file +{count} more", { count: extraCount }))

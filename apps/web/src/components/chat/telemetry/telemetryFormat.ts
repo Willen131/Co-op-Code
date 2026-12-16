@@ -1,10 +1,8 @@
 import type { ThreadTokenUsageSnapshot } from "@coop-code/contracts";
-import { formatDuration } from "@coop-code/shared/orchestrationTimingCopy";
 import { formatUsd } from "@coop-code/shared/usageFormat";
 import type { useGT, useMessages } from "gt-react";
 
 import { formatRelativeTimeLabel } from "../../../timestampFormat";
-import type { ContextUsageTone } from "../ContextUsageMiniPill";
 import type {
   TelemetryAnomalyKind,
   TelemetryHeaderModel,
@@ -46,23 +44,18 @@ export function formatEpochRelative(
 
 export function formatCompactDuration(
   ms: number | null,
-  messages: ReturnType<typeof useMessages>,
+  _messages?: ReturnType<typeof useMessages>,
 ): string {
   if (ms === null || !Number.isFinite(ms) || ms <= 0) return UNAVAILABLE_DASH;
-  return formatDuration(ms, messages);
-}
-
-export function toneTextClass(tone: ContextUsageTone): string {
-  if (tone === "critical") return "text-error";
-  if (tone === "warning") return "text-warning";
-  return "text-text-primary";
-}
-
-export function statusToneClass(status: string): string {
-  if (status === "failed" || status === "error") return "text-error";
-  if (status === "running" || status === "waiting" || status === "pending") return "text-warning";
-  if (status === "completed") return "text-emerald-accent";
-  return "text-text-muted";
+  if (ms < 1000) return "<1s";
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  const suffix = (value: number, unit: string) =>
+    value ? String(value).padStart(2, "0") + unit : "";
+  return minutes < 60
+    ? `${minutes}m${suffix(seconds % 60, "s")}`
+    : `${Math.floor(minutes / 60)}h${suffix(minutes % 60, "m")}`;
 }
 
 export function formatAnomalyKindLabel(
@@ -70,6 +63,10 @@ export function formatAnomalyKindLabel(
   gt: ReturnType<typeof useGT>,
 ): string {
   switch (kind) {
+    case "suspected_loop":
+      return gt("Suspected loop");
+    case "cache_drop":
+      return gt("Cache drop");
     case "tool_failure":
       return gt("Tool failure");
     case "retry":

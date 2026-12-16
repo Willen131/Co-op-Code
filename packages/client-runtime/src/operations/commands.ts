@@ -216,6 +216,12 @@ export interface InterruptThreadTurnInput extends ThreadCommandInput {
   readonly turnId?: string;
 }
 
+export interface TakeoverThreadApprovalReviewInput {
+  readonly threadId: ThreadId;
+  readonly requestId: RuntimeRequestId;
+  readonly commandId?: CommandId;
+}
+
 export interface RespondToThreadApprovalInput extends ThreadCommandInput {
   readonly requestId: RuntimeRequestId;
   readonly decision: ProviderApprovalDecision;
@@ -1050,6 +1056,17 @@ export const interruptThreadTurn = Effect.fn("EnvironmentCommands.interruptThrea
     threadId,
     runId,
     holdQueue: true,
+  });
+});
+
+export const takeoverThreadApprovalReview = Effect.fn(
+  "EnvironmentCommands.takeoverThreadApprovalReview",
+)(function* (input: TakeoverThreadApprovalReviewInput) {
+  return yield* dispatch({
+    type: "runtime-request.parent-review.takeover",
+    commandId: yield* allocateCommandId(input),
+    threadId: input.threadId,
+    requestId: input.requestId,
   });
 });
 

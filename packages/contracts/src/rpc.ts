@@ -167,11 +167,22 @@ import {
 import { KeybindingsConfigError } from "./keybindings.ts";
 import { OrchestrationSearchThreadsError } from "./threadSearch.ts";
 import {
+  ProviderResetContextCalibrationInput,
+  ProviderResetContextCalibrationResult,
   ProviderUploadFeedbackError,
   ProviderUploadFeedbackInput,
   ProviderUploadFeedbackResult,
 } from "./provider.ts";
 import { ProviderInstanceId, ProviderInstanceMutation } from "./providerInstance.ts";
+import {
+  ProviderSkillDetail,
+  ProviderSkillsDetailInput,
+  ProviderSkillsError,
+  ProviderSkillsListInput,
+  ProviderSkillsListResult,
+  ProviderSkillsReadBundledFileInput,
+  ProviderSkillsReadBundledFileResult,
+} from "./providerSkills.ts";
 import {
   IssueCandidates,
   IssueCommentInput,
@@ -434,6 +445,10 @@ export const WS_METHODS = {
   providerUploadFeedback: "provider.uploadFeedback",
   providerAuthStart: "provider.auth.start",
   providerConsumeResetCredit: "provider.consumeResetCredit",
+  providerResetContextCalibration: "provider.resetContextCalibration",
+  providerSkillsList: "provider.skills.list",
+  providerSkillsDetail: "provider.skills.detail",
+  providerSkillsReadBundledFile: "provider.skills.readBundledFile",
   providerAuthComplete: "provider.auth.complete",
   chatGptReconnectProfile: "provider.chatgpt.reconnect-profile",
   chatGptImportProfile: "provider.chatgpt.import-profile",
@@ -685,6 +700,32 @@ const WsProviderConsumeResetCreditRpc = Rpc.make(WS_METHODS.providerConsumeReset
   payload: ProviderConsumeResetCreditInput,
   success: ProviderConsumeResetCreditResult,
   error: Schema.Union([ProviderSetupError, UsageLimitSourceError, EnvironmentAuthorizationError]),
+});
+
+const WsProviderResetContextCalibrationRpc = Rpc.make(WS_METHODS.providerResetContextCalibration, {
+  payload: ProviderResetContextCalibrationInput,
+  success: ProviderResetContextCalibrationResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const ProviderSkillsRpcError = Schema.Union([ProviderSkillsError, EnvironmentAuthorizationError]);
+
+const WsProviderSkillsListRpc = Rpc.make(WS_METHODS.providerSkillsList, {
+  payload: ProviderSkillsListInput,
+  success: ProviderSkillsListResult,
+  error: ProviderSkillsRpcError,
+});
+
+const WsProviderSkillsDetailRpc = Rpc.make(WS_METHODS.providerSkillsDetail, {
+  payload: ProviderSkillsDetailInput,
+  success: ProviderSkillDetail,
+  error: ProviderSkillsRpcError,
+});
+
+const WsProviderSkillsReadBundledFileRpc = Rpc.make(WS_METHODS.providerSkillsReadBundledFile, {
+  payload: ProviderSkillsReadBundledFileInput,
+  success: ProviderSkillsReadBundledFileResult,
+  error: ProviderSkillsRpcError,
 });
 
 const WsProviderAuthStartRpc = Rpc.make(WS_METHODS.providerAuthStart, {
@@ -2087,6 +2128,10 @@ export const WsRpcGroup = RpcGroup.make(
   WsServerRefreshProvidersRpc,
   WsServerUpdateProviderRpc,
   WsProviderConsumeResetCreditRpc,
+  WsProviderResetContextCalibrationRpc,
+  WsProviderSkillsListRpc,
+  WsProviderSkillsDetailRpc,
+  WsProviderSkillsReadBundledFileRpc,
   WsProviderAuthStartRpc,
   WsProviderAuthCompleteRpc,
   WsChatGptReconnectProfileRpc,

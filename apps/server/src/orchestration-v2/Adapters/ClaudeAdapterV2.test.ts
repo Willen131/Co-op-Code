@@ -1210,168 +1210,172 @@ describe("ClaudeAdapterV2 session permissions", () => {
 });
 
 describe("ClaudeAdapterV2 Auto-accept edits", () => {
-  it.effect.each(["auto-accept-edits", "auto", "auto-ask-rule", "never-ask-rule"] as const)(
-    "asks before a command in %s",
-    (scenario) => {
-      const never = scenario === "never-ask-rule";
-      const matched = never || scenario === "auto-ask-rule";
-      const mode = scenario === "auto-accept-edits" ? scenario : never ? "full-access" : "auto";
-      return Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
-        const idAllocator = yield* IdAllocator.IdAllocatorV2;
-        const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
-          prefix: "coop-claude-accept-edits-",
-        });
-        let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
-        const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
-          instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
-          settings: DEFAULT_CLAUDE_SETTINGS,
-          environment: {},
-          attachmentsDir,
-          fileSystem,
-          path: yield* Path.Path,
-          random: yield* SecureRandom.SecureRandom,
-          idAllocator,
-          queryRunner: {
-            allocateSessionId: Effect.succeed("native-thread-claude-accept-edits"),
-            open: (input) =>
-              Effect.sync(() => {
-                openedOptions = input.options;
-                return {
-                  messages: Stream.never,
-                  offer: () => Effect.void,
-                  setModel: () => Effect.void,
-                  applyFlagSettings: () => Effect.void,
-                  setPermissionMode: () => Effect.void,
-                  renameSession: () => Effect.void,
-                  backgroundTasks: () => Effect.succeed(false),
-                  mcpServerStatus: Effect.succeed([]),
-                  readMcpResource: () => Effect.die("unexpected MCP resource read"),
-                  callMcpTool: () => Effect.die("unexpected MCP tool call"),
-                  listPermissionRules: Effect.die("unexpected permission rules read"),
-                  stopTask: () => Effect.void,
-                  interrupt: Effect.void,
-                  close: Effect.void,
-                };
-              }),
-            forkSession: () => Effect.die("unused"),
-            subagentLaunchToolUseId: () => Effect.succeed(null),
-            subagentModel: () => Effect.succeed(null),
-            assertComplete: Effect.void,
-          },
-        });
-        const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
-          runtimeMode: mode,
-          ...(never ? { approvalPolicy: "never" as const } : {}),
-          interactionMode: "default",
-          cwd: "/workspace",
-        });
-        const threadId = ThreadId.make("thread-claude-accept-edits");
-        const runtime = yield* adapter.openSession({
+  it.effect.each([
+    "auto-accept-edits",
+    "auto",
+    "auto-ask-rule",
+    "never-ask-rule",
+    "WebFetch",
+    "Agent",
+    "SendMessage",
+    "mcp__external__run",
+  ] as const)("asks before a command in %s", (scenario) => {
+    const toolName =
+      scenario.startsWith("auto") || scenario.startsWith("never") ? "Bash" : scenario;
+    const never = scenario === "never-ask-rule";
+    const matched = never || scenario === "auto-ask-rule";
+    const mode = scenario === "auto-accept-edits" ? scenario : never ? "full-access" : "auto";
+    return Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const attachmentsDir = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "coop-claude-accept-edits-",
+      });
+      let openedOptions: ClaudeAdapterV2.ClaudeAgentSdkQueryOptions | undefined;
+      const adapter = yield* ClaudeAdapterV2.makeClaudeAdapterV2({
+        instanceId: ClaudeAdapterV2.CLAUDE_DEFAULT_INSTANCE_ID,
+        settings: DEFAULT_CLAUDE_SETTINGS,
+        environment: {},
+        attachmentsDir,
+        fileSystem,
+        path: yield* Path.Path,
+        random: yield* SecureRandom.SecureRandom,
+        idAllocator,
+        queryRunner: {
+          allocateSessionId: Effect.succeed("native-thread-claude-accept-edits"),
+          open: (input) =>
+            Effect.sync(() => {
+              openedOptions = input.options;
+              return {
+                messages: Stream.never,
+                offer: () => Effect.void,
+                setModel: () => Effect.void,
+                applyFlagSettings: () => Effect.void,
+                setPermissionMode: () => Effect.void,
+                renameSession: () => Effect.void,
+                backgroundTasks: () => Effect.succeed(false),
+                mcpServerStatus: Effect.succeed([]),
+                readMcpResource: () => Effect.die("unexpected MCP resource read"),
+                callMcpTool: () => Effect.die("unexpected MCP tool call"),
+                listPermissionRules: Effect.die("unexpected permission rules read"),
+                stopTask: () => Effect.void,
+                interrupt: Effect.void,
+                close: Effect.void,
+              };
+            }),
+          forkSession: () => Effect.die("unused"),
+          subagentLaunchToolUseId: () => Effect.succeed(null),
+          subagentModel: () => Effect.succeed(null),
+          assertComplete: Effect.void,
+        },
+      });
+      const runtimePolicy = ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+        runtimeMode: mode,
+        ...(never ? { approvalPolicy: "never" as const } : {}),
+        interactionMode: "default",
+        cwd: "/workspace",
+      });
+      const threadId = ThreadId.make("thread-claude-accept-edits");
+      const runtime = yield* adapter.openSession({
+        threadId,
+        providerSessionId: ProviderSessionId.make("provider-session-claude-accept-edits"),
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy,
+      });
+      const providerThread = yield* runtime.ensureThread({
+        threadId,
+        modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+        runtimePolicy,
+      });
+      const now = yield* DateTime.now;
+      yield* runtime.startTurn(
+        makeClaudeTestTurnInput({
           threadId,
-          providerSessionId: ProviderSessionId.make("provider-session-claude-accept-edits"),
-          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
+          providerThread,
+          now,
+          attemptId: RunAttemptId.make("attempt-claude-accept-edits"),
+          text: "Run node.",
+          attachments: [],
           runtimePolicy,
-        });
-        const providerThread = yield* runtime.ensureThread({
-          threadId,
-          modelSelection: CLAUDE_TEST_MODEL_SELECTION,
-          runtimePolicy,
-        });
-        const now = yield* DateTime.now;
-        yield* runtime.startTurn(
-          makeClaudeTestTurnInput({
-            threadId,
-            providerThread,
-            now,
-            attemptId: RunAttemptId.make("attempt-claude-accept-edits"),
-            text: "Run node.",
-            attachments: [],
-            runtimePolicy,
-          }),
-        );
-        assert.equal(
-          openedOptions?.permissionMode,
-          never ? "bypassPermissions" : mode === "auto" ? "auto" : "acceptEdits",
-        );
-        const canUseTool = openedOptions?.canUseTool;
-        assert.isFunction(canUseTool);
-
-        const requestEvent = yield* runtime.events.pipe(
-          Stream.takeUntil(
-            (event) =>
-              event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
-          ),
-          Stream.runCollect,
-          Effect.forkScoped,
-        );
-        const command = { command: "node --version" };
-        const decision = yield* Effect.promise(() =>
-          canUseTool!("Bash", command, {
-            signal: new AbortController().signal,
-            toolUseID: "tool-bash-accept-edits",
-            requestId: "request-bash-accept-edits",
-            ...(matched
-              ? {
-                  matchedAskRule: {
-                    source: "userSettings" as const,
-                    toolName: "Bash",
-                    ruleContent: "node --version",
-                  },
-                }
-              : { decisionReason: "This command requires a decision." }),
-          }),
-        ).pipe(Effect.forkScoped);
-        const first = yield* Effect.raceFirst(
-          Fiber.join(requestEvent).pipe(
-            Effect.map((event) => ({ type: "request", event }) as const),
-          ),
-          Fiber.join(decision).pipe(
-            Effect.map((result) => ({ type: "decision", result }) as const),
-          ),
-        );
-        if (never) {
-          assert.equal(first.type, "decision");
-          if (first.type === "decision") assert.equal(first.result?.behavior, "deny");
-          return;
-        }
-        assert.equal(first.type, "request", "the command ran without asking");
-        if (first.type !== "request") return;
-        const event = first.event.find((event) => event.type === "runtime_request.updated");
-        assert.equal(event?.runtimeRequest.kind, "command");
-        const approval = first.event.findLast((event) => event.type === "turn_item.updated");
-        assert.equal(
-          approval?.turnItem.type === "approval_request" ? approval.turnItem.prompt : undefined,
-          command.command,
-        );
-
-        assert.equal(
-          approval?.turnItem.type === "approval_request"
-            ? approval.turnItem.fullAccessOverride
-            : undefined,
-          mode !== "auto"
-            ? undefined
-            : scenario === "auto-ask-rule"
-              ? "ask_rule"
-              : "provider_check",
-        );
-        yield* runtime.respondToRuntimeRequest({
-          requestId: event!.runtimeRequest.id,
-          decision: "accept",
-        });
-        assert.equal((yield* Fiber.join(decision))?.behavior, "allow");
-      }).pipe(
-        Effect.provide(
-          Layer.mergeAll(
-            IdAllocator.layer,
-            McpProviderSessions.layer,
-            NodeServices.layer,
-            NodeCrypto.layer,
-          ),
-        ),
+        }),
       );
-    },
-  );
+      assert.equal(
+        openedOptions?.permissionMode,
+        never ? "bypassPermissions" : mode === "auto" ? "auto" : "acceptEdits",
+      );
+      const canUseTool = openedOptions?.canUseTool;
+      assert.isFunction(canUseTool);
+
+      const requestEvent = yield* runtime.events.pipe(
+        Stream.takeUntil(
+          (event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "approval_request",
+        ),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      const command = { command: "node --version" };
+      const decision = yield* Effect.promise(() =>
+        canUseTool!(toolName, command, {
+          signal: new AbortController().signal,
+          toolUseID: "tool-bash-accept-edits",
+          requestId: "request-bash-accept-edits",
+          ...(matched
+            ? {
+                matchedAskRule: {
+                  source: "userSettings" as const,
+                  toolName: "Bash",
+                  ruleContent: "node --version",
+                },
+              }
+            : { decisionReason: "This command requires a decision." }),
+        }),
+      ).pipe(Effect.forkScoped);
+      const first = yield* Effect.raceFirst(
+        Fiber.join(requestEvent).pipe(Effect.map((event) => ({ type: "request", event }) as const)),
+        Fiber.join(decision).pipe(Effect.map((result) => ({ type: "decision", result }) as const)),
+      );
+      if (never) {
+        assert.equal(first.type, "decision");
+        if (first.type === "decision") assert.equal(first.result?.behavior, "deny");
+        return;
+      }
+      assert.equal(first.type, "request", "the command ran without asking");
+      if (first.type !== "request") return;
+      const event = first.event.find((event) => event.type === "runtime_request.updated");
+      assert.equal(event?.runtimeRequest.kind, "command");
+      const approval = first.event.findLast((event) => event.type === "turn_item.updated");
+      assert.equal(
+        approval?.turnItem.type === "approval_request" ? approval.turnItem.prompt : undefined,
+        toolName === "Bash" ? command.command : `${toolName}: ${command.command}`,
+      );
+      assert.equal(
+        approval?.turnItem.type === "approval_request" ? approval.turnItem.appName : undefined,
+        toolName.startsWith("mcp__") ? "external" : undefined,
+      );
+
+      assert.equal(
+        approval?.turnItem.type === "approval_request"
+          ? approval.turnItem.fullAccessOverride
+          : undefined,
+        mode !== "auto" ? undefined : scenario === "auto-ask-rule" ? "ask_rule" : "provider_check",
+      );
+      yield* runtime.respondToRuntimeRequest({
+        requestId: event!.runtimeRequest.id,
+        decision: "accept",
+      });
+      assert.equal((yield* Fiber.join(decision))?.behavior, "allow");
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          IdAllocator.layer,
+          McpProviderSessions.layer,
+          NodeServices.layer,
+          NodeCrypto.layer,
+        ),
+      ),
+    );
+  });
 });
 
 describe("ClaudeAdapterV2 append-system-prompt-file launch argument", () => {
@@ -5865,6 +5869,47 @@ describe("ClaudeAdapterV2 background wake turns", () => {
           const opened = harness.getOpenedOptions();
           assert.equal(opened?.strictMcpConfig, true);
           assert.isDefined(opened?.canUseTool);
+
+          assert.include(ClaudeAdapterV2.CLAUDE_READ_ONLY_ALLOWED_TOOLS, "Skill");
+          const blocked = [
+            "Bash",
+            "PowerShell",
+            "Edit",
+            "MultiEdit",
+            "Write",
+            "NotebookEdit",
+            "Agent",
+            "Task",
+            "TodoWrite",
+            "ExitPlanMode",
+            "Monitor",
+            "EnterWorktree",
+            "ExitWorktree",
+            "Workflow",
+            "CronCreate",
+            "CronDelete",
+            "ScheduleWakeup",
+            "RemoteTrigger",
+            "SendUserFile",
+          ];
+          for (const allowed of ClaudeAdapterV2.CLAUDE_READ_ONLY_ALLOWED_TOOLS) {
+            assert.notInclude(opened?.disallowedTools ?? [], allowed);
+          }
+          assert.includeMembers(opened?.disallowedTools ?? [], blocked);
+          for (const tool of ["Skill", ...blocked, "mcp__unknown__mutate"]) {
+            const result = yield* Effect.promise(() =>
+              opened!.canUseTool!(
+                tool,
+                { skill: "review" },
+                {
+                  signal: new AbortController().signal,
+                  toolUseID: `tool-ro-${tool}`,
+                  requestId: `req-ro-${tool}`,
+                },
+              ),
+            );
+            assert.equal(result?.behavior, tool === "Skill" ? "allow" : "deny", tool);
+          }
 
           const deniedOther = yield* Effect.promise(() =>
             opened!.canUseTool!(

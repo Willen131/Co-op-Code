@@ -1,4 +1,6 @@
 import {
+  CheckpointId,
+  CheckpointScopeId,
   MessageId,
   NodeId,
   ProviderDriverKind,
@@ -22,6 +24,7 @@ import {
 } from "./ContextUsageMiniPill";
 import { deriveComposerTelemetry } from "./composerTelemetry.logic";
 import { deriveComposerTelemetryDialogModel } from "./composerTelemetryDialog.logic";
+import { workEntryDisplayLabel } from "./MessagesTimeline.logic";
 
 const NOW = Date.parse("2026-06-01T12:00:00.000Z");
 const DT = DateTime.makeUnsafe("2026-06-01T11:55:00.000Z");
@@ -215,6 +218,7 @@ describe("deriveComposerTelemetryDialogModel", () => {
     });
 
     expect(dialog.usageLimits.cards).toHaveLength(3);
+    expect(dialog.costAndQuotaHasData).toBe(true);
     expect(dialog.usageLimits.cards[0]).toMatchObject({
       windowLabel: "5h window",
       remainingPercent: 60,
@@ -382,6 +386,8 @@ describe("deriveComposerTelemetryDialogModel", () => {
       ["Inspect", null],
     ]);
     expect(grouped.subagentsSummary).toMatchObject({
+      maxRowTokens: 123,
+      hideTokenColumn: true,
       totalCount: 3,
       runningCount: 1,
       failedCount: 1,
@@ -501,6 +507,14 @@ describe("deriveComposerTelemetryDialogModel", () => {
       [9, false],
     ]);
     expect(dialog.turnTrends.at(-1)?.cacheHitPercent).toBeNull();
+    expect(dialog.turnTrends[1]).toMatchObject({
+      cachedInputTokens: 6500,
+      uncachedInputTokens: 3500,
+      hasAnomaly: true,
+      anomalyCount: 1,
+    });
+    expect(dialog.turnTrends.at(-1)?.uncachedInputTokens).toBeNull();
+    expect(dialog.anomalies).toMatchObject({ hasAnySignal: true, capsules: { cacheDrops: 2 } });
     const thresholds = deriveComposerTelemetryDialogModel({
       ...base,
       providerTurns: [
@@ -604,6 +618,359 @@ describe("deriveComposerTelemetryDialogModel", () => {
     expect(pending.skillsAndCompaction.latestCompaction?.beforeTokenCount).toBe(90);
   });
 
+  it("attributes the same skill reads shown by the timeline across mirrors and scopes", () => {
+    const skills = [
+      {
+        name: "plan",
+        enabled: true,
+        scope: "project",
+        path: "F:/project/.agents/skills/plan/SKILL.md",
+      },
+      { name: "plan", enabled: true, scope: "user", path: "C:/user/.agents/skills/plan/SKILL.md" },
+      {
+        name: "audit",
+        enabled: false,
+        scope: "plugin",
+        path: "/plugins/example/skills/audit/SKILL.md.coop-disabled",
+      },
+      { name: "review", enabled: true, scope: "user", path: "/user/skills/review/SKILL.md" },
+    ];
+    const inputs = [
+      { AbsolutePath: "/providers/antigravity/hash/config/skills/review/SKILL.md" },
+      { TargetFile: "/F:/project/.agents/skills/plan/SKILL.md" },
+      { rawInput: { locations: [{ Path: ".agents/skills/plan/SKILL.md" }] } },
+      { file_path: "$HOME/.agents/skills/plan/SKILL.md" },
+      { skillPath: "/plugins/example/skills/audit/SKILL.md" },
+      { path: skills[2]!.path },
+      { path: "src/skills/index.ts" },
+      { path: "docs/SKILL.md" },
+    ];
+    const turnItems = inputs.map((input, index) => ({
+      ...baseItemFields("read-" + index, index),
+      type: "dynamic_tool" as const,
+      toolName: "view_file",
+      input,
+    }));
+    const labels = turnItems.map((item) =>
+      workEntryDisplayLabel(
+        {
+          id: item.id,
+          createdAt: DateTime.formatIso(DT),
+          tone: "tool",
+          label: "Read file",
+          requestKind: "file-read",
+          structuredPayload: item,
+        },
+        undefined,
+      ),
+    );
+    const dialog = deriveComposerTelemetryDialogModel({ ...base, skills, turnItems });
+    expect(labels.filter((label) => label.startsWith("Skill: "))).toEqual([
+      "Skill: review",
+      "Skill: plan",
+      "Skill: plan",
+      "Skill: plan",
+      "Skill: audit",
+      "Skill: audit",
+    ]);
+    expect(
+      skills.map((skill) => dialog.skillRows.find((row) => row.skill === skill)?.count),
+    ).toEqual([2, 1, 2, 1]);
+    for (const name of ["plan", "audit", "review"]) {
+      const rows = dialog.skillRows.filter((row) => row.skill.name === name);
+      expect(rows.reduce((total, row) => total + row.count, 0)).toBe(
+        labels.filter((label) => label === "Skill: " + name).length,
+      );
+    }
+    expect(dialog.skillRows.find((row) => !row.enabled)).toMatchObject({
+      key: "/plugins/example/skills/audit/skill.md.coop-disabled",
+      firstTriggerTarget: { turnItemId: "read-4" },
+    });
+    expect(dialog.skillsSummary).toEqual({
+      totalCount: 4,
+      enabledCount: 3,
+      disabledCount: 1,
+      triggeredCount: 4,
+      mainTriggeredCount: 4,
+      subagentTriggeredCount: 0,
+    });
+  });
+
+  it.each([
+    ["/cache/plugins/coop-user-agents-skills/skills/plan/SKILL.md", "user"],
+    ["/providers/antigravity/hash/config/skills/plan/SKILL.md", "user"],
+    ["/home/antigravity-cli/skills/plan/SKILL.md", "user"],
+    ["/cache/builtin/skills/plan/SKILL.md", "builtin"],
+    [".agents/skills/plan/SKILL.md", "repo"],
+    ["plan", "repo"],
+  ])("resolves %s to the correct scope among namesakes", (path, expected) => {
+    const skills = ["system", "plugin", "user", "builtin", "repo"].map((scope) => ({
+      name: "plan",
+      enabled: true,
+      scope,
+      path: "/" + scope + "/.agents/skills/plan/SKILL.md",
+    }));
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      skills,
+      turnItems: [
+        {
+          ...baseItemFields("read", 1),
+          type: "dynamic_tool",
+          toolName: path === "plan" ? "Skill" : "read_file",
+          input: path === "plan" ? { skill: path } : { path },
+        },
+      ],
+    });
+    expect(dialog.skillRows.filter((row) => row.count).map((row) => row.skill.scope)).toEqual([
+      expected,
+    ]);
+  });
+
+  it.each([
+    ["README.md", 0],
+    [".agents/skills/audit/SKILL.md", 0],
+    [".agents\\skills\\plan\\SKILL.md#L1", 1],
+  ] as const)("deduplicates a batched skill read with %s", (second, expected) => {
+    const skills = ["plan", "audit"].map((name) => ({
+      name,
+      enabled: true,
+      path: ".agents/skills/" + name + "/SKILL.md",
+    }));
+    const paths = [skills[0]!.path, second];
+    for (const input of [{ paths }, { locations: paths.map((path) => ({ path })) }]) {
+      const dialog = deriveComposerTelemetryDialogModel({
+        ...base,
+        skills,
+        turnItems: [
+          {
+            ...baseItemFields("batch", 1),
+            type: "dynamic_tool",
+            toolName: "read_multiple_files",
+            input,
+          },
+        ],
+      });
+      expect(dialog.skillRows.reduce((sum, row) => sum + row.count, 0)).toBe(expected);
+    }
+  });
+
+  it.each([
+    ["plugins/coop-user-agents-skills", ".agents"],
+    ["providers/antigravity/hash/config", ".gemini/config"],
+    ["antigravity-cli", ".gemini/antigravity-cli"],
+  ])("resolves %s among multiple user directories", (mirror, root) => {
+    const skills = [".gemini/config", ".agents", ".gemini/antigravity-cli"].map((dir) => ({
+      name: "plan",
+      enabled: true,
+      scope: "user",
+      path: "~/" + dir + "/skills/plan/SKILL.md",
+    }));
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      skills,
+      turnItems: [
+        {
+          ...baseItemFields("read", 1),
+          type: "dynamic_tool",
+          toolName: "view_file",
+          input: { path: "/" + mirror + "/skills/plan/SKILL.md" },
+        },
+      ],
+    });
+    expect(dialog.skillRows.find((row) => row.count)?.skill.path).toBe(
+      "~/" + root + "/skills/plan/SKILL.md",
+    );
+  });
+
+  it("uses the same read tools in telemetry and timeline labels", () => {
+    const path = ".agents/skills/plan/SKILL.md";
+    const readers = [
+      "Read",
+      "read_file",
+      "readfile",
+      "read_text_file",
+      "view",
+      "view_file",
+      "client_view_file",
+      "open",
+      "open_file",
+      "cat",
+      "get_file",
+      "load_file",
+      "fetch_file",
+      "inspect_file",
+      "show_file",
+      "fs_get",
+      "fs_read_text_file",
+    ];
+    const others = [
+      "write_to_file",
+      "replace_file_content",
+      "multi_replace_file_content",
+      "create_file",
+      "edit",
+      "Grep",
+      "grep_search",
+      "find_by_name",
+      "Glob",
+      "preview_changes",
+      "thread_update",
+    ];
+    for (const toolName of [...readers, ...others]) {
+      const item = {
+        ...baseItemFields(toolName, 1),
+        type: "dynamic_tool" as const,
+        toolName,
+        input: { path },
+      };
+      const dialog = deriveComposerTelemetryDialogModel({
+        ...base,
+        skills: [{ name: "plan", enabled: true, path }],
+        turnItems: [item],
+      });
+      const label = workEntryDisplayLabel(
+        {
+          id: item.id,
+          createdAt: DateTime.formatIso(DT),
+          tone: "tool",
+          label: toolName,
+          structuredPayload: item,
+        },
+        undefined,
+      );
+      expect(dialog.skillRows[0]?.count, toolName).toBe(Number(readers.includes(toolName)));
+      expect(label === "Skill: plan", toolName).toBe(readers.includes(toolName));
+    }
+  });
+
+  it("prefers explicit paths over names and counts only loaded child triggers", () => {
+    const skills = [
+      { name: "plan", enabled: true, scope: "project", path: "/repo/skills/plan/SKILL.md" },
+      { name: "plan", enabled: true, scope: "user", path: "/home/skills/plan/SKILL.md" },
+      { name: "plan", enabled: false, scope: "project", path: "/old/skills/plan/SKILL.md" },
+    ];
+    const childId = NodeId.make("child");
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      skills,
+      turnItems: [
+        {
+          ...baseItemFields("spawn", 1),
+          type: "subagent",
+          subagentId: childId,
+          origin: "app_owned",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          childThreadId: null,
+          prompt: "$plan",
+          result: null,
+        },
+        {
+          ...baseItemFields("main", 2),
+          type: "dynamic_tool",
+          toolName: "Skill",
+          input: { SKILL: "Plan" },
+        },
+        {
+          ...baseItemFields("native", 3),
+          type: "dynamic_tool",
+          toolName: "Skill",
+          nodeId: childId,
+          input: { skill: "plan", ABSOLUTEPATH: skills[1]!.path },
+        },
+        {
+          ...baseItemFields("nested", 4),
+          type: "dynamic_tool",
+          toolName: "Read",
+          parentItemId: TurnItemId.make("spawn"),
+          input: { path: skills[0]!.path },
+        },
+      ],
+    });
+    expect(dialog.skillRows.map((row) => [row.count, row.mainCount, row.subagentCount])).toEqual([
+      [2, 1, 1],
+      [1, 0, 1],
+      [0, 0, 0],
+    ]);
+    expect(dialog.skillsSummary).toMatchObject({
+      triggeredCount: 2,
+      mainTriggeredCount: 1,
+      subagentTriggeredCount: 2,
+    });
+  });
+
+  it("uses the injected path to disambiguate an inline name and ignores unrelated shell output", () => {
+    const skills = [
+      { name: "cat", path: "/repo/skills/cat/SKILL.md", scope: "project", enabled: true },
+      { name: "cat", path: "/home/skills/cat/SKILL.md", scope: "user", enabled: true },
+    ];
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      skills,
+      turnItems: [
+        {
+          ...baseItemFields("inline", 1),
+          type: "user_message",
+          creationSource: "web",
+          createdBy: "user",
+          messageId: MessageId.make("m"),
+          inputIntent: "turn_start",
+          text: "$cat [The user invoked this skill. Follow the instructions at: /home/skills/cat/SKILL.md]",
+          attachments: [],
+        },
+        {
+          ...baseItemFields("echo", 2),
+          type: "command_execution",
+          input: "echo /repo/skills/cat/SKILL.md",
+        },
+      ],
+    });
+    expect(dialog.skillRows.map(({ skill, count }) => [skill.scope, count])).toEqual([
+      ["user", 1],
+      ["project", 0],
+    ]);
+  });
+
+  it("matches shell reads and CJK inline or injected skill mentions once per item", () => {
+    const path = "/home/My Skills/skills/plan/SKILL.md";
+    const commands = [
+      'Get-Content -Path="' + path + '"',
+      "nl <~/.agents/skills/plan/SKILL.md",
+      "rg pattern %USERPROFILE%/skills/plan/SKILL.md",
+      "grep x $env:USERPROFILE/skills/plan/SKILL.md",
+      "python -c \"open('/home/My Skills/skills/plan/SKILL.md').read()\"",
+      "node -e \"require('fs').readFileSync('/home/My Skills/skills/plan/SKILL.md')\"",
+    ];
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      isSubagentThread: true,
+      skills: [{ name: "plan", path, enabled: true }],
+      turnItems: [
+        ...commands.map((input, index) => ({
+          ...baseItemFields("cmd-" + index, index),
+          type: "command_execution" as const,
+          input,
+        })),
+        ...[
+          "请用$plan完成",
+          "运行“/plan”，再用'/plan'。",
+          "[The user invoked this skill. Follow the instructions at: " + path + "]",
+        ].map((text, index) => ({
+          ...baseItemFields("msg-" + index, commands.length + index),
+          type: "user_message" as const,
+          creationSource: "web" as const,
+          createdBy: "user" as const,
+          messageId: MessageId.make("m-" + index),
+          inputIntent: "turn_start" as const,
+          text,
+          attachments: [],
+        })),
+      ],
+    });
+    expect(dialog.skillRows[0]).toMatchObject({ count: 9, subagentCount: 9, mainCount: 0 });
+  });
+
   it("counts exact skill invocations once per item across path formats", () => {
     const dialog = deriveComposerTelemetryDialogModel({
       ...base,
@@ -702,6 +1069,12 @@ describe("deriveComposerTelemetryDialogModel", () => {
     const [read, commands, edits, mcp] = dialog.toolDistribution;
     expect(dialog.topSlowSteps).toHaveLength(5);
     expect(dialog.topSlowSteps[0]).toMatchObject({
+      sharePercent: 100,
+      bucketId: "terminal_commands",
+    });
+    expect(dialog.topTokenSteps[0]?.sharePercent).toBe(100);
+    expect(dialog.toolDistribution[1]?.maxRatioPercent).toBe(100);
+    expect(dialog.topSlowSteps[0]).toMatchObject({
       itemId: "cmd4",
       stepOrdinal: 5,
       durationMs: 900,
@@ -797,7 +1170,8 @@ describe("deriveComposerTelemetryDialogModel", () => {
     ]);
     expect(dialog.toolDistribution[0]?.suspectedLoopCount).toBeGreaterThan(0);
     expect(dialog.anomalies).toMatchObject({
-      totalCount: 3,
+      totalCount: 5,
+      capsules: { toolFailures: 3, suspectedLoops: 2, cacheDrops: 0, otherErrors: 0 },
       dominantKind: "tool_failure",
       dominantCount: 3,
       latestTurnOrdinal: 2,
@@ -870,13 +1244,201 @@ describe("deriveComposerTelemetryDialogModel", () => {
     });
   });
 
+  it("bounds the speed history and preserves unmeasured turns", () => {
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...base,
+      model: { ...base.model, totalInputTokens: 40, totalCachedInputTokens: 10 },
+      providerTurns: Array.from({ length: 22 }, (_, ordinal) => ({
+        id: ProviderTurnId.make(String(ordinal)),
+        ordinal,
+        status: ordinal === 21 ? "running" : "completed",
+        startedAt: at(ordinal * 100),
+        completedAt: at(ordinal * 100 + 100),
+        turnTokenUsage: {
+          usageScope: "main_agent",
+          usageStatus: "complete",
+          hasSubagents: false,
+          inputTokens: 10,
+          outputTokens: ordinal === 18 ? 2 : ordinal === 20 ? 200 : 3,
+          outputDurationMs: ordinal === 19 ? 39 : 40,
+        },
+      })),
+    });
+    expect(dialog.metricStrip.cacheHitRatePercent).toBe(25);
+    expect(dialog.metricStrip.recentSpeedSeries).toEqual([...Array(17).fill(75), null, null, null]);
+    expect(dialog.metricStrip.timingSegments.map((s) => s.id)).toEqual([
+      "model",
+      "tool",
+      "approval",
+    ]);
+    expect(dialog.costAndQuotaHasData).toBe(false);
+    expect(dialog.anomalies.hasAnySignal).toBe(false);
+  });
+
+  it("ignores checkpoint waits and stale actions with settled owners", () => {
+    const runId = RunId.make("wait");
+    const providerTurnId = ProviderTurnId.make("done");
+    const run = { id: runId, status: "waiting", startedAt: at(0) };
+    const turn = { id: providerTurnId, runId, ordinal: 1, status: "completed" as const };
+    const stale = {
+      ...baseItemFields("stale", 1),
+      runId,
+      providerTurnId,
+      type: "command_execution" as const,
+      input: "test",
+      startedAt: at(1),
+      status: "running" as const,
+    };
+    for (const input of [
+      { runs: [run] },
+      { runs: [run], providerTurns: [turn], turnItems: [stale] },
+      { runs: [{ ...run, completedAt: at(9) }], turnItems: [stale] },
+      {
+        providerTurns: [{ ...turn, status: "running" as const, completedAt: at(9) }],
+        turnItems: [stale],
+      },
+    ]) {
+      expect(deriveComposerTelemetryDialogModel({ ...base, ...input }).header).toMatchObject({
+        status: "idle",
+        activeActionKind: null,
+        activeStepElapsedMs: null,
+      });
+    }
+    expect(
+      deriveComposerTelemetryDialogModel({
+        ...base,
+        runs: [{ ...run, status: "failed" }],
+        turnItems: [stale],
+      }).header.status,
+    ).toBe("error");
+  });
+
+  it("uses one ready checkpoint per run, preserving missing stats and the latest diff target", () => {
+    const runId = RunId.make("a");
+    const next = RunId.make("b");
+    const id = CheckpointId.make("cp");
+    const edit = {
+      ...baseItemFields("edit", 1),
+      type: "file_change" as const,
+      runId,
+      fileName: "./src\\app.ts",
+    };
+    const missing = deriveComposerTelemetryDialogModel({ ...base, turnItems: [edit] });
+    expect(missing.changedFiles.files[0]).toMatchObject({ additions: null, deletions: null });
+    expect(missing.changedFilesSummary).toMatchObject({
+      hasLineStats: false,
+      additions: null,
+      deletions: null,
+    });
+    const files = [{ path: "src/app.ts", additions: 3, deletions: 2, kind: "modified" }];
+    const checkpoint = {
+      ...baseItemFields("check", 2),
+      type: "checkpoint" as const,
+      runId,
+      checkpointId: id,
+      scopeId: CheckpointScopeId.make("scope"),
+      files,
+    };
+    const input = {
+      ...base,
+      runs: [
+        { id: runId, status: "completed", checkpointId: id },
+        { id: "old", status: "rolled_back" },
+      ],
+      turnItems: [
+        { ...edit, additions: 90, deletions: 50 },
+        checkpoint,
+        { ...edit, ...baseItemFields("next", 3), runId: next, additions: 1, deletions: 0 },
+        { ...edit, ...baseItemFields("unknown", 4), runId: next, fileName: "other" },
+      ],
+    };
+    expect(deriveComposerTelemetryDialogModel(input).changedFilesSummary).toEqual({
+      totalFiles: 2,
+      additions: 4,
+      deletions: 2,
+      hasLineStats: true,
+      isPartial: true,
+    });
+    const cp = { id, runId, status: "ready" as const, files: [{ ...files[0]!, additions: 10 }] };
+    const dialog = deriveComposerTelemetryDialogModel({
+      ...input,
+      checkpoints: [
+        cp,
+        cp,
+        { ...cp, id: CheckpointId.make("older") },
+        { ...cp, id: CheckpointId.make("old"), runId: RunId.make("old") },
+      ],
+    });
+    expect(dialog.changedFilesSummary).toMatchObject({ additions: 11, deletions: 2 });
+    expect(dialog.changedFiles.files[1]).toMatchObject({
+      path: edit.fileName,
+      latestRunId: next,
+      additions: 11,
+      deletions: 2,
+      editCount: 2,
+    });
+    const repeated = deriveComposerTelemetryDialogModel({
+      ...input,
+      turnItems: [edit, { ...edit, id: TurnItemId.make("again") }],
+      checkpoints: [{ ...cp, filesTotal: { count: 7, additions: 22, deletions: 12 } }],
+    });
+    expect(repeated.changedFiles.files).toMatchObject([
+      { editCount: 2, additions: 10, deletions: 2 },
+    ]);
+    expect(repeated.changedFilesSummary).toMatchObject({
+      additions: 22,
+      deletions: 12,
+      isPartial: true,
+    });
+    const unavailable = deriveComposerTelemetryDialogModel({
+      ...input,
+      turnItems: [edit, checkpoint],
+      checkpoints: [{ ...cp, status: "stale" }],
+    });
+    expect(unavailable.changedFilesSummary.hasLineStats).toBe(false);
+    const scoped = deriveComposerTelemetryDialogModel({
+      ...base,
+      historyIncomplete: true,
+      providerTurns: [
+        { id: ProviderTurnId.make("recent"), runId, ordinal: 3, status: "completed" },
+      ],
+      checkpoints: [cp, { ...cp, id: CheckpointId.make("unloaded"), runId: next }],
+    });
+    expect(scoped.changedFilesSummary).toEqual({
+      totalFiles: 1,
+      additions: 10,
+      deletions: 2,
+      hasLineStats: true,
+      isPartial: false,
+    });
+  });
+
   it("tracks the current action and the latest terminal state when steps are not loaded", () => {
-    const runs = [{ id: "live", status: "running", startedAt: at(1000) }];
+    const runs = [{ id: "live", status: "running", startedAt: at(0) }];
     expect(deriveComposerTelemetryDialogModel({ ...base, runs }).header).toMatchObject({
+      status: "idle",
+      activeActionKind: null,
+      activeStepElapsedMs: null,
+    });
+    const turn = { id: ProviderTurnId.make("live"), ordinal: 1, status: "running" as const };
+    expect(
+      deriveComposerTelemetryDialogModel({
+        ...base,
+        runs,
+        providerTurns: [{ ...turn, startedAt: at(1000) }],
+      }).header,
+    ).toMatchObject({
       status: "running",
       activeActionKind: "thinking",
       activeStepElapsedMs: 9000,
     });
+    expect(
+      deriveComposerTelemetryDialogModel({
+        ...base,
+        runs,
+        providerTurns: [turn],
+      }).header.activeStepElapsedMs,
+    ).toBeNull();
     const compact = {
       ...baseItemFields("active", 5),
       type: "compaction" as const,
@@ -1103,6 +1665,12 @@ describe("deriveComposerTelemetryDialogModel", () => {
       ],
     });
     expect(dialog.timing).toEqual({ outputMs: 2000, toolMs: 5000, otherMs: 3000 });
+    expect(dialog.costAndQuotaHasData).toBe(true);
+    expect(dialog.metricStrip.timingSegments).toEqual([
+      { id: "model", durationMs: 2000, percent: 20 },
+      { id: "tool", durationMs: 5000, percent: 50 },
+      { id: "approval", durationMs: 3000, percent: 30 },
+    ]);
     const capped = deriveComposerTelemetryDialogModel({
       ...base,
       telemetry,
@@ -1176,6 +1744,64 @@ describe("deriveComposerTelemetryDialogModel", () => {
       completedAt: at(3000),
       updatedAt: at(3000),
     };
+    const statuses = [
+      "idle",
+      "pending",
+      "running",
+      "waiting",
+      "failed",
+      "completed",
+      "interrupted",
+      "cancelled",
+    ] as const;
+    const all = deriveComposerTelemetryDialogModel({
+      ...base,
+      model: { ...base.model, subagentCount: 18 },
+      subagents: statuses.map((status, i) => ({
+        ...idleChild,
+        id: NodeId.make(status),
+        status,
+        startedAt: i === 6 ? null : at(i === 7 ? 4000 : 1000),
+        completedAt: i >= 1 && i <= 3 ? null : at(3000),
+      })),
+    });
+    expect(all.subagentsSummary).toMatchObject({
+      totalCount: 8,
+      runningCount: 3,
+      failedCount: 1,
+      completedCount: 2,
+      interruptedCount: 2,
+      descendantThreadCount: 18,
+      hideTokenColumn: true,
+      maxRowTokens: 0,
+      timeline: { minStartMs: NOW - 9000, maxEndMs: NOW, spanMs: 9000 },
+    });
+    expect(
+      all.subagentRows.filter((r) => r.statusBucket === "interrupted").map((r) => r.timelineRange),
+    ).toEqual([null, null]);
+    expect(all.subagentRows[0]?.timelineRange).toMatchObject({ leftPercent: 0, widthPercent: 100 });
+    expect(all.subagentRows.find((r) => r.subagent.status === "idle")?.timelineRange?.endMs).toBe(
+      NOW - 7000,
+    );
+    const background = deriveComposerTelemetryDialogModel({
+      ...base,
+      runs: [{ id: okRunId, status: "completed" }],
+      subagents: [
+        {
+          ...idleChild,
+          status: "waiting",
+          completedAt: null,
+          childThreadId: ThreadId.make("child"),
+        },
+        { ...idleChild, id: NodeId.make("stale"), status: "running", startedAt: at(2000) },
+      ],
+      loadedSubagentTokensByThreadId: new Map([["child", 20]]),
+    });
+    expect(background.header).toMatchObject({
+      activeActionKind: "subagent",
+      activeStepElapsedMs: 9000,
+    });
+    expect(background.subagentsSummary.hideTokenColumn).toBe(false);
     const settled = deriveComposerTelemetryDialogModel({
       ...base,
       subagents: [idleChild],
@@ -1263,5 +1889,60 @@ describe("deriveComposerTelemetryDialogModel", () => {
     });
     expect(postOpen.metricStrip.totalDurationMs).toBe(3000);
     expect(postOpen.toolDistribution[1]?.calls[0]?.durationMs).toBe(3000);
+
+    const waitingRunId = RunId.make("run-waiting-stale");
+    const waitingWithStaleTurn = deriveComposerTelemetryDialogModel({
+      ...base,
+      now: Date.parse("2026-06-01T14:28:00.000Z"),
+      runs: [{ id: waitingRunId, status: "waiting", startedAt: at(0) }],
+      providerTurns: [
+        {
+          id: ProviderTurnId.make("stale-running-turn"),
+          runId: waitingRunId,
+          ordinal: 1,
+          status: "running",
+          startedAt: at(0),
+        },
+      ],
+    });
+    expect(waitingWithStaleTurn.header).toMatchObject({
+      status: "idle",
+      activeActionKind: null,
+      activeStepElapsedMs: null,
+    });
+
+    const absMergeRunId = RunId.make("run-abs-merge");
+    const absCheckpointId = CheckpointId.make("cp-abs");
+    const absMerged = deriveComposerTelemetryDialogModel({
+      ...base,
+      runs: [{ id: absMergeRunId, status: "completed", checkpointId: absCheckpointId }],
+      checkpoints: [
+        {
+          id: absCheckpointId,
+          runId: absMergeRunId,
+          status: "ready",
+          files: [{ path: "apps/web/src/app.ts", kind: "modified", additions: 12, deletions: 5 }],
+        },
+      ],
+      turnItems: [
+        {
+          ...baseItemFields("abs-edit", 1),
+          runId: absMergeRunId,
+          type: "file_change",
+          fileName: "F:\\Co-op_Code-release\\apps\\web\\src\\app.ts",
+          status: "completed",
+        },
+      ],
+    });
+    expect(absMerged.changedFilesSummary).toMatchObject({
+      totalFiles: 1,
+      additions: 12,
+      deletions: 5,
+      hasLineStats: true,
+      isPartial: false,
+    });
+    expect(absMerged.changedFiles.files).toMatchObject([
+      { path: "apps/web/src/app.ts", editCount: 1, additions: 12, deletions: 5 },
+    ]);
   });
 });

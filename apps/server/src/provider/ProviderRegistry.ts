@@ -29,6 +29,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ProviderLatestVersions from "@coop-code/provider-core/server/ProviderLatestVersions";
 import * as ModelManifest from "./ModelManifest.ts";
+import * as ContextWindowCalibration from "./ContextWindowCalibration.ts";
 import { applyProviderCompatibility } from "./providerCompatibility.ts";
 import * as ServerConfig from "../config.ts";
 import { refreshWindowsPath } from "../os-jank.ts";
@@ -88,7 +89,7 @@ export class ProviderRegistry extends Context.Service<
 
     readonly refreshWorkspaceSnapshot: (input: {
       readonly instanceId: ProviderInstanceId;
-      readonly cwd: string;
+      readonly cwd?: string | undefined;
       /** Directory the driver scans; the snapshot stays keyed by `cwd`. Defaults to `cwd`. */
       readonly scanCwd?: string;
       readonly fresh?: boolean;
@@ -475,6 +476,76 @@ const buildSnapshotSource = (instance: ProviderInstance): ProviderSnapshotSource
   streamChanges: instance.snapshot.streamChanges,
 });
 
+function calibrationProjection(
+  summaries: readonly ContextWindowCalibration.ObservedContextCalibrationSummary[],
+) {
+  const byModel = new Map<
+    string,
+    Map<number | undefined, ContextWindowCalibration.ObservedContextCalibrationSummary>
+  >();
+  for (const summary of summaries) {
+    const key = JSON.stringify([summary.driver, summary.instanceId, summary.modelId]);
+    let limits = byModel.get(key);
+    if (!limits) {
+      limits = new Map();
+      byModel.set(key, limits);
+    }
+    limits.set(summary.maxTokens, summary);
+  }
+  return (provider: ServerProvider): ServerProvider => {
+    const decorate = (models: ServerProvider["models"]) => {
+      let changed = false;
+      const result = models.map((model) => {
+        const limits = byModel.size
+          ? byModel.get(
+              JSON.stringify([provider.driver, provider.instanceId, model.slug.toLowerCase()]),
+            )
+          : undefined;
+        let sample = limits?.get(model.maxContextTokens) ?? limits?.get(undefined);
+        if (model.maxContextTokens === undefined && !sample && limits) {
+          for (const candidate of limits.values()) {
+            if (!sample || candidate.updatedAt > sample.updatedAt) sample = candidate;
+          }
+        }
+        if (
+          model.observedAutoCompactThreshold === sample?.threshold &&
+          model.observedAutoCompactSampleCount === sample?.sampleCount &&
+          model.observedAutoCompactUpdatedAt === sample?.updatedAt
+        )
+          return model;
+        changed = true;
+        const {
+          observedAutoCompactThreshold: _threshold,
+          observedAutoCompactSampleCount: _count,
+          observedAutoCompactUpdatedAt: _time,
+          ...base
+        } = model;
+        return sample
+          ? {
+              ...base,
+              observedAutoCompactThreshold: sample.threshold,
+              observedAutoCompactSampleCount: sample.sampleCount,
+              observedAutoCompactUpdatedAt: sample.updatedAt,
+            }
+          : base;
+      });
+      return changed ? result : models;
+    };
+    const models = decorate(provider.models);
+    let changed = models !== provider.models;
+    const workspaceSnapshots = provider.workspaceSnapshots?.map((snapshot) => {
+      if (!snapshot.models) return snapshot;
+      const scoped = decorate(snapshot.models);
+      if (scoped === snapshot.models) return snapshot;
+      changed = true;
+      return { ...snapshot, models: scoped };
+    });
+    return changed
+      ? { ...provider, models, ...(workspaceSnapshots ? { workspaceSnapshots } : {}) }
+      : provider;
+  };
+}
+
 export const layer = Layer.effect(
   ProviderRegistry,
   Effect.gen(function* () {
@@ -561,6 +632,12 @@ export const layer = Layer.effect(
       ),
     );
     const initialManifest = yield* manifestService.current;
+    const calibration = Option.getOrUndefined(
+      yield* Effect.serviceOption(ContextWindowCalibration.ContextWindowCalibrationStore),
+    );
+    let projectCalibration = calibrationProjection(
+      calibration ? yield* calibration.listObservedSummaries() : [],
+    );
     const classifyCompatibility = (
       provider: ServerProvider,
       manifest: ModelManifest.ModelManifestData,
@@ -571,7 +648,9 @@ export const layer = Layer.effect(
         ModelManifest.BUNDLED_MODEL_MANIFEST.compatibility,
       );
     const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>(
-      bootProviders.map((provider) => classifyCompatibility(provider, initialManifest)),
+      bootProviders.map((provider) =>
+        projectCalibration(classifyCompatibility(provider, initialManifest)),
+      ),
     );
     const workspaceRefreshesRef = yield* Ref.make<
       ReadonlyMap<ProviderInstance, ReadonlyMap<string, Deferred.Deferred<void>>>
@@ -652,7 +731,8 @@ export const layer = Layer.effect(
           );
           const updatedKeys = new Set<ProviderInstanceId>();
 
-          for (const provider of nextProvidersWithUpdateState) {
+          for (const raw of nextProvidersWithUpdateState) {
+            const provider = projectCalibration(raw);
             const key = snapshotInstanceKey(provider);
             updatedKeys.add(key);
             mergedProviders.set(
@@ -1163,6 +1243,21 @@ export const layer = Layer.effect(
         Effect.map(([, nextProviders]) => nextProviders),
       );
 
+    if (calibration) {
+      const refreshCalibration = Effect.fn("ProviderRegistry.refreshCalibration")(function* () {
+        const project = calibrationProjection(yield* calibration.listObservedSummaries());
+        yield* updateProviders((providers) => {
+          projectCalibration = project;
+          return providers.map(project);
+        });
+      });
+      yield* calibration.changes.pipe(
+        Stream.runForEach(refreshCalibration),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      // Catch changes between hydration and subscription.
+      yield* refreshCalibration();
+    }
     const refreshWorkspaceSnapshot = Effect.fn("refreshWorkspaceSnapshot")(function* (input: {
       readonly instanceId: ProviderInstanceId;
       readonly cwd: string;
@@ -1215,7 +1310,12 @@ export const layer = Layer.effect(
       const scannedAt = DateTime.formatIso(now);
       const instance = yield* instanceRegistry.getInstance(input.instanceId);
       const snapshotForCwd = instance?.snapshotForCwd;
-      if (!instance || !snapshotForCwd) return providers;
+      if (!instance) return providers;
+      if (!snapshotForCwd) {
+        if (!input.fresh) return providers;
+        yield* instance.invalidateCaches ?? Effect.void;
+        return yield* refreshInstance(input.instanceId);
+      }
       // A report never enrolls a cwd nobody requested, nor outlives the instance that made it.
       if (input.rescan && (input.rescan !== instance || (!runningScan && !scannedFrom))) {
         return providers;
@@ -1257,13 +1357,15 @@ export const layer = Layer.effect(
                   ) {
                     return candidate;
                   }
-                  const scanned = upsertProviderWorkspaceSnapshot(candidate, input.cwd, {
-                    ...scopedSnapshot,
-                    checkedAt: scannedAt,
-                    // Without driver command discovery, retain previous commands after failed health checks and retry.
-                    slashCommandsPending:
-                      scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
-                  });
+                  const scanned = projectCalibration(
+                    upsertProviderWorkspaceSnapshot(candidate, input.cwd, {
+                      ...scopedSnapshot,
+                      checkedAt: scannedAt,
+                      // Without driver command discovery, retain previous commands after failed health checks and retry.
+                      slashCommandsPending:
+                        scopedSnapshot.slashCommandsPending ?? scopedSnapshot.status === "error",
+                    }),
+                  );
                   // Clients keep fetched snapshots, so a changed rescan must tell them to fetch again.
                   const rescanned = workspaceSnapshotOf(scanned);
                   const held = heldBeforeWait ?? scanBase;
@@ -1373,7 +1475,15 @@ export const layer = Layer.effect(
       applySecretAndRefresh: (reference: SecretReference, value: string) =>
         applySecretAndRefresh(reference, value).pipe(Effect.catchCause(recoverRefreshFailure)),
       refreshWorkspaceSnapshot: (input) =>
-        refreshWorkspaceSnapshot(input).pipe(Effect.catchCause(recoverRefreshFailure)),
+        (input.cwd === undefined
+          ? instanceRegistry.getInstance(input.instanceId).pipe(
+              Effect.flatMap((instance) =>
+                input.fresh ? (instance?.invalidateCaches ?? Effect.void) : Effect.void,
+              ),
+              Effect.andThen(refreshInstance(input.instanceId)),
+            )
+          : refreshWorkspaceSnapshot({ ...input, cwd: input.cwd })
+        ).pipe(Effect.catchCause(recoverRefreshFailure)),
       refreshAfterUpdate,
       invalidateModelCaches,
       refreshModelCatalog: refreshModelCatalog().pipe(

@@ -1,12 +1,16 @@
 import { projectComposerContextForProvider } from "@coop-code/shared/composerContextReferences";
 import {
+  hasReadOnlyThreadTag,
   MessageId,
   type ModelSelection,
   type NodeId,
+  type OrchestrationV2AppThread,
+  parsePresetThreadTag,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
+  type ServerSettingsError,
   ThreadId,
   withMessageSenderNote,
 } from "@coop-code/contracts";
@@ -22,9 +26,11 @@ import * as Stream from "effect/Stream";
 
 import * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as RuntimePolicy from "./RuntimePolicy.ts";
 
 const INTERRUPT_GRACE_PERIOD_MS = 3_000;
 const INTERRUPT_SETTLE_WAIT_MS = 2_000;
@@ -44,6 +50,20 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
 ) {}
 
 const isProviderTurnControlError = Schema.is(ProviderTurnControlError);
+
+export const isReadOnlyThread = Effect.fn("ProviderTurnControlServiceV2.isReadOnlyThread")(
+  function* (
+    thread: OrchestrationV2AppThread,
+    settings: ServerSettings.ServerSettingsService["Service"] | undefined,
+  ) {
+    if (hasReadOnlyThreadTag(thread.tags)) return true;
+    const presetId = parsePresetThreadTag(thread.tags);
+    if (presetId === undefined) return false;
+    if (settings === undefined) return true;
+    const { agentPresets } = yield* settings.getSettings;
+    return agentPresets.find((preset) => preset.id === presetId)?.readOnly === true;
+  },
+);
 
 export interface ProviderTurnControlServiceV2Shape {
   readonly interrupt: (input: {
@@ -68,6 +88,18 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly messageId: MessageId;
     readonly modelSelection?: ModelSelection;
   }) => Effect.Effect<void, ProviderTurnControlError>;
+  readonly applyRuntimePolicy: (input: {
+    readonly threadId: ThreadId;
+    readonly providerSessionId: ProviderSessionId;
+    readonly providerThreadId: ProviderThreadId;
+  }) => Effect.Effect<
+    void,
+    | ProjectionStore.ProjectionStoreV2Error
+    | ProviderSessionManager.ProviderSessionManagerV2Error
+    | ProviderAdapter.ProviderAdapterV2Error
+    | ServerSettingsError
+    | Effect.Error<ReturnType<RuntimePolicy.RuntimePolicyV2Shape["resolve"]>>
+  >;
   /** Best effort: a turn that ended or moved sessions picks the selection up when it next starts. */
   readonly applyModelSelection: (input: {
     readonly threadId: ThreadId;
@@ -119,6 +151,8 @@ export const layer: Layer.Layer<
     const projections = yield* ProjectionStore.ProjectionStoreV2;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
     const mcpAppModelContext = yield* McpAppModelContext.McpAppModelContext;
+    const policy = yield* Effect.serviceOption(RuntimePolicy.RuntimePolicyV2);
+    const settings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
 
     const load = Effect.fn("ProviderTurnControlService.load")(function* (input: {
       readonly threadId: ThreadId;
@@ -238,6 +272,43 @@ export const layer: Layer.Layer<
     });
 
     return ProviderTurnControlServiceV2.of({
+      applyRuntimePolicy: Effect.fn("ProviderTurnControlServiceV2.applyRuntimePolicy")(
+        function* (input) {
+          const { thread, providerThreads, providerSessions } = yield* projections.getThreadRecords(
+            input.threadId,
+            ["providerThreads", "providerSessions"],
+            { providerThreadIds: [input.providerThreadId] },
+          );
+          const providerThread = providerThreads.find(
+            (candidate) =>
+              candidate.id === input.providerThreadId &&
+              candidate.providerSessionId === input.providerSessionId &&
+              candidate.appThreadId === thread.id,
+          );
+          if (
+            !providerThread ||
+            thread.deletedAt !== null ||
+            !providerSessions.some(
+              (session) =>
+                session.id === input.providerSessionId &&
+                session.status !== "stopped" &&
+                session.status !== "error" &&
+                session.capabilities.sessions.supportsRuntimeModeSwitchInSession,
+            ) ||
+            (yield* isReadOnlyThread(thread, Option.getOrUndefined(settings)))
+          )
+            return;
+          const session = yield* sessions.get(input.providerSessionId);
+          if (Option.isNone(session) || !session.value.applyRuntimePolicy) return;
+          if (Option.isNone(policy))
+            return yield* Effect.die(new Error("Runtime policy unavailable"));
+          const runtimePolicy = yield* policy.value.resolve({
+            thread,
+            modelSelection: thread.modelSelection,
+          });
+          yield* session.value.applyRuntimePolicy({ providerThread, runtimePolicy });
+        },
+      ),
       applyModelSelection: Effect.fn("ProviderTurnControlService.applyModelSelection")(
         function* (input) {
           const { providerThread, providerTurn } = yield* projections.getRunningTurnContext(

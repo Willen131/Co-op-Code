@@ -1290,6 +1290,16 @@ describe("AcpSessionRuntime", () => {
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
+  // The mock speaks ACP v2, which has no current_mode_update; decode it as a v1 agent's.
+  const decodeModeUpdate = (notification: EffectAcpSchema.SessionNotification) =>
+    notification.update.sessionUpdate === "_coop_unknown" &&
+    notification.update.originalSessionUpdate === "current_mode_update"
+      ? {
+          ...notification,
+          update: notification.update.raw as EffectAcpSchema.SessionNotification["update"],
+        }
+      : notification;
+
   it.live("drops a late session/load response when the agent changed mode before it", () =>
     Effect.gen(function* () {
       const lateLoadLogged = yield* Deferred.make<void>();
@@ -1306,15 +1316,7 @@ describe("AcpSessionRuntime", () => {
         resumeSessionId: "mock-session-1",
         sessionLoadReplayIdleGap: "100 millis",
         sessionLoadReplayIdleReadiness: true,
-        // The mock speaks ACP v2, which has no current_mode_update; decode it as a v1 agent's.
-        transformSessionUpdate: (notification) =>
-          notification.update.sessionUpdate === "_coop_unknown" &&
-          notification.update.originalSessionUpdate === "current_mode_update"
-            ? {
-                ...notification,
-                update: notification.update.raw as EffectAcpSchema.SessionNotification["update"],
-              }
-            : notification,
+        transformSessionUpdate: decodeModeUpdate,
         requestLogger: (event) =>
           event.method === "session/load" &&
           event.status === "succeeded" &&
@@ -1373,6 +1375,71 @@ describe("AcpSessionRuntime", () => {
       expect(
         (yield* runtime.getConfigOptions).find((option) => option.category === "model"),
       ).toMatchObject({ currentValue: "gpt-5.4" });
+    }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("replays every metadata update in order when adopting a loaded session", () =>
+    Effect.gen(function* () {
+      const replied = yield* Deferred.make<void>();
+      const commit = yield* Deferred.make<void>();
+      const events: Array<AcpSessionRuntime.AcpSessionRuntimeEvent> = [];
+      const runtime = yield* AcpSessionRuntime.make({
+        ...mockRuntimeOptions,
+        transformSessionUpdate: decodeModeUpdate,
+        requestLogger: (event) =>
+          event.method === "session/load" && event.status === "succeeded"
+            ? Deferred.succeed(replied, undefined).pipe(Effect.andThen(Deferred.await(commit)))
+            : Effect.void,
+      });
+      yield* runtime.getEvents().pipe(
+        Stream.runForEach((event) => {
+          if (event._tag === "EventStreamBarrier") {
+            return Deferred.succeed(event.acknowledge, undefined);
+          }
+          events.push(event);
+          return Effect.void;
+        }),
+        Effect.forkChild,
+      );
+      yield* runtime.start();
+      const sessionId = "candidate-session";
+      const loading = yield* runtime.loadSession(sessionId).pipe(Effect.forkChild);
+      yield* Deferred.await(replied);
+      for (const [name, currentModeId] of [
+        ["plan", "ask"],
+        ["compact", "code"],
+      ] as const) {
+        yield* runtime.request("_test/emit-update", {
+          sessionId,
+          update: {
+            sessionUpdate: "available_commands_update",
+            availableCommands: [{ name, description: name }],
+          },
+        });
+        yield* runtime.request("_test/emit-update", {
+          sessionId,
+          update: {
+            sessionUpdate: "config_option_update",
+            configOptions: [{ configId: name, name, type: "boolean", currentValue: true }],
+          },
+        });
+        yield* runtime.request("_test/emit-update", {
+          sessionId,
+          update: { sessionUpdate: "current_mode_update", currentModeId },
+        });
+      }
+      yield* Deferred.succeed(commit, undefined);
+      yield* Fiber.join(loading);
+      yield* runtime.drainEvents;
+      expect(events).toMatchObject(
+        ["plan", "compact"].flatMap((name) => [
+          { _tag: "AvailableCommandsUpdated", availableCommands: [{ name }] },
+          { _tag: "ConfigOptionsUpdated", configOptions: [{ id: name }] },
+          { _tag: "ModeChanged", modeId: name === "plan" ? "ask" : "code" },
+        ]),
+      );
+      expect(yield* runtime.getModeState).toMatchObject({ currentModeId: "code" });
+      expect(yield* runtime.getConfigOptions).toMatchObject([{ id: "compact" }]);
     }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 

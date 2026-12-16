@@ -103,6 +103,8 @@ function layerExecutorFor(input: {
         interrupt: input.interrupt ?? (() => Effect.void),
         steer: () => Effect.void,
         applyModelSelection: () => Effect.void,
+        applyRuntimePolicy: (input) =>
+          record(`policy:${input.threadId}:${input.providerSessionId}:${input.providerThreadId}`),
         applyThreadTitle: () => Effect.void,
         interruptAndAwaitTerminal: (request) =>
           record(
@@ -841,6 +843,31 @@ it.effect.each([3, 4])(
         processLossCount > 3 ? ["recover-child"] : ["dispatch", "recover-child"],
       );
     }),
+);
+
+it.effect("routes a process-bound policy update to its exact session and provider thread", () =>
+  Effect.gen(function* () {
+    const events = yield* Ref.make<ReadonlyArray<string>>([]);
+    const entry = restartEffect(yield* DateTime.now, { type: "detach" });
+    yield* EffectWorker.OrchestrationEffectExecutorV2.use((executor) =>
+      executor.execute({
+        ...entry,
+        request: {
+          type: "provider-session.apply-runtime-policy",
+          threadId,
+          providerSessionId: oldSessionId,
+          providerThreadId,
+        },
+      }),
+    ).pipe(Effect.provide(layerExecutorFor({ events })));
+    assert.deepEqual(yield* Ref.get(events), [
+      `policy:${threadId}:${oldSessionId}:${providerThreadId}`,
+    ]);
+    assert.include(
+      EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+      "provider-session.apply-runtime-policy",
+    );
+  }),
 );
 
 it.effect("configures finite timeouts for every outbox effect type", () =>

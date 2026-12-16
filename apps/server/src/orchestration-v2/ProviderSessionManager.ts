@@ -659,7 +659,9 @@ export const layerWithOptions = (
                 const threadRecord = yield* projectionStore
                   .getThread(threadId)
                   .pipe(Effect.orElseSucceed(() => undefined));
-                const subagent = threadRecord?.lineage.relationshipToParent === "subagent";
+                const subagent =
+                  threadRecord === undefined ||
+                  threadRecord.lineage.relationshipToParent === "subagent";
                 const existing = yield* mcpSessions.read(threadId);
                 const threadHasReadOnlyTag =
                   threadRecord !== undefined && hasReadOnlyThreadTag(threadRecord.tags);
@@ -2959,6 +2961,26 @@ export const layerWithOptions = (
                 }),
               ),
             ),
+          ...(runtime.applyRuntimePolicy === undefined
+            ? {}
+            : {
+                applyRuntimePolicy: Effect.fn("ProviderSessionManager.applyRuntimePolicy")(
+                  function* (
+                    input: Parameters<
+                      NonNullable<
+                        ProviderAdapter.ProviderAdapterV2SessionRuntime["applyRuntimePolicy"]
+                      >
+                    >[0],
+                  ) {
+                    yield* observeActivity(providerSessionId, touchActivity(providerSessionId));
+                    const threadId = input.providerThread.appThreadId;
+                    if (threadId !== null) {
+                      yield* forgetProviderThreadLoaded({ providerSessionId, runtime, threadId });
+                    }
+                    yield* runtime.applyRuntimePolicy!(input);
+                  },
+                ),
+              }),
           ...(runtime.applyModelSelection === undefined
             ? {}
             : {

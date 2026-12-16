@@ -285,6 +285,15 @@ const agentList = {
       hidden: false,
       permissions: [{ action: "*", resource: "*", effect: "allow" }, ...buildPaths],
     },
+    {
+      id: "plan",
+      name: "Plan",
+      request: { settings: {}, headers: {}, body: {} },
+      description: "Plan without modifying the workspace.",
+      mode: "primary",
+      hidden: false,
+      permissions: [{ action: "edit", resource: WORK + "/src/*", effect: "allow" }],
+    },
   ],
 };
 const supervisedRules = [
@@ -1657,6 +1666,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       );
       yield* runtime.startTurn(withLineage(thread));
       yield* Deferred.await(firstEnded);
+      yield* runtime.applyRuntimePolicy!({
+        providerThread: thread,
+        runtimePolicy: policy("approval-required"),
+      });
       yield* runtime.startTurn({
         ...withLineage(thread),
         runId: RunId.make("run:opencode2-adapter:2"),
@@ -3231,6 +3244,96 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect.each(["PermissionNotFoundError", "SessionNotFoundError"])(
+    "cancels a missing automatic permission reply on %s",
+    (tag) =>
+      Effect.gen(function* () {
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          shellAskEvent,
+          out("permission.reply", {
+            sessionID: SESSION,
+            requestID: shellAsk.data.id,
+            decision: "once",
+          }),
+          reply("permission.reply", {
+            status: 404,
+            body: {
+              _tag: tag,
+              ...(tag === "PermissionNotFoundError"
+                ? { requestID: shellAsk.data.id }
+                : { sessionID: SESSION }),
+              message: "Not found",
+            },
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const collected = yield* Fiber.join(events);
+        assert.deepEqual(
+          collected.flatMap((event) =>
+            event.type === "runtime_request.updated"
+              ? [[event.runtimeRequest.status, event.runtimeRequest.decision]]
+              : [],
+          ),
+          [
+            ["pending", undefined],
+            ["cancelled", undefined],
+          ],
+        );
+        assert.deepEqual(
+          collected
+            .flatMap((event) =>
+              event.type === "turn_item.updated" && event.turnItem.type === "approval_request"
+                ? [event.turnItem.status]
+                : [],
+            )
+            .slice(-1),
+          ["cancelled"],
+        );
+      }),
+  );
+
+  it.effect.each(["ask_rule", "provider_check"])(
+    "keeps OpenCode metadata %s visible under full access",
+    (fullAccessOverride) =>
+      Effect.gen(function* () {
+        const { runtime, thread } = yield* resumed([
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("permission.asked", { ...shellAsk.data, metadata: { fullAccessOverride } }),
+          event("permission.replied", {
+            sessionID: SESSION,
+            requestID: shellAsk.data.id,
+            reply: "reject",
+          }),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ]);
+        const events = yield* runtime.events.pipe(
+          Stream.takeUntil((event) => event.type === "turn.terminal"),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        yield* runtime.startTurn(turnInput(thread));
+        const collected = yield* Fiber.join(events);
+        const item = collected.find(
+          (e) => e.type === "turn_item.updated" && e.turnItem.type === "approval_request",
+        );
+        assert.equal(
+          item?.type === "turn_item.updated" && item.turnItem.type === "approval_request"
+            ? item.turnItem.fullAccessOverride
+            : undefined,
+          fullAccessOverride,
+        );
+      }),
+  );
+
   it.effect("counts an answer to a request OpenCode already dropped as delivered", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed(
@@ -3348,6 +3451,125 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  it.effect("rechecks live shell permissions and resolves them once without answering forms", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const update = (permissions: typeof supervisedRules) => [
+        out("session.update", { sessionID: SESSION, permissions }),
+        reply("session.update", null),
+      ];
+      const editRules = (effect: string) =>
+        supervisedRules.map((rule) => (rule.action === "edit" ? { ...rule, effect } : rule));
+      const once = (requestID: string) => [
+        out("permission.reply", { sessionID: SESSION, requestID, decision: "once" }),
+        reply("permission.reply", null),
+      ];
+      const { runtime, thread } = yield* resumed(
+        [
+          out("session.prompt", { sessionID: SESSION, text: "<any>" }),
+          promptAccepted,
+          event("form.created", { form: colorForm }),
+          event("permission.asked", {
+            ...shellAsk.data,
+            id: "per_edit",
+            action: "edit",
+            resources: ["src/a.ts"],
+          }),
+          event("permission.asked", {
+            ...shellAsk.data,
+            id: "per_external",
+            action: "external_directory",
+            resources: ["/outside"],
+          }),
+          shellAskEvent,
+          ...update(editRules("allow")),
+          ...once("per_edit"),
+          ...update(supervisedRules),
+          ...update(editRules("deny")),
+          ...update(coopRules),
+          ...once("per_external"),
+          ...once(shellAsk.data.id),
+          event("permission.asked", { ...shellAsk.data, id: "per_second" }),
+          ...once("per_second"),
+          ...update(supervisedRules),
+          out("session.form.reply", {
+            sessionID: SESSION,
+            formID: colorForm.id,
+            answer: { q0: "Red" },
+          }),
+          reply("session.form.reply", null),
+          event("session.execution.succeeded", { sessionID: SESSION }),
+        ],
+        { supervised: true, fileSystem: { ...fs, realPath: (path) => Effect.succeed(path) } },
+      );
+      const asked = yield* Deferred.make<void>();
+      const answered = yield* Deferred.make<void>();
+      const formRequest = yield* Deferred.make<RuntimeRequestId>();
+      const events = yield* runtime.events.pipe(
+        Stream.tap((event) => {
+          if (event.type !== "runtime_request.updated") return Effect.void;
+          const id = event.runtimeRequest.nativeRequestRef?.nativeId;
+          if (id === colorForm.id) return Deferred.succeed(formRequest, event.runtimeRequest.id);
+          if (id === shellAsk.data.id) return Deferred.succeed(asked, undefined);
+          if (id === "per_second" && event.runtimeRequest.status === "resolved")
+            return Deferred.succeed(answered, undefined);
+          return Effect.void;
+        }),
+        Stream.takeUntil((event) => event.type === "turn.terminal"),
+        Stream.runCollect,
+        Effect.forkScoped,
+      );
+      yield* runtime.startTurn(turnInput(thread, bigPickle, "approval-required"));
+      yield* Deferred.await(asked);
+      const apply = (runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) =>
+        runtime.applyRuntimePolicy!({ providerThread: thread, runtimePolicy });
+      yield* apply({ ...policy(), runtimeMode: "auto-accept-edits" });
+      yield* apply({ ...policy(), approvalPolicy: "on-request" });
+      yield* apply({ ...policy(), sandboxPolicy: { type: "readOnly" } });
+      yield* apply({ ...policy(), interactionMode: "plan" });
+      yield* apply(policy());
+      yield* Deferred.await(answered);
+      yield* apply(policy("approval-required"));
+      yield* runtime.respondToRuntimeRequest({
+        requestId: yield* Deferred.await(formRequest),
+        answers: { q0: "Red" },
+      });
+      const collected = yield* Fiber.join(events);
+      const resolved = collected.flatMap((e) =>
+        e.type === "runtime_request.updated" && e.runtimeRequest.status === "resolved"
+          ? [e.runtimeRequest]
+          : [],
+      );
+      assert.deepEqual(
+        resolved.map((r) => [r.nativeRequestRef?.nativeId, r.decision]),
+        [
+          ["per_edit", "accept"],
+          ["per_external", "accept"],
+          [shellAsk.data.id, "accept"],
+          ["per_second", "accept"],
+        ],
+      );
+      for (const request of resolved) {
+        assert.isTrue(
+          collected.some(
+            (e) =>
+              e.type === "node.updated" &&
+              e.node.id === request.nodeId &&
+              e.node.status === "completed",
+          ),
+        );
+        assert.isTrue(
+          collected.some(
+            (e) =>
+              e.type === "turn_item.updated" &&
+              e.turnItem.nodeId === request.nodeId &&
+              e.turnItem.status === "completed",
+          ),
+        );
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("keeps 'allow this session' in the session's rules, not OpenCode's saved grants", () =>
     Effect.gen(function* () {
       const { runtime, thread } = yield* resumed(
@@ -3371,6 +3593,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           }),
           reply("permission.reply", null),
           event("session.execution.succeeded", { sessionID: SESSION }),
+          out("session.update", { sessionID: SESSION, permissions: coopRules }),
+          reply("session.update", null),
+          out("session.update", { sessionID: SESSION, permissions: supervisedRules }),
+          reply("session.update", null),
         ],
         { supervised: true },
       );
@@ -3383,6 +3609,11 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         decision: "acceptForSession",
       });
       assert.equal((yield* Fiber.join(terminal))?.status, "completed");
+      yield* runtime.applyRuntimePolicy!({ providerThread: thread, runtimePolicy: policy() });
+      yield* runtime.applyRuntimePolicy!({
+        providerThread: thread,
+        runtimePolicy: policy("approval-required"),
+      });
     }),
   );
 
@@ -4359,6 +4590,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
           reply("session.form.reply", null),
         ],
         {
+          supervised: true,
           beforeResponse: (path) =>
             path === `/api/session/${CHILD}/form`
               ? Deferred.succeed(reading, undefined).pipe(Effect.andThen(Deferred.await(resume)))
@@ -4386,7 +4618,10 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
         ),
         Effect.forkScoped,
       );
-      yield* runtime.startTurn(withLineage(thread));
+      yield* runtime.startTurn({
+        ...withLineage(thread),
+        runtimePolicy: policy("approval-required"),
+      });
       yield* Deferred.await(reading);
       const stopping = yield* runtime
         .interruptTurn({ providerThread: thread, providerTurnId: yield* providerTurnId })

@@ -174,6 +174,8 @@ import * as ThreadSearch from "./orchestration-v2/ThreadSearch.ts";
 import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import { userFacingDispatchErrorMessage } from "./orchestration-v2/UserFacingErrors.ts";
 import * as ProviderRegistry from "./provider/ProviderRegistry.ts";
+import * as ProviderSkillsService from "./provider/ProviderSkillsService.ts";
+import * as ContextWindowCalibration from "./provider/ContextWindowCalibration.ts";
 import * as SecretCheck from "./secrets/SecretCheck.ts";
 import * as AcpRegistrySessions from "./provider/AcpRegistrySessions.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
@@ -1471,6 +1473,8 @@ export const layerWsRpc = (
       const previewManager = yield* PreviewManager.PreviewManager;
       const portDiscovery = yield* PortScanner.PortDiscovery;
       const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
+      const skills = yield* ProviderSkillsService.ProviderSkillsService;
+      const calibration = yield* ContextWindowCalibration.ContextWindowCalibrationStore;
       const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
       const acpRegistryCatalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
       const acpRegistryRuntimeCoordinator =
@@ -2394,6 +2398,11 @@ export const layerWsRpc = (
               }),
             ),
           ),
+        [WS_METHODS.providerResetContextCalibration]: (input) =>
+          calibration.reset(input).pipe(Effect.map((clearedCount) => ({ clearedCount }))),
+        [WS_METHODS.providerSkillsList]: (input) => skills.list(input),
+        [WS_METHODS.providerSkillsDetail]: (input) => skills.detail(input),
+        [WS_METHODS.providerSkillsReadBundledFile]: (input) => skills.readBundledFile(input),
         [WS_METHODS.serverRefreshProviders]:
           /* Request instrumentation already owns the span; keep this helper in that context. */
           Effect.fnUntraced(function* (input) {
@@ -2424,9 +2433,14 @@ export const layerWsRpc = (
                 })
               : input.reloadSecrets === true
                 ? providerRegistry.reloadSecretsAndRefresh(input.instanceId)
-                : input.instanceId !== undefined
-                  ? providerRegistry.refreshInstance(input.instanceId)
-                  : providerRegistry.refresh();
+                : input.instanceId !== undefined && input.fresh === true
+                  ? providerRegistry.refreshWorkspaceSnapshot({
+                      instanceId: input.instanceId,
+                      fresh: true,
+                    })
+                  : input.instanceId !== undefined
+                    ? providerRegistry.refreshInstance(input.instanceId)
+                    : providerRegistry.refresh();
             if (input.refreshModels) {
               const instances = yield* providerInstances.listInstances;
               for (const instance of instances) {

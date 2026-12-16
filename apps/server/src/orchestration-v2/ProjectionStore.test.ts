@@ -3787,7 +3787,141 @@ it.effect("lists every thread in the shell snapshot past SQLite's bound variable
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect(
+  "ignores invalid delegated deliveries and uses the partial index on all three reads",
+  () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = yield* addRolledBackRecoveryCandidate("invalid-wake");
+      const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
+      yield* store.apply({
+        id: EventId.make("event:newer-run"),
+        type: "run.created",
+        threadId,
+        occurredAt: recordsAt(1),
+        payload: { ...run, id: RunId.make("newer-run"), ordinal: 2, status: "completed" },
+      });
+      const { statements, tracer } = traceSqlStatements();
+      yield* sql`UPDATE orchestration_v2_projection_runs
+      SET payload_json = '{"delegatedCompletion":{"delivery":{},"disposition":"open"}}'
+      WHERE run_id = ${run.id}`;
+      const read = Effect.gen(function* () {
+        assert.isFalse((yield* store.getThreadShell(threadId))?.pendingDelegatedWake);
+        assert.lengthOf(yield* store.getSettlementCandidates(threadId), 1);
+        yield* store.listActiveShellIndex();
+      });
+      yield* read.pipe(Effect.withTracer(tracer));
+      const queries = statements.filter((statement) =>
+        statement.includes("$.delegatedCompletion.delivery.messageId"),
+      );
+      assert.lengthOf(queries, 3);
+      for (const query of queries) {
+        const plan = yield* queryPlan(query);
+        assert.include(plan.join("\n"), "orchestration_v2_projection_runs_delegated_delivery_idx");
+      }
+      yield* sql`DROP INDEX orchestration_v2_projection_runs_delegated_delivery_idx`;
+      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{broken' WHERE run_id = ${run.id}`;
+      yield* read;
+      yield* sql`UPDATE orchestration_v2_projection_runs SET payload_json = '{broken' WHERE thread_id = ${threadId}`;
+      assert.lengthOf(yield* store.getSettlementCandidates(threadId), 1);
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.layer(layerTest)("ProjectionStoreV2", (it) => {
+  it.effect("prioritizes human approvals and questions over parent reviews in both shells", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:review-priority");
+      yield* store.apply(recordsThreadCreated(threadId));
+      for (const [id, second, status, expected] of [
+        ["review", 5, "reviewing", "review"],
+        ["question", 4, null, "question"],
+        ["manual", 1, "escalated", "manual"],
+        ["approval", 2, undefined, "approval"],
+        ["tie", 2, "escalated", "tie"],
+      ] as const) {
+        const createdAt = recordsAt(second);
+        yield* store.apply({
+          id: EventId.make(`event:${id}`),
+          type: "runtime-request.updated",
+          threadId,
+          occurredAt: createdAt,
+          payload: {
+            id: RuntimeRequestId.make(id),
+            nodeId: NodeId.make(`node:${id}`),
+            providerTurnId: null,
+            nativeRequestRef: null,
+            kind: status === null ? "user_input" : "command",
+            status: "pending",
+            responseCapability: { type: "message" },
+            createdAt,
+            resolvedAt: null,
+            ...(status
+              ? {
+                  parentReview: {
+                    status,
+                    parentThreadId: ThreadId.make("parent"),
+                    updatedAt: createdAt,
+                  },
+                }
+              : {}),
+          },
+        });
+        const memory = ProjectionStore.threadShellFromProjection(
+          yield* store.getThreadProjection(threadId),
+        );
+        const stored = yield* store.getThreadShell(threadId);
+        assert.deepEqual(
+          [memory.pendingRuntimeRequest?.id, stored?.pendingRuntimeRequest?.id],
+          [expected, expected],
+        );
+      }
+    }),
+  );
+
+  it.effect("preserves the first resolution when replaying a conflicting acceptance", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:first-resolution");
+      yield* store.apply(recordsThreadCreated(threadId));
+      const request = {
+        id: RuntimeRequestId.make("request:first-resolution"),
+        nodeId: NodeId.make("node:first-resolution"),
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind: "command",
+        status: "resolved",
+        responseCapability: { type: "message" },
+        createdAt: recordsAt(1),
+        resolvedAt: recordsAt(2),
+      } as const;
+      const winner = {
+        ...request,
+        decision: "decline",
+        resolvedBy: "user",
+        feedback: "Wait",
+        resolutionReason: "Review required",
+      } as const;
+      const base = yield* store.getThreadProjection(threadId);
+      const events = ([winner, { ...request, decision: "accept" }] as const).map((payload) => ({
+        id: EventId.make(`event:${payload.decision}`),
+        type: "runtime-request.updated" as const,
+        threadId,
+        occurredAt: recordsAt(2),
+        payload,
+      }));
+      for (const event of events) yield* store.apply(event);
+      assert.deepEqual(yield* store.getRuntimeRequest(threadId, request.id), winner);
+      assert.deepEqual(events.reduce(ProjectionStore.applyToProjection, base).runtimeRequests, [
+        winner,
+      ]);
+      assert.deepEqual(ProjectionStore.applyEventsToProjection(base, events).runtimeRequests, [
+        winner,
+      ]);
+    }),
+  );
+
   // regression: #21969 keep corrupt plan JSON in the typed read error
   it.effect("returns a typed read error for malformed stored plan JSON", () =>
     Effect.gen(function* () {
@@ -7264,9 +7398,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       }
       // The active, activity, and pending-secret lookups; walking the ordinal index instead
       // reads every run of an idle thread.
-      const activeRunLookups = plan.filter(
+      const runLookups = plan.filter(
         (detail) => detail.startsWith("SEARCH r ") && detail.includes("(thread_id=?"),
       );
+      const wakeIndex = "orchestration_v2_projection_runs_delegated_delivery_idx";
+      assert.lengthOf(
+        runLookups.filter((lookup) => lookup.includes(wakeIndex)),
+        1,
+      );
+      const activeRunLookups = runLookups.filter((lookup) => !lookup.includes(wakeIndex));
       assert.lengthOf(activeRunLookups, 3);
       for (const lookup of activeRunLookups) {
         assert.include(lookup, "orchestration_v2_projection_runs_thread_status_idx");

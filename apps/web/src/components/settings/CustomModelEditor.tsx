@@ -1,10 +1,20 @@
-import { PlusIcon, XIcon } from "lucide-react";
+import { PlusIcon, RotateCcwIcon, XIcon } from "lucide-react";
 import { T, useGT, useMessages } from "gt-react";
 import { useState, type SetStateAction } from "react";
-import type { ProviderDriverKind, ServerProviderModel } from "@coop-code/contracts";
+import { useAtomValue } from "@effect/atom-react";
+import * as Cause from "effect/Cause";
+import { AsyncResult, Atom } from "effect/reactivity";
+import type {
+  EnvironmentId,
+  ProviderDriverKind,
+  ProviderInstanceId,
+  ServerProviderModel,
+} from "@coop-code/contracts";
 import type { CustomModelDefinition } from "@coop-code/shared/model";
 
 import { cn } from "../../lib/utils";
+import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -26,11 +36,30 @@ import {
 
 const CUSTOM_ID_VALUE = "__custom__";
 const START_FROM_NONE = "__none__";
+const NO_RESET_CALIBRATION_PERMISSION = Atom.make(false);
+
+function formatObservedUpdatedAt(value?: string): string | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return null;
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(new Date(ms));
+  } catch {
+    return null;
+  }
+}
 
 interface CustomModelEditorProps {
-  readonly instanceId: string;
+  readonly environmentId?: EnvironmentId | undefined;
+  readonly instanceId: ProviderInstanceId;
   readonly driverKind: ProviderDriverKind | null;
   readonly entry: CustomModelDefinition;
+  readonly serverModel?: ServerProviderModel | undefined;
   readonly builtInModels: ReadonlyArray<ServerProviderModel>;
   readonly onSave: (next: CustomModelDefinition) => void;
   readonly onCancel: () => void;
@@ -38,9 +67,11 @@ interface CustomModelEditorProps {
 }
 
 export function CustomModelEditor({
+  environmentId,
   instanceId,
   driverKind,
   entry,
+  serverModel,
   builtInModels,
   onSave,
   onCancel,
@@ -50,6 +81,65 @@ export function CustomModelEditor({
   const m = useMessages();
   const [draft, setDraft] = useState<CustomModelDraft>(() => draftFromDefinition(entry));
   const [error, setError] = useState<string | null>(null);
+  const [resettingCalibration, setResettingCalibration] = useState(false);
+  const [resetCalibrationError, setResetCalibrationError] = useState<string | null>(null);
+  const [clearedObservedFingerprint, setClearedObservedFingerprint] = useState<string | null>(null);
+  const canResetCalibration = useAtomValue(
+    environmentId
+      ? serverEnvironment.resetProviderContextCalibration.permissionAtom(environmentId)
+      : NO_RESET_CALIBRATION_PERMISSION,
+  );
+  const resetContextCalibration = useAtomCommand(
+    serverEnvironment.resetProviderContextCalibration,
+    { reportFailure: false, reportDefect: false },
+  );
+  const observedSnapshotFingerprint =
+    serverModel?.observedAutoCompactThreshold !== undefined
+      ? `${serverModel.observedAutoCompactThreshold}:${serverModel.observedAutoCompactSampleCount ?? ""}:${serverModel.observedAutoCompactUpdatedAt ?? ""}`
+      : null;
+  if (observedSnapshotFingerprint === null && clearedObservedFingerprint !== null) {
+    setClearedObservedFingerprint(null);
+  }
+  const observedThreshold =
+    serverModel?.observedAutoCompactThreshold !== undefined &&
+    observedSnapshotFingerprint !== clearedObservedFingerprint
+      ? serverModel.observedAutoCompactThreshold
+      : undefined;
+  const observedSampleCount = serverModel?.observedAutoCompactSampleCount;
+  const observedUpdatedAtLabel = formatObservedUpdatedAt(serverModel?.observedAutoCompactUpdatedAt);
+
+  const handleResetCalibration = async () => {
+    if (
+      !environmentId ||
+      !canResetCalibration ||
+      resettingCalibration ||
+      observedThreshold === undefined ||
+      observedSnapshotFingerprint === null
+    ) {
+      return;
+    }
+    const snapshotFingerprintAtReset = observedSnapshotFingerprint;
+    setResettingCalibration(true);
+    setResetCalibrationError(null);
+    const result = await resetContextCalibration({
+      environmentId,
+      input: {
+        instanceId,
+        modelId: entry.slug,
+      },
+    });
+    setResettingCalibration(false);
+    if (AsyncResult.isSuccess(result)) {
+      setClearedObservedFingerprint(snapshotFingerprintAtReset);
+      return;
+    }
+    const cause = Cause.squash(result.cause);
+    setResetCalibrationError(
+      cause instanceof Error && cause.message
+        ? cause.message
+        : gt("Could not reset observed calibration."),
+    );
+  };
   const updateDraft = (next: SetStateAction<CustomModelDraft>) => {
     onDraftChange();
     setDraft(next);
@@ -412,6 +502,50 @@ export function CustomModelEditor({
               </Button>
             ) : null}
           </div>
+          {observedThreshold !== undefined ? (
+            <div className="mt-1 flex flex-wrap items-center justify-between gap-2 rounded-md border border-hairline bg-subcard px-2.5 py-1.5 text-2xs text-muted-foreground">
+              <div className="min-w-0 space-y-0.5">
+                <div className="font-mono text-foreground tabular-nums">
+                  {gt("Observed: {tokens} tokens", {
+                    tokens: observedThreshold.toLocaleString(),
+                  })}
+                </div>
+                {observedSampleCount !== undefined || observedUpdatedAtLabel !== null ? (
+                  <div className="text-muted-foreground tabular-nums">
+                    {[
+                      observedSampleCount !== undefined
+                        ? gt("{count, plural, one {{count} sample} other {{count} samples}}", {
+                            count: observedSampleCount,
+                          })
+                        : null,
+                      observedUpdatedAtLabel !== null
+                        ? gt("Updated {time}", { time: observedUpdatedAtLabel })
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </div>
+                ) : null}
+              </div>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost-muted"
+                disabled={!canResetCalibration || resettingCalibration || !environmentId}
+                onClick={() => void handleResetCalibration()}
+              >
+                <RotateCcwIcon className="size-3" aria-hidden="true" />
+                <span>
+                  {resettingCalibration ? gt("Resetting…") : gt("Reset observed calibration")}
+                </span>
+              </Button>
+            </div>
+          ) : null}
+          {resetCalibrationError ? (
+            <p role="alert" className="text-2xs text-destructive-foreground">
+              {resetCalibrationError}
+            </p>
+          ) : null}
         </div>
       </div>
 

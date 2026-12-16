@@ -216,6 +216,8 @@ describe("createSkillManager", () => {
     const manager = createSkillManager({ home, stateDir, trash: async () => {}, reveal });
 
     const invalidPaths = [
+      validDir + "/../valid/SKILL.md",
+      "/\\attacker.test/share/.agents/skills/remote/SKILL.md",
       NodePath.join(home, ".agents", "skills", "..", "outside", "SKILL.md"),
       "\\\\attacker.test\\share\\.agents\\skills\\remote\\SKILL.md",
       outsideFile,

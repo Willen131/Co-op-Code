@@ -12,31 +12,27 @@ import {
 } from "@coop-code/contracts";
 import * as Schema from "effect/Schema";
 
-const FRONTMATTER_PATTERN = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
-const BUNDLED_FILES_LIMIT = 50;
-const BUNDLED_SCAN_CAP = 500;
-
-function parseSkillMarkdown(rawContent: string) {
-  const match = rawContent.match(FRONTMATTER_PATTERN);
-  const frontmatter = match?.[1] ?? "";
-  const bodyMarkdown = match
-    ? rawContent.slice(match[0].length).trimStart()
-    : rawContent.trimStart();
-  const descMatch = frontmatter.match(/^description\s*:\s*(.+)$/m);
-  let fallbackDescription = descMatch?.[1]?.trim() ?? "";
-  if (
-    (fallbackDescription.startsWith('"') && fallbackDescription.endsWith('"')) ||
-    (fallbackDescription.startsWith("'") && fallbackDescription.endsWith("'"))
-  ) {
-    fallbackDescription = fallbackDescription.slice(1, -1).trim();
-  }
-  return { bodyMarkdown, fallbackDescription };
-}
+import {
+  BUNDLED_FILES_LIMIT,
+  BUNDLED_SCAN_CAP,
+  BUNDLED_MAX_DEPTH,
+  DISABLED_SKILL_SUFFIX as suffix,
+  MANAGED_SKILLS_REGISTRY_FILENAME,
+  HOME_SKILL_ROOTS as homeRoots,
+  PROJECT_SKILL_ROOTS as projectRoots,
+  isUncPath,
+  hasDotDotSegment,
+  isWithinRoot,
+  isProtectedSkillScope,
+  parseSkillMarkdown,
+  isExcludedSkillEntry,
+  isSkillDocument,
+} from "@coop-code/shared/skillFiles";
 
 async function listBundledFiles(skillDirPath: string): Promise<string[]> {
   const files: string[] = [];
   const walk = async (currentDir: string, prefix: string, depth: number) => {
-    if (depth > 8 || files.length >= BUNDLED_SCAN_CAP) return;
+    if (depth > BUNDLED_MAX_DEPTH || files.length >= BUNDLED_SCAN_CAP) return;
     let entries;
     try {
       entries = await NodeFSP.readdir(currentDir, { withFileTypes: true });
@@ -46,12 +42,12 @@ async function listBundledFiles(skillDirPath: string): Promise<string[]> {
     for (const entry of entries) {
       if (files.length >= BUNDLED_SCAN_CAP) break;
       if (entry.isSymbolicLink()) continue;
-      if (entry.name === ".git" || entry.name === "node_modules") continue;
+      if (isExcludedSkillEntry(entry.name)) continue;
       const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       if (entry.isDirectory()) {
         await walk(NodePath.join(currentDir, entry.name), rel, depth + 1);
       } else if (entry.isFile()) {
-        if (!prefix && /^skill\.md(?:\.coop-disabled)?$/i.test(entry.name)) continue;
+        if (!prefix && isSkillDocument(entry.name)) continue;
         files.push(rel);
       }
     }
@@ -78,33 +74,8 @@ export function createSkillManager({
     file: string,
   ) => Promise<boolean>;
 }) {
-  const registry = NodePath.join(stateDir, "coop-managed-skills.json");
-  const suffix = ".coop-disabled";
+  const registry = NodePath.join(stateDir, MANAGED_SKILLS_REGISTRY_FILENAME);
   let queue = Promise.resolve();
-  const homeRoots = [
-    ".codex/skills",
-    ".claude/skills",
-    ".agents/skills",
-    ".gemini/skills",
-    ".gemini/config/skills",
-    ".gemini/antigravity-cli/skills",
-    ".config/opencode/skills",
-    ".opencode/skills",
-    ".cursor/skills",
-    ".claw/skills",
-    ".factory/skills",
-  ];
-  const projectRoots = [
-    ".codex/skills",
-    ".claude/skills",
-    ".agents/skills",
-    ".gemini/skills",
-    ".agent/skills",
-    ".opencode/skills",
-    ".cursor/skills",
-    ".claw/skills",
-    ".factory/skills",
-  ];
 
   const stat = async (file: string) => {
     try {
@@ -142,16 +113,6 @@ export function createSkillManager({
       await NodeFSP.rm(temp, { force: true });
     }
   }
-  const isUncPath = (value: string) => value.startsWith("\\\\") || value.startsWith("//");
-  const isWithinRoot = (candidate: string, root: string) => {
-    const relative = NodePath.relative(root, candidate);
-    return (
-      relative === "" ||
-      (relative !== ".." &&
-        !relative.startsWith(`..${NodePath.sep}`) &&
-        !NodePath.isAbsolute(relative))
-    );
-  };
   async function allowedRoots(cwd: string) {
     const roots = homeRoots.map((root) => NodePath.join(home, root));
     if (
@@ -178,7 +139,7 @@ export function createSkillManager({
     if (
       isUncPath(file) ||
       !NodePath.isAbsolute(file) ||
-      file.split(/[\\/]/).includes("..") ||
+      hasDotDotSegment(file) ||
       !/^skill\.md$/i.test(NodePath.basename(file))
     )
       return null;
@@ -200,20 +161,21 @@ export function createSkillManager({
     if (linked) {
       const linkPath = active ? dir : dir + suffix;
       const realLink = await NodeFSP.realpath(linkPath).catch(() => null);
-      if (!realLink || isUncPath(realLink) || !isWithinRoot(realLink, realRoot)) return null;
+      if (!realLink || isUncPath(realLink) || !isWithinRoot(NodePath, realLink, realRoot))
+        return null;
       if (!(await stat(NodePath.join(linkPath, NodePath.basename(file))))?.isFile()) return null;
     }
     if (!linked) {
       if ((active && !active.isFile()) || (disabled && !disabled.isFile())) return null;
       const realDir = await NodeFSP.realpath(dir).catch(() => null);
-      if (!realDir || !isWithinRoot(realDir, realRoot)) return null;
+      if (!realDir || !isWithinRoot(NodePath, realDir, realRoot)) return null;
       if (active) {
         const realActive = await NodeFSP.realpath(target).catch(() => null);
-        if (!realActive || !isWithinRoot(realActive, realRoot)) return null;
+        if (!realActive || !isWithinRoot(NodePath, realActive, realRoot)) return null;
       }
       if (disabled) {
         const realDisabled = await NodeFSP.realpath(target + suffix).catch(() => null);
-        if (!realDisabled || !isWithinRoot(realDisabled, realRoot)) return null;
+        if (!realDisabled || !isWithinRoot(NodePath, realDisabled, realRoot)) return null;
       }
     }
     return { target, linked: !!linked, active: !!active, disabled: !!disabled };
@@ -233,8 +195,6 @@ export function createSkillManager({
   ) {
     const roots = await allowedRoots(cwd);
     const records = await readRegistry();
-    const protectedScope = (s: DesktopManageSkillsSkill) =>
-      /^(system|plugin|app|builtin|admin|managed)$/i.test(s.scope ?? "");
     if (action === "list") {
       const rows = new Map<string, DesktopManagedSkillRow>();
       const entries = [
@@ -248,7 +208,7 @@ export function createSkillManager({
         const batch = await Promise.all(
           entries.slice(i, i + 12).map(async ({ s, registered }) => {
             const file = s.path ?? "";
-            const state = protectedScope(s) ? null : await inspect(file, roots);
+            const state = isProtectedSkillScope(s.scope) ? null : await inspect(file, roots);
             if (registered && (!state?.disabled || state.active)) return null;
             if (state && !state.active && !state.disabled) return null;
             const manageable = !!state && state.active !== state.disabled;
@@ -318,7 +278,8 @@ export function createSkillManager({
       return true;
     }
     const file = skill?.path;
-    const state = file && skill && !protectedScope(skill) ? await inspect(file, roots) : null;
+    const state =
+      file && skill && !isProtectedSkillScope(skill.scope) ? await inspect(file, roots) : null;
     if (!file || !skill || !state || state.active === state.disabled)
       throw new Error(m(msg("The skill file changed. Refresh and try again.")));
     const from = state.active ? state.target : state.target + suffix;

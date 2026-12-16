@@ -1681,6 +1681,7 @@ export function ProviderInstanceCard({
               </T>
             </p>
             <ProviderModelsSection
+              environmentId={environmentId}
               canManageCustomModels={!readOnly}
               canWritePreferences={canWriteSettings}
               instanceId={instanceId}

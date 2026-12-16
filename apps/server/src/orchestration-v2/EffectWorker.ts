@@ -204,6 +204,17 @@ export const layerExecutor: Layer.Layer<
                     }),
                 ),
               );
+          case "provider-session.apply-runtime-policy":
+            return providerTurnControl.applyRuntimePolicy(effect.request).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
+                  }),
+              ),
+            );
           case "provider-session.apply-model-selection":
             return providerTurnControl
               .applyModelSelection({
@@ -761,6 +772,7 @@ export const OUTBOX_EFFECT_TIMEOUTS = {
   "provider-runtime.continue": Duration.minutes(5),
   "provider-session.detach": Duration.seconds(30),
   "provider-session.apply-model-selection": Duration.seconds(30),
+  "provider-session.apply-runtime-policy": Duration.seconds(30),
   "provider-session.apply-thread-title": Duration.seconds(30),
   "provider-turn.start": Duration.minutes(5),
   "provider-turn.interrupt": Duration.seconds(45),

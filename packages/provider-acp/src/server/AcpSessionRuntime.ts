@@ -1818,9 +1818,21 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
         if (sessionUpdateIsReplay(notification)) {
           return;
         }
+        if (loadingThisSession) {
+          if (isStartupMetadataUpdate(notification)) {
+            gate.value.metadata.push(notification);
+          }
+          return;
+        }
         const startState = yield* Ref.get(startStateRef);
         if (startState._tag === "Starting") {
           if (isStartupMetadataUpdate(notification)) {
+            if (options.resumeSessionId !== undefined && options.resumeMethod !== "resume") {
+              if (notification.sessionId === options.resumeSessionId) {
+                yield* Ref.update(startupMetadataRef, (current) => [...current, notification]);
+              }
+              return;
+            }
             yield* Ref.update(startupMetadataRef, (current) =>
               [
                 ...current.filter(
@@ -1830,17 +1842,6 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
                 ),
                 notification,
               ].slice(-maxStartupMetadataUpdates),
-            );
-          }
-          return;
-        }
-        if (loadingThisSession) {
-          if (notification.update.sessionUpdate === "config_option_update") {
-            const candidateConfigOptions = notification.update.configOptions;
-            yield* Ref.update(sessionLoadGateRef, (current) =>
-              Option.isSome(current)
-                ? Option.some({ ...current.value, candidateConfigOptions })
-                : current,
             );
           }
           return;
@@ -2133,32 +2134,37 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
     );
   });
 
-  const runLoadSessionWithReplayIdle = (
-    loadPayload: EffectAcpSchema.LoadSessionRequest,
-    initializeResult: EffectAcpSchema.InitializeResponse,
-  ): Effect.Effect<EffectAcpSchema.LoadSessionResponse, EffectAcpErrors.AcpError> =>
-    sessionLoadSemaphore.withPermits(1)(
-      Effect.gen(function* () {
-        const sessionLoadTimeout = Duration.fromInputUnsafe(
-          options.sessionLoadTimeout ?? defaultSessionLoadTimeout,
-        );
-        const sessionLoadReplayIdleGap = Duration.fromInputUnsafe(
-          options.sessionLoadReplayIdleGap ?? defaultSessionLoadReplayIdleGap,
-        );
+  const runLoadSessionWithReplayIdle = Effect.fn("AcpSessionRuntime.runLoadSessionWithReplayIdle")(
+    function* <A>(
+      loadPayload: EffectAcpSchema.LoadSessionRequest,
+      initializeResult: EffectAcpSchema.InitializeResponse,
+      commit: (
+        response: EffectAcpSchema.LoadSessionResponse,
+        metadata: ReadonlyArray<EffectAcpSchema.SessionNotification>,
+      ) => Effect.Effect<A, EffectAcpErrors.AcpError>,
+    ): Effect.fn.Return<A, EffectAcpErrors.AcpError> {
+      const sessionLoadTimeout = Duration.fromInputUnsafe(
+        options.sessionLoadTimeout ?? defaultSessionLoadTimeout,
+      );
+      const sessionLoadReplayIdleGap = Duration.fromInputUnsafe(
+        options.sessionLoadReplayIdleGap ?? defaultSessionLoadReplayIdleGap,
+      );
 
-        yield* Ref.set(
-          sessionLoadGateRef,
-          Option.some({
-            active: true,
-            sessionId: loadPayload.sessionId,
-            lastActivityAtMillis: undefined,
-            idleGap: sessionLoadReplayIdleGap,
-            initializeResult,
-          }),
-        );
-
-        yield* cancelLateSessionLoad;
-        return yield* Effect.gen(function* () {
+      return yield* sessionLoadSemaphore.withPermit(
+        Effect.gen(function* () {
+          yield* cancelLateSessionLoad;
+          const metadata: Array<EffectAcpSchema.SessionNotification> = [];
+          yield* Ref.set(
+            sessionLoadGateRef,
+            Option.some({
+              active: true,
+              metadata,
+              sessionId: loadPayload.sessionId,
+              lastActivityAtMillis: undefined,
+              idleGap: sessionLoadReplayIdleGap,
+              initializeResult,
+            }),
+          );
           yield* logRequest({
             method: "session/load",
             payload: loadPayload,
@@ -2224,24 +2230,39 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             ),
           );
 
-          const gate = yield* Ref.get(sessionLoadGateRef);
-          const candidateConfigOptions = Option.isSome(gate)
-            ? gate.value.candidateConfigOptions
-            : undefined;
-          const response =
-            loaded.response.configOptions == null && candidateConfigOptions !== undefined
-              ? { ...loaded.response, configOptions: candidateConfigOptions }
-              : loaded.response;
-          if (loaded.provisional) {
-            yield* Ref.set(
-              lateSessionLoadRef,
-              Option.some({ payload: loadPayload, provisional: response, response: responseFiber }),
-            );
-          }
-          return response;
-        }).pipe(Effect.ensuring(Ref.set(sessionLoadGateRef, Option.none())));
-      }),
-    );
+          return yield* notificationSemaphore.withPermit(
+            Effect.gen(function* () {
+              const latest = metadata.findLast(
+                (entry) => entry.update.sessionUpdate === "config_option_update",
+              )?.update;
+              const response =
+                loaded.response.configOptions == null &&
+                latest?.sessionUpdate === "config_option_update"
+                  ? { ...loaded.response, configOptions: latest.configOptions }
+                  : loaded.response;
+              if (loaded.provisional) {
+                yield* Ref.set(
+                  lateSessionLoadRef,
+                  Option.some({
+                    payload: loadPayload,
+                    provisional: response,
+                    response: responseFiber,
+                  }),
+                );
+              }
+              const result = yield* commit(response, metadata);
+              yield* Ref.set(sessionLoadGateRef, Option.none());
+              return result;
+            }).pipe(Effect.uninterruptible),
+          );
+        }).pipe(
+          Effect.onError(() =>
+            notificationSemaphore.withPermit(Ref.set(sessionLoadGateRef, Option.none())),
+          ),
+        ),
+      );
+    },
+  );
 
   const setConfigOption = (
     configId: string,
@@ -2449,7 +2470,14 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             ...additionalDirectories,
             mcpServers: sessionMcpServers(initializeResult),
           } satisfies EffectAcpSchema.LoadSessionRequest;
-          sessionSetupResult = yield* runLoadSessionWithReplayIdle(loadPayload, initializeResult);
+          sessionSetupResult = yield* runLoadSessionWithReplayIdle(
+            loadPayload,
+            initializeResult,
+            (response, metadata) =>
+              Ref.update(startupMetadataRef, (current) => [...current, ...metadata]).pipe(
+                Effect.as(response),
+              ),
+          );
         } else if (initializeResult.agentCapabilities?.sessionCapabilities?.resume != null) {
           const resumePayload = {
             sessionId,
@@ -2698,10 +2726,21 @@ export const make = Effect.fn("AcpSessionRuntime.make")(function* (
             ...sessionSetupFields(started.initializeResult),
             mcpServers: sessionMcpServers(started.initializeResult, activationOptions),
           } satisfies EffectAcpSchema.LoadSessionRequest;
-          return runLoadSessionWithReplayIdle(requestPayload, started.initializeResult);
+          return runLoadSessionWithReplayIdle(
+            requestPayload,
+            started.initializeResult,
+            (response, metadata) =>
+              Effect.gen(function* () {
+                const adopted = yield* adoptSession(sessionId, response);
+                const baseline = yield* Ref.get(sessionChangeCountRef);
+                for (const notification of metadata) {
+                  yield* processSessionUpdate(notification);
+                }
+                yield* followLateSessionLoad(adopted, baseline);
+                return adopted;
+              }),
+          );
         }),
-        Effect.flatMap((response) => adoptSession(sessionId, response)),
-        Effect.tap((started) => followLateSessionLoad(started)),
       ),
     resumeSession: (sessionId, activationOptions) =>
       start.pipe(

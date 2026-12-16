@@ -19,6 +19,8 @@ import { McpSchema, McpServer, Tool, Toolkit } from "effect/ai";
 import { HttpBody, HttpClient, HttpRouter } from "effect/http";
 
 import * as ServerConfig from "../config.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { advertisedJsonSchema } from "./advertisedJsonSchema.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
@@ -320,7 +322,20 @@ it.effect(
             }),
           ],
         ]);
+        let reviewing = false;
+        const parentThreadId = ThreadId.make("thread-tiered");
+        const childThreadId = ThreadId.make("thread-review-target");
         const DemoToolkit = Toolkit.make(
+          Tool.make("coop_child_approval", {
+            description: "Review child approvals.",
+            dependencies: [
+              McpInvocationContext.McpInvocationContext,
+              ThreadManagementService.ThreadManagementService,
+            ],
+            success: Schema.Struct({ ok: Schema.Boolean }),
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+          }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
           Tool.make("task_plan", {
             description: "Update task plan.",
             success: Schema.Struct({ ok: Schema.Boolean }),
@@ -352,6 +367,7 @@ it.effect(
             McpHttpServer.toolkitRegistration(
               DemoToolkit,
               McpToolAccess.toLayer(DemoToolkit, {
+                coop_child_approval: McpToolAccess.actsAsCaller(() => Effect.succeed({ ok: true })),
                 task_plan: ok,
                 delegate_task: ok,
                 preview_open: ok,
@@ -363,6 +379,37 @@ it.effect(
           ),
         ).pipe(
           Layer.provide(ServerSettings.layerTest()),
+          Layer.provide(
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getThreadRecords: (id) =>
+                Effect.succeed(
+                  (id === parentThreadId
+                    ? {
+                        subagents: [
+                          {
+                            origin: "app_owned",
+                            childThreadId,
+                            approvalDelegation: "parent",
+                            status: "running",
+                            result: null,
+                          },
+                        ],
+                      }
+                    : {
+                        thread: { lineage: { parentThreadId, relationshipToParent: "subagent" } },
+                        runtimeRequests: [
+                          {
+                            status: "pending",
+                            parentReview: {
+                              parentThreadId,
+                              status: reviewing ? "reviewing" : "escalated",
+                            },
+                          },
+                        ],
+                      }) as never,
+                ),
+            }),
+          ),
           Layer.provide(McpToolAccessTestkit.liveThreadsLayer),
           Layer.provide(
             Layer.mock(McpSessionRegistry.McpSessionRegistry)({
@@ -425,7 +472,12 @@ it.effect(
           "preview_open",
           "task_plan",
         ]);
+        reviewing = true;
+        expect(yield* tiered.listed).toContain("coop_child_approval");
+        reviewing = false;
+        expect(yield* tiered.listed).not.toContain("coop_child_approval");
         expect(yield* eager.listed).toEqual([
+          "coop_child_approval",
           "delegate_task",
           "preview_open",
           "schedule_task",
@@ -693,3 +745,17 @@ it.effect(
       }),
     ),
 );
+
+it("surfaces child approvals only to the reviewing smart parent", () => {
+  const toolName = "coop_child_approval";
+  const mountedProfile = { tier: "smart_tiered", prewarmedGroups: [] } as const;
+  const scope = makeThreadScope({ mountedProfile });
+  expect(McpTieredGateway.isToolVisibleForProfile({ toolName, scope })).toBe(false);
+  const active = { ...scope, thread: { ...scope.thread, hasChildApproval: true } };
+  expect(McpTieredGateway.isToolVisibleForProfile({ toolName, scope: active })).toBe(true);
+  for (const overrides of [{ readOnly: true }, { subagent: true }, { hasThreadCaller: false }]) {
+    expect(
+      McpTieredGateway.isToolPermittedForScope({ toolName, scope: active, ...overrides }),
+    ).toBe(false);
+  }
+});

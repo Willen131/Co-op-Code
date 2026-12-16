@@ -236,51 +236,53 @@ describe("CodexAdapterV2 runtime policy", () => {
       }),
   );
 
-  it.effect("derives concrete Codex turn policies from every Coop runtime mode", () =>
-    Effect.gen(function* () {
-      const build = (
-        runtimeMode: "approval-required" | "auto-accept-edits" | "auto" | "full-access",
-      ) =>
-        CodexAdapterV2.buildCodexTurnStartParams({
-          nativeThreadId: `native-${runtimeMode}`,
-          codexInput: [{ type: "text", text: "test" }],
-          runtimePolicy: {
-            runtimeMode,
-            interactionMode: "default",
-            cwd: null,
-          },
-          modelSelection: {
-            instanceId: ProviderInstanceId.make("codex"),
-            model: "gpt-5.4",
+  it.effect(
+    "derives Codex turn policies and limits skill_approval suppression to full access",
+    () =>
+      Effect.gen(function* () {
+        const build = (
+          runtimeMode: "approval-required" | "auto-accept-edits" | "auto" | "full-access",
+        ) =>
+          CodexAdapterV2.buildCodexTurnStartParams({
+            nativeThreadId: `native-${runtimeMode}`,
+            codexInput: [{ type: "text", text: "test" }],
+            runtimePolicy: {
+              runtimeMode,
+              interactionMode: "default",
+              cwd: null,
+            },
+            modelSelection: {
+              instanceId: ProviderInstanceId.make("codex"),
+              model: "gpt-5.4",
+            },
+          });
+
+        const approvalRequired = yield* build("approval-required");
+        const autoAcceptEdits = yield* build("auto-accept-edits");
+        const auto = yield* build("auto");
+        const fullAccess = yield* build("full-access");
+
+        assert.equal(approvalRequired.approvalPolicy, "untrusted");
+        assert.equal(approvalRequired.approvalsReviewer, "user");
+        assert.equal(approvalRequired.sandboxPolicy?.type, "readOnly");
+        assert.equal(autoAcceptEdits.approvalPolicy, "on-request");
+        assert.equal(autoAcceptEdits.approvalsReviewer, "user");
+        assert.equal(autoAcceptEdits.sandboxPolicy?.type, "workspaceWrite");
+        assert.equal(auto.approvalPolicy, "on-request");
+        assert.equal(auto.approvalsReviewer, "auto_review");
+        assert.equal(auto.sandboxPolicy?.type, "workspaceWrite");
+        assert.deepEqual(fullAccess.approvalPolicy, {
+          granular: {
+            mcp_elicitations: true,
+            request_permissions: false,
+            rules: false,
+            sandbox_approval: false,
+            skill_approval: false,
           },
         });
-
-      const approvalRequired = yield* build("approval-required");
-      const autoAcceptEdits = yield* build("auto-accept-edits");
-      const auto = yield* build("auto");
-      const fullAccess = yield* build("full-access");
-
-      assert.equal(approvalRequired.approvalPolicy, "untrusted");
-      assert.equal(approvalRequired.approvalsReviewer, "user");
-      assert.equal(approvalRequired.sandboxPolicy?.type, "readOnly");
-      assert.equal(autoAcceptEdits.approvalPolicy, "on-request");
-      assert.equal(autoAcceptEdits.approvalsReviewer, "user");
-      assert.equal(autoAcceptEdits.sandboxPolicy?.type, "workspaceWrite");
-      assert.equal(auto.approvalPolicy, "on-request");
-      assert.equal(auto.approvalsReviewer, "auto_review");
-      assert.equal(auto.sandboxPolicy?.type, "workspaceWrite");
-      assert.deepEqual(fullAccess.approvalPolicy, {
-        granular: {
-          mcp_elicitations: true,
-          request_permissions: false,
-          rules: false,
-          sandbox_approval: false,
-          skill_approval: false,
-        },
-      });
-      assert.equal(fullAccess.approvalsReviewer, "user");
-      assert.equal(fullAccess.sandboxPolicy?.type, "dangerFullAccess");
-    }),
+        assert.equal(fullAccess.approvalsReviewer, "user");
+        assert.equal(fullAccess.sandboxPolicy?.type, "dangerFullAccess");
+      }),
   );
 
   it.effect("sends the chosen cyber access program, else the model's default", () =>
@@ -1813,23 +1815,15 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ...turnInput,
           runtimePolicy: { ...turnInput.runtimePolicy, runtimeMode },
         });
-        if (runtimeMode === "full-access") {
-          const request = yield* Effect.raceFirst(
-            harness.firstTerminal.pipe(Effect.as(undefined)),
-            Queue.take(pending),
-          );
-          assert.isUndefined(request, "Full access must not wait for an MCP approval");
-          assert.deepEqual(
-            harness.terminalEvents().map((event) => event.status),
-            ["completed"],
-          );
-          return;
-        }
         const request = yield* Effect.raceFirst(
           Queue.take(pending),
           harness.firstTerminal.pipe(Effect.andThen(Effect.die("MCP approval was not presented"))),
         );
         assert.equal(request.kind, "mcp-elicitation");
+        yield* harness.runtime.applyRuntimePolicy!({
+          providerThread: harness.providerThread,
+          runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+        });
         const approvals = harness.events.flatMap((event) =>
           event.type === "turn_item.updated" &&
           event.turnItem.type === "approval_request" &&
@@ -3342,6 +3336,10 @@ describe("CodexAdapterV2 post-settle continuation", () => {
         )[0];
       yield* harness.until(() => questionItem() !== undefined && request() !== undefined);
       const publishedId = questionItem()!.questions[0]!.id;
+      yield* harness.runtime.applyRuntimePolicy!({
+        providerThread: harness.providerThread,
+        runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+      });
       yield* harness.runtime.respondToRuntimeRequest({
         requestId: request()!.id,
         answers: { [publishedId]: ["A"] },
@@ -12270,30 +12268,52 @@ describe("CodexAdapterV2 post-settle continuation", () => {
     const startApprovalTurn = (
       scenario: string,
       entries: ReadonlyArray<CodexReplay.CodexAppServerReplayEntry>,
+      beforeEmitInbound?: CodexReplay.CodexAppServerReplayDriver["beforeEmitInbound"],
+      runtimeMode: "full-access" | "auto-accept-edits" = "auto-accept-edits",
     ) =>
       Effect.gen(function* () {
         const pending = yield* Queue.unbounded<OrchestrationV2RuntimeRequest>();
         const harness = yield* makeCodexReplayHarness(
           makeCodexReplayTranscript({
             scenario,
-            entries: [...codexReplayPreamble({ nativeThreadId, nativeTurnId, prompt }), ...entries],
+            entries: [
+              ...codexReplayPreamble({
+                nativeThreadId,
+                nativeTurnId,
+                prompt,
+                ...(runtimeMode === "full-access"
+                  ? {}
+                  : {
+                      turnPolicy: {
+                        approvalPolicy: "on-request",
+                        sandboxPolicy: { type: "workspaceWrite" },
+                      },
+                    }),
+              }),
+              ...entries,
+            ],
           }),
           (event) =>
             event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending"
               ? Queue.offer(pending, event.runtimeRequest)
               : Effect.void,
+          undefined,
+          undefined,
+          beforeEmitInbound,
         );
-        yield* harness.runtime.startTurn(
-          makeCodexTestTurnInput({
+        yield* harness.runtime.startTurn({
+          ...makeCodexTestTurnInput({
             threadId: harness.threadId,
             providerThread: harness.providerThread,
             now: yield* DateTime.now,
             attemptId: RunAttemptId.make(`${scenario}-attempt`),
             text: prompt,
           }),
-        );
+          runtimePolicy: { ...CODEX_TEST_RUNTIME_POLICY, runtimeMode },
+        });
         return {
           harness,
+          nextPending: Queue.take(pending),
           answerNext: Queue.take(pending).pipe(
             Effect.tap((request) =>
               harness.runtime.respondToRuntimeRequest({
@@ -12316,6 +12336,259 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ? [event.turnItem]
           : [],
       )[0];
+
+    it.effect("keeps approval reasons separate from native commands, paths and grants", () =>
+      Effect.gen(function* () {
+        const reason = "git status";
+        const modern = { threadId: nativeThreadId, turnId: nativeTurnId, startedAtMs: 2, reason };
+        const legacy = { conversationId: nativeThreadId, reason };
+        const { harness, answerNext } = yield* startApprovalTurn("approval-details", [
+          {
+            type: "emit_inbound",
+            frame: {
+              id: 0,
+              method: "item/commandExecution/requestApproval",
+              params: {
+                ...modern,
+                itemId: "cmd",
+                command: "npm install",
+                cwd: "/w",
+                networkApprovalContext: { host: "example.org", protocol: "https" },
+              },
+            },
+          },
+          { type: "expect_outbound", frame: { id: 0, result: { decision: "accept" } } },
+          fileChange("started", nativeTurnId, "patch-a", [renameC, addA]),
+          {
+            type: "emit_inbound",
+            frame: {
+              id: 1,
+              method: "item/fileChange/requestApproval",
+              params: { ...modern, itemId: "patch-a", grantRoot: "/w" },
+            },
+          },
+          { type: "expect_outbound", frame: { id: 1, result: { decision: "accept" } } },
+          {
+            type: "emit_inbound",
+            frame: {
+              id: 2,
+              method: "execCommandApproval",
+              params: {
+                ...legacy,
+                callId: "exec",
+                command: ["ls", "-l"],
+                cwd: "/w",
+                parsedCmd: [],
+              },
+            },
+          },
+          { type: "expect_outbound", frame: { id: 2, result: { decision: "approved" } } },
+          {
+            type: "emit_inbound",
+            frame: {
+              id: 3,
+              method: "applyPatchApproval",
+              params: {
+                ...legacy,
+                callId: "patch",
+                grantRoot: "/w",
+                fileChanges: Object.fromEntries(
+                  Array.from({ length: 21 }, (_, i) => [
+                    `/w/${100 + i}`,
+                    { type: "add", content: "" },
+                  ]),
+                ),
+              },
+            },
+          },
+          { type: "expect_outbound", frame: { id: 3, result: { decision: "approved" } } },
+          turnCompleted(nativeTurnId),
+        ]);
+        for (const expected of [
+          ["npm install", "cwd=/w", "network=https://example.org"],
+          ["add /w/a.ts", "update /w/c.ts -> /w/d.ts", "grantRoot=/w"],
+          ["ls -l", "cwd=/w"],
+          ["add /w/100", "add /w/120", "grantRoot=/w"],
+        ]) {
+          const item = approvalItem(harness.events, yield* answerNext);
+          assert.equal(item?.reason, reason);
+          assert.notInclude(item?.prompt ?? "", reason);
+          for (const detail of expected) assert.include(item?.prompt ?? "", detail);
+        }
+        yield* harness.firstTerminal;
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+
+    it.effect(
+      "rechecks live approvals once and applies the new policy to subsequent requests",
+      () =>
+        Effect.gen(function* () {
+          const command = (
+            id: number,
+            decision = "accept",
+          ): CodexReplay.CodexAppServerReplayEntry[] => [
+            {
+              type: "emit_inbound",
+              frame: {
+                id,
+                method: "item/commandExecution/requestApproval",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  itemId: `cmd-${id}`,
+                  startedAtMs: 2,
+                  command: "pwd",
+                },
+              },
+            },
+            { type: "expect_outbound", frame: { id, result: { decision } } },
+          ];
+          const permissions = { fileSystem: { read: ["/w"] } };
+          const { harness, nextPending } = yield* startApprovalTurn("live-policy", [
+            ...command(0, "acceptForSession"),
+            fileChange("started", nativeTurnId, "patch-a", [addA]),
+            ...approval({ id: 1, turnId: nativeTurnId, itemId: "patch-a" }),
+            ...command(2),
+            ...command(3),
+            ...approval({ id: 4, turnId: nativeTurnId, itemId: "patch-b" }),
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 5,
+                method: "item/permissions/requestApproval",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  itemId: "permission",
+                  cwd: "/w",
+                  startedAtMs: 3,
+                  permissions,
+                },
+              },
+            },
+            { type: "expect_outbound", frame: { id: 5, result: { permissions, scope: "turn" } } },
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 6,
+                method: "execCommandApproval",
+                params: {
+                  conversationId: nativeThreadId,
+                  callId: "exec",
+                  command: ["pwd"],
+                  cwd: "/w",
+                  parsedCmd: [],
+                },
+              },
+            },
+            { type: "expect_outbound", frame: { id: 6, result: { decision: "approved" } } },
+            {
+              type: "emit_inbound",
+              frame: {
+                id: 7,
+                method: "applyPatchApproval",
+                params: {
+                  conversationId: nativeThreadId,
+                  callId: "patch",
+                  fileChanges: { "/w/new.ts": { type: "add", content: "new" } },
+                },
+              },
+            },
+            { type: "expect_outbound", frame: { id: 7, result: { decision: "approved" } } },
+            turnCompleted(nativeTurnId),
+          ]);
+          const apply = (runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) =>
+            harness.runtime.applyRuntimePolicy!({
+              providerThread: harness.providerThread,
+              runtimePolicy,
+            });
+          const full = CODEX_TEST_RUNTIME_POLICY;
+          const initial = yield* nextPending;
+          yield* harness.runtime.respondToRuntimeRequest({
+            requestId: initial.id,
+            decision: "acceptForSession",
+          });
+          const patch = yield* nextPending;
+          assert.equal(patch.kind, "file-change");
+          const resolved = () =>
+            harness.events.flatMap((event) =>
+              event.type === "runtime_request.updated" && event.runtimeRequest.status === "resolved"
+                ? [event.runtimeRequest]
+                : [],
+            );
+          yield* apply({ ...full, runtimeMode: "auto-accept-edits" });
+          yield* apply({ ...full, interactionMode: "plan" });
+          yield* apply({ ...full, approvalPolicy: "on-request" });
+          yield* apply({ ...full, sandboxPolicy: { type: "readOnly" } });
+          assert.isEmpty(resolved());
+          const edits = { ...full, cwd: "/w", runtimeMode: "auto-accept-edits" } as const;
+          yield* apply(edits);
+          const shell = yield* nextPending;
+          assert.equal(shell.kind, "command");
+          yield* apply(edits);
+          yield* apply({ ...full, approvalPolicy: "untrusted" });
+          yield* apply({ ...full, sandboxPolicy: { type: "readOnly" } });
+          assert.deepEqual(
+            resolved().map((r) => r.id),
+            [patch.id],
+          );
+          yield* apply(full);
+          yield* apply(full);
+          yield* Effect.raceFirst(
+            harness.firstTerminal,
+            nextPending.pipe(
+              Effect.flatMap((request) => Effect.die(`Unexpected approval for ${request.kind}`)),
+            ),
+          );
+          assert.deepEqual(
+            resolved().map((r) => [r.id, r.decision]),
+            [
+              [patch.id, "accept"],
+              [shell.id, "accept"],
+            ],
+          );
+          for (const request of [patch, shell]) {
+            assert.lengthOf(
+              harness.events.filter(
+                (e) =>
+                  e.type === "node.updated" &&
+                  e.node.id === request.nodeId &&
+                  e.node.status === "completed",
+              ),
+              1,
+            );
+            assert.lengthOf(
+              harness.events.filter(
+                (e) =>
+                  e.type === "turn_item.updated" &&
+                  e.turnItem.nodeId === request.nodeId &&
+                  e.turnItem.status === "completed",
+              ),
+              1,
+            );
+          }
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+    );
 
     it.effect("answers without waiting for late paths or borrowing another item's paths", () =>
       Effect.gen(function* () {
@@ -12437,59 +12710,63 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       ),
     );
 
-    it.effect("classifies permission requests that only list sandbox entries", () =>
+    it.effect.each(["resolved", "interrupted"])("clears pending approval when %s", (status) =>
       Effect.gen(function* () {
-        const permissionRequest = (
-          id: number,
-          itemId: string,
-          entries: CodexSchema.PermissionsRequestApprovalParams__AdditionalFileSystemPermissions["entries"],
-        ): Array<CodexReplay.CodexAppServerReplayEntry> => [
-          {
-            type: "emit_inbound",
-            label: `permissions ${itemId}`,
-            frame: {
-              id,
-              method: "item/permissions/requestApproval",
-              params: {
-                threadId: nativeThreadId,
-                turnId: nativeTurnId,
-                itemId,
-                cwd: "/w",
-                startedAtMs: 2,
-                permissions: { fileSystem: { entries } },
-              },
-            },
-          },
-          {
-            type: "expect_outbound",
-            label: `permissions ${itemId}`,
-            frame: { id, result: { permissions: { fileSystem: { entries } }, scope: "turn" } },
-          },
-        ];
-        const { harness, answerNext } = yield* startApprovalTurn("permission-entries", [
-          ...permissionRequest(0, "write-glob", [
-            { access: "read", path: { type: "path", path: "/w/src" } },
-            { access: "write", path: { type: "glob_pattern", pattern: "/w/out/**" } },
-          ]),
-          ...permissionRequest(1, "read-glob", [
-            { access: "read", path: { type: "glob_pattern", pattern: "/w/docs/**" } },
-          ]),
-          turnCompleted(nativeTurnId),
-        ]);
-        const write = yield* answerNext;
-        const read = yield* answerNext;
-        yield* harness.firstTerminal;
-
-        assert.deepEqual(
-          [write, read].map((request) => [
-            request.kind,
-            approvalItem(harness.events, request)?.requestKind,
-          ]),
+        const release = yield* Deferred.make<void>();
+        const { harness, nextPending } = yield* startApprovalTurn(
+          `pending-${status}`,
           [
-            ["file-change", "file-change"],
-            ["file-read", "file-read"],
+            ...approval({ id: 87, turnId: nativeTurnId, itemId: "pending" }).slice(0, 1),
+            ...(status === "resolved"
+              ? [
+                  {
+                    type: "emit_inbound" as const,
+                    label: "resolved",
+                    frame: {
+                      method: "serverRequest/resolved",
+                      params: { threadId: nativeThreadId, requestId: 87 },
+                    },
+                  },
+                  ...approval({ id: 88, turnId: nativeTurnId, itemId: "still-active" }),
+                  turnCompleted(nativeTurnId),
+                ]
+              : [
+                  {
+                    type: "emit_inbound" as const,
+                    label: `complete ${nativeTurnId}`,
+                    frame: {
+                      method: "turn/completed",
+                      params: {
+                        threadId: nativeThreadId,
+                        turn: makeCodexReplayTurn({ id: nativeTurnId, status: "interrupted" }),
+                      },
+                    },
+                  },
+                ]),
           ],
+          (entry) =>
+            entry.label === "resolved" || entry.label === `complete ${nativeTurnId}`
+              ? Deferred.await(release)
+              : Effect.void,
         );
+        const pending = yield* nextPending;
+        yield* Deferred.succeed(release, undefined);
+        const active = status === "resolved" ? yield* nextPending : undefined;
+        if (!active) yield* harness.firstTerminal;
+        const stale = yield* harness.runtime
+          .respondToRuntimeRequest({
+            requestId: pending.id,
+            decision: "accept",
+          })
+          .pipe(Effect.result);
+        assert.equal(stale._tag, "Failure");
+        if (active) {
+          yield* harness.runtime.respondToRuntimeRequest({
+            requestId: active.id,
+            decision: "accept",
+          });
+          yield* harness.firstTerminal;
+        }
       }).pipe(
         Effect.scoped,
         Effect.provide(
@@ -12501,6 +12778,145 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           ),
         ),
       ),
+    );
+
+    it.effect("returns a JSON-RPC error for permissions without an active turn", () =>
+      Effect.gen(function* () {
+        const { harness } = yield* startApprovalTurn("permissions-missing", [
+          {
+            type: "emit_inbound",
+            label: "orphan permissions",
+            frame: {
+              id: 83,
+              method: "item/permissions/requestApproval",
+              params: {
+                threadId: nativeThreadId,
+                turnId: "gone",
+                itemId: "orphan",
+                cwd: "/w",
+                startedAtMs: 2,
+                permissions: { fileSystem: { read: ["~/.agents/skills"] } },
+              },
+            },
+          },
+          {
+            type: "expect_outbound",
+            label: "orphan rejected",
+            frame: {
+              id: 83,
+              error: {
+                code: -32602,
+                message: "No active Codex turn context for permissions approval turn gone.",
+              },
+            },
+          },
+          turnCompleted(nativeTurnId),
+        ]);
+        yield* harness.firstTerminal;
+        assert.equal(harness.terminalEvents()[0]?.status, "completed");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+    );
+
+    it.effect(
+      "classifies permissions and shows requested skill paths when no reason is supplied",
+      () =>
+        Effect.gen(function* () {
+          const permissionRequest = (
+            id: number,
+            itemId: string,
+            fileSystem: CodexSchema.PermissionsRequestApprovalParams__AdditionalFileSystemPermissions,
+            reason?: string,
+          ): Array<CodexReplay.CodexAppServerReplayEntry> => [
+            {
+              type: "emit_inbound",
+              label: `permissions ${itemId}`,
+              frame: {
+                id,
+                method: "item/permissions/requestApproval",
+                params: {
+                  threadId: nativeThreadId,
+                  turnId: nativeTurnId,
+                  itemId,
+                  cwd: "/w",
+                  startedAtMs: 2,
+                  ...(reason ? { reason } : {}),
+                  permissions: { fileSystem },
+                },
+              },
+            },
+            {
+              type: "expect_outbound",
+              label: `permissions ${itemId}`,
+              frame: { id, result: { permissions: { fileSystem }, scope: "turn" } },
+            },
+          ];
+          const { harness, answerNext } = yield* startApprovalTurn(
+            "permission-entries",
+            [
+              ...permissionRequest(0, "write-glob", {
+                entries: [
+                  { access: "read", path: { type: "path", path: "/w/src" } },
+                  { access: "write", path: { type: "glob_pattern", pattern: "/w/out/**" } },
+                ],
+              }),
+              ...permissionRequest(1, "read-glob", {
+                entries: [
+                  { access: "read", path: { type: "glob_pattern", pattern: "/w/docs/**" } },
+                  { access: "read", path: { type: "path", path: "~/.codex/skills" } },
+                  { access: "read", path: { type: "path", path: "~/.agents/skills" } },
+                ],
+              }),
+              ...permissionRequest(2, "legacy", { read: ["~/.agents/skills"] }),
+              ...permissionRequest(3, "reason", { read: ["/w"] }, "Review files"),
+              turnCompleted(nativeTurnId),
+            ],
+            undefined,
+            "auto-accept-edits",
+          );
+          const write = yield* answerNext;
+          const read = yield* answerNext;
+          const legacy = yield* answerNext;
+          const reason = yield* answerNext;
+          yield* harness.firstTerminal;
+          assert.include(approvalItem(harness.events, legacy)?.prompt ?? "", "~/.agents/skills");
+          assert.equal(approvalItem(harness.events, reason)?.prompt, "permissions:\nread: /w");
+          assert.equal(approvalItem(harness.events, reason)?.reason, "Review files");
+          assert.include(approvalItem(harness.events, write)?.prompt ?? "", "/w/out/**");
+          for (const path of ["/w/docs/**", "~/.codex/skills", "~/.agents/skills"]) {
+            assert.include(approvalItem(harness.events, read)?.prompt ?? "", path);
+          }
+
+          assert.deepEqual(
+            [write, read].map((request) => [
+              request.kind,
+              approvalItem(harness.events, request)?.requestKind,
+            ]),
+            [
+              ["file-change", "file-change"],
+              ["file-read", "file-read"],
+            ],
+          );
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
     );
   });
 

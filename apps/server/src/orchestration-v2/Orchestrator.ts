@@ -60,6 +60,7 @@ import {
   type OrchestrationV2ModelSwitch,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadShellSnapshot,
   type OrchestrationV2StoredEvent,
@@ -183,6 +184,7 @@ import {
   type ProjectionTimelinePage,
   type ProjectionTimelinePageOptions,
   type ProjectionRecordFilter,
+  type ProjectionRuntimeResponseContext,
   type ProjectionRecords,
   type ProjectionCheckpointContext,
   type OlderSettledThreadsListing,
@@ -197,6 +199,8 @@ import { makeProviderFailure } from "@coop-code/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
+import { isReadOnlyThread } from "./ProviderTurnControlService.ts";
+import { activeLocalReview, approvalContext, reviewBlocker } from "./DelegatedApprovalPolicy.ts";
 import {
   automaticCompletionMessageIds,
   isAutomaticCompletionRun,
@@ -691,6 +695,9 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "queued-run.cancel":
     case "queued-run.edit":
     case "runtime-request.respond":
+    case "runtime-request.parent-review.takeover":
+    case "runtime-request.parent-review.set":
+    case "runtime-request.parent-respond":
     case "runtime-request.delivery.fail":
     case "thread.user-input.dismiss":
     case "checkpoint.rollback":
@@ -2851,6 +2858,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? {
             ...queuedProviderThread,
             status: activeProviderThread.status,
+            contextUsage: activeProviderThread.contextUsage,
             nativeThreadRef: activeProviderThread.nativeThreadRef,
             nativeConversationHeadRef: activeProviderThread.nativeConversationHeadRef,
             nativeMetadata: activeProviderThread.nativeMetadata,
@@ -4728,6 +4736,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
     }
 
+    if (
+      command.type === "thread.runtime-mode.set" &&
+      (yield* isReadOnlyThread(thread, serverSettings).pipe(mapDispatchError(command)))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "A read-only thread cannot change its runtime mode.",
+      });
+    }
     const needsProviderState =
       command.type === "thread.runtime-mode.set" ||
       command.type === "thread.model-selection.set" ||
@@ -4781,6 +4799,59 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           })
         : null;
 
+    const runtimeDetachIds: ProviderSessionId[] = [];
+    if (command.type === "thread.runtime-mode.set" && providerContext?.providerSessions.length) {
+      const { runs, providerThreads, providerTurns } = yield* projectionStore
+        .getThreadRecords(command.threadId, ["runs", "providerThreads", "providerTurns"], {
+          runStatuses: ["preparing", "starting", "running", "waiting"],
+          runningProviderTurnsOnly: true,
+          omitSettledSubagentRecords: true,
+        })
+        .pipe(mapDispatchError(command));
+      const activeIds = new Set([
+        thread.activeProviderThreadId,
+        ...runs.map((run) => run.providerThreadId),
+        ...providerTurns.map((turn) => turn.providerThreadId),
+      ]);
+      for (const session of providerContext.providerSessions) {
+        if (session.status === "stopped" || session.status === "error") continue;
+        const bound = providerThreads.filter((item) => item.providerSessionId === session.id);
+        if (!session.capabilities.sessions.supportsRuntimeModeSwitchInSession) {
+          if (
+            session.status === "ready" &&
+            runs.length === 0 &&
+            providerTurns.length === 0 &&
+            !bound.some((item) => item.pendingBackgroundTasks?.length) &&
+            !(yield* sessionHasBackgroundWork(session, providerThreads))
+          ) {
+            runtimeDetachIds.push(session.id);
+          }
+          continue;
+        }
+        for (const item of bound) {
+          if (
+            item.appThreadId !== thread.id ||
+            (!activeIds.has(item.id) &&
+              item.status !== "active" &&
+              !item.pendingBackgroundTasks?.length)
+          )
+            continue;
+          const update = {
+            id: `effect:${command.commandId}:provider-session.apply-runtime-policy:${item.id}`,
+            commandId: command.commandId,
+            threadId: thread.id,
+            request: {
+              type: "provider-session.apply-runtime-policy",
+              threadId: thread.id,
+              providerSessionId: session.id,
+              providerThreadId: item.id,
+            },
+          } satisfies PendingOrchestrationEffectV2;
+          yield* Ref.update(effects, (existing) => [...existing, update]);
+        }
+      }
+    }
+
     // Archive and settle stop idle background work; serialized commands prevent starts racing detach.
     // Settlement rejects active or blocked runs.
     const detachSessionIds = new Set(
@@ -4791,11 +4862,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             command.worktreePath !== thread.worktreePath
           ? (providerContext?.providerSessions ?? []).map((session) => session.id)
           : command.type === "thread.runtime-mode.set"
-            ? (providerContext?.providerSessions ?? [])
-                .filter(
-                  (session) => !session.capabilities.sessions.supportsRuntimeModeSwitchInSession,
-                )
-                .map((session) => session.id)
+            ? runtimeDetachIds
             : (providerSwitchPlan?.releaseProviderSessionIds ?? []),
     );
     const liveSessions = (providerContext?.providerSessions ?? []).filter(
@@ -4807,6 +4874,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       command.type !== "thread.archive" &&
       command.type !== "thread.settle" &&
+      command.type !== "thread.runtime-mode.set" &&
       liveSessions.length > 0
     ) {
       // The provider context holds only the active and target provider threads; a session kept
@@ -9971,6 +10039,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runId: parentRun.id,
         parentNodeId: command.parentNodeId,
         origin: "app_owned",
+        approvalDelegation:
+          command.approvalDelegation === "parent" &&
+          parentProjection.thread.lineage.relationshipToParent !== "subagent" &&
+          parentProjection.thread.runtimeMode === "full-access" &&
+          parentProjection.thread.interactionMode === "default" &&
+          !(yield* isReadOnlyThread(parentProjection.thread, serverSettings).pipe(
+            mapDispatchError(command),
+          ))
+            ? "parent"
+            : "user",
         createdBy: command.createdBy,
         driver: targetAdapter.driver,
         providerInstanceId: command.modelSelection.instanceId,
@@ -10445,6 +10523,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerThreadId: null,
         childThreadId: null,
         remoteChild: command.remoteChild,
+        approvalDelegation: "user",
         nativeTaskRef: null,
         prompt: command.task,
         title: command.title ?? null,
@@ -11431,19 +11510,217 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  type ParentReviewCommand = Extract<
+    OrchestrationV2ServerCommand,
+    {
+      type:
+        | "runtime-request.parent-review.set"
+        | "runtime-request.parent-review.takeover"
+        | "runtime-request.parent-respond";
+    }
+  >;
+
+  const dispatchParentReview = Effect.fn("Orchestrator.dispatchParentReview")(function* (
+    command: ParentReviewCommand,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+  ) {
+    const { threadId, requestId } = command;
+    const reject = (cause: string) =>
+      new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause,
+      });
+    const context = yield* projectionStore
+      .getRuntimeResponseContext(threadId, requestId)
+      .pipe(mapDispatchError(command));
+    const { request, node } = context;
+    if (request?.status !== "pending") {
+      if (command.type === "runtime-request.parent-respond") {
+        return yield* reject("The approval is no longer pending.");
+      }
+      return;
+    }
+    const now = yield* DateTime.now;
+    const review = (
+      parentThreadId: ThreadId,
+      status: "reviewing" | "escalated",
+      escalatedReason?: string,
+    ) =>
+      emit(
+        events,
+        command,
+      )({
+        type: "runtime-request.updated",
+        threadId,
+        ...(node?.runId == null ? {} : { runId: node.runId }),
+        nodeId: request.nodeId,
+        occurredAt: now,
+        payload: {
+          ...request,
+          parentReview: {
+            status,
+            parentThreadId,
+            updatedAt: now,
+            ...(escalatedReason ? { escalatedReason } : {}),
+          },
+        } satisfies OrchestrationV2RuntimeRequest,
+      });
+    if (command.type === "runtime-request.parent-review.takeover") {
+      if (request.parentReview?.status === "reviewing") {
+        yield* review(
+          request.parentReview.parentThreadId,
+          "escalated",
+          "User took over approval review",
+        );
+      }
+      return;
+    }
+    const { parentThreadId } = command;
+    const child = yield* projectionStore.getThread(threadId).pipe(mapDispatchError(command));
+    if (
+      parentThreadId === threadId ||
+      child.lineage.parentThreadId !== parentThreadId ||
+      child.lineage.relationshipToParent !== "subagent"
+    ) {
+      return yield* reject("The thread does not belong to this parent.");
+    }
+    if (command.type === "runtime-request.parent-review.set") {
+      if (request.parentReview?.status === "escalated") return;
+      if (request.parentReview?.status === command.status) return;
+      if (command.status === "reviewing") {
+        const parent = yield* projectionStore
+          .getThread(parentThreadId)
+          .pipe(mapDispatchError(command));
+        if (parent.lineage.relationshipToParent === "subagent") {
+          yield* review(parentThreadId, "escalated", "A subagent cannot review approvals.");
+          return;
+        }
+      }
+      yield* review(parentThreadId, command.status, command.escalatedReason);
+      return;
+    }
+    const reason = command.reason?.trim();
+    if (command.action !== "approve" && !reason) {
+      return yield* reject("Declining or escalating an approval requires a reason.");
+    }
+    if (
+      request.responseCapability.type !== "live" ||
+      (request.kind !== "command" && request.kind !== "file-change") ||
+      request.parentReview?.status === "escalated" ||
+      child.archivedAt !== null ||
+      child.deletedAt !== null ||
+      (yield* isReadOnlyThread(child, serverSettings).pipe(mapDispatchError(command)))
+    ) {
+      return yield* reject("The request cannot be reviewed by the parent.");
+    }
+    const parent = yield* projectionStore
+      .getThreadRecords(parentThreadId, ["subagents"], { subagentChildThreadIds: [threadId] })
+      .pipe(mapDispatchError(command));
+    if (
+      parent.thread.archivedAt !== null ||
+      parent.thread.deletedAt !== null ||
+      parent.thread.projectId !== child.projectId ||
+      parent.thread.lineage.relationshipToParent === "subagent" ||
+      (yield* isReadOnlyThread(parent.thread, serverSettings).pipe(mapDispatchError(command)))
+    ) {
+      return yield* reject("The parent cannot review this task.");
+    }
+    const { runtimeRequests, turnItems } = yield* projectionStore
+      .getThreadRecords(threadId, ["runtimeRequests", "turnItems"], {
+        runtimeRequestStatuses: ["resolved"],
+        turnItemTypes: ["approval_request"],
+        turnItemRequestIds: [requestId],
+      })
+      .pipe(mapDispatchError(command));
+    const history = runtimeRequests.filter((item) => item.resolvedBy === "parent_agent");
+    const { nodes } = yield* projectionStore
+      .getThreadRecords(threadId, ["nodes"], {
+        nodeIds: [request.nodeId, ...history.map((item) => item.nodeId)],
+      })
+      .pipe(mapDispatchError(command));
+    const { runs } = yield* projectionStore
+      .getThreadRecords(threadId, ["runs"], {
+        runIds: nodes.flatMap((item) => (item.runId === null ? [] : [item.runId])),
+      })
+      .pipe(mapDispatchError(command));
+    const approval = approvalContext(
+      { thread: child, nodes, runs, runtimeRequests: history, turnItems },
+      request,
+      parent.subagents,
+    );
+    if (
+      !approval ||
+      !activeLocalReview(approval.task) ||
+      !isOrchestrationV2WorkActive(approval.task.status) ||
+      approval.task.cancelledRunId !== undefined ||
+      approval.task.result !== null ||
+      approval.item?.requestKind !== request.kind ||
+      approval.item.fullAccessOverride !== undefined ||
+      approval.item.appName !== undefined
+    ) {
+      return yield* reject("This task or approval requires user review.");
+    }
+    if (command.action === "escalate") {
+      yield* review(parentThreadId, "escalated", reason);
+      return;
+    }
+    if (
+      request.parentReview?.status !== "reviewing" ||
+      request.parentReview.parentThreadId !== parentThreadId
+    ) {
+      return yield* reject("This approval is not under review by this parent.");
+    }
+    const root =
+      child.worktreePath ??
+      (yield* projects.get(child.projectId).pipe(
+        Effect.map((project) => Option.getOrUndefined(project)?.workspaceRoot ?? ""),
+        Effect.orElseSucceed(() => ""),
+      ));
+    const blocker = reviewBlocker(
+      approval,
+      parent.thread,
+      root,
+      runtimeModeCeiling?.maxRuntimeMode,
+    );
+    if (blocker !== null) {
+      yield* review(parentThreadId, "escalated", blocker);
+      return;
+    }
+    yield* dispatchRuntimeRequestRespond(
+      {
+        type: "runtime-request.respond",
+        commandId: command.commandId,
+        threadId,
+        requestId,
+        decision: command.action === "approve" ? "accept" : "decline",
+      },
+      events,
+      effects,
+      { context, reason },
+    );
+  });
+
   const dispatchRuntimeRequestRespond = Effect.fn("Orchestrator.dispatchRuntimeRequestRespond")(
     function* (
       command: Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }>,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+      parentResponse?: {
+        readonly context: ProjectionRuntimeResponseContext;
+        readonly reason: string | undefined;
+      },
     ) {
-      const context = yield* projectionStore
-        .getRuntimeResponseContext(command.threadId, command.requestId)
-        .pipe(
-          Effect.mapError(
-            (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
-          ),
-        );
+      const context =
+        parentResponse?.context ??
+        (yield* projectionStore
+          .getRuntimeResponseContext(command.threadId, command.requestId)
+          .pipe(
+            Effect.mapError(
+              (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+            ),
+          ));
       const runtimeRequest = context.request;
       if (runtimeRequest === undefined) {
         return yield* new OrchestratorDispatchError({
@@ -11453,6 +11730,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       if (runtimeRequest.status !== "pending") {
+        if (
+          runtimeRequest.status === "resolved" &&
+          runtimeRequest.decision === "accept" &&
+          command.decision === "accept"
+        )
+          return;
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -11590,6 +11873,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const resolvedRequest = {
         ...runtimeRequest,
         status: "resolved" as const,
+        resolvedBy: parentResponse ? ("parent_agent" as const) : ("user" as const),
+        ...(parentResponse?.reason ? { resolutionReason: parentResponse.reason } : {}),
         resolvedAt: now,
         ...(command.decision === undefined ? {} : { decision: command.decision }),
         ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
@@ -16007,6 +16292,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "runtime-request.respond":
         yield* dispatchRuntimeRequestRespond(command, events, effects);
         break;
+      case "runtime-request.parent-review.takeover":
+      case "runtime-request.parent-review.set":
+      case "runtime-request.parent-respond":
+        yield* dispatchParentReview(command, events, effects);
+        break;
       case "thread.user-input.dismiss":
         yield* dispatchThreadUserInputDismiss(command, events, effects);
         break;
@@ -16327,6 +16617,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Effect.filterOrFail(
         (planned) =>
           planned.events.length > 0 ||
+          (command.type === "runtime-request.respond" && command.decision === "accept") ||
+          command.type === "runtime-request.parent-review.set" ||
+          command.type === "runtime-request.parent-review.takeover" ||
           isUnobservedAcknowledgement(command) ||
           command.type === "thread.background-work.settle" ||
           // A stale visit changes no read state.
@@ -16553,7 +16846,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     appOwnedSubagentParentThreadId(threadId).pipe(
       Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })),
       Effect.flatMap((parentThreadId) =>
-        parentThreadId === undefined ? dispatch : threadDispatch.withLock(parentThreadId, dispatch),
+        parentThreadId === undefined || parentThreadId === threadId
+          ? dispatch
+          : threadDispatch.withLock(parentThreadId, dispatch),
       ),
     );
 
@@ -16634,8 +16929,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? withSubagentParentLock(message.threadId, dispatch)
           : dispatch,
       );
-    // Answering a message-mode question can also start a follow-up.
-    return yield* command.type === "runtime-request.respond"
+    // Review state must not race parent deletion. Answering a question can start a follow-up.
+    return yield* command.type === "runtime-request.respond" ||
+    command.type === "runtime-request.parent-review.set" ||
+    command.type === "runtime-request.parent-review.takeover" ||
+    command.type === "runtime-request.parent-respond"
       ? withSubagentParentLock(command.threadId, dispatch)
       : dispatch;
   });

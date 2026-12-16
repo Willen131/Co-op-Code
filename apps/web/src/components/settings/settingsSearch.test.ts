@@ -81,6 +81,13 @@ describe("searchSettings", () => {
         to: "/settings/general",
       });
     }
+    for (const query of ["delegated approval", "approval delegation", "子任务 代审"]) {
+      expect(searchSettings(query)[0]).toMatchObject({
+        id: "approval-delegation",
+        to: "/settings/threads",
+        scope: "project-defaults",
+      });
+    }
   });
 
   it("hides the Secrets page from nav and search while the secrets feature is disabled", () => {

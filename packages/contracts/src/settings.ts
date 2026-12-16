@@ -426,7 +426,14 @@ export const ChatBrowserProxy = Schema.String.check(
   }),
 );
 
+export const ApprovalDelegationMode = Schema.Literals(["user", "parent"]);
+export type ApprovalDelegationMode = typeof ApprovalDelegationMode.Type;
+export const DEFAULT_APPROVAL_DELEGATION_MODE: ApprovalDelegationMode = "user";
+
 export const ClientSettingsSchema = Schema.Struct({
+  approvalDelegation: ApprovalDelegationMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_APPROVAL_DELEGATION_MODE)),
+  ),
   chatBrowserProxy: ChatBrowserProxy.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
   webChat: WebChatSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_WEB_CHAT_SETTINGS)),
@@ -1297,6 +1304,7 @@ export const PROJECT_SCOPED_SERVER_SETTING_KEYS = [
   "worktreeCleanup",
   "defaultModelSelection",
   "defaultRuntimeMode",
+  "approvalDelegation",
   "defaultThreadEnvMode",
   "newWorktreesStartFromOrigin",
   "worktreeSubmodules",
@@ -1335,6 +1343,7 @@ export const ProjectSettingsOverrides = Schema.Struct({
   worktreeCleanup: Schema.optionalKey(WorktreeCleanup),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
+  approvalDelegation: Schema.optionalKey(ApprovalDelegationMode),
   defaultThreadEnvMode: Schema.optionalKey(ThreadEnvMode),
   newWorktreesStartFromOrigin: Schema.optionalKey(Schema.Boolean),
   worktreeSubmodules: ForwardCompatibleOptional(WorktreeSubmodules),
@@ -1591,6 +1600,9 @@ export const ServerSettings = Schema.Struct({
   ),
   defaultRuntimeMode: RuntimeMode.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_RUNTIME_MODE)),
+  ),
+  approvalDelegation: ApprovalDelegationMode.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_APPROVAL_DELEGATION_MODE)),
   ),
 
   projectSettingsOverrides: Schema.Record(
@@ -2050,6 +2062,7 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   defaultModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   defaultRuntimeMode: Schema.optionalKey(RuntimeMode),
+  approvalDelegation: Schema.optionalKey(ApprovalDelegationMode),
   fallbackModelSelection: Schema.optionalKey(Schema.NullOr(ModelSelection)),
   agentPresets: Schema.optionalKey(Schema.Array(AgentPresetSchema)),
   fallbackChain: Schema.optionalKey(Schema.Array(ModelSelection)),
@@ -2227,6 +2240,7 @@ export function requiredScopesForProjectMutation(
 }
 
 export const ClientSettingsPatch = Schema.Struct({
+  approvalDelegation: Schema.optionalKey(ApprovalDelegationMode),
   chatBrowserProxy: Schema.optionalKey(ChatBrowserProxy),
   webChat: Schema.optionalKey(WebChatSettings),
   notificationMode: Schema.optionalKey(NotificationMode),

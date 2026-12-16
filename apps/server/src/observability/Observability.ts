@@ -1,5 +1,9 @@
 import * as HttpObservability from "@coop-code/shared/httpObservability";
-import { makeLocalFileTracer, makeTraceSink } from "@coop-code/shared/observability";
+import {
+  makeLocalFileTracer,
+  makeTraceSink,
+  type TraceSink,
+} from "@coop-code/shared/observability";
 import * as OtelEnvironment from "@coop-code/shared/otelEnvironment";
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
@@ -14,17 +18,34 @@ import * as ServerLogger from "../serverLogger.ts";
 import * as BrowserTraceCollector from "./BrowserTraceCollector.ts";
 import * as HeapAttribution from "./HeapAttribution.ts";
 
+// Propagation controls connection wait attribution. Effect still emits statement spans.
+function omitSuccessfulStatements(sink: TraceSink): TraceSink {
+  return {
+    ...sink,
+    push(record) {
+      if (
+        record.type === "effect-span" &&
+        record.exit._tag === "Success" &&
+        "effect.sql.method" in record.attributes
+      ) {
+        return;
+      }
+      sink.push(record);
+    },
+  };
+}
+
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const config = yield* ServerConfig.ServerConfig;
 
     const attribution = yield* ResourceAttribution.ResourceAttribution;
+    const traceSql = yield* Config.Boolean("COOP_CODE_TRACE_SQL").pipe(Config.withDefault(false));
 
     const layerTraceReferences = Layer.mergeAll(
       Layer.succeed(Tracer.MinimumTraceLevel, config.traceMinLevel),
       Layer.succeed(References.TracerTimingEnabled, config.traceTimingEnabled),
-      // Preserve SQL spans while awaiting connections so lock waits can be recorded on them.
-      Layer.succeed(Statement.SpanPropagationEnabled, true),
+      Layer.succeed(Statement.SpanPropagationEnabled, traceSql),
       HttpObservability.layer,
     );
 
@@ -49,7 +70,7 @@ export const layer = Layer.unwrap(
           maxBytes: config.traceMaxBytes,
           maxFiles: config.traceMaxFiles,
           batchWindowMs: config.traceBatchWindowMs,
-          sink,
+          sink: traceSql ? sink : omitSuccessfulStatements(sink),
         });
 
         const enableHeapAttribution = yield* Config.Boolean("COOP_CODE_HEAP_ATTRIBUTION").pipe(

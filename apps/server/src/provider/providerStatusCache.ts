@@ -187,6 +187,15 @@ export const writeProviderStatusCache = (input: {
       : withoutUpdateState;
   return writeFileStringAtomically({
     filePath: input.filePath,
-    contents: `${JSON.stringify(cacheableProvider, null, 2)}\n`,
+    contents: `${JSON.stringify(
+      cacheableProvider,
+      (key, value) =>
+        key === "observedAutoCompactThreshold" ||
+        key === "observedAutoCompactSampleCount" ||
+        key === "observedAutoCompactUpdatedAt"
+          ? undefined
+          : value,
+      2,
+    )}\n`,
   });
 };

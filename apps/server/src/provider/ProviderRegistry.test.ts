@@ -84,6 +84,7 @@ import type {
 import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
+import * as ContextWindowCalibration from "./ContextWindowCalibration.ts";
 import { ProviderDriverError } from "@coop-code/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@coop-code/provider-core/server/instanceEnvironment";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@coop-code/provider-core/server/maintenanceResolver";
@@ -511,6 +512,7 @@ const makeUpdateState = (status: ServerProviderUpdateState["status"]) =>
 // One Codex instance whose probe returns whatever `snapshot` currently holds.
 const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(function* (
   snapshot: Ref.Ref<ServerProvider>,
+  invalidateCaches = Effect.void,
 ) {
   const driver = ProviderDriverKind.make("codex");
   const instance = {
@@ -519,6 +521,7 @@ const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(functio
     continuationIdentity: { driverKind: driver, continuationKey: "codex:instance:codex" },
     displayName: undefined,
     enabled: true,
+    invalidateCaches,
     snapshot: {
       resolveMaintenance: () =>
         Effect.succeed(
@@ -546,6 +549,7 @@ const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(functio
     ProviderRegistry.layer.pipe(
       Layer.provide(layerUnusedMutator),
       Layer.provideMerge(layerInstanceRegistry),
+      Layer.provideMerge(ContextWindowCalibration.layerMemory),
       Layer.provideMerge(
         ServerConfig.layerTest(process.cwd(), { prefix: "coop-provider-registry-update-state-" }),
       ),
@@ -581,6 +585,117 @@ const layerTestNodeServices = Layer.mergeAll(
 it.layer(
   Layer.mergeAll(layerTestNodeServices, ServerSettingsModule.layerTest(), layerTestHttpClient),
 )("ProviderRegistry", (it) => {
+  it.effect("refreshes machine skills for a fresh request without a workspace scanner", () =>
+    Effect.gen(function* () {
+      const provider = codexUpdateSnapshot("current");
+      const snapshot = yield* Ref.make<ServerProvider>(provider);
+      const services = yield* buildRegistryOverSnapshot(
+        snapshot,
+        Ref.set(snapshot, {
+          ...provider,
+          skills: [{ name: "new", path: "/new/SKILL.md", enabled: true }],
+        }),
+      );
+      const registry = yield* ProviderRegistry.ProviderRegistry.pipe(Effect.provide(services));
+      const providers = yield* registry.refreshWorkspaceSnapshot({
+        instanceId: provider.instanceId,
+        cwd: "/a",
+        fresh: true,
+      });
+      expect(providers[0]?.skills[0]?.name).toBe("new");
+      yield* Ref.set(snapshot, provider);
+      const machine = yield* registry.refreshWorkspaceSnapshot({
+        instanceId: provider.instanceId,
+        fresh: true,
+      });
+      expect(machine[0]?.skills[0]?.name).toBe("new");
+    }).pipe(Effect.provideService(WindowsShellEnvironment, () => Effect.succeed({}))),
+  );
+
+  it.effect(
+    "broadcasts model calibration and clears it on reset without persisting observations",
+    () =>
+      Effect.gen(function* () {
+        const builtin = {
+          slug: "Demo",
+          name: "Demo",
+          isCustom: false,
+          capabilities: null,
+        };
+        const model = { ...builtin, maxContextTokens: 200000 };
+        const base = codexUpdateSnapshot("current");
+        const snapshot = yield* Ref.make<ServerProvider>({
+          ...base,
+          models: [model],
+          workspaceSnapshots: [
+            {
+              cwd: "/a",
+              checkedAt: base.checkedAt,
+              models: [{ ...model, maxContextTokens: 300000 }],
+              skills: [],
+              slashCommands: [],
+            },
+            {
+              cwd: "/b",
+              checkedAt: base.checkedAt,
+              models: [builtin],
+              skills: [],
+              slashCommands: [],
+            },
+          ],
+        });
+        const services = yield* buildRegistryOverSnapshot(snapshot);
+        const registry = yield* ProviderRegistry.ProviderRegistry.pipe(Effect.provide(services));
+        const store = yield* ContextWindowCalibration.ContextWindowCalibrationStore.pipe(
+          Effect.provide(services),
+        );
+        const changes = yield* Queue.unbounded<ReadonlyArray<ServerProvider>>();
+        yield* registry.streamChanges.pipe(
+          Stream.runForEach((rows) => Queue.offer(changes, rows)),
+          Effect.forkScoped({ startImmediately: true }),
+        );
+        const key = { driver: base.driver, instanceId: base.instanceId, modelId: "demo" };
+        yield* store.recordAutoCompaction({ ...key, beforeTokenCount: 250000, maxTokens: 300000 });
+        const [first] = yield* Queue.take(changes);
+        expect(first?.models[0]?.observedAutoCompactThreshold).toBeUndefined();
+        yield* TestClock.adjust("1 second");
+        yield* store.recordAutoCompaction({ ...key, beforeTokenCount: 170000, maxTokens: 200000 });
+        const [provider] = yield* Queue.take(changes);
+        assert.isDefined(provider);
+        expect(provider.models[0]).toMatchObject({
+          observedAutoCompactThreshold: 170000,
+          observedAutoCompactSampleCount: 1,
+          observedAutoCompactUpdatedAt: expect.any(String),
+        });
+        expect(provider.workspaceSnapshots?.[1]?.models?.[0]?.observedAutoCompactThreshold).toBe(
+          170000,
+        );
+        yield* store.reset({ instanceId: base.instanceId, modelId: "demo" });
+        const [cleared] = yield* Queue.take(changes);
+        expect(cleared?.workspaceSnapshots?.[1]?.models?.[0]).toEqual(builtin);
+        yield* store.recordAutoCompaction({ ...key, beforeTokenCount: 150000 });
+        const [fallback] = yield* Queue.take(changes);
+        expect(fallback?.models[0]?.observedAutoCompactThreshold).toBe(150000);
+        yield* store.recordAutoCompaction({ ...key, beforeTokenCount: 170000, maxTokens: 200000 });
+        const [mixed] = yield* Queue.take(changes);
+        expect(mixed?.models[0]?.observedAutoCompactThreshold).toBe(170000);
+        expect(
+          mixed?.workspaceSnapshots?.map((row) => row.models?.[0]?.observedAutoCompactThreshold),
+        ).toEqual([150000, 150000]);
+        const fs = yield* FileSystem.FileSystem;
+        const filePath = yield* fs.makeTempFileScoped();
+        yield* writeProviderStatusCache({ filePath, provider });
+        expect(yield* fs.readFileString(filePath)).not.toContain("observedAutoCompact");
+        yield* store.reset({ instanceId: base.instanceId, modelId: "demo" });
+        const [reset] = yield* Queue.take(changes);
+        expect(reset?.models[0]).toEqual(model);
+        expect(reset?.workspaceSnapshots?.[0]?.models?.[0]).toEqual({
+          ...model,
+          maxContextTokens: 300000,
+        });
+      }),
+  );
+
   describe("checkCodexProviderStatus", () => {
     it.effect("uses the app-server account and model list for provider status", () =>
       Effect.gen(function* () {

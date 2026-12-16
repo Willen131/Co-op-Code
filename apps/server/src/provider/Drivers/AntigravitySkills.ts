@@ -23,7 +23,19 @@ export function resolveAntigravityUserHome(
   return environment.HOME || home;
 }
 
-/** Link private GEMINI_HOME skills to ~/.gemini; ~/.agents/skills is ignored because .agents/skills is project-only. */
+export const agentsSkillSlot = "coop-user-agents-skills";
+
+export function normalizeAntigravityPath(value: string, windows: boolean) {
+  return windows
+    ? value
+        .replaceAll("/", "\\")
+        .replace(/^\\\\\?\\UNC\\/i, "\\\\")
+        .replace(/^\\\\\?\\/, "")
+        .replace(/(?<!:)\\+$/, "")
+        .toLowerCase()
+    : value;
+}
+
 export function antigravityUserSkillDirectories(
   path: Path.Path,
   geminiHome: string,
@@ -89,6 +101,109 @@ const readIfPresent = <A, R>(
             ),
     }),
   );
+
+export const canonicalSkillDirectory = Effect.fn("canonicalSkillDirectory")(function* (
+  home: string,
+  directory: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const real = yield* readIfPresent(fs.realPath(directory), directory);
+  if (!real) return undefined;
+  const base = yield* readIfPresent(fs.realPath(home), home);
+  if (!base) return undefined;
+  const expected = path.join(base, path.relative(home, directory));
+  const windows = path.sep === "\\";
+  // A profile link resolves to an independently authorized user root. Never authorize its target here.
+  if (normalizeAntigravityPath(real, windows) !== normalizeAntigravityPath(expected, windows)) {
+    return undefined;
+  }
+  return (yield* readIfPresent(fs.stat(real), real))?.type === "Directory" ? real : undefined;
+});
+
+export const antigravityPluginSkills = Effect.fn("antigravityPluginSkills")(function* (
+  homes: ReadonlyArray<string>,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const disabled = new Set<string>();
+  const key = (name: string) => normalizeAntigravityPath(name, path.sep === "\\");
+  const plugins: Array<{ home: string; name: string; directory: string }> = [];
+  for (const home of homes) {
+    const root = path.join(home, "config", "plugins");
+    const entries = yield* readIfPresent(fs.readDirectory(root), root);
+    if (!entries) continue;
+    if (entries.length > MAX_SCAN_ENTRIES) {
+      return yield* new AntigravitySkillsProbeError({
+        reason: "scan-budget-exhausted",
+        path: root,
+      });
+    }
+    for (const name of entries.toSorted()) {
+      if (key(name) === agentsSkillSlot) continue;
+      const parent = path.join(root, name);
+      if ((yield* readIfPresent(fs.stat(parent), parent))?.type !== "Directory") continue;
+      plugins.push({ home, name, directory: path.join(parent, "skills") });
+    }
+  }
+  if (!plugins.length) return [];
+  for (const home of homes) {
+    const config = path.join(home, "config", "config.json");
+    const info = yield* readIfPresent(fs.stat(config), config);
+    if (!info) continue;
+    if (info.size > BigInt(MAX_SKILL_BYTES)) {
+      return yield* new AntigravitySkillsProbeError({
+        reason: "scan-budget-exhausted",
+        path: config,
+      });
+    }
+    const preferences = decodePluginPreferences(
+      yield* readIfPresent(fs.readFileString(config), config),
+    );
+    if (preferences._tag === "None") return [];
+    for (const [name, plugin] of Object.entries(preferences.value.plugins ?? {})) {
+      if (plugin.enabled === false) disabled.add(key(name));
+    }
+  }
+  return plugins.filter(({ name }) => !disabled.has(key(name)));
+});
+
+export const antigravitySkillRoots = Effect.fn("antigravitySkillRoots")(function* (input: {
+  readonly userHome?: string | undefined;
+  readonly profileDirectory?: string | undefined;
+}) {
+  const path = yield* Path.Path;
+  const user = input.userHome;
+  const profile = input.profileDirectory;
+  const gemini = user && path.join(user, ".gemini");
+  const homes = [gemini, profile].filter((home): home is string => !!home);
+  const plugins = yield* antigravityPluginSkills(homes);
+  const roots: Array<{ directory: string; scope: string; home: string }> = [];
+  for (const home of homes) {
+    for (const directory of antigravityUserSkillDirectories(path, home)) {
+      roots.push({ home, directory, scope: "user" });
+    }
+    if (home === gemini && user) {
+      roots.push({ home: user, directory: path.join(user, ".agents", "skills"), scope: "user" });
+    }
+  }
+  for (const plugin of plugins) roots.push({ ...plugin, scope: "user" });
+  for (const home of homes) {
+    for (const runtime of home === profile ? ["antigravity", "antigravity-acp"] : ["antigravity"]) {
+      roots.push({
+        home,
+        directory: path.join(home, runtime, "builtin", "skills"),
+        scope: "builtin",
+      });
+    }
+  }
+  const verified = [];
+  for (const { home, directory, scope } of roots) {
+    const real = yield* canonicalSkillDirectory(home === gemini && user ? user : home, directory);
+    if (real) verified.push({ directory, scope, real });
+  }
+  return verified;
+});
 
 function parseSkillFrontmatter(contents: string, fileName: string) {
   const start = contents.indexOf("---");
@@ -184,16 +299,13 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
 > {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const [configSkills, cliSkills] = antigravityUserSkillDirectories(
-    path,
-    path.join(input.userHome, ".gemini"),
-  );
   const roots = [
-    { directory: configSkills, scope: "user" },
-    { directory: path.resolve(input.cwd, ".gemini", "skills"), scope: "project" },
-    { directory: cliSkills, scope: "user" },
-    { directory: path.resolve(input.cwd, ".agents", "skills"), scope: "project" },
-    { directory: path.resolve(input.cwd, ".agent", "skills"), scope: "project" },
+    ...[".gemini", ".agents", ".agent"].map((name) => ({
+      directory: path.resolve(input.cwd, name, "skills"),
+      scope: "project",
+      real: undefined,
+    })),
+    ...(yield* antigravitySkillRoots(input)),
   ];
   const budget: ScanBudget = {
     remainingBytes: MAX_SCAN_BYTES,
@@ -247,41 +359,15 @@ export const discoverAntigravitySkills = Effect.fn("discoverAntigravitySkills")(
     }
   });
 
+  const seen = new Set<string>();
   for (const root of roots) {
+    const real =
+      root.real ?? (yield* readIfPresent(fileSystem.realPath(root.directory), root.directory));
+    if (!real) continue;
+    const key = normalizeAntigravityPath(real, path.sep === "\\");
+    if (seen.has(key)) continue;
+    seen.add(key);
     yield* scanDirectory(root.directory, root.scope, true);
-  }
-
-  const pluginsDirectory = path.join(input.profileDirectory, "config", "plugins");
-  const plugins = yield* readIfPresent(
-    fileSystem.readDirectory(pluginsDirectory),
-    pluginsDirectory,
-  );
-  if (plugins !== undefined && plugins.length > 0) {
-    const configPath = path.join(input.profileDirectory, "config", "config.json");
-    const configInfo = yield* readIfPresent(fileSystem.stat(configPath), configPath);
-    if (configInfo?.type === "File" && configInfo.size > BigInt(MAX_SKILL_BYTES)) {
-      return yield* new AntigravitySkillsProbeError({
-        reason: "scan-budget-exhausted",
-        path: configPath,
-      });
-    }
-    const config =
-      configInfo?.type === "File"
-        ? yield* readIfPresent(fileSystem.readFileString(configPath), configPath)
-        : undefined;
-    const preferences = config === undefined ? undefined : decodePluginPreferences(config);
-    const disabled = new Set(
-      Object.entries(
-        (preferences?._tag === "Some" ? preferences.value.plugins : undefined) ?? {},
-      ).flatMap(([name, plugin]) => (plugin.enabled === false ? [name] : [])),
-    );
-    for (const plugin of plugins.toSorted()) {
-      if (disabled.has(plugin)) continue;
-      const pluginDirectory = path.join(pluginsDirectory, plugin);
-      const info = yield* readIfPresent(fileSystem.stat(pluginDirectory), pluginDirectory);
-      if (info?.type !== "Directory") continue;
-      yield* scanDirectory(path.join(pluginDirectory, "skills"), "user", true);
-    }
   }
   return [...skillsByName.values()].sort((left, right) => left.name.localeCompare(right.name));
 });

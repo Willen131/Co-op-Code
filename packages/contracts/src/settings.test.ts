@@ -13,11 +13,13 @@ import {
   ClientSettingsPatch,
   ClientServerSettingsPatch,
   ClaudeSettings,
+  DEFAULT_APPROVAL_DELEGATION_MODE,
   DEFAULT_SERVER_SETTINGS,
   defaultApiDelegationProfile,
   globalIdleCompaction,
   idleCompactionPatch,
   PROJECT_SCOPED_SERVER_SETTING_KEYS,
+  ProjectSettingsOverrides,
   requiredScopesForProjectMutation,
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
@@ -55,6 +57,45 @@ it("drops theme defaults from a client's settings patch", () => {
       defaultAppearanceSetAt: "2026-11-13T00:00:00.000Z",
     }),
   ).toEqual({ newWorktreesStartFromOrigin: false });
+});
+
+describe("approval delegation", () => {
+  const decodeOverrides = Schema.decodeUnknownSync(ProjectSettingsOverrides);
+
+  it("defaults existing settings to user approval without overriding inherited values", () => {
+    expect(DEFAULT_APPROVAL_DELEGATION_MODE).toBe("user");
+    expect(decodeClientSettings({}).approvalDelegation).toBe("user");
+    expect(decodeServerSettings({}).approvalDelegation).toBe("user");
+    expect(PROJECT_SCOPED_SERVER_SETTING_KEYS).toContain("approvalDelegation");
+    for (const decode of [decodeClientSettingsPatch, decodeServerSettingsPatch, decodeOverrides]) {
+      expect(decode({})).not.toHaveProperty("approvalDelegation");
+    }
+  });
+
+  it.each(["user", "parent"])("round trips %s at every settings scope", (approvalDelegation) => {
+    const input = { approvalDelegation };
+    const client = decodeClientSettings(encodeClientSettings(decodeClientSettings(input)));
+    const server = decodeServerSettings(encodeServerSettings(decodeServerSettings(input)));
+    expect(client.approvalDelegation).toBe(approvalDelegation);
+    expect(server.approvalDelegation).toBe(approvalDelegation);
+    expect(decodeClientSettingsPatch(input)).toEqual(input);
+    expect(decodeServerSettingsPatch(input)).toEqual(input);
+    expect(decodeOverrides(input)).toEqual(input);
+    const patch = { projectSettingsOverrides: { project: input } };
+    expect(decodeClientServerSettingsPatch(patch)).toEqual(patch);
+  });
+
+  it("rejects an unknown delegation mode", () => {
+    for (const decode of [
+      decodeClientSettings,
+      decodeServerSettings,
+      decodeClientSettingsPatch,
+      decodeServerSettingsPatch,
+      decodeOverrides,
+    ]) {
+      expect(() => decode({ approvalDelegation: "agent" })).toThrow();
+    }
+  });
 });
 
 describe("Chat browser proxy settings", () => {

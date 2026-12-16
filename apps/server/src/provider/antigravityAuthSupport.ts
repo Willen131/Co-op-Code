@@ -23,7 +23,11 @@ import * as AcpErrors from "effect-acp/errors";
 import { collectUint8StreamText } from "@coop-code/provider-core/server/collectStreamText";
 import type * as AcpSessionRuntime from "@coop-code/provider-acp/server/AcpSessionRuntime";
 import {
+  agentsSkillSlot,
+  antigravityPluginSkills,
   antigravityUserSkillDirectories,
+  canonicalSkillDirectory,
+  normalizeAntigravityPath,
   resolveAntigravityUserHome,
 } from "./Drivers/AntigravitySkills.ts";
 
@@ -270,7 +274,36 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
   const links = antigravityUserSkillDirectories(path, input.profileDirectory);
   const targets = antigravityUserSkillDirectories(path, userGemini);
   const directoryType = input.platform === "win32" ? "junction" : "dir";
-  for (const [link, target, type] of [
+  const normalize = (value: string) => normalizeAntigravityPath(value, input.platform === "win32");
+  const pluginLinks = path.join(input.profileDirectory, "config", "plugins");
+  const plugins = yield* antigravityPluginSkills([userGemini, input.profileDirectory]).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Cannot read Antigravity plugin preferences.", { error }).pipe(
+        Effect.as([]),
+      ),
+    ),
+  );
+  const enabled = new Set(
+    plugins.filter(({ home }) => home === userGemini).map(({ name }) => normalize(name)),
+  );
+  const existingPlugins = yield* fs.readDirectory(pluginLinks).pipe(Effect.orElseSucceed(() => []));
+  const pluginNames = new Set([
+    ...existingPlugins,
+    ...plugins.map(({ name }) => name),
+    agentsSkillSlot,
+  ]);
+  const extraLinks: Array<readonly [string, string, "dir" | "junction", boolean]> = [];
+  for (const name of pluginNames) {
+    const shared = normalize(name) === agentsSkillSlot;
+    const target = shared
+      ? path.join(input.userHome, ".agents", "skills")
+      : path.join(userGemini, "config", "plugins", name, "skills");
+    const link = path.join(pluginLinks, name, "skills");
+    const active = shared || enabled.has(normalize(name));
+    extraLinks.push([link, target, directoryType, active]);
+  }
+  for (const [link, target, type, active] of [
+    ...extraLinks,
     [links[0], targets[0], directoryType],
     [links[1], targets[1], directoryType],
     // File symlinks need elevation or Developer Mode on Windows, so rules are copied there.
@@ -282,31 +315,46 @@ const linkAntigravityUserConfig = Effect.fn("linkAntigravityUserConfig")(functio
         )),
   ] as const) {
     yield* Effect.gen(function* () {
+      for (
+        let parent = path.dirname(link);
+        parent !== input.profileDirectory;
+        parent = path.dirname(parent)
+      ) {
+        if (parent === path.dirname(parent) || (yield* fs.readLink(parent).pipe(Effect.isSuccess)))
+          return;
+      }
+      const present =
+        type === "file"
+          ? yield* fs.exists(target)
+          : yield* canonicalSkillDirectory(input.userHome, target);
       // The harness creates these folders itself, and mkdir fails on a dangling link.
-      if (!(yield* fs.exists(target))) {
-        const linked = yield* fs.readLink(link).pipe(
-          Effect.as(true),
-          Effect.orElseSucceed(() => false),
-        );
-        if (linked) yield* fs.remove(link);
+      if (active === false || !present) {
+        const existing = yield* fs.readLink(link).pipe(Effect.orElseSucceed(() => undefined));
+        if (
+          existing &&
+          normalize(path.resolve(path.dirname(link), existing)) === normalize(target)
+        ) {
+          yield* fs.remove(link);
+        }
         return;
       }
       const existing = yield* fs.readLink(link).pipe(
-        Effect.map((value): string | undefined => path.resolve(path.dirname(link), value)),
+        Effect.map((value): string | undefined =>
+          input.platform === "win32" && value.startsWith("\\\\?\\")
+            ? value
+            : path.resolve(path.dirname(link), value),
+        ),
         Effect.catchReason("PlatformError", "NotFound", () => Effect.undefined),
         // An empty folder is the harness's placeholder from a launch without the link.
         // rmdir refuses a non-empty folder, so content added meanwhile is never deleted.
-        Effect.catch((error) =>
+        Effect.catch(() =>
           Effect.tryPromise({
             try: () => NodeFSP.rmdir(link),
             catch: (cause) => new AntigravitySkillLinkError({ link, cause }),
-          }).pipe(
-            Effect.as(undefined),
-            Effect.mapError(() => error),
-          ),
+          }).pipe(Effect.as(undefined)),
         ),
       );
-      if (existing === target) return;
+      if (existing !== undefined && normalize(existing) === normalize(target)) return;
       if (existing !== undefined) {
         yield* fs.remove(link);
       }

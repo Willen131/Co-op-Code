@@ -55,6 +55,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ContextWindowCalibration from "../provider/ContextWindowCalibration.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
 import * as ProviderAdapter from "@coop-code/provider-core/server/ProviderAdapter";
 import type { ProviderInstance } from "@coop-code/provider-core/server/driver";
@@ -90,6 +91,7 @@ const makeLayerTest = <E>(
 ) =>
   Layer.mergeAll(
     instances,
+    ContextWindowCalibration.layerMemory,
     layerTestDatabase,
     layerTestStores,
     layerTestEventSink,
@@ -100,6 +102,7 @@ const makeLayerTest = <E>(
       Layer.provide(
         Layer.mergeAll(
           instances,
+          ContextWindowCalibration.layerMemory,
           layerTestStores,
           ingestorEventSink,
           IdAllocator.layer,
@@ -597,7 +600,13 @@ layer("ProviderEventIngestorV2", (it) => {
       });
       const readUsage = projectionStore
         .getThreadProjection(threadEvent.threadId)
-        .pipe(Effect.map((snapshot) => snapshot.providerThreads[0]?.contextUsage));
+        .pipe(
+          Effect.map(
+            (snapshot) =>
+              snapshot.providerThreads.find((entry) => entry.id === providerThread.id)
+                ?.contextUsage,
+          ),
+        );
       assert.deepEqual(yield* ingestItem(compaction), [
         "turn-item.updated",
         "provider-thread.updated",
@@ -618,6 +627,206 @@ layer("ProviderEventIngestorV2", (it) => {
         beforeTokenCount: 524_000,
       });
       assert.equal((yield* readUsage)?.autoCompactThreshold, 518_000);
+      const ingestTurn = (compactsAutomatically?: boolean) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          event: {
+            type: "provider_turn.updated",
+            driver: CODEX_DRIVER,
+            providerTurn: {
+              id: ProviderTurnId.make("turn:after-usage"),
+              providerThreadId: providerThread.id,
+              nodeId: NodeId.make("node:after-usage"),
+              runAttemptId: null,
+              nativeTurnRef: null,
+              ordinal: 1,
+              status: "running",
+              startedAt: now,
+              completedAt: null,
+              tokenUsage: {
+                usedTokens: 20_000,
+                updatedAt: DateTime.formatIso(now),
+                ...(compactsAutomatically === undefined ? {} : { compactsAutomatically }),
+              },
+            },
+          },
+        });
+      const readTurn = projectionStore
+        .getThreadProjection(threadEvent.threadId)
+        .pipe(Effect.map((snapshot) => snapshot.providerTurns[0]?.tokenUsage));
+      yield* ingestTurn(false);
+      assert.isUndefined((yield* readTurn)?.autoCompactThreshold);
+      yield* ingestTurn();
+      assert.equal((yield* readTurn)?.autoCompactThreshold, 518_000);
+      yield* ingestItem({
+        ...compaction,
+        id: TurnItemId.make("compaction-3"),
+        ordinal: 3,
+        beforeTokenCount: 530_000,
+      });
+      assert.equal((yield* readTurn)?.autoCompactThreshold, 524_000);
+      assert.equal((yield* readUsage)?.autoCompactThreshold, 524_000);
+      const child = {
+        ...providerThread,
+        ownerNodeId: NodeId.make("node:child"),
+        id: ProviderThreadId.make("provider-thread:child"),
+      };
+      const ingestThread = (snapshot: OrchestrationV2ProviderThread) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          event: {
+            type: "provider_thread.updated",
+            driver: CODEX_DRIVER,
+            providerThread: snapshot,
+          },
+        });
+      const threadId = threadEvent.threadId;
+      const currentRunId = RunId.make("run:after-usage");
+      yield* eventSink.write({
+        events: [
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "run.created",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: currentRunId,
+              threadId,
+              ordinal: 1,
+              providerInstanceId: modelSelection.instanceId,
+              modelSelection,
+              providerThreadId: providerThread.id,
+              userMessageId: MessageId.make("message:after-usage"),
+              rootNodeId: NodeId.make("node:after-usage"),
+              activeAttemptId: null,
+              status: "running",
+              requestedAt: now,
+              startedAt: now,
+              completedAt: null,
+              checkpointId: null,
+              contextHandoffId: null,
+            },
+          },
+        ],
+      });
+      yield* ingestThread(providerThread);
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+        runId: currentRunId,
+        event: { type: "provider_thread.updated", driver: CODEX_DRIVER, providerThread },
+      });
+      assert.equal((yield* readUsage)?.autoCompactThreshold, 524_000);
+      yield* ingestThread(child);
+      yield* ingestItem({
+        ...compaction,
+        providerThreadId: child.id,
+        nodeId: child.ownerNodeId,
+        id: TurnItemId.make("compaction-child"),
+        ordinal: 4,
+        beforeTokenCount: 850_000,
+      });
+      yield* ingestItem({
+        ...compaction,
+        nodeId: child.ownerNodeId,
+        id: TurnItemId.make("compaction-non-root"),
+        ordinal: 5,
+        beforeTokenCount: 900_000,
+      });
+      yield* ingestThread({
+        ...providerThread,
+        contextUsage: { usedTokens: 10_000, maxTokens: 1_048_576 },
+      });
+      assert.equal((yield* readUsage)?.autoCompactThreshold, 524_000);
+      const run = yield* projectionStore.getRun(threadId, currentRunId);
+      assert.exists(run);
+      yield* eventSink.write({
+        events: [
+          {
+            id: yield* idAllocator.allocate.event({ threadId }),
+            type: "run.updated",
+            threadId,
+            runId: currentRunId,
+            occurredAt: now,
+            payload: { ...run, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+        event: {
+          type: "provider_thread.updated",
+          driver: CODEX_DRIVER,
+          providerThread,
+          sessionScoped: true,
+        },
+      });
+      assert.equal((yield* readUsage)?.autoCompactThreshold, 524_000);
+
+      const store = yield* ContextWindowCalibration.ContextWindowCalibrationStore;
+      const key = {
+        driver: CODEX_DRIVER,
+        instanceId: modelSelection.instanceId,
+        modelId: "child-model",
+      };
+      yield* store.recordAutoCompaction({ ...key, beforeTokenCount: 100_000, maxTokens: 200_000 });
+      yield* store.observeUsageWithoutCompaction({
+        ...key,
+        projectionScope: "previous",
+        usedTokens: 150_000,
+        maxTokens: 200_000,
+      });
+      const nativeTurn = {
+        ...(yield* projectionStore.getThreadProjection(threadId)).providerTurns[0]!,
+        id: ProviderTurnId.make("turn:child"),
+        nodeId: child.ownerNodeId,
+        model: key.modelId,
+        ordinal: 2,
+        tokenUsage: { usedTokens: 150_000, maxTokens: 200_000, updatedAt: DateTime.formatIso(now) },
+      };
+      const ingestChild = ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: modelSelection.instanceId,
+        threadId,
+        runId: currentRunId,
+        event: { type: "provider_turn.updated", driver: CODEX_DRIVER, providerTurn: nativeTurn },
+      });
+      const before = yield* store.listObservedSummaries();
+      yield* ingestChild;
+      assert.deepEqual(yield* store.listObservedSummaries(), before);
+      yield* ingestItem({
+        ...compaction,
+        id: TurnItemId.make("compaction-other-model"),
+        nodeId: nativeTurn.nodeId,
+        providerTurnId: nativeTurn.id,
+        runId: currentRunId,
+        ordinal: 6,
+        beforeTokenCount: 170_000,
+      });
+      assert.deepEqual(yield* store.listObservedSummaries(), before);
+      yield* ingestThread({
+        ...providerThread,
+        contextUsage: {
+          usedTokens: 10_000,
+          maxTokens: 1_048_576,
+          compactsAutomatically: false,
+        },
+      });
+      yield* ingestTurn();
+      assert.isUndefined((yield* readTurn)?.autoCompactThreshold);
+      yield* ingestChild;
+      const childUsage = (yield* projectionStore.getThreadProjection(threadId)).providerTurns.find(
+        (turn) => turn.id === nativeTurn.id,
+      )?.tokenUsage;
+      assert.exists(childUsage);
+      assert.isUndefined(childUsage.autoCompactThreshold);
     }),
   );
 
@@ -3088,6 +3297,75 @@ it.effect(
         assert.equal(snapped.title, "Snapshot the preview page");
       }
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("drops a late provider acceptance after a committed user decline", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const sink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+    const allocator = yield* IdAllocator.IdAllocatorV2;
+    const created = yield* threadCreatedEvent(now);
+    const { threadId } = created;
+    const providerSessionId = yield* allocator.allocate.providerSession({
+      providerInstanceId: modelSelection.instanceId,
+      threadId,
+    });
+    const request = {
+      id: RuntimeRequestId.make("manual-decline"),
+      nodeId: NodeId.make("approval"),
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "command",
+      status: "resolved",
+      responseCapability: { type: "live", providerSessionId, supportsFeedback: true },
+      createdAt: now,
+      resolvedAt: now,
+    } as const;
+    const winner = {
+      ...request,
+      decision: "decline",
+      resolvedBy: "user",
+      feedback: "Keep the file",
+      resolutionReason: "User declined",
+    } as const;
+    yield* sink.write({ events: [created] });
+    const accept = ingestor.ingestNormalized({
+      providerSessionId,
+      providerInstanceId: modelSelection.instanceId,
+      threadId,
+      nodeId: request.nodeId,
+      event: {
+        type: "runtime_request.updated",
+        driver: CODEX_DRIVER,
+        threadId,
+        runtimeRequest: { ...request, decision: "accept" },
+      },
+    });
+    const commands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+    const concurrent = yield* commands.withLock(
+      threadId,
+      Effect.gen(function* () {
+        const response = yield* Effect.forkChild(accept, { startImmediately: true });
+        yield* sink.write({
+          events: [
+            {
+              id: yield* allocator.allocate.event({ threadId }),
+              threadId,
+              type: "runtime-request.updated",
+              occurredAt: now,
+              payload: winner,
+            },
+          ],
+        });
+        return response;
+      }),
+    );
+    assert.deepEqual(yield* Fiber.join(concurrent), []);
+    assert.deepEqual(yield* accept, []);
+    assert.deepEqual(yield* projections.getRuntimeRequest(threadId, request.id), winner);
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect(

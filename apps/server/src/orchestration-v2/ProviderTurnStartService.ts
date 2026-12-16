@@ -1,4 +1,8 @@
-import { modelSelectionsEqual } from "@coop-code/shared/model";
+import {
+  findCustomModelContextOverride,
+  getModelSelectionStringOptionValue,
+  modelSelectionsEqual,
+} from "@coop-code/shared/model";
 import {
   formatOffloadedImagePlaceholder,
   modelSupportsVisionInput,
@@ -66,6 +70,7 @@ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ContextWindowCalibration from "../provider/ContextWindowCalibration.ts";
 import { makeRestoreMissingWorktree } from "../workspace/restoreMissingWorktree.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -315,6 +320,7 @@ const isProviderAdapterOpenSessionError = Schema.is(
  * rejected resume point) never received the prompt either.
  */
 const PROMPT_REFUSAL_TAGS = [
+  "ProviderCompactionUnsupportedError",
   "ClaudeBackgroundWorkBlocksQueryReplacementError",
   "ClaudeAppendSystemPromptFileError",
   "ClaudeAppendSystemPromptMissingValueError",
@@ -489,6 +495,9 @@ export const layer: Layer.Layer<
     const path = yield* Path.Path;
     const serverConfigOpt = yield* Effect.serviceOption(ServerConfig.ServerConfig);
     const serverSettingsOpt = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
+    const calibration = yield* Effect.serviceOption(
+      ContextWindowCalibration.ContextWindowCalibrationStore,
+    );
     const orchestratorOpt = yield* Effect.serviceOption(Orchestrator.OrchestratorV2);
     const projects = yield* ProjectService.ProjectService;
     const providerAuth = yield* ProviderAuthService.ProviderAuthService;
@@ -1435,7 +1444,7 @@ export const layer: Layer.Layer<
       const tokenCap = yield* handoffTokenCapConfig.pipe(
         Effect.orElseSucceed(() => DEFAULT_HANDOFF_TOKEN_CAP),
       );
-      const handoffContextForThread = (loadedProviderThread: OrchestrationV2ProviderThread) => {
+      const buildHandoffContext = function* (loadedProviderThread: OrchestrationV2ProviderThread) {
         const measuredContext = latestNativeContextUsage(projection, providerThread);
         const previousSelection =
           measuredContext?.modelSelection ??
@@ -1451,25 +1460,74 @@ export const layer: Layer.Layer<
         const sameNativeThread =
           loadedProviderThread.nativeThreadRef?.nativeId ===
           providerThread.nativeThreadRef?.nativeId;
-        const threadUsage = loadedProviderThread.contextUsage ?? providerThread.contextUsage;
+        const threadUsage = loadedProviderThread.contextUsage
+          ? { ...providerThread.contextUsage, ...loadedProviderThread.contextUsage }
+          : providerThread.contextUsage;
         const previousUsage = measuredContext
           ? { ...threadUsage, ...measuredContext.usage }
           : threadUsage;
+        const config = serverSettings?.providerInstances?.[effectiveModelSelection.instanceId]
+          ?.config as { readonly customModels?: unknown } | undefined;
+        const customModelOverride = findCustomModelContextOverride(
+          config?.customModels,
+          effectiveModelSelection.model,
+        );
+        const knownModelWindow =
+          customModelOverride?.maxContextTokens ??
+          session.getModelContextWindow?.(effectiveModelSelection, resolvedRuntimePolicy.cwd);
         const reuseTelemetry =
           sameSelection ||
           (previousSelection !== undefined &&
-            session.canReuseContextUsage?.(previousSelection, effectiveModelSelection) === true);
-        const knownModelWindow = session.getModelContextWindow?.(
-          effectiveModelSelection,
-          resolvedRuntimePolicy.cwd,
-        );
-        const handoffUsage = contextUsageForHandoff({
+            providerThread.driver === session.driver &&
+            previousSelection.instanceId === effectiveModelSelection.instanceId &&
+            previousSelection.model.trim().toLowerCase() ===
+              effectiveModelSelection.model.trim().toLowerCase() &&
+            getModelSelectionStringOptionValue(previousSelection, "contextWindow") ===
+              getModelSelectionStringOptionValue(effectiveModelSelection, "contextWindow"));
+        let handoffUsage = contextUsageForHandoff({
           sameNativeThread,
           sameSelection,
           reuseTelemetry,
           previousUsage,
           knownModelWindow,
         });
+        const reportedThreshold = handoffUsage?.autoCompactThreshold;
+        const reportedSource = handoffUsage?.autoCompactThresholdSource;
+        if (
+          handoffUsage &&
+          (Option.isSome(calibration) || handoffUsage.compactsAutomatically === false)
+        ) {
+          const {
+            autoCompactThreshold: _threshold,
+            autoCompactThresholdSource: _source,
+            ...usage
+          } = handoffUsage;
+          handoffUsage = usage;
+        }
+        if (handoffUsage && Option.isSome(calibration)) {
+          const budget = yield* calibration.value.resolveEffectiveContextBudget({
+            driver: session.driver,
+            instanceId: effectiveModelSelection.instanceId,
+            modelId: effectiveModelSelection.model,
+            reportedMaxTokens: reuseTelemetry
+              ? (handoffUsage.maxTokens ?? knownModelWindow)
+              : knownModelWindow,
+            reportedThreshold,
+            reportedSource,
+            customModelOverride,
+          });
+          handoffUsage = {
+            ...handoffUsage,
+            ...(budget.maxTokens === null ? {} : { maxTokens: budget.maxTokens }),
+            ...(handoffUsage.compactsAutomatically !== false &&
+            budget.autoCompactThreshold !== undefined
+              ? {
+                  autoCompactThreshold: budget.autoCompactThreshold,
+                  autoCompactThresholdSource: budget.autoCompactThresholdSource,
+                }
+              : {}),
+          };
+        }
         const settledHandoffs = projection.contextHandoffs.filter(
           (handoff) =>
             handoff.toProviderThreadId === providerThread.id &&
@@ -1585,8 +1643,11 @@ export const layer: Layer.Layer<
           }),
         };
       };
+      const handoffContextForThread = Effect.fn("ProviderTurnStartService.handoffContext")(
+        buildHandoffContext,
+      );
       const prepareRetryHandoff = Effect.fn("ProviderTurnStartService.prepareRetryHandoff")(
-        function* (context: ReturnType<typeof handoffContextForThread>) {
+        function* (context: Effect.Success<ReturnType<typeof handoffContextForThread>>) {
           const { missedRunIds, coveredItemIds, missedRuns, acceptedAttempts } = context;
           const missedHistory =
             missedRunIds.size === 0
@@ -1708,7 +1769,9 @@ export const layer: Layer.Layer<
         ];
       };
       let resumedRetryHandoff: Effect.Success<ReturnType<typeof prepareRetryHandoff>> | undefined;
-      let resumedHandoffContext: ReturnType<typeof handoffContextForThread> | undefined;
+      let resumedHandoffContext:
+        | Effect.Success<ReturnType<typeof handoffContextForThread>>
+        | undefined;
       let portableForkFallback: OrchestrationV2ContextHandoff | undefined;
       let recoveryTurnItem: OrchestrationV2TurnItem | undefined;
       const recoveryRecords = Effect.fn("ProviderTurnStartService.recoveryRecords")(function* () {
@@ -2052,7 +2115,7 @@ export const layer: Layer.Layer<
               }),
         );
         if (resumed._tag === "Success") {
-          const context = handoffContextForThread(resumed.success);
+          const context = yield* handoffContextForThread(resumed.success);
           context.budget = yield* Effect.cached(context.budget);
           resumedHandoffContext = context;
           resumedRetryHandoff = yield* prepareRetryHandoff(context);
@@ -2069,7 +2132,7 @@ export const layer: Layer.Layer<
           );
           if (fits) return resumed.success;
           const freshThread = { ...resumed.success, nativeThreadRef: null };
-          const freshContext = handoffContextForThread(freshThread);
+          const freshContext = yield* handoffContextForThread(freshThread);
           const { handoff } = yield* recoveryHandoff;
           const fitsFresh = yield* deliverContextHandoffs({
             handoffs: withRecoveryHandoff(handoff),
@@ -2192,7 +2255,8 @@ export const layer: Layer.Layer<
         return;
       }
       const now = yield* DateTime.now;
-      const handoffContext = resumedHandoffContext ?? handoffContextForThread(loadedProviderThread);
+      const handoffContext =
+        resumedHandoffContext ?? (yield* handoffContextForThread(loadedProviderThread));
       const {
         sameNativeThread,
         handoffUsage,
@@ -2646,7 +2710,7 @@ export const layer: Layer.Layer<
             replacement.nativeThreadRef.nativeId === runningProviderThread.nativeThreadRef?.nativeId
           )
             return undefined;
-          const freshContext = handoffContextForThread(replacement);
+          const freshContext = yield* handoffContextForThread(replacement);
           const { nativeMetadata: _lostMetadata, ...running } = runningProviderThread;
           const recoveredThread: OrchestrationV2ProviderThread = {
             ...running,

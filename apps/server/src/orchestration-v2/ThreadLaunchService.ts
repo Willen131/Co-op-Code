@@ -822,29 +822,20 @@ const make = Effect.gen(function* () {
         createdWorktreePath = worktreePath;
         const pendingDirtySync = consumePendingDirtySync(threadId);
         if (pendingDirtySync !== undefined) {
-          const outcome = yield* Effect.sync(() => {
-            try {
-              return {
-                ok: true as const,
-                result: syncParentDirtyWorktreeToChild({
-                  parentCwd: pendingDirtySync.parentCwd,
-                  childWorktreePath: worktreePath!,
-                }),
-              };
-            } catch (cause) {
-              return { ok: false as const, cause };
-            }
-          });
-          if (outcome.ok) {
-            recordWorkspaceBaseline(threadId, outcome.result.baseline);
-            if (
-              outcome.result.skippedLargeFiles.length > 0 ||
-              outcome.result.skippedUnsafeFiles.length > 0
-            ) {
+          const outcome = yield* Effect.exit(
+            syncParentDirtyWorktreeToChild({
+              parentCwd: pendingDirtySync.parentCwd,
+              childWorktreePath: worktreePath,
+            }),
+          );
+          if (Exit.isSuccess(outcome)) {
+            const { baseline, skippedLargeFiles, skippedUnsafeFiles } = outcome.value;
+            recordWorkspaceBaseline(threadId, baseline);
+            if (skippedLargeFiles.length > 0 || skippedUnsafeFiles.length > 0) {
               yield* Effect.logWarning("thread-launch.dirty-sync.skipped-files", {
                 threadId,
-                skippedLargeFiles: outcome.result.skippedLargeFiles,
-                skippedUnsafeFiles: outcome.result.skippedUnsafeFiles,
+                skippedLargeFiles,
+                skippedUnsafeFiles,
               });
             }
           } else {

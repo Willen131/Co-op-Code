@@ -1482,7 +1482,7 @@ export interface SessionLoadGate {
   readonly lastActivityAtMillis: number | undefined;
   readonly idleGap: Duration.Duration;
   readonly initializeResult: EffectAcpSchema.InitializeResponse;
-  readonly candidateConfigOptions?: ReadonlyArray<EffectAcpSchema.SessionConfigOption>;
+  readonly metadata: Array<EffectAcpSchema.SessionNotification>;
 }
 
 export const waitForSessionLoadReplayIdle = Effect.fn(

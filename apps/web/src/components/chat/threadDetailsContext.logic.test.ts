@@ -214,6 +214,25 @@ it("separates physical max window from effective auto-compact budget and leaves 
   expect(antigravity.usedPercent + antigravity.availablePercent).toBe(100);
   expect(antigravity.autoCompactThresholdSource).toBe("observed");
 
+  const thresholdOnly = resolveThreadContextBudget({
+    usedTokens: 42_000,
+    modelMaxTokens: 0,
+    autoCompactThreshold: 84_000,
+    autoCompactThresholdSource: "observed",
+  });
+  expect(thresholdOnly).toMatchObject({
+    effectiveMaxTokens: 0,
+    effectiveCompactAt: 84_000,
+    compactBudgetTokens: 84_000,
+    usedPercent: 50,
+  });
+  expect(describeThreadContextBudget(thresholdOnly, 42_000, String)).toMatchObject({
+    kind: "auto_compact_observed",
+    caption: expect.stringContaining("84000"),
+    windowLabel: null,
+    summaryTooltip: expect.stringContaining("42000 / 84000 (50%)"),
+  });
+
   const unknownWindow = resolveThreadContextBudget({
     usedTokens: 42_000,
     modelMaxTokens: 0,

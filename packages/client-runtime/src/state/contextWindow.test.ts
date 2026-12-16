@@ -4,6 +4,8 @@ import {
   ProviderInstanceId,
   ProviderThreadId,
   RunId,
+  ThreadId,
+  TurnItemId,
   type ServerProvider,
   type ServerSettings,
 } from "@coop-code/contracts";
@@ -14,7 +16,11 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { compactBeforeSendTokens } from "./contextWindow.ts";
+import {
+  compactBeforeSendTokens,
+  deriveLatestContextWindowSnapshot,
+  derivePostCompactionPendingContext,
+} from "./contextWindow.ts";
 import type { ThreadStructure } from "./models.ts";
 import { v2Projection } from "./orchestrationV2TestFixtures.ts";
 
@@ -24,6 +30,87 @@ const claudeOtherHome = ProviderInstanceId.make("claude_other_home");
 const codex = ProviderInstanceId.make("codex");
 const lastTurnAt = "2026-10-30T14:23:02.000Z";
 const returnedAt = "2026-10-30T23:03:21.000Z";
+
+describe("context window limits", () => {
+  const live = { usedTokens: 60, updatedAt: lastTurnAt };
+  const limits = {
+    maxTokens: 100,
+    autoCompactThreshold: 80,
+    autoCompactThresholdSource: "observed" as const,
+  };
+  const provider = {
+    id: ProviderThreadId.make("active"),
+    updatedAt: DateTime.makeUnsafe(lastTurnAt),
+    contextUsage: { ...limits, usedTokens: 50, compactsAutomatically: true },
+  };
+  const item = {
+    id: TurnItemId.make("compact"),
+    type: "compaction",
+    threadId: ThreadId.make("thread"),
+    runId: null,
+    nodeId: null,
+    providerThreadId: provider.id,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 1,
+    status: "completed",
+    title: null,
+    startedAt: null,
+    completedAt: null,
+    updatedAt: DateTime.makeUnsafe(returnedAt),
+    driver: ProviderDriverKind.make("codex"),
+    afterTokenCount: 20,
+  } as const;
+
+  it.each([false, true])("inherits limits with a newer compaction = %s", (compacted) => {
+    const entries = compacted ? [{ item }] : [];
+    expect(deriveLatestContextWindowSnapshot(entries, live, provider)).toMatchObject({
+      ...limits,
+      compactsAutomatically: true,
+      usedTokens: compacted ? 20 : 60,
+      remainingTokens: compacted ? 80 : 40,
+    });
+    const manual = {
+      ...provider,
+      contextUsage: { ...provider.contextUsage, compactsAutomatically: false },
+    };
+    expect(
+      deriveLatestContextWindowSnapshot(entries, { ...live, maxTokens: 0 }, provider),
+    ).toMatchObject({
+      maxTokens: 100,
+      usedPercentage: compacted ? 20 : 60,
+      remainingTokens: compacted ? 80 : 40,
+    });
+    expect(deriveLatestContextWindowSnapshot(entries, live, manual)).toMatchObject({
+      maxTokens: 100,
+      compactsAutomatically: false,
+      autoCompactThreshold: null,
+      autoCompactThresholdSource: null,
+    });
+    const override = { ...live, compactsAutomatically: true, autoCompactThreshold: 70 };
+    expect(deriveLatestContextWindowSnapshot(entries, override, manual)).toMatchObject({
+      compactsAutomatically: true,
+      autoCompactThreshold: 70,
+      autoCompactThresholdSource: null,
+    });
+  });
+
+  it("honors a live opt-out while waiting for post-compaction usage", () => {
+    const pending = [{ item: { ...item, afterTokenCount: undefined } }];
+    expect(
+      derivePostCompactionPendingContext(
+        pending,
+        { ...live, compactsAutomatically: false },
+        provider,
+      ),
+    ).toMatchObject({
+      compactsAutomatically: false,
+      autoCompactThreshold: null,
+      autoCompactThresholdSource: null,
+    });
+  });
+});
 
 function sendInput(
   overrides: {

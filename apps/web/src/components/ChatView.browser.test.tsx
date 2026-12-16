@@ -35,6 +35,7 @@ import * as layoutStorage from "~/components/sidebar/threadSidebarFusion.storage
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
 import { TaskProgressCard } from "~/components/chat/TaskProgressCard";
+import { attachTimelineViewport } from "~/components/chat/timelineViewport";
 import type { Activity } from "~/components/chat/taskProgress.logic";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
@@ -1451,4 +1452,192 @@ it("/side sends the draft's attachments and context, and keeps them when it does
       "/side what is this?",
     ]),
   );
+});
+
+it("aligns the timeline scrollbar beside the inline details panel without shifting content", async () => {
+  const { innerWidth, innerHeight } = window;
+  await page.viewport(1440, 900);
+  await using _viewport = { [Symbol.asyncDispose]: () => page.viewport(innerWidth, innerHeight) };
+  using _detailsWidth = {
+    [Symbol.dispose]: () => localStorage.removeItem("coop.threadDetailsWidth"),
+  };
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  const thread = threadWithHistory("inline-details-scrollbar", 30);
+  using _environment = installFakeEnvironment([thread]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${thread.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  const lastAnswer = page.getByText("Answer 29 for inline-details-scrollbar.");
+  await expect.element(lastAnswer).toBeVisible();
+
+  const toggleDetails = page.getByRole("button", { name: "Toggle thread details panel" });
+  await toggleDetails.click();
+  const detailsLocator = page.getByLabelText("Thread details", { exact: true });
+  await expect.element(detailsLocator).toBeVisible();
+
+  const canvas = document.querySelector<HTMLElement>("[data-chat-canvas]")!;
+  const messages = canvas.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+  const detailsPanel = canvas.querySelector<HTMLElement>('[data-thread-details-panel="inline"]')!;
+  const composerStack = canvas.querySelector<HTMLElement>('[data-chat-composer-stack="true"]')!;
+  const shield = canvas.querySelector<HTMLElement>(".composer-scroll-shield")!;
+
+  const assertAligned = () => {
+    const scrollRect = messages.getBoundingClientRect();
+    const detailsRect = detailsPanel.getBoundingClientRect();
+    const contentLane = messages.querySelector<HTMLElement>(".chat-content-lane")!;
+    const contentRect = contentLane.getBoundingClientRect();
+    const composerRect = composerStack.getBoundingClientRect();
+    const shieldRect = shield.getBoundingClientRect();
+    const scrollbarWidth = (messages.offsetWidth - messages.clientWidth) / 2;
+
+    expect(canvas.dataset.timelineScrollbarInset).toBe("true");
+    expect(scrollRect.right).toBeLessThanOrEqual(detailsRect.left - 4 + 0.5);
+    expect(Math.abs(contentRect.left - composerRect.left)).toBeLessThanOrEqual(1);
+    expect(Math.abs(contentRect.width - composerRect.width)).toBeLessThanOrEqual(1);
+    expect(shieldRect.right).toBeLessThanOrEqual(scrollRect.right - scrollbarWidth + 0.5);
+    expect(shieldRect.right).toBeLessThanOrEqual(detailsRect.left - 4 + 0.5);
+  };
+
+  await vi.waitFor(assertAligned);
+
+  const navigations: Array<{ source: string; onScrollbar?: boolean }> = [];
+  const viewport = attachTimelineViewport(messages);
+  using _viewportListener = { [Symbol.dispose]: () => viewport.dispose() };
+  viewport.subscribe((nav) => navigations.push(nav));
+  const scrollRect = messages.getBoundingClientRect();
+  messages.dispatchEvent(
+    new PointerEvent("pointerdown", {
+      bubbles: true,
+      clientX: scrollRect.right - 2,
+      clientY: scrollRect.top + 80,
+    }),
+  );
+  expect(navigations.at(-1)).toEqual({ source: "pointer", onScrollbar: true });
+
+  await userEvent.wheel(lastAnswer, { delta: { y: -500 } });
+  const scrollToEndButton = page.getByRole("button", { name: "Scroll to end" });
+  await expect.element(scrollToEndButton).toBeVisible();
+  const scrollToEndRect = scrollToEndButton.element().getBoundingClientRect();
+  const composerRect = composerStack.getBoundingClientRect();
+  expect(
+    Math.abs(
+      scrollToEndRect.left +
+        scrollToEndRect.width / 2 -
+        (composerRect.left + composerRect.width / 2),
+    ),
+  ).toBeLessThanOrEqual(2);
+
+  const minimap = canvas.querySelector<HTMLElement>('[data-testid="timeline-minimap"]');
+  expect(minimap).not.toBeNull();
+  expect(
+    Math.abs(minimap!.getBoundingClientRect().left - canvas.getBoundingClientRect().left),
+  ).toBeLessThanOrEqual(1);
+
+  const resizeHandle = page.getByRole("separator", { name: "Resize thread details sidebar" });
+  const handleRect = resizeHandle.element().getBoundingClientRect();
+  const initialDetailsWidth = detailsPanel.getBoundingClientRect().width;
+  const startX = handleRect.left + handleRect.width / 2;
+  const startY = handleRect.top + handleRect.height / 2;
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x: startX,
+    y: startY,
+    button: "left",
+    buttons: 1,
+    clickCount: 1,
+  });
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mouseMoved",
+    x: startX - 80,
+    y: startY,
+    button: "left",
+    buttons: 1,
+  });
+  await vi.waitFor(() => {
+    expect(detailsPanel.getBoundingClientRect().width).toBeGreaterThan(initialDetailsWidth + 60);
+    assertAligned();
+  });
+  await cdp().send("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x: startX - 80,
+    y: startY,
+    button: "left",
+    buttons: 0,
+    clickCount: 1,
+  });
+  await vi.waitFor(assertAligned);
+
+  await page.viewport(1080, 900);
+  await vi.waitFor(assertAligned);
+
+  await toggleDetails.click();
+  await expect.element(detailsLocator).not.toBeInTheDocument();
+  await vi.waitFor(() => {
+    expect(canvas.dataset.timelineScrollbarInset).toBeUndefined();
+    expect(
+      Math.abs(messages.getBoundingClientRect().right - canvas.getBoundingClientRect().right),
+    ).toBeLessThanOrEqual(1);
+  });
+});
+
+it("aligns the draft hero overlay scrollbar beside the inline details panel", async () => {
+  const { innerWidth, innerHeight } = window;
+  await page.viewport(1440, 900);
+  await using _viewport = { [Symbol.asyncDispose]: () => page.viewport(innerWidth, innerHeight) };
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  using _environment = installFakeEnvironment([]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const draftId = DraftId.make("draft-details-scrollbar");
+  const draftThreadId = ThreadId.make("thread-draft-details-scrollbar");
+  useComposerDraftStore
+    .getState()
+    .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), draftId, {
+      threadId: draftThreadId,
+    });
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  const draftOverlayLocator = page.getByTestId("composer-editor");
+  await expect.element(draftOverlayLocator).toBeVisible();
+  await act(() =>
+    useRightPanelStore
+      .getState()
+      .setThreadPanelOpen(scopeThreadRef(ENVIRONMENT_ID, draftThreadId), "inline", true),
+  );
+  const canvas = document.querySelector<HTMLElement>("[data-chat-canvas]")!;
+  const draftOverlay = canvas.querySelector<HTMLElement>('[data-draft-hero-overlay="true"]')!;
+  const detailsPanel = canvas.querySelector<HTMLElement>('[data-thread-details-panel="inline"]')!;
+  const composerStack = draftOverlay.querySelector<HTMLElement>(
+    '[data-chat-composer-stack="true"]',
+  )!;
+  await vi.waitFor(() => {
+    expect(canvas.dataset.timelineScrollbarInset).toBe("true");
+    const overlayRect = draftOverlay.getBoundingClientRect();
+    const detailsRect = detailsPanel.getBoundingClientRect();
+    const stackRect = composerStack.getBoundingClientRect();
+    expect(overlayRect.right).toBeLessThanOrEqual(detailsRect.left - 4 + 0.5);
+    expect(stackRect.right).toBeLessThanOrEqual(detailsRect.left - 32 + 1);
+    expect(stackRect.width).toBeGreaterThanOrEqual(700);
+  });
 });

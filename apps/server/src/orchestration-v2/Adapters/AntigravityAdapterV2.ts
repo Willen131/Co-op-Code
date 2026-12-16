@@ -19,6 +19,7 @@ import * as ProviderHost from "@coop-code/provider-core/server/ProviderHost";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@coop-code/provider-core/server/runtimeInstructions";
 import type { AntigravityAuth } from "../../provider/AntigravityAuth.ts";
 import type * as AcpSessionRuntime from "@coop-code/provider-acp/server/AcpSessionRuntime";
+import { unknownRecord } from "@coop-code/provider-acp/server/clientPolicy";
 import {
   antigravityAppendsSystemPrompt,
   antigravityPermissionDisposition,
@@ -36,6 +37,7 @@ import {
   readAntigravityChildrenAtWork,
 } from "../../provider/acp/AntigravityChildWork.ts";
 import { readAntigravityClientTextFile } from "../../provider/acp/AntigravityClientFiles.ts";
+import { antigravitySkillRoots } from "../../provider/Drivers/AntigravitySkills.ts";
 import { watchAntigravityConnectionRetries } from "../../provider/acp/AntigravityConnectionRetries.ts";
 import { makeAntigravityCompactionCheck } from "../../provider/acp/AntigravityTurnOutcome.ts";
 import {
@@ -103,6 +105,7 @@ export interface AntigravityAdapterV2Options {
   readonly continuationRequests?: Parameters<typeof makeAcpAdapterV2>[0]["continuationRequests"];
   /** The agent's GEMINI_HOME. Its session logs show turns that ended on an upstream error. */
   readonly profileDirectory?: string;
+  readonly userHome?: string;
 }
 
 /**
@@ -146,8 +149,20 @@ export function makeAntigravityAcpAdapterFlavor(
   options: AntigravityAdapterV2Options & AntigravityFlavorServices,
 ): AcpAdapterV2Flavor {
   const { profileDirectory } = options;
-  const antigravityClientFileRoots = (cwd: string | null) =>
-    cwd === null ? [options.host.paths.attachmentsDir] : [cwd, options.host.paths.attachmentsDir];
+  const antigravityClientFileRoots = (
+    cwd: string | null,
+    extraRoots: ReadonlyArray<string> = [],
+  ) => [
+    ...(cwd ? [cwd] : []),
+    ...extraRoots.filter((root) => options.path.isAbsolute(root)),
+    options.host.paths.attachmentsDir,
+  ];
+  const skillRoots = antigravitySkillRoots(options).pipe(
+    Effect.map((roots) => roots.map((root) => root.real)),
+    Effect.provideService(FileSystem.FileSystem, options.fileSystem),
+    Effect.provideService(Path.Path, options.path),
+    Effect.orElseSucceed(() => []),
+  );
   const makeRuntime = Effect.fn("AntigravityAdapterV2.makeRuntime")(
     function* (input: AcpAdapterV2RuntimeInput) {
       const scope = yield* Scope.fork(yield* Effect.scope);
@@ -263,14 +278,20 @@ export function makeAntigravityAcpAdapterFlavor(
         mapError: (cause) => cause,
       });
     }),
-    sessionModeForPolicy: (policy) => antigravityPermissionMode(policy.runtimeMode),
+    sessionModeForPolicy: (policy) =>
+      policy.interactionMode === "plan" ||
+      unknownRecord(policy.sandboxPolicy)?.type === "readOnly" ||
+      (policy.approvalPolicy !== undefined && policy.approvalPolicy !== "never")
+        ? "default"
+        : antigravityPermissionMode(policy.runtimeMode),
     runtimeModeForSessionMode: antigravityRuntimeModeForSessionMode,
     clientFileSystem: {
-      readTextFile: (request, cwd) =>
+      readTextFile: (request, cwd, extraRoots) =>
         readAntigravityClientTextFile({
           fileSystem: options.fileSystem,
           path: options.path,
-          allowedRoots: antigravityClientFileRoots(cwd),
+          allowedRoots: antigravityClientFileRoots(cwd, extraRoots),
+          skillRoots,
           request,
         }),
     },

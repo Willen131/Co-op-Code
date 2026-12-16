@@ -101,9 +101,10 @@ import {
 } from "./runtimeModel.ts";
 import {
   acpClientExecuteDisposition,
-  acpMcpToolApprovalElicitationDisposition,
+  acpFullAccessOverride,
   acpPermissionDisposition,
   type AcpPermissionDisposition,
+  type AcpRuntimePolicy,
   makeAcpClientPolicyGrants,
   unknownRecord,
 } from "./clientPolicy.ts";
@@ -529,6 +530,7 @@ export interface AcpAdapterV2Flavor {
     readonly readTextFile: (
       request: EffectAcpSchema.ReadTextFileRequest,
       cwd: string | null,
+      extraRoots?: ReadonlyArray<string>,
     ) => Effect.Effect<EffectAcpSchema.ReadTextFileResponse, EffectAcpErrors.AcpError>;
     readonly writeTextFile?: (
       request: EffectAcpSchema.WriteTextFileRequest,
@@ -1606,16 +1608,6 @@ function selectPermissionOptionId(
   return optionIdOfKind(decision === "accept" ? "allow_once" : "reject_once");
 }
 
-// Prefer allow-once; allow-always can persist beyond the session.
-function selectAutoApprovedPermissionOption(
-  request: EffectAcpSchema.RequestPermissionRequest,
-): string | undefined {
-  return (
-    selectPermissionOptionId(request, "accept") ??
-    selectPermissionOptionId(request, "acceptForSession")
-  );
-}
-
 interface ActiveTextSegment {
   readonly nativeItemId: string;
   readonly startedAt: DateTime.Utc;
@@ -1639,7 +1631,7 @@ interface AcpNativeBuildConfiguration {
 }
 
 interface ActiveAcpTurn {
-  readonly input: ProviderAdapter.ProviderAdapterV2TurnInput;
+  input: ProviderAdapter.ProviderAdapterV2TurnInput;
   readonly providerTurnId: OrchestrationV2ProviderTurn["id"];
   readonly nativeThreadId: string;
   readonly nativeTurnId: string;
@@ -1963,7 +1955,8 @@ type PendingRuntimeRequest = {
 } & (
   | {
       readonly type: "approval";
-      readonly decision: Deferred.Deferred<ProviderApprovalDecision>;
+      readonly params: EffectAcpSchema.RequestPermissionRequest;
+      readonly decision: Deferred.Deferred<ProviderApprovalDecision | "auto-accept">;
     }
   | {
       readonly type: "user_input";
@@ -2236,6 +2229,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const clientPolicyGrants = makeAcpClientPolicyGrants();
         let latestRuntimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy =
           input.runtimePolicy;
+        let policyRevision = 0;
+        const installPolicy = (policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy) => {
+          policyRevision += 1;
+          if (
+            policy.runtimeMode !== latestRuntimePolicy.runtimeMode ||
+            policy.interactionMode !== latestRuntimePolicy.interactionMode ||
+            policy.approvalPolicy !== latestRuntimePolicy.approvalPolicy ||
+            policy.sandboxPolicy !== latestRuntimePolicy.sandboxPolicy
+          )
+            clientPolicyGrants.clear();
+          latestRuntimePolicy = policy;
+        };
+        const dispositionFor = flavor.permissionDisposition ?? acpPermissionDisposition;
         const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
         const activeTurn = yield* Ref.make<ActiveAcpTurn | null>(null);
         // Keyed by the agent's steer id; an injection can arrive before its send returns.
@@ -2337,6 +2343,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         const configuredRuntimeMode = yield* Ref.make<
           ProviderAdapter.ProviderAdapterV2RuntimePolicy["runtimeMode"] | null
         >(null);
+        let configuredPolicyMode: string | undefined;
         const promptInstructionStates = yield* Ref.make(new Map<string, CoopAcpInstructionState>());
         const promptRuntimeInstructions = yield* Ref.make(new Map<string, string>());
         // Unique markers keep delayed prompt completions from clearing later compactions.
@@ -2369,12 +2376,88 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           );
           return true;
         });
-        const advertisedCommandNames = yield* Ref.make(new Map<string, ReadonlySet<string>>());
+        type CommandDecision = "supported" | "unsupported" | "closed";
+        type CommandWaiter = Deferred.Deferred<CommandDecision>;
+        type SessionCommands = {
+          readonly names: ReadonlySet<string>;
+          readonly waiters: ReadonlySet<CommandWaiter>;
+        };
+        // A closed runtime must also reject a waiter registering just after termination.
+        const advertisedCommands = yield* Ref.make<Map<string, SessionCommands> | null>(new Map());
+        const resetAdvertisedCommands = Effect.fn("AcpAdapterV2.resetAdvertisedCommands")(
+          function* (closed: boolean) {
+            const previous = yield* Ref.getAndSet(advertisedCommands, closed ? null : new Map());
+            if (previous === null) return;
+            for (const session of previous.values()) {
+              for (const waiter of session.waiters) {
+                yield* Deferred.succeed(waiter, "closed");
+              }
+            }
+          },
+          Effect.uninterruptible,
+        );
+        const recordCommands = Effect.fn("AcpAdapterV2.recordCommands")(function* (
+          sessionId: string,
+          names: ReadonlySet<string>,
+        ) {
+          const waiters = yield* Ref.modify(advertisedCommands, (current) => {
+            if (current === null) return [undefined, current] as const;
+            const pending = current.get(sessionId)?.waiters ?? new Set<CommandWaiter>();
+            const updated = new Map(current);
+            updated.set(sessionId, { names, waiters: names.size === 0 ? pending : new Set() });
+            return [names.size === 0 ? undefined : pending, updated] as const;
+          });
+          if (waiters === undefined) return;
+          const decision = names.has("compact") ? "supported" : "unsupported";
+          for (const waiter of waiters) yield* Deferred.succeed(waiter, decision);
+        }, Effect.uninterruptible);
+        const awaitCompactCommand = Effect.fn("AcpAdapterV2.awaitCompactCommand")(function* (
+          sessionId: string,
+        ) {
+          const waiter = yield* Deferred.make<CommandDecision>();
+          const remove = Ref.update(advertisedCommands, (current) => {
+            const session = current?.get(sessionId);
+            if (!current || !session?.waiters.has(waiter)) return current;
+            const updated = new Map(current);
+            const waiters = new Set(session.waiters);
+            waiters.delete(waiter);
+            if (!waiters.size && !session.names.size) updated.delete(sessionId);
+            else updated.set(sessionId, { ...session, waiters });
+            return updated;
+          });
+          return yield* Effect.gen(function* () {
+            const decision = yield* Ref.modify(advertisedCommands, (current) => {
+              if (current === null) return ["closed", current] as const;
+              const session = current.get(sessionId);
+              if (session?.names.size) {
+                return [
+                  session.names.has("compact") ? "supported" : "unsupported",
+                  current,
+                ] as const;
+              }
+              const updated = new Map(current);
+              updated.set(sessionId, {
+                names: new Set(),
+                waiters: new Set(session?.waiters).add(waiter),
+              });
+              return [undefined, updated] as const;
+            });
+            if (decision !== undefined) return decision;
+            return yield* Deferred.await(waiter).pipe(
+              Effect.timeoutOption(Duration.seconds(3)),
+              Effect.map(Option.getOrElse(() => "unsupported" as const)),
+            );
+          }).pipe(Effect.ensuring(remove));
+        });
         const compactsContext =
           flavor.supportsCompaction === true ||
           flavor.compactSession !== undefined ||
           flavor.compactViaAdvertisedCommand === true;
         const runtimeRestartRequired = yield* Ref.make(false);
+        const requireRuntimeRestart = Ref.set(runtimeRestartRequired, true).pipe(
+          Effect.andThen(resetAdvertisedCommands(true)),
+          Effect.uninterruptible,
+        );
         const runtimeTeardownState = yield* Ref.make<AcpRuntimeTeardownState>({ _tag: "Idle" });
         const runtimeCallbackGeneration = yield* Ref.make(0);
         const runtimeCallbackGenerationCounter = yield* Ref.make(0);
@@ -2792,7 +2875,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           runRuntimeCallbackAtGeneration(
             runtimeGeneration,
             Effect.gen(function* () {
-              yield* Ref.set(runtimeRestartRequired, true);
+              yield* requireRuntimeRestart;
               if (!followsAgentWorkState) {
                 // An open prompt fails with its transport. A turn held open for a running tool
                 // has no prompt, so nothing else ends it.
@@ -6853,6 +6936,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
         ) {
           yield* closeTextStreams(context);
           const parsed = parsePermissionRequest(params);
+          const fullAccessOverride = acpFullAccessOverride(params);
           const approvalOptions = flavor.approvalOptions?.(params);
           const nativeRequestId = params.toolCall.toolCallId;
           const requestId = yield* idAllocator.allocate.runtimeRequest({
@@ -6860,7 +6944,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             providerTurnId: context.providerTurnId,
             nativeRequestId,
           });
-          const decision = yield* Deferred.make<ProviderApprovalDecision>();
+          const decision = yield* Deferred.make<ProviderApprovalDecision | "auto-accept">();
           const nativeResponseAcknowledgement = yield* Deferred.make<
             void,
             EffectAcpErrors.AcpError
@@ -6927,6 +7011,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             type: "approval_request",
             requestId,
             requestKind,
+            ...(fullAccessOverride === undefined ? {} : { fullAccessOverride }),
             ...(parsed.detail === undefined ? {} : { prompt: parsed.detail }),
             ...(approvalOptions === undefined ? {} : { options: approvalOptions }),
           };
@@ -6934,6 +7019,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const updated = new Map(current);
             updated.set(String(requestId), {
               type: "approval",
+              params,
               generation,
               nativeResponseAcknowledgement,
               requestId,
@@ -7156,6 +7242,35 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           ),
         );
 
+        const publishSettlement = Effect.fn("AcpAdapterV2.publishSettlement")(function* (
+          request: PendingRuntimeRequest,
+          status: "resolved" | "cancelled",
+        ) {
+          const now = yield* DateTime.now;
+          const itemStatus = status === "resolved" ? "completed" : "cancelled";
+          yield* emitProviderEvent({
+            type: "runtime_request.updated",
+            driver,
+            threadId: request.node.threadId,
+            runtimeRequest: {
+              ...request.runtimeRequest,
+              status,
+              resolvedAt: now,
+              ...(status === "resolved" ? { decision: "accept" as const } : {}),
+            },
+          });
+          yield* emitProviderEvent({
+            type: "node.updated",
+            driver,
+            node: { ...request.node, status: itemStatus, completedAt: now },
+          });
+          yield* emitProviderEvent({
+            type: "turn_item.updated",
+            driver,
+            turnItem: { ...request.turnItem, status: itemStatus, completedAt: now, updatedAt: now },
+          });
+        });
+
         const cancelPendingRuntimeRequests = Effect.fnUntraced(function* (
           options: { readonly stopMcpCalls: boolean } = { stopMcpCalls: true },
         ) {
@@ -7172,7 +7287,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           ]);
           if (requests.length === 0) return;
 
-          const now = yield* DateTime.now;
           yield* Effect.forEach(
             requests,
             (request) =>
@@ -7180,37 +7294,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 const cancelled = yield* request.type === "approval"
                   ? Deferred.succeed(request.decision, "cancel")
                   : Deferred.succeed(request.answers, null);
-                if (!cancelled) return;
-
-                yield* emitProviderEvent({
-                  type: "runtime_request.updated",
-                  driver,
-                  threadId: request.node.threadId,
-                  runtimeRequest: {
-                    ...request.runtimeRequest,
-                    status: "cancelled",
-                    resolvedAt: now,
-                  },
-                });
-                yield* emitProviderEvent({
-                  type: "node.updated",
-                  driver,
-                  node: {
-                    ...request.node,
-                    status: "cancelled",
-                    completedAt: now,
-                  },
-                });
-                yield* emitProviderEvent({
-                  type: "turn_item.updated",
-                  driver,
-                  turnItem: {
-                    ...request.turnItem,
-                    status: "cancelled",
-                    completedAt: now,
-                    updatedAt: now,
-                  },
-                });
+                if (cancelled) yield* publishSettlement(request, "cancelled");
               }),
             { concurrency: 1, discard: true },
           );
@@ -7594,16 +7678,12 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     );
               if (notification.update.sessionUpdate === "available_commands_update") {
                 const sessionId = rawNotification.sessionId;
-                const advertisedCommands = notification.update.availableCommands;
-                yield* Ref.update(advertisedCommandNames, (current) => {
-                  const updated = new Map(current);
-                  updated.set(
-                    sessionId,
-                    new Set(advertisedCommands.map((command) => command.name.trim().toLowerCase())),
-                  );
-                  return updated;
-                });
-                yield* flavor.onAvailableCommandsUpdate?.(advertisedCommands) ?? Effect.void;
+                const commands = notification.update.availableCommands;
+                yield* recordCommands(
+                  sessionId,
+                  new Set(commands.map((command) => command.name.trim().toLowerCase())),
+                );
+                yield* flavor.onAvailableCommandsUpdate?.(commands) ?? Effect.void;
               }
               if (
                 notification.update.sessionUpdate === "config_option_update" ||
@@ -7691,7 +7771,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             const disposition = acpClientExecuteDisposition(policy);
             if (
               disposition === "allow" ||
-              (disposition === "ask" && clientPolicyGrants.allowsExecute(turnKey))
+              (disposition === "ask" && clientPolicyGrants.consumeExecute(turnKey))
             ) {
               return Effect.void;
             }
@@ -7845,7 +7925,9 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           if (clientFileSystem !== undefined) {
             yield* targetRuntime.handleReadTextFile((request) =>
               clientPolicyContext.pipe(
-                Effect.flatMap(({ policy }) => clientFileSystem.readTextFile(request, policy.cwd)),
+                Effect.flatMap(({ policy }: { policy: AcpRuntimePolicy }) =>
+                  clientFileSystem.readTextFile(request, policy.cwd, policy.workspace?.extraRoots),
+                ),
               ),
             );
             const writeTextFile = clientFileSystem.writeTextFile;
@@ -7910,12 +7992,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 flavor.answerablePermissionOptions === undefined
                   ? params
                   : { ...params, options: flavor.answerablePermissionOptions(params) };
-              const dispositionFor = (
-                policy: ProviderAdapter.ProviderAdapterV2RuntimePolicy,
-                request: EffectAcpSchema.RequestPermissionRequest = params,
-              ) => (flavor.permissionDisposition ?? acpPermissionDisposition)(policy, request);
               if (
-                (followsAgentWorkState && dispositionFor(latestRuntimePolicy) === "ask") ||
+                (followsAgentWorkState && dispositionFor(latestRuntimePolicy, params) === "ask") ||
                 (postSettleContinuationEnabled && flavor.wakeOnDetachedRequest)
               ) {
                 if (!(yield* awaitRequestTurn(handlerGeneration)))
@@ -7932,20 +8010,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   // tool already seen under the same id so policy can tell a
                   // read from a write.
                   const knownKind = context?.tools.get(params.toolCall.toolCallId)?.kind;
-                  const disposition = dispositionFor(
-                    context?.input.runtimePolicy ?? latestRuntimePolicy,
+                  const request =
                     params.toolCall.kind == null && knownKind !== undefined
                       ? { ...params, toolCall: { ...params.toolCall, kind: knownKind } }
-                      : params,
+                      : params;
+                  const disposition = dispositionFor(
+                    context?.input.runtimePolicy ?? latestRuntimePolicy,
+                    request,
                   );
-                  if (disposition === "allow") {
-                    const optionId = selectAutoApprovedPermissionOption(answerableParams);
+                  const optionId = selectPermissionOptionId(answerableParams, "accept");
+                  if (disposition === "allow" && optionId !== undefined) {
                     return {
                       _tag: "Immediate" as const,
-                      response:
-                        optionId === undefined
-                          ? ({ outcome: { outcome: "cancelled" } } as const)
-                          : ({ outcome: { outcome: "selected", optionId } } as const),
+                      response: { outcome: { outcome: "selected", optionId } } as const,
                     };
                   }
                   if (disposition === "deny") {
@@ -7962,7 +8039,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                     _tag: "Pending" as const,
                     pending: yield* beginApprovalRequest(
                       yield* activeContext,
-                      params,
+                      request,
                       handlerGeneration,
                       transportRequestId,
                     ),
@@ -8015,12 +8092,16 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               // it by a stale client or a hand-made respond call.
               const offeredOptions = flavor.approvalOptions?.(params);
               const decision =
-                answered === "acceptForSession" &&
-                offeredOptions !== undefined &&
-                !offeredOptions.some((option) => option.decision === "acceptForSession")
+                answered === "auto-accept" ||
+                (answered === "acceptForSession" &&
+                  offeredOptions !== undefined &&
+                  !offeredOptions.some((option) => option.decision === "acceptForSession"))
                   ? "accept"
                   : answered;
-              if (decision === "accept" || decision === "acceptForSession") {
+              if (
+                answered !== "auto-accept" &&
+                (decision === "accept" || decision === "acceptForSession")
+              ) {
                 clientPolicyGrants.recordApproval({
                   toolKind: parsedPermission.kind,
                   scope: decision === "acceptForSession" ? "session" : "turn",
@@ -8057,40 +8138,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           yield* targetRuntime.handleElicitation((params, requestContext) =>
             Effect.gen(function* () {
               const transportRequestId = requestContext.requestId;
-              if (
-                params.mode === "form" &&
-                (unknownRecord(params._meta)?.codex_approval_kind === "mcp_tool_call" ||
-                  transportRequestId.startsWith("mcp_tool_call_approval_"))
-              ) {
-                const mcpApprovalDisposition = yield* runRuntimeCallbackAtGeneration(
-                  handlerGeneration,
-                  Effect.gen(function* () {
-                    const context = yield* activeContext;
-                    const disposition = acpMcpToolApprovalElicitationDisposition(
-                      context.input.runtimePolicy,
-                      params,
-                      transportRequestId,
-                    );
-                    if (disposition === undefined || disposition === "ask") {
-                      return disposition;
-                    }
-                    const nativeResponseAcknowledgement = yield* Deferred.make<
-                      void,
-                      EffectAcpErrors.AcpError
-                    >();
-                    yield* registerNativeResponseAcknowledgement(
-                      handlerGeneration,
-                      transportRequestId,
-                      nativeResponseAcknowledgement,
-                    );
-                    return disposition;
-                  }),
-                );
-                if (Option.isNone(mcpApprovalDisposition)) return yield* Effect.never;
-                if (mcpApprovalDisposition.value === "allow") {
-                  return { action: "accept", content: {} } as const;
-                }
-              }
               if (
                 params.mode === "url" &&
                 "url" in params &&
@@ -8322,7 +8369,11 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
           resumeSessionId?: string,
         ) {
           if (runtimeScope !== undefined) {
+            yield* runtimeCallbackPermit.withPermit(
+              advanceRuntimeCallbackGeneration.pipe(Effect.andThen(resetAdvertisedCommands(true))),
+            );
             yield* Scope.close(runtimeScope, Exit.void);
+            yield* resetAdvertisedCommands(false);
           }
           runtimeScope = yield* Scope.make();
           const mcpContext = yield* readMcpContext(threadId);
@@ -8546,6 +8597,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             candidate: AcpSessionRuntime.AcpSessionRuntimeStartResult,
           ) {
             rememberTerminalEnvironment(candidate.sessionId, yield* readMcpContext(threadId));
+            yield* resetAdvertisedCommands(false);
             yield* Ref.set(runtimeRestartRequired, false);
             yield* Ref.set(activeSessionId, candidate.sessionId);
             yield* setActiveSessionSetup(candidate);
@@ -8948,6 +9000,8 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
           }
           yield* validateModelSelection(modelSelection);
+          configuredPolicyMode = policyMode;
+          installPolicy(runtimePolicy);
           yield* Ref.set(configuredRuntimeMode, runtimePolicy.runtimeMode);
           yield* (
             flavor.onSessionConfigurationUpdate?.(
@@ -9168,7 +9222,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             hiddenFailure?.threadDisposition ?? options?.threadDisposition ?? "reusable";
           context.finalizedStatus = settledStatus;
           if (hiddenFailure) {
-            yield* Ref.set(runtimeRestartRequired, true);
+            yield* requireRuntimeRestart;
             yield* terminalizeOpenForegroundTools(context, "failed");
           }
           const watchdog = context.inactivityWatchdog;
@@ -9442,7 +9496,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               openAgentRequests.clear();
               yield* quarantineNativeTransportAtGeneration(generation);
               yield* advanceRuntimeCallbackGeneration;
-              yield* Ref.set(runtimeRestartRequired, true);
+              yield* requireRuntimeRestart;
               yield* cancelPendingRuntimeRequests();
               yield* terminalizeOpenForegroundTools(context, "failed");
               const minutes = Math.max(1, Math.round(timeoutMillis / 60_000));
@@ -9772,7 +9826,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       ? undefined
                       : yield* settle.checkPromptOutcome(result);
                   if (hiddenFailure !== undefined) {
-                    yield* Ref.set(runtimeRestartRequired, true);
+                    yield* requireRuntimeRestart;
                   }
                   const failure =
                     hiddenFailure?.failure ??
@@ -9842,7 +9896,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                       error.success.code === -32800);
                   const failure = Cause.squash(cause);
                   if (!interrupted && flavor.restartRuntimeAfterPromptError?.(failure) === true) {
-                    yield* Ref.set(runtimeRestartRequired, true);
+                    yield* requireRuntimeRestart;
                   }
                   // An agent that answered with an error may still finish tools it started,
                   // never pending ones; any other failure means its process or pipe is gone.
@@ -9891,7 +9945,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             }
             useProviderThreadIdentity(turnInput.providerThread);
             // load/resume can invoke client methods; install the incoming policy before activation.
-            latestRuntimePolicy = turnInput.runtimePolicy;
+            installPolicy(turnInput.runtimePolicy);
             const requestedSessionId = yield* nativeThreadId(driver, turnInput.providerThread);
             const restartAfterInterrupt = yield* restartRuntimeAfterTeardownIfRequired(
               turnInput.threadId,
@@ -9938,22 +9992,32 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
               }
             }
             // Checked after activation: a loaded session advertises its own commands.
-            const compactionSetup = yield* Ref.get(activeSessionSetup);
-            if (
-              isCompactCommand(turnInput.message) &&
-              ((flavor.compactViaAdvertisedCommand === true &&
-                (yield* Ref.get(advertisedCommandNames)).get(requestedSessionId)?.has("compact") !==
-                  true) ||
-                (flavor.compactSession !== undefined &&
-                  (isCompactionMessage(turnInput.message)
-                    ? compactionSetup === null ||
-                      !flavor.compactSession.supported(compactionSetup.initializeResult)
-                    : !flavor.compactViaAdvertisedCommand)))
-            ) {
-              return yield* new ProviderAdapter.ProviderCompactionUnsupportedError({
-                driver,
-                providerThreadId: turnInput.providerThread.id,
-              });
+            const compactSession = isCompactionMessage(turnInput.message)
+              ? flavor.compactSession
+              : undefined;
+            if (isCompactCommand(turnInput.message)) {
+              let supported = true;
+              if (compactSession !== undefined) {
+                const setup = yield* Ref.get(activeSessionSetup);
+                supported = setup !== null && compactSession.supported(setup.initializeResult);
+              } else if (flavor.compactViaAdvertisedCommand === true) {
+                const decision = yield* awaitCompactCommand(requestedSessionId);
+                if (decision === "closed") {
+                  return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                    driver,
+                    detail: "The ACP session closed while waiting for available commands",
+                  });
+                }
+                supported = decision === "supported";
+              } else if (flavor.compactSession !== undefined) {
+                supported = false;
+              }
+              if (!supported) {
+                return yield* new ProviderAdapter.ProviderCompactionUnsupportedError({
+                  driver,
+                  providerThreadId: turnInput.providerThread.id,
+                });
+              }
             }
             yield* validateModelSelection(turnInput.modelSelection);
             const routeId = turnInput.providerThread.id;
@@ -10247,9 +10311,6 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                 promptInactivityTimeoutMillis,
               ).pipe(Effect.forkIn(sessionScope));
             }
-            const compactSession = isCompactionMessage(turnInput.message)
-              ? flavor.compactSession
-              : undefined;
             yield* followPrompt(
               context,
               (superseded) =>
@@ -10403,6 +10464,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
 
         yield* Effect.addFinalizer(() =>
           Effect.gen(function* () {
+            yield* resetAdvertisedCommands(true);
             yield* continuationPermit.withPermit(
               Effect.gen(function* () {
                 yield* Ref.set(continuationClosed, true);
@@ -10777,6 +10839,19 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
             function* (turnInput: ProviderAdapter.ProviderAdapterV2InterruptInput) {
               return yield* Effect.uninterruptibleMask((restore) =>
                 Effect.gen(function* () {
+                  // A compact awaiting advertisement still holds the transition permit.
+                  const sessionId = turnInput.providerThread.nativeThreadRef?.nativeId;
+                  if (
+                    sessionId != null &&
+                    turnInput.requestRuntimeRestart === true &&
+                    (followsAgentWorkState ||
+                      flavor.terminateRuntimeProcessGroupOnInterrupt === true)
+                  ) {
+                    const pending = (yield* Ref.get(advertisedCommands))?.get(sessionId)?.waiters;
+                    if (pending) {
+                      for (const waiter of pending) yield* Deferred.succeed(waiter, "closed");
+                    }
+                  }
                   yield* restore(runtimeTransitionPermit.take(1));
                   // Stop's caller times out on this call. The transition runs in its own fiber so
                   // a stalled hard teardown keeps its state and permit without holding the caller.
@@ -10821,7 +10896,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             const context = yield* Ref.get(activeTurn);
                             const carryover = yield* Ref.get(carryoverSubagents);
                             yield* Ref.set(stoppedRunQuarantine, true);
-                            yield* Ref.set(runtimeRestartRequired, true);
+                            yield* requireRuntimeRestart;
                             agentWork = null;
                             agentRequests.clear();
                             nativeChildren.clear();
@@ -10913,6 +10988,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                                 completed: teardownBarrier,
                               });
                               yield* advanceRuntimeCallbackGeneration;
+                              yield* resetAdvertisedCommands(true);
                             }),
                           );
                           const orphanCarryover = yield* Ref.getAndSet(carryoverSubagents, null);
@@ -10943,7 +11019,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             yield* Deferred.fail(teardownBarrier, error).pipe(Effect.ignore);
                             return yield* error;
                           }
-                          yield* Ref.set(runtimeRestartRequired, true);
+                          yield* requireRuntimeRestart;
                           yield* Ref.set(runtimeTeardownState, { _tag: "Idle" });
                           yield* Deferred.succeed(teardownBarrier, undefined).pipe(Effect.ignore);
                         }
@@ -10963,6 +11039,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                               completed: teardownBarrier,
                             });
                             yield* advanceRuntimeCallbackGeneration;
+                            yield* resetAdvertisedCommands(true);
                           }),
                         );
                       }
@@ -11030,7 +11107,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                             Cause.squash(teardownExit.cause),
                           ).pipe(Effect.flatMap(Effect.fail));
                         }
-                        yield* Ref.set(runtimeRestartRequired, true);
+                        yield* requireRuntimeRestart;
                         yield* Ref.set(runtimeTeardownState, { _tag: "Idle" });
                         yield* Deferred.succeed(teardownBarrier!, undefined).pipe(Effect.ignore);
                       } else {
@@ -11039,7 +11116,7 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                           yield* runtime.cancel;
                         }
                         if (restartRuntime && flavor.restartRuntimeAfterInterrupt === true) {
-                          yield* Ref.set(runtimeRestartRequired, true);
+                          yield* requireRuntimeRestart;
                         }
                       }
                       const stopped = yield* Deferred.await(context.completed).pipe(
@@ -11146,6 +11223,83 @@ export const makeAcpAdapterV2 = Effect.fn("makeAcpAdapterV2")(function* (
                   }),
               ),
             ),
+          applyRuntimePolicy: Effect.fn("AcpAdapterV2.applyRuntimePolicy")(
+            function* ({ providerThread, runtimePolicy }) {
+              const sessionId = yield* nativeThreadId(driver, providerThread);
+              const mode = flavor.sessionModeForPolicy?.(runtimePolicy);
+              const transition = yield* runtimeTransitionPermit.withPermit(
+                Effect.gen(function* () {
+                  yield* awaitRuntimeTeardown();
+                  if (sessionId !== (yield* Ref.get(activeSessionId))) return;
+                  const context = yield* Ref.get(activeTurn);
+                  if (context !== null && context.input.providerThread.id !== providerThread.id)
+                    return;
+                  const generation = yield* Ref.get(runtimeCallbackGeneration);
+                  const changeMode = mode !== undefined && mode !== configuredPolicyMode;
+                  if (changeMode) configuredPolicyMode = undefined;
+                  policyRevision += 1;
+                  return { generation, revision: policyRevision, changeMode };
+                }),
+              );
+              if (!transition) return;
+              // Native mode switches can wait for a pending manual permission reply.
+              if (transition.changeMode && mode !== undefined) yield* runtime.setMode(mode);
+              const { generation, revision } = transition;
+              yield* runtimeTransitionPermit.withPermit(
+                runRuntimeCallbackAtGeneration(
+                  generation,
+                  Effect.gen(function* () {
+                    if (
+                      revision !== policyRevision ||
+                      sessionId !== (yield* Ref.get(activeSessionId))
+                    )
+                      return;
+                    const context = yield* Ref.get(activeTurn);
+                    if (context !== null && context.input.providerThread.id !== providerThread.id)
+                      return;
+                    installPolicy(runtimePolicy);
+                    if (context !== null) context.input = { ...context.input, runtimePolicy };
+                    configuredPolicyMode = mode;
+                    yield* Ref.set(configuredRuntimeMode, runtimePolicy.runtimeMode);
+                    if (
+                      runtimePolicy.interactionMode === "plan" ||
+                      (runtimePolicy.approvalPolicy !== undefined &&
+                        runtimePolicy.approvalPolicy !== "never") ||
+                      unknownRecord(runtimePolicy.sandboxPolicy)?.type === "readOnly"
+                    )
+                      return;
+                    for (const entry of (yield* Ref.get(pendingRuntimeRequests)).values()) {
+                      if (
+                        entry.type !== "approval" ||
+                        entry.generation !== generation ||
+                        entry.node.providerThreadId !== providerThread.id ||
+                        entry.turnItem.type !== "approval_request" ||
+                        entry.turnItem.fullAccessOverride !== undefined ||
+                        (runtimePolicy.runtimeMode === "auto-accept-edits" &&
+                          entry.turnItem.requestKind !== "file-change") ||
+                        dispositionFor(runtimePolicy, entry.params) !== "allow"
+                      )
+                        continue;
+                      const options =
+                        flavor.answerablePermissionOptions?.(entry.params) ?? entry.params.options;
+                      if (!options.some((option) => option.kind === "allow_once")) continue;
+                      if (yield* Deferred.succeed(entry.decision, "auto-accept")) {
+                        yield* publishSettlement(entry, "resolved");
+                      }
+                    }
+                  }).pipe(Effect.uninterruptible),
+                ),
+              );
+            },
+            Effect.mapError(
+              (cause) =>
+                new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver,
+                  detail: "Could not update the ACP runtime policy",
+                  cause,
+                }),
+            ),
+          ),
           readThreadSnapshot: Effect.fn("AcpAdapterV2.readThreadSnapshot")(
             function* (snapshotInput) {
               return yield* runtimeTransitionPermit.withPermit(

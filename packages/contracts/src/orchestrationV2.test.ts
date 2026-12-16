@@ -3,21 +3,29 @@ import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 
 import {
+  CommandId,
   EnvironmentId,
   NodeId,
+  OrchestratorMcpDelegateTaskInput,
+  ProviderDriverKind,
   RunAttemptId,
+  RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
   TrimmedNonEmptyString,
 } from "./index.ts";
 import {
+  isLiveSubagentShell,
   latestProviderTurnForAttempt,
   OrchestrationV2CheckpointFileSummary,
+  type OrchestrationV2InternalCommand,
   OrchestrationV2PlanStep,
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderThreadJson,
   OrchestrationV2RpcSchemas,
+  OrchestrationV2RuntimeRequest,
+  OrchestrationV2RuntimeRequestJson,
   OrchestrationV2Subagent,
   OrchestrationV2ThreadShellJson,
   OrchestrationV2SubagentJson,
@@ -32,6 +40,7 @@ const now = DateTime.makeUnsafe("2026-04-20T00:00:00.000Z");
 const decodeOrchestrationV2TurnItemJson = Schema.decodeUnknownSync(OrchestrationV2TurnItemJson);
 const encodeOrchestrationV2TurnItemJson = Schema.encodeSync(OrchestrationV2TurnItemJson);
 const decodeOrchestrationV2Subagent = Schema.decodeUnknownSync(OrchestrationV2Subagent);
+const decodeOrchestrationV2SubagentJson = Schema.decodeSync(OrchestrationV2SubagentJson);
 const decodeCheckpointFileSummary = Schema.decodeSync(OrchestrationV2CheckpointFileSummary);
 const encodeOrchestrationV2SubagentJson = Schema.encodeSync(OrchestrationV2SubagentJson);
 const decodeOrchestrationV2ProviderThreadJson = Schema.decodeUnknownSync(
@@ -48,6 +57,154 @@ const decodeOrchestrationV2PlanStep = Schema.decodeUnknownSync(OrchestrationV2Pl
 const encodeOrchestrationV2PlanStep = Schema.encodeSync(OrchestrationV2PlanStep);
 
 describe("orchestration V2 contracts", () => {
+  it("keeps parent review timestamps and attribution in stored and wire requests", () => {
+    const request = {
+      id: "request",
+      nodeId: "node",
+      providerTurnId: null,
+      nativeRequestRef: null,
+      kind: "command",
+      status: "pending",
+      responseCapability: { type: "local_approval" },
+      createdAt: DateTime.formatIso(now),
+      resolvedAt: null,
+    };
+    const review = { parentThreadId: "parent", updatedAt: DateTime.formatIso(now) };
+    for (const codec of [
+      OrchestrationV2RuntimeRequestJson,
+      Schema.toCodecJson(OrchestrationV2RuntimeRequest),
+    ]) {
+      const decode = Schema.decodeUnknownSync(codec);
+      const encode = Schema.encodeSync(codec);
+      expect(encode(decode(request))).toEqual(request);
+      for (const [status, resolvedBy] of [
+        ["reviewing", "parent_agent"],
+        ["escalated", "user"],
+      ]) {
+        const resolved = {
+          ...request,
+          status: "resolved",
+          resolvedAt: DateTime.formatIso(now),
+          parentReview: {
+            ...review,
+            status,
+            ...(status === "escalated" ? { escalatedReason: "Needs input" } : {}),
+          },
+          resolvedBy,
+          resolutionReason: "Allowed",
+        };
+        const decoded = decode(resolved);
+        expect(decoded.parentReview?.updatedAt).toEqual(now);
+        expect(encode(decoded)).toEqual(resolved);
+      }
+      expect(() => decode({ ...request, resolvedBy: "system" })).toThrow();
+      expect(() => decode({ ...request, parentReview: { ...review, status: "done" } })).toThrow();
+    }
+  });
+
+  it("allows a user takeover but rejects parent actions on the public RPC", () => {
+    const decode = Schema.decodeUnknownSync(OrchestrationV2RpcSchemas.dispatchCommand.input);
+    const takeover = {
+      type: "runtime-request.parent-review.takeover",
+      commandId: CommandId.make("takeover"),
+      threadId: ThreadId.make("child"),
+      requestId: RuntimeRequestId.make("request"),
+    };
+    expect(decode(takeover)).toEqual(takeover);
+    const parent = { ...takeover, parentThreadId: ThreadId.make("parent") };
+    const actions = [
+      {
+        ...parent,
+        type: "runtime-request.parent-review.set",
+        status: "escalated",
+        escalatedReason: "Needs input",
+      },
+      { ...parent, type: "runtime-request.parent-respond", action: "approve", reason: "Allowed" },
+    ] satisfies Array<OrchestrationV2InternalCommand>;
+    for (const action of actions) {
+      expect(() => decode(action)).toThrow();
+    }
+  });
+
+  it("preserves optional approval delegation from MCP through task creation", () => {
+    const decodeTask = Schema.decodeUnknownSync(OrchestratorMcpDelegateTaskInput);
+    const decodeCommand = Schema.decodeUnknownSync(OrchestrationV2RpcSchemas.dispatchCommand.input);
+    const task = { task: "Review changes" };
+    const command = {
+      type: "delegated_task.request",
+      commandId: "request",
+      createdBy: "agent",
+      creationSource: "mcp",
+      parentThreadId: "parent",
+      parentRunId: "run",
+      parentNodeId: "node",
+      ...task,
+      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+    };
+    expect(decodeTask(task)).not.toHaveProperty("approvalDelegation");
+    expect(decodeCommand(command)).not.toHaveProperty("approvalDelegation");
+    for (const approvalDelegation of ["user", "parent"]) {
+      expect(decodeTask({ ...task, approvalDelegation }).approvalDelegation).toBe(
+        approvalDelegation,
+      );
+      expect(decodeCommand({ ...command, approvalDelegation })).toMatchObject({
+        approvalDelegation,
+      });
+    }
+    expect(() => decodeTask({ ...task, approvalDelegation: "unknown" })).toThrow();
+    expect(() => decodeCommand({ ...command, approvalDelegation: "unknown" })).toThrow();
+
+    const local = decodeCommand({ ...command, approvalDelegation: "parent" });
+    if (local.type !== "delegated_task.request") throw new Error("Expected a delegated task");
+    const remote = {
+      type: "delegated_task.remote.request",
+      commandId: local.commandId,
+      parentThreadId: local.parentThreadId,
+      parentRunId: local.parentRunId,
+      parentNodeId: local.parentNodeId,
+      task: local.task,
+      driver: ProviderDriverKind.make("codex"),
+      modelSelection: local.modelSelection,
+      approvalDelegation: local.approvalDelegation,
+      remoteChild: {
+        environmentId: EnvironmentId.make("remote"),
+        threadId: ThreadId.make("child"),
+        label: "Remote",
+      },
+    } satisfies OrchestrationV2InternalCommand;
+    expect(() => decodeCommand(remote)).toThrow();
+  });
+
+  it("reads older app-owned subagents and round trips explicit delegation", () => {
+    const task = {
+      id: "task",
+      threadId: "parent",
+      runId: "run",
+      parentNodeId: "node",
+      origin: "app_owned",
+      createdBy: "agent",
+      driver: "codex",
+      providerInstanceId: "codex",
+      providerThreadId: null,
+      childThreadId: "child",
+      nativeTaskRef: null,
+      prompt: "Review changes",
+      title: null,
+      model: null,
+      status: "running",
+      result: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+    };
+    expect(decodeOrchestrationV2Subagent(task)).not.toHaveProperty("approvalDelegation");
+    const delegated = decodeOrchestrationV2Subagent({ ...task, approvalDelegation: "parent" });
+    const json = encodeOrchestrationV2SubagentJson(delegated);
+    expect(decodeOrchestrationV2SubagentJson(json).approvalDelegation).toBe("parent");
+  });
+
   it("round trips failed plan steps", () => {
     const step = { id: "1", text: "Build", status: "failed" };
     const decoded = decodeOrchestrationV2PlanStep(step);
@@ -476,40 +633,60 @@ describe("orchestration V2 contracts", () => {
   });
 });
 
-describe("thread open stats", () => {
+describe("thread shell", () => {
+  const shell = {
+    id: "thread-test",
+    projectId: "project-test",
+    title: "Thread",
+    providerInstanceId: "codex",
+    modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { rootThreadId: "thread-test", parentThreadId: null, relationshipToParent: null },
+    forkedFrom: null,
+    createdBy: "user",
+    creationSource: "mobile",
+    latestRunId: null,
+    activeRunId: null,
+    status: "idle",
+    pendingRuntimeRequest: null,
+    latestVisibleMessage: null,
+    latestUserMessageAt: null,
+    hasActionableProposedPlan: false,
+    itemCount: 0,
+    visibleItemCount: 0,
+    createdAt: "2026-10-01T00:00:00.000Z",
+    updatedAt: "2026-10-01T00:00:00.000Z",
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    deletedAt: null,
+  };
+  const decode = Schema.decodeUnknownSync(OrchestrationV2ThreadShellJson);
+
+  it("keeps an idle subagent live only while a delegated wake is pending", () => {
+    expect(isLiveSubagentShell(decode(shell))).toBe(false);
+    expect(isLiveSubagentShell(decode({ ...shell, pendingDelegatedWake: false }))).toBe(false);
+    expect(isLiveSubagentShell(decode({ ...shell, pendingDelegatedWake: true }))).toBe(true);
+  });
+
+  it("reads pending approvals with or without a parent review status", () => {
+    const request = { id: "request", kind: "command", createdAt: shell.createdAt };
+    expect(
+      decode({ ...shell, pendingRuntimeRequest: request }).pendingRuntimeRequest,
+    ).not.toHaveProperty("parentReviewStatus");
+    for (const parentReviewStatus of ["reviewing", "escalated"]) {
+      const pendingRuntimeRequest = { ...request, parentReviewStatus };
+      expect(
+        decode({ ...shell, pendingRuntimeRequest }).pendingRuntimeRequest?.parentReviewStatus,
+      ).toBe(parentReviewStatus);
+    }
+  });
+
   it("reads a thread whose open stats this build cannot read, without them", () => {
-    const shell = {
-      id: "thread-test",
-      projectId: "project-test",
-      title: "Thread",
-      providerInstanceId: "codex",
-      modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
-      activeProviderThreadId: null,
-      lineage: { rootThreadId: "thread-test", parentThreadId: null, relationshipToParent: null },
-      forkedFrom: null,
-      createdBy: "user",
-      creationSource: "mobile",
-      latestRunId: null,
-      activeRunId: null,
-      status: "idle",
-      pendingRuntimeRequest: null,
-      latestVisibleMessage: null,
-      latestUserMessageAt: null,
-      hasActionableProposedPlan: false,
-      itemCount: 0,
-      visibleItemCount: 0,
-      createdAt: "2026-10-01T00:00:00.000Z",
-      updatedAt: "2026-10-01T00:00:00.000Z",
-      archivedAt: null,
-      settledOverride: null,
-      settledAt: null,
-      deletedAt: null,
-    };
-    const decode = Schema.decodeUnknownSync(OrchestrationV2ThreadShellJson);
     const opens = { openedAt: 1, score: 1, picks: [{ query: "upl", at: 1 }] };
     expect(decode({ ...shell, opens }).opens).toEqual(opens);
     expect(decode({ ...shell, opens: { openedAt: "2026-10-01", score: 1 } }).opens).toBeNull();

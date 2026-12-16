@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import { ExecutionEnvironmentDescriptor } from "./environment.ts";
+import { OrchestrationV2ProviderTurnTokenUsage } from "./orchestrationV2.ts";
 import {
   applyServerProviderDeltas,
   OtlpEndpointCheckInput,
@@ -15,6 +16,9 @@ import {
 import { ServerSettings } from "./settings.ts";
 
 const decodeServerProvider = Schema.decodeUnknownSync(ServerProvider);
+const encodeServerProvider = Schema.encodeSync(ServerProvider);
+const decodeUsage = Schema.decodeSync(OrchestrationV2ProviderTurnTokenUsage);
+const encodeUsage = Schema.encodeSync(OrchestrationV2ProviderTurnTokenUsage);
 const decodeServerProviders = Schema.decodeUnknownSync(ServerProviders);
 
 const baseProviderSnapshot = {
@@ -30,11 +34,28 @@ const baseProviderSnapshot = {
 };
 
 describe("ServerProvider", () => {
+  it("keeps calibration observations separate from configured thresholds on the wire", () => {
+    const updatedAt = baseProviderSnapshot.checkedAt;
+    const model = {
+      slug: "gpt",
+      name: "GPT",
+      isCustom: false,
+      capabilities: null,
+      autoCompactThreshold: 100000,
+      observedAutoCompactThreshold: 98000,
+      observedAutoCompactSampleCount: 3,
+      observedAutoCompactUpdatedAt: updatedAt,
+    };
+    const provider = decodeServerProvider({ ...baseProviderSnapshot, models: [model] });
+    expect(encodeServerProvider(provider).models).toEqual([model]);
+    const usage = { usedTokens: 1200, compactsAutomatically: false, updatedAt };
+    expect(encodeUsage(decodeUsage(usage))).toEqual(usage);
+  });
+
   it("preserves installed-version presence through the provider wire codec", () => {
-    const encode = Schema.encodeSync(ServerProvider);
     for (const installation of [{}, { installedVersion: null }, { installedVersion: "1.2.3" }]) {
       const decoded = decodeServerProvider({ ...baseProviderSnapshot, ...installation });
-      const wire = JSON.parse(JSON.stringify(encode(decoded)));
+      const wire = JSON.parse(JSON.stringify(encodeServerProvider(decoded)));
       expect(wire).toMatchObject({ version: "1.0.0", ...installation });
       expect(Object.hasOwn(wire, "installedVersion")).toBe(
         Object.hasOwn(installation, "installedVersion"),

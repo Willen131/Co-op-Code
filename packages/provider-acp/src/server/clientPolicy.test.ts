@@ -10,7 +10,6 @@ import * as NodePath from "node:path";
 import {
   acpChangedPathsOfToolCall,
   acpClientExecuteDisposition,
-  acpMcpToolApprovalElicitationDisposition,
   acpMutationStaysInWorkspace,
   acpPermissionDisposition,
   makeAcpClientPolicyGrants,
@@ -74,6 +73,11 @@ describe("acpPermissionDisposition", () => {
   it("denies missing or out-of-root mutation locations", () => {
     const outside = NodePath.resolve(process.cwd(), "outside-acp-permission-workspace", "file.ts");
     assert.equal(acpPermissionDisposition(policy, permissionRequest("edit")), "deny");
+    const skill = NodePath.resolve(cwd, "../home/.gemini/config/skills/review/SKILL.md");
+    assert.equal(
+      acpPermissionDisposition(policy, permissionRequest("edit", [{ path: skill }])),
+      "deny",
+    );
     assert.equal(
       acpPermissionDisposition(policy, permissionRequest("delete", [{ path: "../escape.ts" }])),
       "deny",
@@ -90,6 +94,55 @@ describe("acpPermissionDisposition", () => {
   it("keeps non-mutating workspace permissions and denials unchanged", () => {
     assert.equal(acpPermissionDisposition(policy, permissionRequest("read")), "allow");
     assert.equal(acpPermissionDisposition(policy, permissionRequest("execute")), "deny");
+  });
+
+  it("keeps plan, explicit prompts and command restrictions across policy changes", () => {
+    const execute = permissionRequest("execute");
+    const edit = permissionRequest("edit", [{ path: "src/a.ts" }]);
+    const full = { runtimeMode: "full-access", cwd } as const;
+    const readOnlyPlan = {
+      ...full,
+      interactionMode: "plan",
+      approvalPolicy: "never",
+      sandboxPolicy: { type: "readOnly" },
+    } as const;
+    assert.equal(acpClientExecuteDisposition(readOnlyPlan), "deny");
+    for (const request of [execute, edit]) {
+      assert.equal(acpPermissionDisposition(readOnlyPlan, request), "deny");
+      assert.equal(
+        acpPermissionDisposition(readOnlyPlan, {
+          ...request,
+          _meta: { fullAccessOverride: "ask_rule" },
+        }),
+        "deny",
+      );
+    }
+    assert.notEqual(acpPermissionDisposition({ ...full, interactionMode: "plan" }, edit), "allow");
+    assert.equal(acpPermissionDisposition({ ...full, approvalPolicy: "on-request" }, edit), "ask");
+    assert.equal(
+      acpPermissionDisposition({ ...full, sandboxPolicy: { type: "readOnly" } }, edit),
+      "deny",
+    );
+    for (const sandboxPolicy of [undefined, { type: "dangerFullAccess" }]) {
+      const edits = {
+        ...full,
+        runtimeMode: "auto-accept-edits",
+        approvalPolicy: "never",
+        sandboxPolicy,
+      } as const;
+      assert.equal(acpPermissionDisposition(edits, edit), "allow");
+      assert.notEqual(acpPermissionDisposition(edits, execute), "allow");
+      assert.notEqual(
+        acpPermissionDisposition(edits, permissionRequest("edit", [{ path: "../out" }])),
+        "allow",
+      );
+    }
+    for (const fullAccessOverride of ["ask_rule", "provider_check"]) {
+      assert.equal(
+        acpPermissionDisposition(full, { ...execute, _meta: { fullAccessOverride } }),
+        "ask",
+      );
+    }
   });
 
   it("auto-accept-edits approves in-workspace file changes and asks for unknown or outside paths", () => {
@@ -166,16 +219,17 @@ describe("acpPermissionDisposition", () => {
   });
 
   it("auto-allows read-kind permission requests under on-request approval", () => {
-    for (const runtimePolicy of [
-      { ...policy, approvalPolicy: "on-request" },
-      { ...policy, approvalPolicy: "on-request", sandboxPolicy: { type: "readOnly" } },
-      { runtimeMode: "approval-required", cwd },
-    ] satisfies ReadonlyArray<AcpRuntimePolicy>) {
+    const onRequest = { ...policy, approvalPolicy: "on-request" };
+    for (const [runtimePolicy, nonRead] of [
+      [onRequest, "ask"],
+      [{ ...onRequest, sandboxPolicy: { type: "readOnly" } }, "deny"],
+      [{ runtimeMode: "approval-required", cwd }, "ask"],
+    ] as const) {
       for (const kind of ["read", "search", "think"] as const) {
         assert.equal(acpPermissionDisposition(runtimePolicy, permissionRequest(kind)), "allow");
       }
       for (const kind of ["edit", "delete", "move", "execute", "fetch", "other"] as const) {
-        assert.equal(acpPermissionDisposition(runtimePolicy, permissionRequest(kind)), "ask");
+        assert.equal(acpPermissionDisposition(runtimePolicy, permissionRequest(kind)), nonRead);
       }
     }
   });
@@ -284,77 +338,6 @@ describe("acpPermissionDisposition", () => {
   );
 });
 
-describe("acpMcpToolApprovalElicitationDisposition", () => {
-  it("applies runtime policy only to explicitly tagged MCP approval elicitations", () => {
-    const fullAccess: AcpRuntimePolicy = {
-      runtimeMode: "full-access",
-      cwd: process.cwd(),
-    };
-    const approvalRequired: AcpRuntimePolicy = {
-      runtimeMode: "approval-required",
-      cwd: process.cwd(),
-    };
-    const tagged = {
-      sessionId: "session-1",
-      message: "Approve this request?",
-      mode: "form",
-      requestedSchema: { type: "object", properties: {} },
-      _meta: { codex_approval_kind: "mcp_tool_call" },
-    } satisfies EffectAcpSchema.CreateElicitationRequest;
-
-    assert.equal(acpMcpToolApprovalElicitationDisposition(fullAccess, tagged), "allow");
-    assert.equal(acpMcpToolApprovalElicitationDisposition(approvalRequired, tagged), "ask");
-    assert.equal(
-      acpMcpToolApprovalElicitationDisposition(
-        { ...fullAccess, approvalPolicy: "on-request" },
-        tagged,
-      ),
-      "ask",
-    );
-    assert.equal(
-      acpMcpToolApprovalElicitationDisposition(
-        {
-          runtimeMode: "auto-accept-edits",
-          cwd: process.cwd(),
-          approvalPolicy: "never",
-          sandboxPolicy: {
-            type: "workspaceWrite",
-            writableRoots: [],
-            networkAccess: false,
-          },
-        },
-        tagged,
-      ),
-      "allow",
-    );
-    const { _meta: _tag, ...untagged } = tagged;
-    assert.equal(
-      acpMcpToolApprovalElicitationDisposition(
-        fullAccess,
-        untagged,
-        "mcp_tool_call_approval_exec-123",
-      ),
-      "allow",
-    );
-    assert.isUndefined(
-      acpMcpToolApprovalElicitationDisposition(fullAccess, {
-        ...tagged,
-        _meta: { codex_approval_kind: "ordinary_form" },
-      }),
-    );
-    assert.isUndefined(
-      acpMcpToolApprovalElicitationDisposition(fullAccess, {
-        sessionId: "session-1",
-        message: "Authenticate",
-        mode: "url",
-        elicitationId: "elicitation-1",
-        url: "https://example.com/login",
-        _meta: { codex_approval_kind: "mcp_tool_call" },
-      }),
-    );
-  });
-});
-
 describe("client terminal disposition", () => {
   const cwd = NodePath.resolve(process.cwd(), "acp-client-policy-workspace");
 
@@ -389,25 +372,35 @@ describe("makeAcpClientPolicyGrants", () => {
     for (const toolKind of ["read", "edit", "switch_mode", "other", "unknown", "browse"]) {
       grants.recordApproval({ toolKind, scope: "session", turnKey: "turn-1" });
     }
-    assert.isFalse(grants.allowsExecute("turn-1"));
+    assert.isFalse(grants.consumeExecute("turn-1"));
     grants.recordApproval({ toolKind: "execute", scope: "turn", turnKey: "turn-1" });
-    assert.isTrue(grants.allowsExecute("turn-1"));
-    assert.isFalse(grants.allowsExecute("turn-2"));
-    assert.isFalse(grants.allowsExecute(null));
+    assert.isTrue(grants.consumeExecute("turn-1"));
+    assert.isFalse(grants.consumeExecute("turn-1"));
+    grants.recordApproval({ toolKind: "execute", scope: "turn", turnKey: "turn-1" });
+    grants.recordApproval({ toolKind: "execute", scope: "turn", turnKey: "turn-1" });
+    assert.isFalse(grants.consumeExecute("turn-2"));
+    assert.isFalse(grants.consumeExecute(null));
+    assert.isTrue(grants.consumeExecute("turn-1"));
+    assert.isTrue(grants.consumeExecute("turn-1"));
+    assert.isFalse(grants.consumeExecute("turn-1"));
   });
 
   it("keeps accept-for-session command grants across turns", () => {
     const grants = makeAcpClientPolicyGrants();
     grants.recordApproval({ toolKind: "execute", scope: "session", turnKey: "turn-1" });
-    assert.isTrue(grants.allowsExecute("turn-9"));
-    assert.isTrue(grants.allowsExecute(null));
+    assert.isTrue(grants.consumeExecute("turn-9"));
+    assert.isTrue(grants.consumeExecute(null));
+    grants.recordApproval({ toolKind: "execute", scope: "turn", turnKey: "turn-9" });
+    grants.clear();
+    assert.isFalse(grants.consumeExecute("turn-9"));
+    assert.isFalse(grants.consumeExecute(null));
   });
 
   it("drops a turn's command grant when a later turn approves one", () => {
     const grants = makeAcpClientPolicyGrants();
     grants.recordApproval({ toolKind: "execute", scope: "turn", turnKey: "turn-1" });
     grants.recordApproval({ toolKind: "execute", scope: "turn", turnKey: "turn-2" });
-    assert.isFalse(grants.allowsExecute("turn-1"));
-    assert.isTrue(grants.allowsExecute("turn-2"));
+    assert.isFalse(grants.consumeExecute("turn-1"));
+    assert.isTrue(grants.consumeExecute("turn-2"));
   });
 });
